@@ -1144,7 +1144,7 @@ xtask/                     # build helpers (web bundle, release packaging)
 - Planned dependencies: `axum`, `tokio`, `tower`, `tower-http`, `rusqlite` (bundled), `webauthn-rs`, `serde`,
   `serde_json`, `serde_jcs`, `tracing`, `clap`, `reqwest` (rustls only), `keyring`, `leptos`, crypto crates from
   [§5.1](#51-primitives). Any new dependency needs a reason in the PR.
-- `cargo-deny` checks licenses (MIT/Apache-2.0/BSD/ISC/Zlib/Unicode only), advisories and duplicate versions.
+- `cargo-deny` checks licenses (permissive only: MIT, Apache-2.0, BSD, ISC, Zlib, Unicode, CC0, BSL-1.0, CDLA-Permissive-2.0), advisories and duplicate versions.
 
 ### 15.3 CI (GitHub Actions)
 

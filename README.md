@@ -14,10 +14,20 @@ A small, self-hostable, end-to-end encrypted secrets manager for projects and th
 
 ## Status
 
-Specification stage. Nothing is built yet. Read [`docs/spec.md`](docs/spec.md); reviews and issues are welcome.
+Early development: the spec is written and the workspace is being built. Read [`docs/spec.md`](docs/spec.md); reviews and issues are welcome.
 
 The product and CLI names are not chosen. The spec uses `secrets` as a working name everywhere (binary, environment
 variables, file names, well-known path); all of these change together when the name is chosen.
+
+## Development
+
+Requires Rust (the version in `rust-toolchain.toml`), `cargo-nextest` and `cargo-deny`.
+
+```sh
+cargo xtask ci
+```
+
+See [`AGENTS.md`](AGENTS.md) for the code rules.
 
 ## License
 
