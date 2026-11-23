@@ -9,7 +9,7 @@ Read `docs/spec.md` first. The spec is the contract; change it in the same PR as
 - `crates/cli`: the `secrets` CLI.
 - `crates/web`: the web app (Leptos CSR). Visual design is not decided yet; do not add styles.
 - `crates/test-vectors`: generates and checks `docs/test-vectors/`.
-- `xtask`: `cargo xtask ci` runs every check CI runs.
+- `xtask`: `cargo xtask ci` runs the checks for changed crates and their dependents, as CI does.
 
 ## Code rules
 
@@ -32,6 +32,7 @@ Read `docs/spec.md` first. The spec is the contract; change it in the same PR as
 ## Checks
 
 ```sh
-cargo xtask ci          # fmt, clippy (native + wasm), tests, doctests, cargo-deny
-cargo xtask test        # tests only
+cargo xtask ci          # fmt, then clippy (native + wasm), tests and doctests for changed crates and their dependents
+cargo xtask ci --all    # every crate, plus cargo-deny
+cargo xtask check secrets-core   # one crate
 ```

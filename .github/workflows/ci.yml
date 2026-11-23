@@ -15,42 +15,76 @@ concurrency:
 env:
   CARGO_TERM_COLOR: always
   CARGO_INCREMENTAL: 0
+  RUST_TOOLCHAIN: "1.100.0"
 
 jobs:
-  lint:
+  plan:
     runs-on: ubuntu-latest
+    outputs:
+      matrix: ${{ steps.affected.outputs.matrix }}
+      deny: ${{ steps.affected.outputs.deny }}
     steps:
       - uses: actions/checkout@v5
+        with:
+          fetch-depth: 0
       - uses: dtolnay/rust-toolchain@master
         with:
-          toolchain: "1.100.0"
-          components: rustfmt, clippy
-          targets: wasm32-unknown-unknown
+          toolchain: ${{ env.RUST_TOOLCHAIN }}
+          components: rustfmt
       - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: xtask
       - run: cargo xtask fmt
-      - run: cargo xtask clippy
-      - run: cargo xtask clippy-wasm
+      - id: affected
+        env:
+          BASE: ${{ github.event.pull_request.base.sha || github.event.before }}
+        run: |
+          if git cat-file -e "$BASE^{commit}" 2>/dev/null; then
+            cargo xtask affected --base "$BASE" >> "$GITHUB_OUTPUT"
+          else
+            cargo xtask affected --all >> "$GITHUB_OUTPUT"
+          fi
+          cat "$GITHUB_OUTPUT"
 
-  test:
+  check:
+    needs: plan
+    if: needs.plan.outputs.matrix != '[]'
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, macos-latest]
+        include: ${{ fromJSON(needs.plan.outputs.matrix) }}
+    name: ${{ matrix.package }} (${{ matrix.os }})
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v5
       - uses: dtolnay/rust-toolchain@master
         with:
-          toolchain: "1.100.0"
+          toolchain: ${{ env.RUST_TOOLCHAIN }}
+          components: clippy
+          targets: ${{ matrix.wasm && 'wasm32-unknown-unknown' || '' }}
       - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: ${{ matrix.package }}
       - uses: taiki-e/install-action@v2
         with:
           tool: cargo-nextest
-      - run: cargo nextest run --workspace --exclude secrets-web --profile ci
-      - run: cargo xtask doctest
+      - if: matrix.os == 'ubuntu-latest'
+        run: cargo xtask check ${{ matrix.package }}
+      - if: matrix.os != 'ubuntu-latest'
+        run: cargo xtask check --native-only ${{ matrix.package }}
 
   deny:
+    needs: plan
+    if: needs.plan.outputs.deny == 'true'
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v5
       - uses: EmbarkStudios/cargo-deny-action@v2
+
+  ci-ok:
+    if: always()
+    needs: [plan, check, deny]
+    runs-on: ubuntu-latest
+    steps:
+      - if: contains(needs.*.result, 'failure') || contains(needs.*.result, 'cancelled')
+        run: exit 1

@@ -12,6 +12,7 @@ repository = "https://github.com/audiochad/secrets"
 publish = false
 
 [workspace.dependencies]
+serde_json = { version = "1", default-features = false, features = ["std"] }
 leptos = { version = "0.8", default-features = false, features = ["csr"] }
 
 [workspace.lints.rust]

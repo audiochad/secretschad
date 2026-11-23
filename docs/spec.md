@@ -1067,12 +1067,16 @@ database      = "/var/lib/secrets/secrets.db"
 issuer        = "https://secrets-api.example.com"   # public URL of the API; used for htu and aud checks
 web_origins   = ["https://secrets.example.com"]     # CORS and WebAuthn origins
 rp_id         = "secrets.example.com"
-admin_origin  = "https://secrets-admin.example.ts.net"
-admin_rp_id   = "secrets-admin.example.ts.net"
+admin_origin  = "https://secrets-admin.internal.example.com"
+admin_rp_id   = "secrets-admin.internal.example.com"
 
-client_ip_header = "CF-Connecting-IP"   # trusted only from the proxy; omit to use the socket address
+client_ip_header = "X-Real-IP"          # trusted only from the proxy; omit to use the socket address
 serve_web_bundle = ""                   # path to a web bundle to serve from the public listener (self-hosting option)
-log_format       = "json"
+
+[request_log]                           # see §14.4
+enabled = false
+format  = "json"                        # "json" or "logfmt"
+fields  = ["time", "method", "route", "status", "duration_ms", "actor"]
 ```
 
 The server refuses to start if `admin_listen` binds a non-loopback, non-private address, unless
@@ -1098,8 +1102,26 @@ The server refuses to start if `admin_listen` binds a non-loopback, non-private 
 
 ### 14.4 Logging and metrics
 
-- Structured logs (`tracing`), one line per request: method, route template (not the full path with names), status,
-  duration, actor ID. Never tokens, DPoP proofs, envelopes, wraps, ciphertexts or WebAuthn payloads.
+- The server writes nothing to its logs about request content. The only log output is the optional **request log**:
+  one structured line per request, written to stdout.
+- The request log is **off by default** (`request_log.enabled = false`).
+- `request_log.format` is `json` (one object per line) or `logfmt`.
+- `request_log.fields` selects the fields and their order, from this fixed set only:
+
+  | Field | Value |
+  |---|---|
+  | `time` | RFC 3339 UTC time the request started |
+  | `method` | HTTP method |
+  | `route` | Route template, for example `/v1/projects/{p}/envs/{e}/secrets` (never the concrete path) |
+  | `status` | HTTP status code |
+  | `duration_ms` | Time to the response, in milliseconds |
+  | `actor` | Actor ID (`usr_…`, `dev_…`) or `-` |
+  | `client_ip` | Client IP address (from `client_ip_header` or the socket) |
+  | `request_id` | A random ID per request, also sent as the `X-Request-Id` response header |
+  | `bytes_in`, `bytes_out` | Body sizes |
+
+- No configuration can add other fields. Tokens, DPoP proofs, envelopes, wraps, ciphertexts, secret IDs, project or
+  environment IDs, query strings and WebAuthn payloads are never logged.
 - `GET /metrics` on the admin listener only (Prometheus text format).
 
 ### 14.5 Server secrets
