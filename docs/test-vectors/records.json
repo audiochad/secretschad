@@ -1,0 +1,60 @@
+{
+  "env_id": "env_040m30e209185gr38e1w8124gk",
+  "env_key_b64": "wMHCw8TFxsfIycrLzM3Oz9DR0tPU1dbX2Nna29zd3t8",
+  "epoch": 2,
+  "name": "DATABASE_URL",
+  "name_hmac_b64": "Y6mvQv7lUy77tnrIVfoJppUFqlma0rzjsyJKEL1caqA",
+  "records": [
+    {
+      "hash_b64": "1IwH64kfCLMysxvyXsNLeLI0pYt5JTuc5xfSXvlRuXw",
+      "record": {
+        "ciphertext": "uoV81Lx5up_2nY-ycDUjRsifN6r_9PH906x01A8P2bGPqjtMbAwYuDITBg",
+        "created_at": "2026-11-23T20:14:00Z",
+        "deleted": false,
+        "env_id": "env_040m30e209185gr38e1w8124gk",
+        "epoch": 2,
+        "log_seq": 7,
+        "name_ciphertext": "ynlxLZ4Hw2zDZBAhIH2ac1i5XGFlBUXXbor8Dw",
+        "name_hmac": "Y6mvQv7lUy77tnrIVfoJppUFqlma0rzjsyJKEL1caqA",
+        "name_nonce": "UFFSU1RVVldYWVpbXF1eX2BhYmNkZWZn",
+        "nonce": "aGlqa2xtbm9wcXJzdHV2d3h5ent8fX5_",
+        "prev_record_hash": null,
+        "project_id": "prj_030g2gc1r81450p30d1r7h048j",
+        "secret_id": "sec_050r3gg28a1c60t3gf208h44rm",
+        "sig": "CZEUBCr5CpKmVDjEG-xGoU4x_CYn8sZv3y6FfgX05kdvXZkt1fiYFD4qaCW2nuHAQcLRJMrzZzDmgOEPta4MAw",
+        "version": 1,
+        "writer": {
+          "id": "usr_01081g81860w40j2gb1g6gw3rg",
+          "kind": "user"
+        }
+      },
+      "value": "postgres://u:p@db/app?x=\"1\""
+    },
+    {
+      "hash_b64": "FG-0sJix41D6G5KGu9xegajUcnkEUSmAkg7GGnnpdCg",
+      "record": {
+        "ciphertext": "",
+        "created_at": "2026-11-23T20:14:00Z",
+        "deleted": true,
+        "env_id": "env_040m30e209185gr38e1w8124gk",
+        "epoch": 2,
+        "log_seq": 7,
+        "name_ciphertext": "FAHYaGKD-ixqGBnQ1-fewoZA28CvvzuY4ZD-iQ",
+        "name_hmac": "Y6mvQv7lUy77tnrIVfoJppUFqlma0rzjsyJKEL1caqA",
+        "name_nonce": "YGFiY2RlZmdoaWprbG1ub3BxcnN0dXZ3",
+        "nonce": "",
+        "prev_record_hash": "1IwH64kfCLMysxvyXsNLeLI0pYt5JTuc5xfSXvlRuXw",
+        "project_id": "prj_030g2gc1r81450p30d1r7h048j",
+        "secret_id": "sec_050r3gg28a1c60t3gf208h44rm",
+        "sig": "yeepmOD_gXnjTkesPe9CmCs2q9p01FU40UgKZxMYdXHTI6s-1NLug-rFGarBOvKZ8XDPGPuTRSlr8SqqdMX1CA",
+        "version": 2,
+        "writer": {
+          "id": "usr_01081g81860w40j2gb1g6gw3rg",
+          "kind": "user"
+        }
+      },
+      "value": null
+    }
+  ],
+  "writer_sig_pub_b64": "JUO5L_EJVRFHatyDadtt3JM2ZaEZeN2hQE7hBmypVZ0"
+}

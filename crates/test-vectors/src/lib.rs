@@ -1,14 +1,16 @@
 use secrets_core::encoding::{aad, b64_encode};
 use secrets_core::envelope::{EnvKey, EnvKeyRef, UnlockMethod, seal_identity, seal_identity_to_device, wrap_env_key};
 use secrets_core::fingerprint::Fingerprint;
-use secrets_core::id::{Device, Env, Id, Project, User};
+use secrets_core::id::{Device, Env, Id, Project, Secret, User};
 use secrets_core::keys::{KeyPair, Purpose};
+use secrets_core::ports::{FixedClock, UnixTime};
+use secrets_core::record::{EnvSubkeys, RecordContext, Writer, seal_record};
 use serde_json::{Value, json};
 
 pub type Builder = fn() -> Value;
 
 pub const FILES: &[(&str, Builder)] =
-    &[("encoding.json", encoding), ("signing.json", signing), ("envelopes.json", envelopes)];
+    &[("encoding.json", encoding), ("signing.json", signing), ("envelopes.json", envelopes), ("records.json", records)];
 
 fn seq<const N: usize>(start: u8) -> [u8; N] {
     core::array::from_fn(|i| start.wrapping_add(u8::try_from(i % 256).unwrap_or(0)))
@@ -156,6 +158,55 @@ pub fn envelopes() -> Value {
             "env_key_b64": b64_encode(ek.as_bytes()),
             "sealed_b64": ek_wrap.map_or_default(|s| b64_encode(&s.to_vec())),
         },
+    })
+}
+
+pub fn records() -> Value {
+    let writer = KeyPair::from_secret_bytes(&seq::<64>(0x40));
+    let project: Id<Project> = Id::from_bytes(seq::<16>(3));
+    let env: Id<Env> = Id::from_bytes(seq::<16>(4));
+    let secret: Id<Secret> = Id::from_bytes(seq::<16>(5));
+    let user: Id<User> = Id::from_bytes(seq::<16>(1));
+    let ek = EnvKey::from_bytes(seq::<32>(0xc0));
+    let Ok(keys) = EnvSubkeys::derive(&ek, &env, 2) else { return Value::Null };
+    let clock = FixedClock(UnixTime(1_795_464_840));
+    let ctx = |version, prev| RecordContext {
+        project: &project,
+        env: &env,
+        secret: &secret,
+        version,
+        epoch: 2,
+        log_seq: 7,
+        prev,
+        writer: Writer::User(user),
+    };
+    let Ok(first) = seal_record(
+        &mut SeqRng(0x50),
+        &clock,
+        &keys,
+        &writer.sig,
+        ctx(1, None),
+        "DATABASE_URL",
+        Some("postgres://u:p@db/app?x=\"1\""),
+    ) else {
+        return Value::Null;
+    };
+    let Ok(second) =
+        seal_record(&mut SeqRng(0x60), &clock, &keys, &writer.sig, ctx(2, Some(&first)), "DATABASE_URL", None)
+    else {
+        return Value::Null;
+    };
+    json!({
+        "env_key_b64": b64_encode(ek.as_bytes()),
+        "env_id": env.encode().as_str(),
+        "epoch": 2,
+        "writer_sig_pub_b64": b64_encode(writer.public().sig.as_bytes()),
+        "name": "DATABASE_URL",
+        "name_hmac_b64": keys.name_hmac("DATABASE_URL").map_or_default(|h| b64_encode(&h)),
+        "records": [
+            { "record": first, "value": "postgres://u:p@db/app?x=\"1\"", "hash_b64": first.hash().map_or_default(|h| b64_encode(&h)) },
+            { "record": second, "value": null, "hash_b64": second.hash().map_or_default(|h| b64_encode(&h)) },
+        ],
     })
 }
 

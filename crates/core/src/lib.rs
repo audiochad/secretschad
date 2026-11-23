@@ -14,6 +14,9 @@ pub mod id;
 pub mod jcs;
 pub mod keys;
 pub mod ports;
+pub mod record;
+mod serde_b64;
+pub mod time;
 pub mod wrap;
 
 pub use error::Error;

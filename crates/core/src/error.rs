@@ -20,4 +20,10 @@ pub enum Error {
     Crypto,
     #[error("decryption failed")]
     Decrypt,
+    #[error("invalid secret name")]
+    InvalidName,
+    #[error("value too long")]
+    ValueTooLong,
+    #[error("integrity check failed")]
+    Integrity,
 }

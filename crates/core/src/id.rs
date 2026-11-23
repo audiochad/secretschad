@@ -154,6 +154,19 @@ impl<K: IdKind> fmt::Debug for Id<K> {
     }
 }
 
+impl<K: IdKind> serde::Serialize for Id<K> {
+    fn serialize<S: serde::Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+        s.serialize_str(self.encode().as_str())
+    }
+}
+
+impl<'de, K: IdKind> serde::Deserialize<'de> for Id<K> {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        let s = <alloc::borrow::Cow<'de, str> as serde::Deserialize>::deserialize(d)?;
+        Self::parse(&s).map_err(|_| <D::Error as serde::de::Error>::custom("invalid id"))
+    }
+}
+
 #[derive(Clone, Copy)]
 pub struct IdBuf {
     buf: [u8; Self::CAP],
@@ -247,6 +260,15 @@ mod tests {
         fn order_matches_encoding(a in any::<[u8; 16]>(), b in any::<[u8; 16]>()) {
             let (a, b) = (Id::<Invite>::from_bytes(a), Id::<Invite>::from_bytes(b));
             prop_assert_eq!(a.cmp(&b), a.encode().as_str().cmp(b.encode().as_str()));
+        }
+
+        #[test]
+        fn serde_round_trip(bytes in any::<[u8; 16]>()) {
+            let id = Id::<Project>::from_bytes(bytes);
+            let json = serde_json::to_string(&id).unwrap();
+            prop_assert_eq!(&json, &std::format!("\"{}\"", id.encode().as_str()));
+            prop_assert_eq!(serde_json::from_str::<Id<Project>>(&json).unwrap(), id);
+            prop_assert!(serde_json::from_str::<Id<User>>(&json).is_err());
         }
 
         #[test]

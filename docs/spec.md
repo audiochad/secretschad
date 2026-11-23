@@ -347,6 +347,10 @@ Each stored version is a **secret record**, signed by its writer:
 }
 ```
 
+- `name_ciphertext` and `ciphertext` are the AEAD output with the 16-byte tag appended. `name_hmac`, the nonces,
+  ciphertexts, `prev_record_hash` and `sig` are base64url. `created_at` is RFC 3339 UTC with whole seconds
+  (`2026-11-23T20:14:00Z`). `version` and `log_seq` are integers below 2^53.
+- The record hash is `SHA-256(JCS(record))`, over the whole record including `sig`.
 - A delete is a record with `deleted: true`, empty `nonce` and `ciphertext`, and the name still encrypted (so owners
   can see and restore deleted names).
 - On rotation (see [§9.5](#95-rotation)), the rotating owner re-encrypts the latest record of every secret, deleted
