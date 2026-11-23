@@ -261,8 +261,8 @@ The server stores the identity private keys (`ed25519_priv || x25519_priv`, 64 b
 **key envelope**:
 
 ```
-envelope = { kid, method, salt (32 B), nonce (24 B), ciphertext }
-wrapping_key = HKDF-SHA256(ikm = unlock_secret, salt = salt, info = "secrets/v1/identity-wrap" || user_id)
+envelope = { kid, method, salt (32 B), nonce (24 B), ciphertext (64 B), tag (16 B) }
+wrapping_key = HKDF-SHA256(ikm = unlock_secret, salt = salt, info = AAD("secrets/v1/identity-wrap", user_id))
 ciphertext = XChaCha20-Poly1305(wrapping_key, nonce, identity_priv, aad = AAD("secrets/v1/identity", user_id, kid, method))
 ```
 
@@ -292,6 +292,9 @@ If a user loses all passkeys, the recovery key and all user devices, the identit
   - each project member (to the member's identity X25519 key), and
   - each machine device with a grant on that environment (to the device's X25519 key).
 - `info = AAD("secrets/v1/ek-wrap", project_id, env_id, u32_be(epoch), recipient_id)`.
+- Every HPKE wrap in this spec uses single-shot base mode with empty AAD (the context is in `info`) and is encoded as
+  `enc (32 B) || ciphertext || tag (16 B)`, the RFC 9180 single-shot output. An EK wrap is 80 bytes; an identity
+  key sealed to a device is 112 bytes.
 - A recipient gets wraps for the epochs from its join epoch onward. History before a recipient joined stays unreadable
   to it, by design.
 - User devices do not get their own EK wraps: they hold the user's identity key and use the member wraps.

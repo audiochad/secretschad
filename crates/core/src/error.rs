@@ -16,4 +16,8 @@ pub enum Error {
     InvalidKey,
     #[error("bad signature")]
     BadSignature,
+    #[error("cryptographic operation failed")]
+    Crypto,
+    #[error("decryption failed")]
+    Decrypt,
 }

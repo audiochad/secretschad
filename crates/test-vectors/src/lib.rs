@@ -1,12 +1,14 @@
 use secrets_core::encoding::{aad, b64_encode};
+use secrets_core::envelope::{EnvKey, EnvKeyRef, UnlockMethod, seal_identity, seal_identity_to_device, wrap_env_key};
 use secrets_core::fingerprint::Fingerprint;
-use secrets_core::id::{Id, Project};
+use secrets_core::id::{Device, Env, Id, Project, User};
 use secrets_core::keys::{KeyPair, Purpose};
 use serde_json::{Value, json};
 
 pub type Builder = fn() -> Value;
 
-pub const FILES: &[(&str, Builder)] = &[("encoding.json", encoding), ("signing.json", signing)];
+pub const FILES: &[(&str, Builder)] =
+    &[("encoding.json", encoding), ("signing.json", signing), ("envelopes.json", envelopes)];
 
 fn seq<const N: usize>(start: u8) -> [u8; N] {
     core::array::from_fn(|i| start.wrapping_add(u8::try_from(i % 256).unwrap_or(0)))
@@ -78,6 +80,82 @@ pub fn signing() -> Value {
         },
         "jcs": jcs_cases,
         "signatures": sig_cases,
+    })
+}
+
+struct SeqRng(u8);
+
+impl rand_core::TryRng for SeqRng {
+    type Error = core::convert::Infallible;
+    fn try_next_u32(&mut self) -> Result<u32, Self::Error> {
+        let mut b = [0; 4];
+        self.try_fill_bytes(&mut b)?;
+        Ok(u32::from_le_bytes(b))
+    }
+    fn try_next_u64(&mut self) -> Result<u64, Self::Error> {
+        let mut b = [0; 8];
+        self.try_fill_bytes(&mut b)?;
+        Ok(u64::from_le_bytes(b))
+    }
+    fn try_fill_bytes(&mut self, dst: &mut [u8]) -> Result<(), Self::Error> {
+        for b in dst {
+            *b = self.0;
+            self.0 = self.0.wrapping_add(1);
+        }
+        Ok(())
+    }
+}
+
+impl rand_core::TryCryptoRng for SeqRng {}
+
+pub fn envelopes() -> Value {
+    let identity = KeyPair::from_secret_bytes(&seq::<64>(0x40));
+    let device = KeyPair::from_secret_bytes(&seq::<64>(0x80));
+    let user: Id<User> = Id::from_bytes(seq::<16>(1));
+    let dev: Id<Device> = Id::from_bytes(seq::<16>(2));
+    let project: Id<Project> = Id::from_bytes(seq::<16>(3));
+    let env: Id<Env> = Id::from_bytes(seq::<16>(4));
+    let unlock = seq::<32>(0xa0);
+    let secret = b64_encode(identity.secret_bytes().as_ref());
+    let envelopes: Vec<Value> = [(UnlockMethod::Prf, "cred-abc"), (UnlockMethod::Recovery, "recovery")]
+        .iter()
+        .map(|(method, kid)| {
+            let e = seal_identity(&mut SeqRng(0x10), &unlock, &user, kid, *method, &identity);
+            json!({
+                "user_id": user.encode().as_str(),
+                "kid": kid,
+                "method": method.as_str(),
+                "unlock_secret_b64": b64_encode(&unlock),
+                "identity_secret_b64": secret,
+                "salt_b64": e.as_ref().map_or_default(|e| b64_encode(&e.salt)),
+                "nonce_b64": e.as_ref().map_or_default(|e| b64_encode(&e.nonce)),
+                "ciphertext_b64": e.as_ref().map_or_default(|e| b64_encode(&e.ciphertext)),
+                "tag_b64": e.as_ref().map_or_default(|e| b64_encode(&e.tag)),
+            })
+        })
+        .collect();
+    let to_device = seal_identity_to_device(&mut SeqRng(0x20), &device.public().enc, &user, &dev, &identity);
+    let ek = EnvKey::from_bytes(seq::<32>(0xc0));
+    let at = EnvKeyRef { project: &project, env: &env, epoch: 2 };
+    let ek_wrap = wrap_env_key(&mut SeqRng(0x30), &ek, at, &dev, &device.public().enc);
+    json!({
+        "identity_envelopes": envelopes,
+        "identity_to_device": {
+            "user_id": user.encode().as_str(),
+            "device_id": dev.encode().as_str(),
+            "device_secret_b64": b64_encode(device.secret_bytes().as_ref()),
+            "identity_secret_b64": secret,
+            "sealed_b64": to_device.map_or_default(|s| b64_encode(&s.to_vec())),
+        },
+        "env_key_wrap": {
+            "project_id": project.encode().as_str(),
+            "env_id": env.encode().as_str(),
+            "epoch": 2,
+            "recipient_id": dev.encode().as_str(),
+            "recipient_secret_b64": b64_encode(device.secret_bytes().as_ref()),
+            "env_key_b64": b64_encode(ek.as_bytes()),
+            "sealed_b64": ek_wrap.map_or_default(|s| b64_encode(&s.to_vec())),
+        },
     })
 }
 
