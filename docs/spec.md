@@ -238,7 +238,7 @@ No other algorithms are allowed in protocol version 1. A new algorithm needs a n
   `"secrets/v1/sig/" || <purpose> || 0x00 || JCS(object)`, where the object excludes the `sig` field.
 - **Associated data (AAD) and HPKE `info`:** a domain string followed by length-prefixed fields:
   `domain || for each field: u32_be(len(field)) || field`. Fields are UTF-8 strings or raw bytes as listed.
-- **IDs:** 128-bit random values, encoded as 26-character Crockford base32, with a type prefix: `usr_`, `prj_`,
+- **IDs:** 128-bit random values, encoded big-endian as 26 lower-case Crockford base32 characters (the first is `0`–`7`), with a type prefix: `usr_`, `prj_`,
   `env_`, `dev_`, `sec_`, `inv_`. Example: `prj_01jd8k3x9w7q2m5n4p6r8t0v2y`.
 
 ### 5.3 Key types
@@ -252,7 +252,7 @@ No other algorithms are allowed in protocol version 1. A new algorithm needs a n
 | **Recovery key** (per user) | 32 random bytes | Shown once to the user (to store in a password manager or on paper). |
 
 **Fingerprint** of a public key set: `SHA-256("secrets/v1/fpr" || ed25519_pub || x25519_pub)`, first 20 bytes,
-shown as 8 groups of 4 base32 characters (`7KQ2-M9XA-…`). Clients MUST show fingerprints in exactly this form so
+shown as 8 groups of 4 upper-case Crockford base32 characters (`7KQ2-M9XA-…`), most significant bits first. Clients MUST show fingerprints in exactly this form so
 people can compare them across clients.
 
 ### 5.4 Identity key protection

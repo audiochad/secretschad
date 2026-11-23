@@ -10,5 +10,13 @@ publish.workspace = true
 [package.metadata.xtask]
 inputs = ["docs/test-vectors"]
 
+[dependencies]
+secrets-core.workspace = true
+serde_json.workspace = true
+
+[[bin]]
+name = "generate-test-vectors"
+path = "src/main.rs"
+
 [lints]
 workspace = true

@@ -1,0 +1,54 @@
+{
+  "aad": [
+    {
+      "aad_b64": "c2VjcmV0cy92MS90ZXN0",
+      "domain": "secrets/v1/test",
+      "fields_b64": []
+    },
+    {
+      "aad_b64": "c2VjcmV0cy92MS90ZXN0AAAAHnByal8wMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMAAAAAA",
+      "domain": "secrets/v1/test",
+      "fields_b64": [
+        "cHJqXzAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAw",
+        ""
+      ]
+    },
+    {
+      "aad_b64": "c2VjcmV0cy92MS92YWx1ZQAAAAFhAAAACAAAAAAAAAAHAAAABAAAAAI",
+      "domain": "secrets/v1/value",
+      "fields_b64": [
+        "YQ",
+        "AAAAAAAAAAc",
+        "AAAAAg"
+      ]
+    }
+  ],
+  "fingerprints": [
+    {
+      "display": "JVPE-M43G-3D0W-QGNE-QBRE-MSRD-XFS1-VWX9",
+      "enc_pub_b64": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
+      "fingerprint_b64": "luzqEHAbQcvCrrrw6mcN6_Id86k",
+      "sig_pub_b64": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+    },
+    {
+      "display": "8HYM-PN5K-TGPP-667G-9BE0-N675-QP9K-H4WS",
+      "enc_pub_b64": "ICEiIyQlJicoKSorLC0uLzAxMjM0NTY3ODk6Ozw9Pj8",
+      "fingerprint_b64": "RH1LVLPULWMY8ErcCpjlvZM4k5k",
+      "sig_pub_b64": "AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8"
+    }
+  ],
+  "ids": [
+    {
+      "bytes_b64": "AAAAAAAAAAAAAAAAAAAAAA",
+      "project_id": "prj_00000000000000000000000000"
+    },
+    {
+      "bytes_b64": "_____________________w",
+      "project_id": "prj_7zzzzzzzzzzzzzzzzzzzzzzzzz"
+    },
+    {
+      "bytes_b64": "AQIDBAUGBwgJCgsMDQ4PEA",
+      "project_id": "prj_01081g81860w40j2gb1g6gw3rg"
+    }
+  ]
+}

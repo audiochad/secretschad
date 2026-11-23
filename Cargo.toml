@@ -12,7 +12,16 @@ repository = "https://github.com/audiochad/secrets"
 publish = false
 
 [workspace.dependencies]
+secrets-core = { path = "crates/core" }
+
+base64 = { version = "0.23", default-features = false, features = ["alloc"] }
+rand_core = { version = "0.10", default-features = false }
+sha2 = { version = "0.11", default-features = false }
+thiserror = { version = "2", default-features = false }
+
 serde_json = { version = "1", default-features = false, features = ["std"] }
+
+proptest = { version = "1.12", default-features = false, features = ["std"] }
 leptos = { version = "0.8", default-features = false, features = ["csr"] }
 
 [workspace.lints.rust]
@@ -39,6 +48,8 @@ needless_pass_by_value = "deny"
 trivially_copy_pass_by_ref = "deny"
 module_name_repetitions = "allow"
 must_use_candidate = "allow"
+missing_errors_doc = "allow"
+missing_panics_doc = "allow"
 
 [profile.release]
 opt-level = 3
