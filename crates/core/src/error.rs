@@ -8,4 +8,12 @@ pub enum Error {
     InvalidPrefix,
     #[error("field too long")]
     FieldTooLong,
+    #[error("serialization failed")]
+    Serialize,
+    #[error("unsupported number")]
+    UnsupportedNumber,
+    #[error("invalid key")]
+    InvalidKey,
+    #[error("bad signature")]
+    BadSignature,
 }
