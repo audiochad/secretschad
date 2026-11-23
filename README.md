@@ -1,0 +1,24 @@
+# secrets (working name)
+
+A small, self-hostable, end-to-end encrypted secrets manager for projects and the people and machines that run them.
+
+- **End-to-end encrypted.** Clients encrypt and decrypt. The server, its backups, and any proxy or CDN in front of it
+  see only ciphertext.
+- **Passkeys for people, keypairs for devices.** People log in with passkeys. The CLI enrolls with the OAuth 2.0 Device
+  Authorization Grant (RFC 8628) and holds a device key. No long-lived bearer tokens.
+- **Projects you can share.** Users own projects, share them with other users, and approve devices for them in the
+  browser. The instance admin manages accounts but cannot read secrets or approve devices.
+- **Easy to use in deploys.** One CLI call runs a command with the secrets set, or writes them to a `.env` or `.json`
+  file (or merges them into one).
+- **Small to run.** One Rust binary, SQLite (Litestream-friendly), and a static web app.
+
+## Status
+
+Specification stage. Nothing is built yet. Read [`docs/spec.md`](docs/spec.md); reviews and issues are welcome.
+
+The product and CLI names are not chosen. The spec uses `secrets` as a working name everywhere (binary, environment
+variables, file names, well-known path); all of these change together when the name is chosen.
+
+## License
+
+[MIT](LICENSE), copyright audiochad.com.
