@@ -225,6 +225,7 @@ pub fn caller_at(principal: Principal, proved_at: Option<u64>) -> Caller {
         device,
         proved_at: proved_at.map(auth_chad_core::UnixTime),
         scopes: vec![],
+        view: None,
     });
     Caller { who, ip: None }
 }
@@ -262,6 +263,10 @@ pub async fn seed_session(store: &MemStore, person: &Person, token: &str, seed: 
         created: later,
         renewed: later,
         proved_at: auth_chad_core::UnixTime(NOW),
+        parent: None,
+        actor: None,
+        read_only: false,
+        expires: later,
     };
     let row = rows::Token {
         hash,
