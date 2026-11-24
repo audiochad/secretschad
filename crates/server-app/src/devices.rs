@@ -257,7 +257,7 @@ impl<P: Ports> App<P> {
         Ok((stored.request, hash))
     }
 
-    async fn require_owner(&self, caller: &Caller, project: &Id<Project>) -> Result<(), AppError> {
+    pub(crate) async fn require_owner(&self, caller: &Caller, project: &Id<Project>) -> Result<(), AppError> {
         let loaded = self.load(project, &caller.principal).await?;
         let Principal::User(u) = caller.principal else { return Err(AppError::Forbidden) };
         match loaded.state.member(&u) {
@@ -326,7 +326,7 @@ impl<P: Ports> App<P> {
             revoked: false,
         };
         let approval = MachineApproval { user_code: &hash, device: &device };
-        self.append(&caller.principal, &project, None, entries, wraps, &[], Some(approval)).await
+        self.append(caller.into(), &project, None, entries, wraps, &[], Some(approval)).await
     }
 
     async fn issue(&self, device: &DeviceRecord, jkt: [u8; 32]) -> Result<IssuedToken, OAuthError> {

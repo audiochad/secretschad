@@ -147,7 +147,7 @@ fn ceremonies_are_signed_single_use_and_typed() {
     a.m.clock.set(NOW);
     assert!(finish(&c.token).is_ok());
     assert!(matches!(finish(&c.token), Err(AppError::Invalid(_))));
-    let caller = Caller { principal: Principal::User(a.grant.user.id), device: None, session: None };
+    let caller = Caller { principal: Principal::User(a.grant.user.id), device: None, session: None, ip: None };
     let add = block_on(a.m.app.add_passkey_start(&caller)).unwrap();
     assert!(matches!(finish(&add.ceremony.token), Err(AppError::Invalid(_))));
 }
@@ -164,7 +164,7 @@ fn sessions_renew_within_limits_and_end_at_logout() {
     assert_eq!(renew(&second, &browser()), Err(AppError::Forbidden));
     let b = signup();
     let session = block_on(b.m.store.access_token(&token_hash(&b.grant.access_token))).unwrap().unwrap().session;
-    let caller = Caller { principal: Principal::User(b.grant.user.id), device: None, session };
+    let caller = Caller { principal: Principal::User(b.grant.user.id), device: None, session, ip: None };
     block_on(b.m.app.logout(&caller)).unwrap();
     assert_eq!(block_on(b.m.store.access_token(&token_hash(&b.grant.access_token))).unwrap(), None);
     assert_eq!(
@@ -208,7 +208,7 @@ fn recovery_with_the_identity_key() {
 #[test]
 fn passkey_management() {
     let a = signup();
-    let caller = Caller { principal: Principal::User(a.grant.user.id), device: None, session: None };
+    let caller = Caller { principal: Principal::User(a.grant.user.id), device: None, session: None, ip: None };
     assert_eq!(
         block_on(a.m.app.remove_passkey(&caller, &a.key.credential_id)).err(),
         Some(AppError::Conflict(secrets_server_app::Conflict::State))
@@ -222,8 +222,12 @@ fn passkey_management() {
     assert_eq!(login(&a, 5), Err(AppError::Forbidden));
     block_on(a.m.app.set_recovery(&caller, &envelope(9))).unwrap();
     assert_eq!(block_on(a.m.app.recovery_start("jane")).unwrap().envelope, envelope(9));
-    let device =
-        Caller { principal: Principal::Device(secrets_store_tests::fixtures::DEVICE), device: None, session: None };
+    let device = Caller {
+        principal: Principal::Device(secrets_store_tests::fixtures::DEVICE),
+        device: None,
+        session: None,
+        ip: None,
+    };
     assert_eq!(block_on(a.m.app.passkeys(&device)).err(), Some(AppError::Forbidden));
 }
 

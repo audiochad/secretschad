@@ -25,6 +25,31 @@ pub struct Config {
     pub request_log: RequestLog,
     #[serde(default)]
     pub rate_limits: RateLimits,
+    #[serde(default)]
+    pub audit: Audit,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Audit {
+    #[serde(default = "default_audit_days")]
+    pub days: u32,
+    #[serde(default = "default_ip_days")]
+    pub ip_days: u32,
+}
+
+impl Default for Audit {
+    fn default() -> Self {
+        Self { days: default_audit_days(), ip_days: default_ip_days() }
+    }
+}
+
+const fn default_audit_days() -> u32 {
+    365
+}
+
+const fn default_ip_days() -> u32 {
+    30
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
@@ -95,6 +120,8 @@ pub enum ConfigError {
     RequestLog,
     #[error("rate limits must be at least 1 per minute")]
     RateLimits,
+    #[error("audit.days must be at least 1")]
+    Audit,
     #[error("rp_id must be the web origins' host or a parent domain of it")]
     RpId,
     #[error("database must start with sqlite:// or postgres://")]
@@ -153,6 +180,9 @@ pub fn load(text: &str, env: impl Fn(&str) -> Option<String>) -> Result<Config, 
     }
     if config.rate_limits.auth_per_minute == 0 || config.rate_limits.writes_per_minute == 0 {
         return Err(ConfigError::RateLimits);
+    }
+    if config.audit.days == 0 {
+        return Err(ConfigError::Audit);
     }
     Ok(config)
 }
@@ -246,6 +276,8 @@ mod tests {
         assert_eq!(bad.err(), Some(ConfigError::RequestLog));
         let bad = load(&format!("{MINIMAL}\n[request_log]\nformat = \"xml\""), no_env);
         assert_eq!(bad.err(), Some(ConfigError::RequestLog));
+        assert_eq!(c.audit, Audit { days: 365, ip_days: 30 });
+        assert_eq!(load(&format!("{MINIMAL}\n[audit]\ndays = 0"), no_env), Err(ConfigError::Audit));
         let bad = load(&format!("{MINIMAL}\n[rate_limits]\nauth_per_minute = 0"), no_env);
         assert_eq!(bad.err(), Some(ConfigError::RateLimits));
         assert!(matches!(load(&format!("{MINIMAL}\n[request_log]\nlevel = 1"), no_env), Err(ConfigError::Parse(_))));

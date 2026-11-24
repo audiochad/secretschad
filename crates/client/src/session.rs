@@ -1,6 +1,6 @@
 use secrets_api::{
-    AppendLogRequest, ApproveRequest, DeviceAuthorizationResponse, DeviceDto, DeviceRequestView, DevicesResponse,
-    EnvRefDto, MeKeysResponse, ProjectsResponse, RotationsResponse, TokenResponse, UserKeysResponse,
+    AppendLogRequest, ApproveRequest, AuditResponse, DeviceAuthorizationResponse, DeviceDto, DeviceRequestView,
+    DevicesResponse, EnvRefDto, MeKeysResponse, ProjectsResponse, RotationsResponse, TokenResponse, UserKeysResponse,
     WriteRecordsRequest,
 };
 use secrets_core::encoding::{b64_decode, b64_encode};
@@ -185,6 +185,12 @@ impl<H: Http, C: Clock, E: Entropy> Api<H, C, E> {
     pub async fn pending_rotations(&mut self, project: &Id<ProjectKind>) -> Result<Vec<Id<Env>>, Error> {
         let list: RotationsResponse = self.fetch(Call::get(&format!("/v1/projects/{project}/pending"))).await?;
         Ok(list.rotation_required.into_iter().filter(|e| e.project_id == *project).map(|e| e.env_id).collect())
+    }
+
+    pub async fn audit(&mut self, project: &Id<ProjectKind>, cursor: Option<u64>) -> Result<AuditResponse, Error> {
+        let path = format!("/v1/projects/{project}/audit");
+        let query = cursor.map_or_else(String::new, |c| format!("cursor={c}"));
+        self.fetch(Call { query: &query, ..Call::get(&path) }).await
     }
 
     pub async fn project_ids(&mut self) -> Result<Vec<Id<ProjectKind>>, Error> {

@@ -1,5 +1,6 @@
 mod accounts;
 mod app;
+mod audit;
 mod auth;
 mod devices;
 mod error;
@@ -13,6 +14,7 @@ pub use accounts::{
     SessionGrant, valid_handle,
 };
 pub use app::{App, Settings};
+pub use audit::{AUDIT_BUFFER, AUDIT_PAGE, Actor, AuditAction, AuditBuffer, AuditEvent, AuditFull, MemoryAuditBuffer};
 pub use auth::{AuthError, AuthRequest, Caller, NONCE_WINDOW_SECS, token_hash};
 pub use devices::{
     ACCESS_TOKEN_TTL_SECS, AuthorizationRequest, CLIENT_ID, DEVICE_CODE_TTL_SECS, DeviceAuthorization, Grant,
@@ -20,9 +22,9 @@ pub use devices::{
 };
 pub use error::AppError;
 pub use ports::{
-    AccessChange, AccessToken, AccountStore, Code, Commit, Conflict, DeviceOwner, DeviceRecord, DeviceRequest,
-    DeviceStore, EnvAccess, Health, IdentityReplacement, KeyStore, MachineApproval, NewUser, PasskeyRecord, Ports,
-    Principal, ProjectStore, Random, ReplayGuard, RequestStatus, Scope, Session, Store, StoreError, StoredRequest,
-    TokenStore, UserRecord, Wrap,
+    AccessChange, AccessToken, AccountStore, AuditStore, Code, Commit, Conflict, DeviceOwner, DeviceRecord,
+    DeviceRequest, DeviceStore, EnvAccess, Health, IdentityReplacement, KeyStore, MachineApproval, NewUser,
+    PasskeyRecord, Ports, Principal, ProjectStore, Random, ReplayGuard, RequestStatus, Scope, Session, Store,
+    StoreError, StoredRequest, TokenStore, UserRecord, Wrap,
 };
 pub use replay::MemoryReplayGuard;

@@ -19,7 +19,8 @@ impl<P: Ports> FromRequestParts<Arc<App<P>>> for Authed {
     async fn from_request_parts(parts: &mut Parts, s: &Arc<App<P>>) -> Result<Self, ApiError> {
         let dpop = dpop_header(&parts.headers).map_err(|e| s.fail(e))?;
         let authorization = parts.headers.get(AUTHORIZATION).and_then(|v| v.to_str().ok());
-        let req = AuthRequest { method: parts.method.as_str(), path: parts.uri.path(), authorization, dpop };
+        let ip = parts.extensions.get::<crate::ops::ClientIp>().map(|i| i.0);
+        let req = AuthRequest { method: parts.method.as_str(), path: parts.uri.path(), authorization, dpop, ip };
         let caller = s.authenticate(req).await.map_err(|e| s.fail(e))?;
         if let Some(slot) = parts.extensions.get::<crate::ops::ActorSlot>() {
             let actor = match caller.principal {

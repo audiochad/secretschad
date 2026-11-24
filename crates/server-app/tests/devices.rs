@@ -20,7 +20,7 @@ fn proof_for(key: &SigningKey) -> DpopProof {
 }
 
 fn user(p: &Person) -> Caller {
-    Caller { principal: p.principal(), device: None, session: None }
+    Caller { principal: p.principal(), device: None, session: None, ip: None }
 }
 
 struct Flow {
@@ -80,7 +80,7 @@ fn user_device_flow() {
     let id = pending.request.device_id;
     let envelope =
         seal_identity_to_device(&mut SeqRng(1), &f.device.public().enc, &f.owner.id, &id, &f.owner.keys).unwrap();
-    let device_caller = Caller { principal: Principal::Device(id), device: Some(id), session: None };
+    let device_caller = Caller { principal: Principal::Device(id), device: Some(id), session: None, ip: None };
     assert_eq!(
         block_on(f.m.app.approve_user_device(&device_caller, &auth.user_code, &envelope)),
         Err(AppError::Forbidden)
@@ -96,7 +96,7 @@ fn user_device_flow() {
     assert_eq!((token.scope, token.device_id, token.user_id, token.expires_in), ("user", id, Some(f.owner.id), 900));
     assert_eq!(f.poll(&auth.device_code), Err(OAuthError::InvalidGrant));
 
-    let caller = Caller { principal: f.owner.principal(), device: Some(id), session: None };
+    let caller = Caller { principal: f.owner.principal(), device: Some(id), session: None, ip: None };
     let me = block_on(f.m.app.me_keys(&caller)).unwrap();
     assert_eq!(me.envelope, Some(envelope));
     assert_eq!(block_on(f.m.app.me_keys(&user(&f.owner))), Err(AppError::NotFound));
@@ -208,7 +208,7 @@ fn machine_device_flow_and_renewal() {
 
     let token = f.poll(&a.device_code).unwrap();
     assert_eq!((token.scope, token.user_id), ("machine", None));
-    let caller = Caller { principal: Principal::Device(id), device: Some(id), session: None };
+    let caller = Caller { principal: Principal::Device(id), device: Some(id), session: None, ip: None };
     assert_eq!(block_on(f.m.app.projects(&caller)).unwrap(), vec![PROJECT]);
     assert_eq!(block_on(f.m.app.log(&caller.principal, &PROJECT, 0)).unwrap().len(), 5);
     assert_eq!(block_on(f.m.app.me_keys(&caller)).unwrap().envelope, None);

@@ -1,3 +1,5 @@
+use std::net::IpAddr;
+
 use secrets_core::aead::hkdf_sha256;
 use secrets_core::encoding::{aad, b64_encode};
 use secrets_core::jose::{DpopPolicy, verify_dpop};
@@ -40,6 +42,7 @@ pub struct AuthRequest<'a> {
     pub path: &'a str,
     pub authorization: Option<&'a str>,
     pub dpop: Option<&'a str>,
+    pub ip: Option<IpAddr>,
 }
 
 pub fn token_hash(token: &str) -> [u8; 32] {
@@ -51,6 +54,7 @@ pub struct Caller {
     pub principal: Principal,
     pub device: Option<Id<Device>>,
     pub session: Option<[u8; 16]>,
+    pub ip: Option<IpAddr>,
 }
 
 impl<P: Ports> App<P> {
@@ -113,6 +117,6 @@ impl<P: Ports> App<P> {
         {
             return Err(AuthError::InvalidToken);
         }
-        Ok(Caller { principal: record.principal, device: record.device, session: record.session })
+        Ok(Caller { principal: record.principal, device: record.device, session: record.session, ip: req.ip })
     }
 }

@@ -2,6 +2,7 @@
 
 use std::collections::{HashMap, HashSet};
 use std::sync::Mutex;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use secrets_core::envelope::IdentityEnvelope;
 use secrets_core::fingerprint::Fingerprint;
@@ -12,9 +13,9 @@ use secrets_core::ports::UnixTime;
 use secrets_core::record::{HASH_LEN, Record};
 use secrets_core::wrap::Sealed;
 use secrets_server_app::{
-    AccessToken, AccountStore, Code, Commit, Conflict, DeviceOwner, DeviceRecord, DeviceRequest, DeviceStore, Health,
-    IdentityReplacement, KeyStore, NewUser, PasskeyRecord, Principal, ProjectStore, RequestStatus, Session, StoreError,
-    StoredRequest, TokenStore, UserRecord, Wrap,
+    AccessToken, AccountStore, AuditEvent, AuditStore, Code, Commit, Conflict, DeviceOwner, DeviceRecord,
+    DeviceRequest, DeviceStore, Health, IdentityReplacement, KeyStore, NewUser, PasskeyRecord, Principal, ProjectStore,
+    RequestStatus, Session, StoreError, StoredRequest, TokenStore, UserRecord, Wrap,
 };
 
 type SecretKey = (Id<Project>, Id<Env>, Id<Secret>);
@@ -38,9 +39,18 @@ struct Inner {
     passkeys: Vec<PasskeyRecord>,
     recovery: HashMap<Id<User>, IdentityEnvelope>,
     sessions: HashMap<[u8; 16], Session>,
+    audit: Vec<(u64, AuditEvent)>,
+    audit_seq: u64,
 }
 
 impl Inner {
+    fn append_audit(&mut self, events: &[AuditEvent]) {
+        for e in events {
+            self.audit_seq += 1;
+            self.audit.push((self.audit_seq, *e));
+        }
+    }
+
     fn request_by_user_code(&mut self, user_code: &[u8; 32]) -> Option<&mut StoredRequest> {
         self.requests.values_mut().find(|(u, _)| u == user_code).map(|(_, r)| r)
     }
@@ -67,6 +77,7 @@ impl Inner {
 #[derive(Default)]
 pub struct MemStore {
     inner: Mutex<Inner>,
+    pub audit_down: AtomicBool,
 }
 
 impl MemStore {
@@ -121,6 +132,7 @@ fn apply(inner: &mut Inner, c: &Commit<'_>) -> Result<(), StoreError> {
         }
         versions.push(r.clone());
     }
+    inner.append_audit(c.audit);
     for change in c.access {
         if change.visible {
             inner.access.insert((*c.project, change.principal));
@@ -374,6 +386,38 @@ impl DeviceStore for MemStore {
             out.sort_unstable();
             out
         })
+    }
+}
+
+impl AuditStore for MemStore {
+    async fn append_audit(&self, events: &[AuditEvent]) -> Result<(), StoreError> {
+        if self.audit_down.load(Ordering::Relaxed) {
+            return Err(StoreError::Backend);
+        }
+        self.inner.lock().map_err(|_| StoreError::Backend)?.append_audit(events);
+        Ok(())
+    }
+
+    async fn audit(
+        &self,
+        project: &Id<Project>,
+        before: Option<u64>,
+        limit: u32,
+    ) -> Result<Vec<(u64, AuditEvent)>, StoreError> {
+        self.read(|i| {
+            let mine = i.audit.iter().rev().filter(|(_, e)| e.project == Some(*project));
+            let page = mine.filter(|(id, _)| before.is_none_or(|b| *id < b));
+            page.take(usize::try_from(limit).unwrap_or(usize::MAX)).copied().collect()
+        })
+    }
+
+    async fn prune_audit(&self, events: UnixTime, ips: UnixTime) -> Result<(), StoreError> {
+        let mut g = self.inner.lock().map_err(|_| StoreError::Backend)?;
+        g.audit.retain(|(_, e)| e.time >= events);
+        for (_, e) in g.audit.iter_mut().filter(|(_, e)| e.time < ips) {
+            e.ip = None;
+        }
+        Ok(())
     }
 }
 

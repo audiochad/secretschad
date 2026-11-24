@@ -468,6 +468,7 @@ async fn cors_request_log_and_rate_limits() {
         }),
         client_ip_header: Some(axum::http::HeaderName::from_static("x-real-ip")),
         rate_limits: RateLimits { auth_per_minute: 2, writes_per_minute: 100 },
+        hide_ips: false,
     };
     let routes = router_with(Arc::clone(&w.app), options, lines.clone());
     let send = |req: Request<Body>| tower::ServiceExt::oneshot(routes.clone(), req);

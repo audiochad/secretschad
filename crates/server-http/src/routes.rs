@@ -7,14 +7,15 @@ use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
 use axum::middleware::Next;
 use axum::response::{IntoResponse, Response};
 use secrets_api::{
-    AppendLogRequest, CreateProjectRequest, Discovery, HeadResponse, KeysResponse, LogResponse, PROTOCOL_VERSION,
-    ProjectsResponse, PublicKeysDto, RecordsResponse, WrapDto, WrapsResponse, WriteRecordsRequest,
+    AppendLogRequest, AuditEventDto, AuditResponse, CreateProjectRequest, Discovery, HeadResponse, KeysResponse,
+    LogResponse, PROTOCOL_VERSION, ProjectsResponse, PublicKeysDto, RecordsResponse, WrapDto, WrapsResponse,
+    WriteRecordsRequest,
 };
 use secrets_core::encoding::b64_decode_array;
 use secrets_core::id::{Env, Id, IdKind, Project, Secret};
 use secrets_core::log::Head;
 use secrets_core::record::{Record, Writer};
-use secrets_server_app::{App, Health, Ports, Principal, Wrap};
+use secrets_server_app::{AUDIT_PAGE, App, Health, Ports, Principal, Wrap};
 
 use crate::Fail;
 use crate::error::{ApiError, Failure};
@@ -108,7 +109,7 @@ pub async fn create_project<P: Ports>(
     Body(req): Body<CreateProjectRequest>,
 ) -> Result<Response> {
     let wraps: Vec<Wrap> = req.wraps.iter().map(to_wrap).collect();
-    let h = s.create_project(&caller.principal, &req.entries, &wraps).await.map_err(|e| s.fail(e))?;
+    let h = s.create_project(&caller, &req.entries, &wraps).await.map_err(|e| s.fail(e))?;
     Ok((StatusCode::CREATED, head(h)).into_response())
 }
 
@@ -137,10 +138,8 @@ pub async fn append_log<P: Ports>(
     let project: Id<Project> = id(&s, &p)?;
     let expected = if_match(&s, &headers)?;
     let wraps: Vec<Wrap> = req.wraps.iter().map(to_wrap).collect();
-    let h = s
-        .append_log(&caller.principal, &project, expected, &req.entries, &wraps, &req.records)
-        .await
-        .map_err(|e| s.fail(e))?;
+    let h =
+        s.append_log(&caller, &project, expected, &req.entries, &wraps, &req.records).await.map_err(|e| s.fail(e))?;
     Ok(head(h))
 }
 
@@ -175,10 +174,10 @@ pub async fn secrets<P: Ports>(
     let (project, env): (Id<Project>, Id<Env>) = (id(&s, &p)?, id(&s, &e)?);
     if let Some(raw) = query(q.as_deref(), "name_hmac") {
         let hmac = b64_decode_array(raw).map_err(|_| s.fail(Failure::BadRequest))?;
-        let found = s.record_by_name(&caller.principal, &project, &env, &hmac).await.map_err(|e| s.fail(e))?;
+        let found = s.record_by_name(&caller, &project, &env, &hmac).await.map_err(|e| s.fail(e))?;
         return Ok(records(vec![found]));
     }
-    let mut list = s.latest_records(&caller.principal, &project, &env).await.map_err(|e| s.fail(e))?;
+    let mut list = s.latest_records(&caller, &project, &env).await.map_err(|e| s.fail(e))?;
     if query(q.as_deref(), "values") == Some("0") {
         for r in &mut list {
             r.body.nonce.clear();
@@ -195,7 +194,7 @@ pub async fn write_secrets<P: Ports>(
     Body(req): Body<WriteRecordsRequest>,
 ) -> Result<StatusCode> {
     let (project, env): (Id<Project>, Id<Env>) = (id(&s, &p)?, id(&s, &e)?);
-    s.write_records(&caller.principal, &project, &env, &req.records).await.map_err(|e| s.fail(e))?;
+    s.write_records(&caller, &project, &env, &req.records).await.map_err(|e| s.fail(e))?;
     Ok(StatusCode::NO_CONTENT)
 }
 
@@ -205,7 +204,7 @@ pub async fn secret<P: Ports>(
     Path((p, e, sec)): Path<(String, String, String)>,
 ) -> Result<Json<Record>> {
     let (project, env, secret): (Id<Project>, Id<Env>, Id<Secret>) = (id(&s, &p)?, id(&s, &e)?, id(&s, &sec)?);
-    s.latest_record(&caller.principal, &project, &env, &secret).await.map(Json).map_err(|e| s.fail(e))
+    s.latest_record(&caller, &project, &env, &secret).await.map(Json).map_err(|e| s.fail(e))
 }
 
 pub async fn versions<P: Ports>(
@@ -214,7 +213,7 @@ pub async fn versions<P: Ports>(
     Path((p, e, sec)): Path<(String, String, String)>,
 ) -> Result<Json<RecordsResponse<'static>>> {
     let (project, env, secret): (Id<Project>, Id<Env>, Id<Secret>) = (id(&s, &p)?, id(&s, &e)?, id(&s, &sec)?);
-    s.record_versions(&caller.principal, &project, &env, &secret).await.map(records).map_err(|e| s.fail(e))
+    s.record_versions(&caller, &project, &env, &secret).await.map(records).map_err(|e| s.fail(e))
 }
 
 pub async fn version<P: Ports>(
@@ -224,6 +223,34 @@ pub async fn version<P: Ports>(
 ) -> Result<Json<Record>> {
     let (project, env, secret): (Id<Project>, Id<Env>, Id<Secret>) = (id(&s, &p)?, id(&s, &e)?, id(&s, &sec)?);
     let wanted: u64 = v.parse().map_err(|_| s.fail(Failure::NotFound))?;
-    let list = s.record_versions(&caller.principal, &project, &env, &secret).await.map_err(|e| s.fail(e))?;
+    let list = s.record_versions(&caller, &project, &env, &secret).await.map_err(|e| s.fail(e))?;
     list.into_iter().find(|r| r.body.version == wanted).map(Json).ok_or_else(|| s.fail(Failure::NotFound))
+}
+
+pub async fn audit<P: Ports>(
+    State(s): St<P>,
+    Authed(caller): Authed,
+    Path(p): Path<String>,
+    RawQuery(q): RawQuery,
+) -> Result<Json<AuditResponse>> {
+    let project: Id<Project> = id(&s, &p)?;
+    let before =
+        query(q.as_deref(), "cursor").map(|v| v.parse().map_err(|_| s.fail(Failure::BadRequest))).transpose()?;
+    let page = s.audit_page(&caller, &project, before).await.map_err(|e| s.fail(e))?;
+    let full = page.len() == usize::try_from(AUDIT_PAGE).unwrap_or(usize::MAX);
+    let next = page.last().filter(|_| full).map(|(id, _)| *id);
+    let events = page
+        .into_iter()
+        .map(|(_, e)| AuditEventDto {
+            time: e.time.0,
+            action: e.action.as_str().into(),
+            actor: e.actor.map(|a| a.as_writer()),
+            device_id: e.device,
+            ip: e.ip.map(|i| i.to_string()),
+            env_id: e.env,
+            secret_id: e.secret,
+            number: e.number,
+        })
+        .collect();
+    Ok(Json(AuditResponse { events, next }))
 }

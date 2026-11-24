@@ -4,8 +4,9 @@ use secrets_core::ports::UnixTime;
 use secrets_core::record::{Record, Writer};
 use secrets_core::wrap::Sealed;
 use secrets_server_app::{
-    AccessChange, AccessToken, Code, Commit, Conflict, DeviceOwner, DeviceRecord, DeviceRequest, IdentityReplacement,
-    MachineApproval, NewUser, PasskeyRecord, Principal, RequestStatus, Scope, Session, Store, StoreError, UserRecord,
+    AccessChange, AccessToken, AuditAction, AuditEvent, Code, Commit, Conflict, DeviceOwner, DeviceRecord,
+    DeviceRequest, IdentityReplacement, MachineApproval, NewUser, PasskeyRecord, Principal, RequestStatus, Scope,
+    Session, Store, StoreError, UserRecord,
 };
 
 use crate::fixtures::{
@@ -20,6 +21,7 @@ async fn seeded<S: Store>(store: &S, owner: &Person, project: &Id<Project>) {
     let commit = Commit {
         rotated: &[],
         rewrapped: None,
+        audit: &[],
         access: &[],
         approval: None,
         project,
@@ -51,6 +53,7 @@ async fn write<S: Store>(store: &S, project: &Id<Project>, seq: u64, records: &[
         .commit(Commit {
             rotated: &[],
             rewrapped: None,
+            audit: &[],
             access: &[],
             approval: None,
             project,
@@ -105,6 +108,7 @@ pub async fn stale_head_conflicts<S: Store>(store: S) {
     let again = Commit {
         rotated: &[],
         rewrapped: None,
+        audit: &[],
         access: &[],
         approval: None,
         project: &PROJECT,
@@ -141,6 +145,7 @@ pub async fn failed_commit_changes_nothing<S: Store>(store: S) {
     let commit = Commit {
         rotated: &[],
         rewrapped: None,
+        audit: &[],
         access: &[],
         approval: None,
         project: &PROJECT,
@@ -248,6 +253,7 @@ pub async fn rotation_commit_moves_every_secret<S: Store>(store: S) {
     let commit = Commit {
         rotated: &[],
         rewrapped: None,
+        audit: &[],
         access: &[],
         approval: None,
         project: &PROJECT,
@@ -277,6 +283,7 @@ pub async fn wraps_filter_by_recipient_and_env<S: Store>(store: S) {
     let commit = Commit {
         rotated: &[],
         rewrapped: None,
+        audit: &[],
         access: &[],
         approval: None,
         project: &PROJECT,
@@ -317,6 +324,7 @@ pub async fn concurrent_commits_one_wins<S: Store>(store: S) {
     let create = Commit {
         rotated: &[],
         rewrapped: None,
+        audit: &[],
         access: &[],
         approval: None,
         project: &PROJECT,
@@ -334,6 +342,7 @@ pub async fn concurrent_commits_one_wins<S: Store>(store: S) {
     let c1 = Commit {
         rotated: &[],
         rewrapped: None,
+        audit: &[],
         access: &[],
         approval: None,
         project: &PROJECT,
@@ -345,6 +354,7 @@ pub async fn concurrent_commits_one_wins<S: Store>(store: S) {
     let c2 = Commit {
         rotated: &[],
         rewrapped: None,
+        audit: &[],
         access: &[],
         approval: None,
         project: &PROJECT,
@@ -460,6 +470,7 @@ pub async fn machine_approval_and_project_index<S: Store>(store: S) {
     let create = Commit {
         rotated: &[],
         rewrapped: None,
+        audit: &[],
         access: &me,
         approval: None,
         project: &PROJECT,
@@ -483,6 +494,7 @@ pub async fn machine_approval_and_project_index<S: Store>(store: S) {
     let commit = Commit {
         rotated: &[],
         rewrapped: None,
+        audit: &[],
         access: &add,
         approval: Some(approval),
         project: &PROJECT,
@@ -504,6 +516,7 @@ pub async fn machine_approval_and_project_index<S: Store>(store: S) {
     let commit = Commit {
         rotated: &[],
         rewrapped: None,
+        audit: &[],
         access: &[],
         approval: Some(approval),
         project: &PROJECT,
@@ -519,6 +532,7 @@ pub async fn machine_approval_and_project_index<S: Store>(store: S) {
     let commit = Commit {
         rotated: &[],
         rewrapped: None,
+        audit: &[],
         access: &remove,
         approval: None,
         project: &PROJECT,
@@ -764,6 +778,70 @@ pub async fn identity_replacement<S: Store>(store: S) {
     assert!(store.session(&[5; 16]).await.unwrap().is_some() && store.access_token(&[5; 32]).await.unwrap().is_some());
 }
 
+pub async fn audit_rows<S: Store>(store: S) {
+    let owner = Person::new(1);
+    let (entries, wraps) = new_project(&owner, &PROJECT);
+    let event = |n: u64, ip: Option<std::net::IpAddr>| AuditEvent {
+        time: UnixTime(n),
+        actor: Some(owner.principal()),
+        device: Some(DEVICE),
+        ip,
+        action: AuditAction::SecretWrite,
+        project: Some(PROJECT),
+        env: Some(ENV),
+        secret: Some(secret(1)),
+        number: Some(n),
+    };
+    let v4 = Some([203, 0, 113, 7].into());
+    let v6 = Some(std::net::IpAddr::V6(std::net::Ipv6Addr::LOCALHOST));
+    let bare = AuditEvent {
+        actor: Some(Principal::Device(DEVICE)),
+        device: None,
+        env: None,
+        secret: None,
+        number: None,
+        action: AuditAction::ProjectRename,
+        ..event(3, None)
+    };
+    let nobody = AuditEvent { actor: None, ..event(4, None) };
+    let rows = |list: Vec<(u64, AuditEvent)>| list.into_iter().map(|(_, e)| e).collect::<Vec<_>>();
+    assert_eq!(store.audit(&PROJECT, None, 10).await.unwrap(), vec![]);
+    store.append_audit(&[]).await.unwrap();
+
+    let first = [event(1, v4)];
+    let commit = Commit { entries: &entries, wraps: &wraps, audit: &first, ..Commit::new(&PROJECT, 0) };
+    store.commit(commit).await.unwrap();
+    assert_eq!(store.commit(commit).await, Err(StoreError::Conflict(Conflict::Head)));
+    assert_eq!(rows(store.audit(&PROJECT, None, 10).await.unwrap()), first, "a failed commit leaves no row");
+    let bad = rec(&owner, &PROJECT, 1, 2, None, "A");
+    let late = Commit { records: core::slice::from_ref(&bad), audit: &first, ..Commit::new(&PROJECT, 3) };
+    assert_eq!(store.commit(late).await, Err(StoreError::Conflict(Conflict::Version)));
+    let elsewhere = AuditEvent { project: Some(OTHER), ..event(9, None) };
+    let nowhere = AuditEvent { project: None, ..event(9, None) };
+    store.append_audit(&[event(2, v6), elsewhere, nowhere, bare, nobody]).await.unwrap();
+    let all = store.audit(&PROJECT, None, 10).await.unwrap();
+    assert_eq!(rows(all.clone()), vec![nobody, bare, event(2, v6), event(1, v4)], "newest first");
+    assert!(all.windows(2).all(|w| w[0].0 > w[1].0));
+    assert_eq!(rows(store.audit(&OTHER, None, 10).await.unwrap()), vec![elsewhere]);
+
+    let page = store.audit(&PROJECT, None, 3).await.unwrap();
+    assert_eq!(page, all[..3]);
+    assert_eq!(store.audit(&PROJECT, Some(page[2].0), 3).await.unwrap(), all[3..]);
+    assert_eq!(store.audit(&PROJECT, Some(all[3].0), 3).await.unwrap(), vec![]);
+    assert_eq!(store.audit(&PROJECT, Some(u64::MAX), 10).await.unwrap(), all);
+
+    store.prune_audit(UnixTime(1), UnixTime(2)).await.unwrap();
+    let left = rows(store.audit(&PROJECT, None, 10).await.unwrap());
+    assert_eq!(left, vec![nobody, bare, event(2, v6), event(1, None)], "only the old address goes");
+    store.prune_audit(UnixTime(3), UnixTime(3)).await.unwrap();
+    assert_eq!(rows(store.audit(&PROJECT, None, 10).await.unwrap()), vec![nobody, bare]);
+    assert_eq!(rows(store.audit(&OTHER, None, 10).await.unwrap()), vec![elsewhere]);
+    store.prune_audit(UnixTime(100), UnixTime(100)).await.unwrap();
+    store.append_audit(&[event(200, None)]).await.unwrap();
+    let again = store.audit(&PROJECT, None, 10).await.unwrap();
+    assert!(again.len() == 1 && again[0].0 > all[0].0, "IDs are never reused");
+}
+
 #[macro_export]
 macro_rules! conformance {
     ($make:expr, $block_on:path) => {
@@ -785,7 +863,8 @@ macro_rules! conformance {
             machine_approval_and_project_index,
             accounts,
             revocation,
-            identity_replacement
+            identity_replacement,
+            audit_rows
         );
     };
     (@each $make:expr, $block_on:path; $($name:ident),*) => {

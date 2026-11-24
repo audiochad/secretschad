@@ -123,6 +123,11 @@ pub enum Command {
     /// Manage machine devices
     #[command(subcommand)]
     Device(DeviceCommand),
+    /// Show who read and changed a project (owners)
+    Audit {
+        #[arg(long, default_value_t = 50)]
+        limit: usize,
+    },
     /// Verify the project log and every secret
     Verify,
 }

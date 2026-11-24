@@ -15,7 +15,7 @@ use secrets_store_tests::fixtures::{DEVICE, ISSUER, MemApp, NOW, Person, device_
 const PATH: &str = "/v1/projects";
 const TOKEN: &str = "sat_test_token";
 const AUTHZ: Option<&str> = Some("DPoP sat_test_token");
-const CALLER: Caller = Caller { principal: Principal::Device(DEVICE), device: Some(DEVICE), session: None };
+const CALLER: Caller = Caller { principal: Principal::Device(DEVICE), device: Some(DEVICE), session: None, ip: None };
 
 fn key() -> SigningKey {
     SigningKey::from_seed(&[9; 32])
@@ -64,7 +64,7 @@ fn proof(signer: &SigningKey, seed: u8, method: &str, path: &str, nonce: Option<
 }
 
 fn check(m: &MemApp, authorization: Option<&str>, dpop: Option<&str>) -> Result<Caller, AuthError> {
-    block_on(m.app.authenticate(AuthRequest { method: "GET", path: PATH, authorization, dpop }))
+    block_on(m.app.authenticate(AuthRequest { method: "GET", path: PATH, authorization, dpop, ip: None }))
 }
 
 #[test]

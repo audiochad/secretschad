@@ -13,8 +13,8 @@ use secrets_core::log::EntryBody;
 use secrets_core::ports::{Clock, UnixTime};
 use secrets_core::testing::SeqRng;
 use secrets_server_app::{
-    AccountStore, App, Commit, DeviceOwner, DeviceRecord, DeviceRequest, DeviceStore, KeyStore, MemoryReplayGuard,
-    NewUser, PasskeyRecord, Ports, ProjectStore, Random, Scope, Settings, UserRecord,
+    AccountStore, App, Commit, DeviceOwner, DeviceRecord, DeviceRequest, DeviceStore, KeyStore, MemoryAuditBuffer,
+    MemoryReplayGuard, NewUser, PasskeyRecord, Ports, ProjectStore, Random, Scope, Settings, UserRecord,
 };
 use secrets_server_http::{HttpOptions, NoLog, RateLimits, router_with};
 use secrets_store_tests::MemStore;
@@ -41,6 +41,7 @@ impl Ports for TestPorts {
     type Replay = MemoryReplayGuard;
     type Clock = Real;
     type Random = Real;
+    type Audit = MemoryAuditBuffer;
 }
 
 struct World {
@@ -68,13 +69,21 @@ fn world(name: &str) -> World {
         rp_id: "127.0.0.1".into(),
         server_version: "0",
     };
-    let app = Arc::new(App::<TestPorts>::new(settings, Arc::clone(&store), MemoryReplayGuard::default(), Real, Real));
+    let app = Arc::new(App::<TestPorts>::new(
+        settings,
+        Arc::clone(&store),
+        MemoryReplayGuard::default(),
+        Real,
+        Real,
+        MemoryAuditBuffer::default(),
+    ));
     let options = HttpOptions {
         rate_limits: RateLimits { auth_per_minute: 10_000, writes_per_minute: 10_000 },
         ..HttpOptions::default()
     };
     let routes = router_with(app, options, NoLog);
-    rt.spawn(async move { axum::serve(listener, routes).await.is_ok() });
+    let service = routes.into_make_service_with_connect_info::<std::net::SocketAddr>();
+    rt.spawn(async move { axum::serve(listener, service).await.is_ok() });
     let dir = std::env::temp_dir().join(format!("secrets-cli-{name}-{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
     World { _rt: rt, store, issuer, dir }
@@ -329,6 +338,30 @@ fn a_replaced_identity_key_is_reported_once() {
     assert!(!warned(&jane).contains("WARNING"), "only once");
     assert!(!warned(&bob).contains("WARNING"), "not about yourself");
     assert!(!warned(&w.second_device(1, 60)).contains("WARNING"), "nothing to compare with");
+}
+
+#[cfg(unix)]
+#[test]
+fn the_audit_log_is_readable_for_owners() {
+    let w = world("audit");
+    let (jane, bob) = (w.device_for(1, "jane"), w.device_for(2, "bob"));
+    w.ok(&jane, &["project", "create", "shop", "--env", "production"], "");
+    let at = ["-p", "shop", "-e", "production"];
+    let with = |args: &[&'static str]| [args, &at[..]].concat();
+    w.ok(&jane, &with(&["set", "API_KEY"]), "hunter2");
+    w.ok(&jane, &with(&["share", "@bob", "--role", "reader", "--yes"]), "");
+    w.ok(&bob, &with(&["get", "API_KEY"]), "");
+    let log = w.ok(&jane, &["audit", "-p", "shop"], "");
+    let write = log.lines().find(|l| l.contains("secret_write")).unwrap();
+    let fields: Vec<&str> = write.split('\t').collect();
+    assert_eq!(fields.len(), 8);
+    assert_eq!(fields[1], Person::new(1).id.to_string());
+    assert_eq!(fields[2], DeviceCredential::decode(&jane).unwrap().device.to_string());
+    assert_eq!(fields[3], "127.0.0.1");
+    assert_eq!(&fields[5..], ["production", "API_KEY", "1"]);
+    assert!(!log.contains("hunter2"));
+    assert_eq!(w.ok(&jane, &["audit", "-p", "shop", "--limit", "2"], "").lines().count(), 2);
+    assert_eq!(w.code(&bob, &["audit", "-p", "shop"], ""), 4);
 }
 
 #[cfg(unix)]

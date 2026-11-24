@@ -1,3 +1,4 @@
+use std::collections::{BTreeSet, HashMap};
 use std::io::{IsTerminal, Read, Write};
 use std::path::Path;
 use std::time::Duration;
@@ -8,7 +9,7 @@ use secrets_client::{Api, DeviceCredential, DeviceParams, EnvKeys, Identity, Pin
 use secrets_core::fingerprint::Fingerprint;
 use secrets_core::id::{Device, Env, Id, Project as ProjectKind};
 use secrets_core::log::{Access, EnvStatus, Role};
-use secrets_core::ports::Clock;
+use secrets_core::ports::{Clock, UnixTime};
 use secrets_core::record::{Writer, validate_name};
 use secrets_core::time::rfc3339;
 use zeroize::Zeroizing;
@@ -400,6 +401,56 @@ async fn share<F: Fn(&str) -> Option<String>>(ctx: &Ctx<'_, F>, handle: &str, ro
     c.save()
 }
 
+fn clean(text: &str) -> String {
+    text.chars().filter(|c| !c.is_control()).collect()
+}
+
+async fn audit(c: &mut Client<'_>, open: &Open, limit: usize) -> Result<()> {
+    let project = *open.project.state.project();
+    let mut events = Vec::new();
+    let mut cursor = None;
+    while events.len() < limit {
+        let page = c.api.audit(&project, cursor).await?;
+        events.extend(page.events);
+        match page.next {
+            Some(next) if cursor.is_none_or(|last| next < last) => cursor = Some(next),
+            _ => break,
+        }
+    }
+    events.truncate(limit);
+    let mut names = HashMap::new();
+    let envs: BTreeSet<Id<Env>> = events.iter().filter(|e| e.secret_id.is_some()).filter_map(|e| e.env_id).collect();
+    for env in envs {
+        let live = open.project.state.env(&env).is_some_and(|e| e.status != EnvStatus::Deleted);
+        if live {
+            for s in c.secrets(open, &env).await? {
+                names.insert(s.record.body.secret_id, s.name);
+            }
+        }
+    }
+    for e in &events {
+        let actor = match e.actor {
+            Some(Writer::User(u)) => u.to_string(),
+            Some(Writer::Device(d)) => d.to_string(),
+            None => "-".into(),
+        };
+        let device = e.device_id.map_or_else(|| "browser".into(), |d| d.to_string());
+        let ip = e.ip.as_deref().map_or_else(|| "-".into(), clean);
+        let env = e.env_id.map_or_else(
+            || "-".into(),
+            |id| open.project.state.env(&id).map_or_else(|| id.to_string(), |env| env.name.clone()),
+        );
+        let secret = e
+            .secret_id
+            .map_or_else(|| "-".into(), |id| names.get(&id).map_or_else(|| id.to_string(), |n| n.to_string()));
+        let number = e.number.map_or_else(|| "-".into(), |n| n.to_string());
+        let (time, action) = (rfc3339(UnixTime(e.time)), clean(&e.action));
+        let line = [time.as_str(), &actor, &device, &ip, &action, &env, &secret, &number].join("\t");
+        print(&format!("{line}\n"))?;
+    }
+    Ok(())
+}
+
 fn exec(command: &[String], pairs: &[(String, &str)], no_override: bool) -> Result<u8> {
     let (program, rest) = command.split_first().ok_or_else(|| Failure::new(2, "no command"))?;
     let mut cmd = std::process::Command::new(program);
@@ -578,6 +629,7 @@ async fn owner_command<F: Fn(&str) -> Option<String>>(ctx: &Ctx<'_, F>) -> Resul
             }
             Ok(())
         }
+        Command::Audit { limit } => audit(&mut c, &open, *limit).await,
         Command::Verify => {
             let mut count = 0;
             for e in open.project.state.envs().iter().filter(|e| e.status != EnvStatus::Deleted) {
@@ -719,7 +771,12 @@ pub async fn run<F: Fn(&str) -> Option<String>>(cli: Cli, env: &F) -> Result<u8>
         | Command::Run { .. } => {
             return secret_command(&ctx).await;
         }
-        Command::Unshare { .. } | Command::Rotate { .. } | Command::Device(_) | Command::Env(_) | Command::Verify => {
+        Command::Unshare { .. }
+        | Command::Rotate { .. }
+        | Command::Device(_)
+        | Command::Env(_)
+        | Command::Audit { .. }
+        | Command::Verify => {
             owner_command(&ctx).await?;
         }
     }

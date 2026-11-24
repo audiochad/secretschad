@@ -2,11 +2,14 @@ use std::future::Future;
 use std::sync::Arc;
 
 use secrets_core::ports::{Clock, UnixTime};
-use secrets_server_app::{App, MemoryReplayGuard, Ports, Random, Settings, Store};
+use secrets_server_app::{App, MemoryAuditBuffer, MemoryReplayGuard, Ports, Random, Settings, Store};
 use secrets_server_http::{HttpOptions, LogField, LogFormat, LogSink, RateLimits, RequestLogConfig, router_with};
 use tokio::net::TcpListener;
 
-use crate::config::{Config, ConfigError, Database};
+use crate::config::{Audit, Config, ConfigError, Database};
+
+const AUDIT_FLUSH: std::time::Duration = std::time::Duration::from_secs(1);
+const AUDIT_PRUNE: std::time::Duration = std::time::Duration::from_secs(3600);
 
 #[derive(Clone, Copy, Debug, Default)]
 pub struct SystemClock;
@@ -42,6 +45,7 @@ fn http_options(config: &Config) -> HttpOptions {
             auth_per_minute: config.rate_limits.auth_per_minute,
             writes_per_minute: config.rate_limits.writes_per_minute,
         },
+        hide_ips: config.audit.ip_days == 0,
     }
 }
 
@@ -82,6 +86,7 @@ impl<S: Store + Clone + 'static> Ports for Wired<S> {
     type Replay = MemoryReplayGuard;
     type Clock = SystemClock;
     type Random = OsRandom;
+    type Audit = MemoryAuditBuffer;
 }
 
 fn app<S: Store + Clone + 'static>(store: S, config: &Config) -> Result<Arc<App<Wired<S>>>, StartError> {
@@ -94,7 +99,26 @@ fn app<S: Store + Clone + 'static>(store: S, config: &Config) -> Result<Arc<App<
         rp_id: config.rp_id.as_str().into(),
         server_version: env!("CARGO_PKG_VERSION"),
     };
-    Ok(Arc::new(App::new(settings, store, MemoryReplayGuard::default(), SystemClock, OsRandom)))
+    let audit = MemoryAuditBuffer::default();
+    Ok(Arc::new(App::new(settings, store, MemoryReplayGuard::default(), SystemClock, OsRandom, audit)))
+}
+
+async fn keep_audit<P: Ports>(app: Arc<App<P>>, keep: Audit, mut stopped: tokio::sync::oneshot::Receiver<()>) {
+    let mut tick = tokio::time::interval(AUDIT_FLUSH);
+    tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    let mut last_prune = None;
+    loop {
+        tokio::select! {
+            _ = &mut stopped => break,
+            _ = tick.tick() => {}
+        }
+        app.flush_audit().await.ok();
+        if last_prune.is_none_or(|t: tokio::time::Instant| t.elapsed() >= AUDIT_PRUNE) {
+            app.prune_audit(keep.days, keep.ip_days).await.ok();
+            last_prune = Some(tokio::time::Instant::now());
+        }
+    }
+    app.flush_audit().await.ok();
 }
 
 async fn serve<S: Store + Clone + 'static>(
@@ -103,11 +127,17 @@ async fn serve<S: Store + Clone + 'static>(
     listener: TcpListener,
     shutdown: impl Future<Output = ()> + Send + 'static,
 ) -> Result<(), StartError> {
-    let routes = router_with(app(store, config)?, http_options(config), StdoutSink);
-    axum::serve(listener, routes.into_make_service_with_connect_info::<std::net::SocketAddr>())
+    let app = app(store, config)?;
+    let (stop, stopped) = tokio::sync::oneshot::channel();
+    let audit = tokio::spawn(keep_audit(Arc::clone(&app), config.audit, stopped));
+    let routes = router_with(app, http_options(config), StdoutSink);
+    let served = axum::serve(listener, routes.into_make_service_with_connect_info::<std::net::SocketAddr>())
         .with_graceful_shutdown(shutdown)
         .await
-        .map_err(|_| StartError::Serve)
+        .map_err(|_| StartError::Serve);
+    drop(stop);
+    audit.await.map_err(|_| StartError::Serve)?;
+    served
 }
 
 #[cfg(feature = "postgres")]
@@ -195,5 +225,61 @@ pub async fn shutdown_signal() {
     #[cfg(not(unix))]
     {
         interrupt.await.ok();
+    }
+}
+
+#[cfg(all(test, feature = "sqlite"))]
+#[allow(clippy::unwrap_used)]
+mod tests {
+    use secrets_core::id::Id;
+    use secrets_server_app::{AuditAction, AuditBuffer, AuditEvent, AuditStore};
+    use secrets_store_sqlite::SqliteStore;
+
+    use super::*;
+
+    const TEXT: &str = "issuer = \"https://api.example.com\"\nweb_origins = [\"https://secrets.example.com\"]";
+
+    #[tokio::test]
+    async fn buffered_audit_rows_are_stored_at_shutdown() {
+        let config = crate::config::load(TEXT, |_| None).unwrap();
+        let dir = std::env::temp_dir().join(format!("secrets-audit-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let store = SqliteStore::open(&dir.join("s.db"), 2).unwrap();
+        let app = app(store.clone(), &config).unwrap();
+        let project = Id::from_bytes([1; 16]);
+        let event = |time, ip: Option<[u8; 4]>| AuditEvent {
+            time: UnixTime(time),
+            actor: None,
+            device: None,
+            ip: ip.map(Into::into),
+            action: AuditAction::SecretRead,
+            project: Some(project),
+            env: None,
+            secret: None,
+            number: None,
+        };
+        let now = SystemClock.now().0;
+        let last_week = event(now - 7 * 86_400, Some([203, 0, 113, 7]));
+        let last_month = event(now - 40 * 86_400, Some([203, 0, 113, 7]));
+        store.append_audit(&[event(now - 400 * 86_400, None), last_month, last_week]).await.unwrap();
+        let (stop, stopped) = tokio::sync::oneshot::channel();
+        let task = tokio::spawn(keep_audit(Arc::clone(&app), config.audit, stopped));
+        while store.audit(&project, None, 10).await.unwrap().len() != 2 {
+            tokio::task::yield_now().await;
+        }
+        app.audit_buffer().push(event(now, None)).unwrap();
+        drop(stop);
+        task.await.unwrap();
+        let rows: Vec<AuditEvent> =
+            store.audit(&project, None, 10).await.unwrap().into_iter().map(|(_, e)| e).collect();
+        assert_eq!(rows, vec![event(now, None), last_week, AuditEvent { ip: None, ..last_month }]);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn zero_ip_days_hides_addresses() {
+        let options = |extra: &str| http_options(&crate::config::load(&format!("{TEXT}{extra}"), |_| None).unwrap());
+        assert!(!options("").hide_ips);
+        assert!(options("\n[audit]\nip_days = 0").hide_ips);
     }
 }

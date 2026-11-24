@@ -342,6 +342,24 @@ pub struct ReplaceIdentityRequest {
 }
 
 #[derive(Clone, PartialEq, Eq, Debug, Serialize, Deserialize)]
+pub struct AuditEventDto {
+    pub time: u64,
+    pub action: String,
+    pub actor: Option<Writer>,
+    pub device_id: Option<Id<Device>>,
+    pub ip: Option<String>,
+    pub env_id: Option<Id<Env>>,
+    pub secret_id: Option<Id<Secret>>,
+    pub number: Option<u64>,
+}
+
+#[derive(Clone, PartialEq, Eq, Debug, Serialize, Deserialize)]
+pub struct AuditResponse {
+    pub events: Vec<AuditEventDto>,
+    pub next: Option<u64>,
+}
+
+#[derive(Clone, PartialEq, Eq, Debug, Serialize, Deserialize)]
 pub struct DeviceDto {
     pub device_id: Id<Device>,
     pub device_name: String,

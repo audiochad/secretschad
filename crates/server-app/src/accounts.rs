@@ -513,7 +513,7 @@ impl<P: Ports> App<P> {
             let stored = self.store.wraps(&p.project, &caller.principal, None).await?;
             let slots: Vec<_> = stored.iter().map(|w| (w.env, w.epoch)).collect();
             let change = Change { project: &p.project, entries: &p.entries, wraps: &p.wraps, records: &p.records };
-            prepared.push((self.prepare(&caller.principal, None, change, &slots).await?, change));
+            prepared.push((self.prepare(&caller.into(), None, change, &slots).await?, change));
         }
         let commits: Vec<Commit<'_>> = prepared
             .iter()

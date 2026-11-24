@@ -1,3 +1,4 @@
+use std::net::IpAddr;
 use std::path::Path;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
@@ -13,9 +14,9 @@ use secrets_core::ports::UnixTime;
 use secrets_core::record::{HASH_LEN, Record};
 use secrets_core::wrap::Sealed;
 use secrets_server_app::{
-    AccessToken, AccountStore, Code, Commit, Conflict, DeviceOwner, DeviceRecord, DeviceRequest, DeviceStore, Health,
-    IdentityReplacement, KeyStore, NewUser, PasskeyRecord, Principal, ProjectStore, RequestStatus, Session, StoreError,
-    StoredRequest, TokenStore, UserRecord, Wrap,
+    AccessToken, AccountStore, AuditAction, AuditEvent, AuditStore, Code, Commit, Conflict, DeviceOwner, DeviceRecord,
+    DeviceRequest, DeviceStore, Health, IdentityReplacement, KeyStore, NewUser, PasskeyRecord, Principal, ProjectStore,
+    RequestStatus, Session, StoreError, StoredRequest, TokenStore, UserRecord, Wrap,
 };
 
 const SCHEMA: &[&str] = &[
@@ -24,6 +25,7 @@ const SCHEMA: &[&str] = &[
     include_str!("schema_v3.sql"),
     include_str!("schema_v4.sql"),
     include_str!("schema_v5.sql"),
+    include_str!("schema_v6.sql"),
 ];
 const KIND_USER: i64 = 0;
 const KIND_DEVICE: i64 = 1;
@@ -202,6 +204,7 @@ struct OwnedCommit {
     access: Vec<(Principal, bool)>,
     rotated: Vec<[u8; 16]>,
     rewrapped: Option<Principal>,
+    audit: Vec<AuditEvent>,
     approval: Option<([u8; 32], DeviceRecord)>,
 }
 
@@ -270,12 +273,56 @@ fn own(commit: &Commit<'_>) -> Result<OwnedCommit, StoreError> {
         access: commit.access.iter().map(|a| (a.principal, a.visible)).collect(),
         rotated: commit.rotated.iter().map(blob).collect(),
         rewrapped: commit.rewrapped,
+        audit: commit.audit.to_vec(),
         approval: commit.approval.map(|a| (*a.user_code, a.device.clone())),
     };
     Ok(owned)
 }
 
+fn ip_bytes(ip: IpAddr) -> Vec<u8> {
+    match ip {
+        IpAddr::V4(v4) => v4.octets().to_vec(),
+        IpAddr::V6(v6) => v6.octets().to_vec(),
+    }
+}
+
+fn ip_from(bytes: &[u8]) -> Result<IpAddr, StoreError> {
+    match (<[u8; 4]>::try_from(bytes), <[u8; 16]>::try_from(bytes)) {
+        (Ok(v4), _) => Ok(v4.into()),
+        (_, Ok(v6)) => Ok(v6.into()),
+        _ => Err(StoreError::Backend),
+    }
+}
+
+fn insert_audit(tx: &Transaction<'_>, events: &[AuditEvent]) -> Result<(), StoreError> {
+    let mut insert = tx
+        .prepare_cached(
+            "INSERT INTO audit (time, kind, actor, device, ip, action, project, env, secret, number)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
+        )
+        .map_err(backend)?;
+    for e in events {
+        let (kind, actor) = e.actor.as_ref().map(principal_parts).unzip();
+        insert
+            .execute(params![
+                seq(e.time.0)?,
+                kind,
+                actor,
+                e.device.as_ref().map(blob),
+                e.ip.map(ip_bytes),
+                e.action.as_str(),
+                e.project.as_ref().map(blob),
+                e.env.as_ref().map(blob),
+                e.secret.as_ref().map(blob),
+                e.number.map(seq).transpose()?,
+            ])
+            .map_err(backend)?;
+    }
+    Ok(())
+}
+
 fn apply_access(tx: &Transaction<'_>, c: &OwnedCommit) -> Result<(), StoreError> {
+    insert_audit(tx, &c.audit)?;
     if c.entries.is_empty() {
         let mut flagged =
             tx.prepare_cached("SELECT 1 FROM rotation_required WHERE project = ?1 AND env = ?2").map_err(backend)?;
@@ -881,6 +928,85 @@ fn insert_passkey(tx: &Transaction<'_>, p: &PasskeyRecord) -> Result<(), StoreEr
     }
 }
 
+struct AuditRow {
+    id: i64,
+    time: i64,
+    actor: Option<(i64, [u8; 16])>,
+    device: Option<[u8; 16]>,
+    ip: Option<Vec<u8>>,
+    action: String,
+    env: Option<[u8; 16]>,
+    secret: Option<[u8; 16]>,
+    number: Option<i64>,
+}
+
+fn audit_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<AuditRow> {
+    Ok(AuditRow {
+        id: r.get(0)?,
+        time: r.get(1)?,
+        actor: r.get::<_, Option<i64>>(2)?.zip(r.get::<_, Option<[u8; 16]>>(3)?),
+        device: r.get(4)?,
+        ip: r.get(5)?,
+        action: r.get(6)?,
+        env: r.get(7)?,
+        secret: r.get(8)?,
+        number: r.get(9)?,
+    })
+}
+
+fn audit_from(project: Id<Project>, r: &AuditRow) -> Result<(u64, AuditEvent), StoreError> {
+    let event = AuditEvent {
+        time: unix(r.time)?,
+        actor: r.actor.map(|(kind, who)| principal_from(kind, who)).transpose()?,
+        device: r.device.map(Id::from_bytes),
+        ip: r.ip.as_deref().map(ip_from).transpose()?,
+        action: AuditAction::parse(&r.action).ok_or(StoreError::Backend)?,
+        project: Some(project),
+        env: r.env.map(Id::from_bytes),
+        secret: r.secret.map(Id::from_bytes),
+        number: r.number.map(u64::try_from).transpose().map_err(backend)?,
+    };
+    Ok((u64::try_from(r.id).map_err(backend)?, event))
+}
+
+impl AuditStore for SqliteStore {
+    async fn append_audit(&self, events: &[AuditEvent]) -> Result<(), StoreError> {
+        let events = events.to_vec();
+        self.write(move |tx| insert_audit(tx, &events)).await
+    }
+
+    async fn audit(
+        &self,
+        project: &Id<Project>,
+        before: Option<u64>,
+        limit: u32,
+    ) -> Result<Vec<(u64, AuditEvent)>, StoreError> {
+        let project = *project;
+        let before = before.and_then(|b| i64::try_from(b).ok()).unwrap_or(i64::MAX);
+        self.read(move |c| {
+            let mut stmt = c
+                .prepare_cached(
+                    "SELECT id, time, kind, actor, device, ip, action, env, secret, number FROM audit
+                     WHERE project = ?1 AND id < ?2 ORDER BY id DESC LIMIT ?3",
+                )
+                .map_err(backend)?;
+            let rows = stmt.query_map(params![blob(&project), before, limit], audit_row).map_err(backend)?;
+            rows.map(|r| r.map_err(backend).and_then(|r| audit_from(project, &r))).collect()
+        })
+        .await
+    }
+
+    async fn prune_audit(&self, events: UnixTime, ips: UnixTime) -> Result<(), StoreError> {
+        let (events, ips) = (seq(events.0)?, seq(ips.0)?);
+        self.write(move |tx| {
+            tx.execute("DELETE FROM audit WHERE time < ?1", [events]).map_err(backend)?;
+            tx.execute("UPDATE audit SET ip = NULL WHERE ip IS NOT NULL AND time < ?1", [ips]).map_err(backend)?;
+            Ok(())
+        })
+        .await
+    }
+}
+
 impl AccountStore for SqliteStore {
     async fn replace_identity(&self, commits: &[Commit<'_>], new: IdentityReplacement<'_>) -> Result<(), StoreError> {
         let commits = commits.iter().map(own).collect::<Result<Vec<_>, _>>()?;
@@ -1137,7 +1263,7 @@ mod tests {
         let conn = rusqlite::Connection::open(&path).unwrap();
         let mode: String = conn.pragma_query_value(None, "journal_mode", |r| r.get(0)).unwrap();
         let version: i64 = conn.pragma_query_value(None, "user_version", |r| r.get(0)).unwrap();
-        assert_eq!((mode.as_str(), version), ("wal", 5));
+        assert_eq!((mode.as_str(), version), ("wal", 6));
         drop((store, conn));
         std::fs::remove_dir_all(&dir).unwrap();
     }

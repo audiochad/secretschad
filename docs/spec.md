@@ -965,10 +965,24 @@ log, and secret names to IDs through `name_hmac` or a full listing.
 
 ### 10.3 Audit log
 
-The server records, without values: time, actor (user, device or browser session), IP address, user agent, action,
-project, environment, `secret_id` and version. Owners see their projects' entries, and their clients show secret names
-by decrypting them. The admin sees instance-level entries (logins, invites, disables) and per-project counts.
-Retention: 365 days by default.
+The server records, without names or values: time, actor (user or machine device), device (none for a browser session),
+IP address, action, project, environment, `secret_id`, and a number (the log `seq` of an entry, or the version of a
+written secret). It does not record the user agent: a client can send any text there.
+
+- **Changes:** one row per log entry (the action is the entry type) and one `secret_write` row per written record, in the
+  same transaction as the change. Re-encrypted records of a rotation get no row of their own.
+- **Reads:** one `secret_read` row per request that returns records. `secret_id` is set when the request names one secret.
+  The server keeps these rows in memory and stores them at least once per second and at shutdown. A crash can lose the
+  last second of reads, but never a change. When the rows cannot be stored and the memory buffer (16,384 rows) is
+  full, the server answers reads with `503`: it does not serve what it cannot record.
+- **Retention:** rows 365 days, IP addresses 30 days, by default (`[audit]` in the server config). `ip_days = 0` stores no
+  IP addresses.
+- `GET /v1/projects/{p}/audit` returns up to 100 rows, newest first, to owners: `{"events": […], "next": <cursor>}`. `next`
+  is null on the last page. Clients show environment and secret names by decrypting them.
+- The audit log is the server's statement: it is not signed, and a malicious server can change it. The project log
+  ([§6](#6-the-project-log)) is the signed record of changes.
+
+The admin sees instance-level entries (logins, invites, disables) and per-project counts in the admin panel.
 
 ---
 
@@ -1097,7 +1111,7 @@ When `SECRETS_DEVICE` is set, the CLI uses that credential and ignores the keyri
 | `secrets-chad unshare @handle` | Remove a member, with rotation. |
 | `secrets-chad approve [USER_CODE]` | Approve a device request from the terminal (same checks and display as the web app). |
 | `secrets-chad rotate [--env E \| --all]` | Rotate keys, and complete pending required rotations. |
-| `secrets-chad audit` | Project audit log. |
+| `secrets-chad audit [--limit N]` | Project audit log, newest first, one tab-separated line per row: time, actor, device, IP address, action, environment, secret, number. Showing secret names fetches them, which is itself a recorded read. |
 | `secrets-chad verify` | Fetch and verify the whole project log and every latest record; print the result. |
 
 ### 11.9 Output and exit codes
@@ -1227,6 +1241,10 @@ serve_web_bundle = ""                   # path to a web bundle to serve from the
 [rate_limits]                           # see §14.3
 auth_per_minute   = 20
 writes_per_minute = 600
+
+[audit]                                 # see §10.3
+days    = 365
+ip_days = 30                            # 0: store no IP addresses
 
 [request_log]                           # see §14.4
 enabled = false

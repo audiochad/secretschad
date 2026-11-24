@@ -1,6 +1,7 @@
 use core::future::Future;
 use std::sync::Arc;
 
+use crate::audit::{AuditBuffer, AuditEvent};
 use secrets_core::envelope::IdentityEnvelope;
 use secrets_core::fingerprint::Fingerprint;
 use secrets_core::id::{Device, Env, Id, Project, Secret, User};
@@ -77,6 +78,7 @@ pub struct Commit<'a> {
     pub access: &'a [AccessChange],
     pub rotated: &'a [Id<Env>],
     pub rewrapped: Option<Principal>,
+    pub audit: &'a [AuditEvent],
     pub approval: Option<MachineApproval<'a>>,
 }
 
@@ -91,6 +93,7 @@ impl<'a> Commit<'a> {
             access: &[],
             rotated: &[],
             rewrapped: None,
+            audit: &[],
             approval: None,
         }
     }
@@ -383,6 +386,38 @@ pub trait AccountStore: Send + Sync {
     fn delete_session(&self, id: &[u8; 16]) -> impl Future<Output = Result<(), StoreError>> + Send;
 }
 
+pub trait AuditStore: Send + Sync {
+    fn append_audit(&self, events: &[AuditEvent]) -> impl Future<Output = Result<(), StoreError>> + Send;
+
+    fn audit(
+        &self,
+        project: &Id<Project>,
+        before: Option<u64>,
+        limit: u32,
+    ) -> impl Future<Output = Result<Vec<(u64, AuditEvent)>, StoreError>> + Send;
+
+    fn prune_audit(&self, events: UnixTime, ips: UnixTime) -> impl Future<Output = Result<(), StoreError>> + Send;
+}
+
+impl<T: AuditStore + ?Sized> AuditStore for Arc<T> {
+    fn append_audit(&self, events: &[AuditEvent]) -> impl Future<Output = Result<(), StoreError>> + Send {
+        (**self).append_audit(events)
+    }
+
+    fn audit(
+        &self,
+        project: &Id<Project>,
+        before: Option<u64>,
+        limit: u32,
+    ) -> impl Future<Output = Result<Vec<(u64, AuditEvent)>, StoreError>> + Send {
+        (**self).audit(project, before, limit)
+    }
+
+    fn prune_audit(&self, events: UnixTime, ips: UnixTime) -> impl Future<Output = Result<(), StoreError>> + Send {
+        (**self).prune_audit(events, ips)
+    }
+}
+
 pub trait Random: Send + Sync {
     fn fill(&self, buf: &mut [u8]);
 }
@@ -392,11 +427,12 @@ pub trait Ports: Send + Sync + 'static {
     type Replay: ReplayGuard + 'static;
     type Clock: Clock + Send + Sync + 'static;
     type Random: Random + 'static;
+    type Audit: AuditBuffer + 'static;
 }
 
-pub trait Store: Health + KeyStore + ProjectStore + TokenStore + DeviceStore + AccountStore {}
+pub trait Store: Health + KeyStore + ProjectStore + TokenStore + DeviceStore + AccountStore + AuditStore {}
 
-impl<T: Health + KeyStore + ProjectStore + TokenStore + DeviceStore + AccountStore> Store for T {}
+impl<T: Health + KeyStore + ProjectStore + TokenStore + DeviceStore + AccountStore + AuditStore> Store for T {}
 
 impl<T: Health + ?Sized> Health for Arc<T> {
     fn ping(&self) -> impl Future<Output = Result<(), StoreError>> + Send {

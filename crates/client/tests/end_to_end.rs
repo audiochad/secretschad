@@ -36,6 +36,7 @@ struct Wire {
     router: Router,
     tamper: Tamper,
     outgoing: Tamper,
+    ip: Rc<RefCell<Option<&'static str>>>,
 }
 
 impl Http for Wire {
@@ -44,6 +45,9 @@ impl Http for Wire {
         let mut req = axum::http::Request::builder().method(r.method).uri(&path);
         for (k, v) in &r.headers {
             req = req.header(*k, v);
+        }
+        if let Some(ip) = *self.ip.borrow() {
+            req = req.header("x-real-ip", ip);
         }
         let mut sent = r.body;
         if let (Some(f), Ok(mut json)) = (&*self.outgoing.borrow(), serde_json::from_slice::<Value>(&sent)) {
@@ -102,14 +106,24 @@ fn identity(p: &Person) -> Identity {
 }
 
 fn world() -> World {
+    world_with(false)
+}
+
+fn world_with(hide_ips: bool) -> World {
     let m = mem_app();
     let app = Arc::new(m.app);
     let options = HttpOptions {
         rate_limits: RateLimits { auth_per_minute: 10_000, writes_per_minute: 10_000 },
+        client_ip_header: Some(axum::http::HeaderName::from_static("x-real-ip")),
+        hide_ips,
         ..HttpOptions::default()
     };
-    let wire =
-        Wire { router: router_with(Arc::clone(&app), options, NoLog), tamper: Rc::default(), outgoing: Rc::default() };
+    let wire = Wire {
+        router: router_with(Arc::clone(&app), options, NoLog),
+        tamper: Rc::default(),
+        outgoing: Rc::default(),
+        ip: Rc::default(),
+    };
     World { app, clock: m.clock, wire, random: Random(Rc::new(RefCell::new(1))) }
 }
 
@@ -924,5 +938,155 @@ fn an_incomplete_identity_replacement_changes_nothing() {
         assert_eq!(jane.user.pairs(&shop, &env).await.unwrap(), vec![pair("A", "1")]);
         let back = jane.log_in(&w, 75).await.unwrap();
         assert_eq!(back.identity.keys().public(), person.keys.public());
+    });
+}
+
+impl User {
+    async fn audit(&mut self, id: &Id<ProjectKind>) -> Vec<secrets_api::AuditEventDto> {
+        self.api.audit(id, None).await.unwrap().events
+    }
+}
+
+fn actions(events: &[secrets_api::AuditEventDto]) -> Vec<&str> {
+    events.iter().map(|e| e.action.as_str()).collect()
+}
+
+#[test]
+fn the_audit_log_shows_reads_and_changes_to_owners_only() {
+    use secrets_core::record::Writer;
+    run(async {
+        let w = world();
+        let (pa, pb) = (Person::new(1), Person::new(2));
+        let (mut a, mut b) = (w.user(&pa).await, w.user(&pb).await);
+        let (id, env) = a.new_project().await;
+        assert_eq!(actions(&a.audit(&id).await), ["rotate", "env_create", "genesis"]);
+        a.set(&id, &env, &[("A", Some("1")), ("B", Some("2"))]).await.unwrap();
+        let written = a.audit(&id).await;
+        assert_eq!(actions(&written)[..2], ["secret_write", "secret_write"], "in the same transaction");
+        assert!(written[0].secret_id.is_some() && written[0].secret_id != written[1].secret_id);
+        assert_eq!((written[0].number, written[0].env_id), (Some(1), Some(env)));
+        assert_eq!(written[0].actor, Some(Writer::User(pa.id)));
+        assert!(written.iter().all(|e| e.action != "secret_read"), "reads wait for the flush");
+        w.app.flush_audit().await.unwrap();
+        let reads = a.audit(&id).await;
+        assert_eq!(actions(&reads)[0], "secret_read");
+        assert_eq!((reads[0].secret_id, reads[0].number), (None, None), "one row per fetch");
+
+        a.share(&id, &pb, Role::Writer).await.unwrap();
+        let before = a.audit(&id).await.len();
+        b.pairs(&id, &env).await.unwrap();
+        w.clock.advance(5);
+        b.pairs(&id, &env).await.unwrap();
+        w.app.flush_audit().await.unwrap();
+        w.app.flush_audit().await.unwrap();
+        let rows = a.audit(&id).await;
+        assert_eq!(rows.len(), before + 2);
+        assert!(rows[..2].iter().all(|e| e.action == "secret_read" && e.actor == Some(Writer::User(pb.id))));
+        assert_eq!(rows[0].time, rows[1].time + 5);
+        assert!(matches!(b.api.audit(&id, None).await, Err(Error::Status { status: 403, .. })));
+        let mut c = w.user(&Person::new(3)).await;
+        assert!(matches!(c.api.audit(&id, None).await, Err(Error::Status { status: 404, .. })));
+
+        a.rotate(&id, Trigger::RemoveMember(&pb.id)).await.unwrap();
+        let rows = a.audit(&id).await;
+        assert_eq!(actions(&rows)[..2], ["rotate", "member_remove"], "no row per re-encrypted secret");
+        let shown = serde_json::to_string(&rows).unwrap();
+        assert!(!shown.contains("ciphertext") && !shown.contains("hmac"));
+    });
+}
+
+#[test]
+fn audit_pages_cover_every_row_once() {
+    run(async {
+        let w = world();
+        let mut a = w.user(&Person::new(1)).await;
+        let (id, env) = a.new_project().await;
+        for _ in 0..120 {
+            a.pairs(&id, &env).await.unwrap();
+        }
+        w.app.flush_audit().await.unwrap();
+        let (mut seen, mut cursor) = (Vec::new(), None);
+        loop {
+            let page = a.api.audit(&id, cursor).await.unwrap();
+            seen.extend(page.events);
+            match page.next {
+                Some(next) => cursor = Some(next),
+                None => break,
+            }
+        }
+        assert_eq!(seen.len(), 123);
+        assert_eq!(seen.last().unwrap().action, "genesis");
+    });
+}
+
+#[test]
+fn reads_stop_when_they_cannot_be_recorded() {
+    use secrets_server_app::{AuditAction, AuditBuffer, AuditEvent};
+    use std::sync::atomic::Ordering;
+    run(async {
+        let w = world();
+        let mut a = w.user(&Person::new(1)).await;
+        let (id, env) = a.new_project().await;
+        a.set(&id, &env, &[("A", Some("1"))]).await.unwrap();
+        let filler = AuditEvent {
+            time: UnixTime(1),
+            actor: None,
+            device: None,
+            ip: None,
+            action: AuditAction::SecretRead,
+            project: None,
+            env: None,
+            secret: None,
+            number: None,
+        };
+        w.app.store().audit_down.store(true, Ordering::Relaxed);
+        a.pairs(&id, &env).await.unwrap();
+        assert!(w.app.flush_audit().await.is_err());
+        while w.app.audit_buffer().push(filler).is_ok() {}
+        assert!(matches!(a.pairs(&id, &env).await, Err(Error::Status { status: 503, .. })));
+        assert!(w.app.flush_audit().await.is_err());
+        assert!(matches!(a.pairs(&id, &env).await, Err(Error::Status { status: 503, .. })));
+        w.app.store().audit_down.store(false, Ordering::Relaxed);
+        w.app.flush_audit().await.unwrap();
+        assert_eq!(a.pairs(&id, &env).await.unwrap(), vec![pair("A", "1")]);
+        let reads = a.audit(&id).await.iter().filter(|e| e.action == "secret_read").count();
+        assert_eq!(reads, 2, "the rows of the failed flush are there");
+    });
+}
+
+#[test]
+fn audit_rows_carry_the_address_unless_it_is_hidden() {
+    run(async {
+        for hidden in [false, true] {
+            let w = world_with(hidden);
+            let mut a = w.user(&Person::new(1)).await;
+            let (id, env) = a.new_project().await;
+            *w.wire.ip.borrow_mut() = Some("203.0.113.7");
+            a.set(&id, &env, &[("A", Some("1"))]).await.unwrap();
+            *w.wire.ip.borrow_mut() = Some("::ffff:198.51.100.9");
+            a.pairs(&id, &env).await.unwrap();
+            w.app.flush_audit().await.unwrap();
+            let rows = a.audit(&id).await;
+            let want = |text: &str| (!hidden).then(|| text.to_owned());
+            assert_eq!((rows[0].action.as_str(), rows[0].ip.clone()), ("secret_read", want("198.51.100.9")));
+            let write = rows.iter().find(|e| e.action == "secret_write").unwrap();
+            assert_eq!(write.ip, want("203.0.113.7"));
+            assert_eq!(rows.last().unwrap().ip, None);
+        }
+    });
+}
+
+#[test]
+fn old_audit_rows_and_addresses_go_away() {
+    run(async {
+        let w = world();
+        let mut a = w.user(&Person::new(1)).await;
+        let (id, _) = a.new_project().await;
+        w.clock.advance(10 * 86_400);
+        w.app.prune_audit(10, 1).await.unwrap();
+        assert_eq!(a.audit(&id).await.len(), 3, "exactly at the limit");
+        w.clock.advance(1);
+        w.app.prune_audit(10, 1).await.unwrap();
+        assert_eq!(a.audit(&id).await, vec![]);
     });
 }

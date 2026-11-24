@@ -1,3 +1,4 @@
+use std::net::IpAddr;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
@@ -10,9 +11,9 @@ use secrets_core::ports::UnixTime;
 use secrets_core::record::{HASH_LEN, Record};
 use secrets_core::wrap::Sealed;
 use secrets_server_app::{
-    AccessToken, AccountStore, Code, Commit, Conflict, DeviceOwner, DeviceRecord, DeviceRequest, DeviceStore, Health,
-    IdentityReplacement, KeyStore, NewUser, PasskeyRecord, Principal, ProjectStore, RequestStatus, Session, StoreError,
-    StoredRequest, TokenStore, UserRecord, Wrap,
+    AccessToken, AccountStore, AuditAction, AuditEvent, AuditStore, Code, Commit, Conflict, DeviceOwner, DeviceRecord,
+    DeviceRequest, DeviceStore, Health, IdentityReplacement, KeyStore, NewUser, PasskeyRecord, Principal, ProjectStore,
+    RequestStatus, Session, StoreError, StoredRequest, TokenStore, UserRecord, Wrap,
 };
 use tokio::sync::{Mutex, MutexGuard};
 use tokio_postgres::config::{Host, SslMode};
@@ -28,6 +29,7 @@ const SCHEMA: &[&str] = &[
     include_str!("schema_v3.sql"),
     include_str!("schema_v4.sql"),
     include_str!("schema_v5.sql"),
+    include_str!("schema_v6.sql"),
 ];
 const MIGRATION_LOCK: i64 = 0x7365_6372_6574_7301;
 const KIND_USER: i16 = 0;
@@ -217,7 +219,53 @@ async fn approve(tx: &Transaction<'_>, user_code: &[u8; 32], device: &DeviceReco
     .map_err(on_unique(Conflict::Duplicate))
 }
 
+fn ip_bytes(ip: IpAddr) -> Vec<u8> {
+    match ip {
+        IpAddr::V4(v4) => v4.octets().to_vec(),
+        IpAddr::V6(v6) => v6.octets().to_vec(),
+    }
+}
+
+fn ip_from(bytes: &[u8]) -> Result<IpAddr, StoreError> {
+    match (<[u8; 4]>::try_from(bytes), <[u8; 16]>::try_from(bytes)) {
+        (Ok(v4), _) => Ok(v4.into()),
+        (_, Ok(v6)) => Ok(v6.into()),
+        _ => Err(StoreError::Backend),
+    }
+}
+
+async fn insert_audit(tx: &Transaction<'_>, events: &[AuditEvent]) -> Result<(), StoreError> {
+    if events.is_empty() {
+        return Ok(());
+    }
+    let insert = tx
+        .prepare(
+            "INSERT INTO audit (time, kind, actor, device, ip, action, project, env, secret, number)
+             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)",
+        )
+        .await
+        .map_err(backend)?;
+    for e in events {
+        let (kind, actor) = e.actor.as_ref().map(principal_parts).unzip();
+        let params: [&(dyn tokio_postgres::types::ToSql + Sync); 10] = [
+            &big(e.time.0)?,
+            &kind,
+            &actor,
+            &e.device.as_ref().map(|d| d.as_bytes().as_slice()),
+            &e.ip.map(ip_bytes),
+            &e.action.as_str(),
+            &e.project.as_ref().map(|p| p.as_bytes().as_slice()),
+            &e.env.as_ref().map(|v| v.as_bytes().as_slice()),
+            &e.secret.as_ref().map(|s| s.as_bytes().as_slice()),
+            &e.number.map(big).transpose()?,
+        ];
+        tx.execute(&insert, &params).await.map_err(backend)?;
+    }
+    Ok(())
+}
+
 async fn apply_access(tx: &Transaction<'_>, c: &Commit<'_>, project: &[u8]) -> Result<(), StoreError> {
+    insert_audit(tx, c.audit).await?;
     if c.entries.is_empty() {
         for r in c.records {
             let env = r.body.env_id.as_bytes().as_slice();
@@ -813,6 +861,65 @@ async fn insert_passkey(client: &impl tokio_postgres::GenericClient, p: &Passkey
         .await
         .map(|_| ())
         .map_err(on_unique(Conflict::Duplicate))
+}
+
+fn optional_id<K: IdKind>(r: &Row, i: usize) -> Result<Option<Id<K>>, StoreError> {
+    let bytes: Option<&[u8]> = r.try_get(i).map_err(backend)?;
+    bytes.map(|b| b.try_into().map(Id::from_bytes).map_err(backend)).transpose()
+}
+
+fn audit_from(project: Id<Project>, r: &Row) -> Result<(u64, AuditEvent), StoreError> {
+    let kind: Option<i16> = r.try_get(2).map_err(backend)?;
+    let ip: Option<&[u8]> = r.try_get(5).map_err(backend)?;
+    let number: Option<i64> = r.try_get(9).map_err(backend)?;
+    let event = AuditEvent {
+        time: UnixTime(unsigned(r.try_get(1).map_err(backend)?)?),
+        actor: kind.map(|_| principal(r, 2, 3)).transpose()?,
+        device: optional_id(r, 4)?,
+        ip: ip.map(ip_from).transpose()?,
+        action: AuditAction::parse(r.try_get(6).map_err(backend)?).ok_or(StoreError::Backend)?,
+        project: Some(project),
+        env: optional_id(r, 7)?,
+        secret: optional_id(r, 8)?,
+        number: number.map(unsigned).transpose()?,
+    };
+    Ok((unsigned(r.try_get(0).map_err(backend)?)?, event))
+}
+
+impl AuditStore for PostgresStore {
+    async fn append_audit(&self, events: &[AuditEvent]) -> Result<(), StoreError> {
+        let mut client = self.client().await?;
+        let tx = client.transaction().await.map_err(backend)?;
+        insert_audit(&tx, events).await?;
+        tx.commit().await.map_err(backend)
+    }
+
+    async fn audit(
+        &self,
+        project: &Id<Project>,
+        before: Option<u64>,
+        limit: u32,
+    ) -> Result<Vec<(u64, AuditEvent)>, StoreError> {
+        let before = before.and_then(|b| i64::try_from(b).ok()).unwrap_or(i64::MAX);
+        let client = self.client().await?;
+        let rows = client
+            .query(
+                "SELECT id, time, kind, actor, device, ip, action, env, secret, number FROM audit
+                 WHERE project = $1 AND id < $2 ORDER BY id DESC LIMIT $3",
+                &[&project.as_bytes().as_slice(), &before, &i64::from(limit)],
+            )
+            .await
+            .map_err(backend)?;
+        rows.iter().map(|r| audit_from(*project, r)).collect()
+    }
+
+    async fn prune_audit(&self, events: UnixTime, ips: UnixTime) -> Result<(), StoreError> {
+        let client = self.client().await?;
+        client.execute("DELETE FROM audit WHERE time < $1", &[&big(events.0)?]).await.map_err(backend)?;
+        let sql = "UPDATE audit SET ip = NULL WHERE ip IS NOT NULL AND time < $1";
+        client.execute(sql, &[&big(ips.0)?]).await.map_err(backend)?;
+        Ok(())
+    }
 }
 
 impl AccountStore for PostgresStore {

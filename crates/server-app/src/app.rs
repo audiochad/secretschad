@@ -1,9 +1,11 @@
 use secrets_core::id::{Env, Id, Project, Secret};
 use secrets_core::keys::PublicKeys;
 use secrets_core::log::{EntryBody, Head, ProjectState, SignedEntry, replay};
+use secrets_core::ports::Clock as _;
 use secrets_core::record::{HASH_LEN, Record};
 use zeroize::Zeroizing;
 
+use crate::audit::{Actor, AuditEvent};
 use crate::error::AppError;
 use crate::policy::{self, EnvRecords, StoredWraps};
 use crate::ports::{AccessChange, Commit, KeyStore, MachineApproval, Ports, Principal, ProjectStore, Random, Wrap};
@@ -22,6 +24,7 @@ pub struct App<P: Ports> {
     pub(crate) replay: P::Replay,
     pub(crate) clock: P::Clock,
     pub(crate) random: P::Random,
+    pub(crate) audit: P::Audit,
     pub(crate) settings: Settings,
     pub(crate) nonce_key: Zeroizing<[u8; 32]>,
 }
@@ -39,6 +42,7 @@ pub(crate) struct Prepared {
     pub after: ProjectState,
     pub access: Vec<AccessChange>,
     pub rotated: Vec<Id<Env>>,
+    pub audit: Vec<AuditEvent>,
 }
 
 impl Prepared {
@@ -49,6 +53,7 @@ impl Prepared {
             records: change.records,
             access: &self.access,
             rotated: &self.rotated,
+            audit: &self.audit,
             ..Commit::new(change.project, self.head)
         }
     }
@@ -60,14 +65,25 @@ pub(crate) struct Loaded {
 }
 
 impl<P: Ports> App<P> {
-    pub fn new(settings: Settings, store: P::Store, replay: P::Replay, clock: P::Clock, random: P::Random) -> Self {
+    pub fn new(
+        settings: Settings,
+        store: P::Store,
+        replay: P::Replay,
+        clock: P::Clock,
+        random: P::Random,
+        audit: P::Audit,
+    ) -> Self {
         let mut nonce_key = Zeroizing::new([0u8; 32]);
         random.fill(nonce_key.as_mut());
-        Self { store, replay, clock, random, settings, nonce_key }
+        Self { store, replay, clock, random, audit, settings, nonce_key }
     }
 
     pub const fn store(&self) -> &P::Store {
         &self.store
+    }
+
+    pub const fn audit_buffer(&self) -> &P::Audit {
+        &self.audit
     }
 
     pub const fn settings(&self) -> &Settings {
@@ -112,11 +128,12 @@ impl<P: Ports> App<P> {
 
     pub async fn create_project(
         &self,
-        who: &Principal,
+        who: impl Into<Actor>,
         entries: &[SignedEntry],
         wraps: &[Wrap],
     ) -> Result<Head, AppError> {
-        let Principal::User(user) = who else { return Err(AppError::Forbidden) };
+        let actor = who.into();
+        let Principal::User(user) = &actor.principal else { return Err(AppError::Forbidden) };
         if entries.iter().any(|e| e.entry.author != *user) {
             return Err(AppError::Forbidden);
         }
@@ -124,27 +141,28 @@ impl<P: Ports> App<P> {
         let state = replay(entries, keys.as_slice())?;
         policy::check_wraps(&state, &[], wraps)?;
         let access = policy::access_changes(None, &state);
-        let commit = Commit { entries, wraps, access: &access, ..Commit::new(state.project(), 0) };
+        let audit = actor.changed(self.clock.now(), state.project(), entries);
+        let commit = Commit { entries, wraps, access: &access, audit: &audit, ..Commit::new(state.project(), 0) };
         self.store.commit(commit).await?;
         Ok(state.head())
     }
 
     pub async fn append_log(
         &self,
-        who: &Principal,
+        who: impl Into<Actor>,
         project: &Id<Project>,
         expected_seq: u64,
         entries: &[SignedEntry],
         wraps: &[Wrap],
         records: &[Record],
     ) -> Result<Head, AppError> {
-        self.append(who, project, Some(expected_seq), entries, wraps, records, None).await
+        self.append(who.into(), project, Some(expected_seq), entries, wraps, records, None).await
     }
 
     #[allow(clippy::too_many_arguments)]
     pub(crate) async fn append(
         &self,
-        who: &Principal,
+        actor: Actor,
         project: &Id<Project>,
         expected_seq: Option<u64>,
         entries: &[SignedEntry],
@@ -156,18 +174,19 @@ impl<P: Ports> App<P> {
             return Err(AppError::Forbidden);
         }
         let change = Change { project, entries, wraps, records };
-        let prepared = self.prepare(who, expected_seq, change, &[]).await?;
+        let prepared = self.prepare(&actor, expected_seq, change, &[]).await?;
         self.store.commit(Commit { approval, ..prepared.commit(change) }).await?;
         Ok(prepared.after.head())
     }
 
     pub(crate) async fn prepare(
         &self,
-        who: &Principal,
+        actor: &Actor,
         expected_seq: Option<u64>,
         change: Change<'_>,
         rewrapped: &[(Id<Env>, u32)],
     ) -> Result<Prepared, AppError> {
+        let who = &actor.principal;
         let Principal::User(user) = who else { return Err(AppError::Forbidden) };
         let Change { project, entries, wraps, records } = change;
         let loaded = self.load(project, who).await?;
@@ -194,16 +213,19 @@ impl<P: Ports> App<P> {
         let author_keys = keys.iter().find(|k| k.fingerprint() == author_fpr).ok_or(AppError::Forbidden)?;
         policy::check_rotation_records(&after, user, author_keys, &latest, records)?;
         let access = policy::access_changes(Some(&loaded.state), &after);
-        Ok(Prepared { head, after, access, rotated })
+        let audit = actor.changed(self.clock.now(), project, entries);
+        Ok(Prepared { head, after, access, rotated, audit })
     }
 
     pub async fn write_records(
         &self,
-        who: &Principal,
+        who: impl Into<Actor>,
         project: &Id<Project>,
         env: &Id<Env>,
         records: &[Record],
     ) -> Result<(), AppError> {
+        let actor = who.into();
+        let who = &actor.principal;
         let loaded = self.load(project, who).await?;
         if !policy::can_write(&loaded.state, who, env) {
             return Err(AppError::Forbidden);
@@ -225,7 +247,8 @@ impl<P: Ports> App<P> {
         if records.is_empty() {
             return Ok(());
         }
-        let commit = Commit { records, ..Commit::new(project, loaded.state.head().seq) };
+        let audit = actor.wrote(self.clock.now(), project, records);
+        let commit = Commit { records, audit: &audit, ..Commit::new(project, loaded.state.head().seq) };
         Ok(self.store.commit(commit).await?)
     }
 
@@ -265,45 +288,58 @@ impl<P: Ports> App<P> {
 
     pub async fn latest_records(
         &self,
-        who: &Principal,
+        who: impl Into<Actor>,
         project: &Id<Project>,
         env: &Id<Env>,
     ) -> Result<Vec<Record>, AppError> {
-        self.readable(who, project, env).await?;
+        let actor = who.into();
+        self.readable(&actor.principal, project, env).await?;
+        self.record_read(&actor, project, env, None)?;
         Ok(self.store.latest_records(project, env).await?)
     }
 
     pub async fn latest_record(
         &self,
-        who: &Principal,
+        who: impl Into<Actor>,
         project: &Id<Project>,
         env: &Id<Env>,
         secret: &Id<Secret>,
     ) -> Result<Record, AppError> {
-        self.readable(who, project, env).await?;
-        self.store.latest_record(project, env, secret).await?.ok_or(AppError::NotFound)
+        let actor = who.into();
+        self.readable(&actor.principal, project, env).await?;
+        let record = self.store.latest_record(project, env, secret).await?.ok_or(AppError::NotFound)?;
+        self.record_read(&actor, project, env, Some(secret))?;
+        Ok(record)
     }
 
     pub async fn record_by_name(
         &self,
-        who: &Principal,
+        who: impl Into<Actor>,
         project: &Id<Project>,
         env: &Id<Env>,
         name_hmac: &[u8; HASH_LEN],
     ) -> Result<Record, AppError> {
-        self.readable(who, project, env).await?;
-        self.store.record_by_name(project, env, name_hmac).await?.ok_or(AppError::NotFound)
+        let actor = who.into();
+        self.readable(&actor.principal, project, env).await?;
+        let record = self.store.record_by_name(project, env, name_hmac).await?.ok_or(AppError::NotFound)?;
+        self.record_read(&actor, project, env, Some(&record.body.secret_id))?;
+        Ok(record)
     }
 
     pub async fn record_versions(
         &self,
-        who: &Principal,
+        who: impl Into<Actor>,
         project: &Id<Project>,
         env: &Id<Env>,
         secret: &Id<Secret>,
     ) -> Result<Vec<Record>, AppError> {
-        self.readable(who, project, env).await?;
+        let actor = who.into();
+        self.readable(&actor.principal, project, env).await?;
         let versions = self.store.record_versions(project, env, secret).await?;
-        if versions.is_empty() { Err(AppError::NotFound) } else { Ok(versions) }
+        if versions.is_empty() {
+            return Err(AppError::NotFound);
+        }
+        self.record_read(&actor, project, env, Some(secret))?;
+        Ok(versions)
     }
 }

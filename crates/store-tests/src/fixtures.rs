@@ -9,7 +9,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU8, Ordering};
 
 use secrets_core::testing::ManualClock;
-use secrets_server_app::{App, MemoryReplayGuard, Ports, Principal, Random, Settings, Wrap};
+use secrets_server_app::{App, MemoryAuditBuffer, MemoryReplayGuard, Ports, Principal, Random, Settings, Wrap};
 
 use crate::MemStore;
 
@@ -167,6 +167,7 @@ impl Ports for MemPorts {
     type Replay = MemoryReplayGuard;
     type Clock = Arc<ManualClock>;
     type Random = SeqRandom;
+    type Audit = MemoryAuditBuffer;
 }
 
 pub struct MemApp {
@@ -185,7 +186,13 @@ pub fn mem_app() -> MemApp {
         rp_id: "secrets.example.com".into(),
         server_version: "0.0.0",
     };
-    let app =
-        App::new(settings, Arc::clone(&store), MemoryReplayGuard::default(), Arc::clone(&clock), SeqRandom::default());
+    let app = App::new(
+        settings,
+        Arc::clone(&store),
+        MemoryReplayGuard::default(),
+        Arc::clone(&clock),
+        SeqRandom::default(),
+        MemoryAuditBuffer::default(),
+    );
     MemApp { app, store, clock }
 }

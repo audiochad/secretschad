@@ -108,7 +108,11 @@ pub struct HttpOptions {
     pub request_log: Option<RequestLogConfig>,
     pub client_ip_header: Option<HeaderName>,
     pub rate_limits: RateLimits,
+    pub hide_ips: bool,
 }
+
+#[derive(Clone, Copy)]
+pub struct ClientIp(pub IpAddr);
 
 #[derive(Clone, Default)]
 pub struct ActorSlot(pub Arc<OnceLock<String>>);
@@ -272,6 +276,9 @@ pub async fn middleware<P: Ports, W: LogSink>(
     });
     let slot = ActorSlot::default();
     req.extensions_mut().insert(slot.clone());
+    if let Some(ip) = ip.filter(|_| !ops.options.hide_ips) {
+        req.extensions_mut().insert(ClientIp(ip.to_canonical()));
+    }
     let bytes_in = content_length(req.headers());
     let mut res = if allowed {
         next.run(req).await

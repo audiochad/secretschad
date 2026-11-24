@@ -25,7 +25,7 @@ axum.workspace = true
 getrandom.workspace = true
 serde.workspace = true
 thiserror = { workspace = true, features = ["std"] }
-tokio = { workspace = true, features = ["rt-multi-thread", "net", "signal", "io-util"] }
+tokio = { workspace = true, features = ["rt-multi-thread", "net", "signal", "io-util", "macros", "sync", "time"] }
 toml.workspace = true
 
 [lints]
