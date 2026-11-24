@@ -20,7 +20,7 @@ async function until(what, f, ms = 15000) {
   throw new Error("timeout: " + what);
 }
 
-const headers = Object.fromEntries(readFileSync(join(dist, "_headers"), "utf8").split("\n").filter((l) => l.startsWith("  "))
+const headers = Object.fromEntries(readFileSync(join(dist, "_headers"), "utf8").split("/.well-known/")[0].split("\n").filter((l) => l.startsWith("  "))
   .map((l) => { const i = l.indexOf(":"); return [l.slice(2, i), l.slice(i + 1).trim()]; }));
 delete headers["Strict-Transport-Security"];
 const types = { ".html": "text/html", ".js": "text/javascript", ".wasm": "application/wasm", ".json": "application/json" };
