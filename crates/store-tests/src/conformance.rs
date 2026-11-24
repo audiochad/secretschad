@@ -18,6 +18,7 @@ async fn seeded<S: Store>(store: &S, owner: &Person, project: &Id<Project>) {
     store.put_keys(&owner.public()).await.unwrap();
     let (entries, wraps) = new_project(owner, project);
     let commit = Commit {
+        rotated: &[],
         access: &[],
         approval: None,
         project,
@@ -46,7 +47,16 @@ fn rec(owner: &Person, project: &Id<Project>, n: u8, version: u64, prev: Option<
 
 async fn write<S: Store>(store: &S, project: &Id<Project>, seq: u64, records: &[Record]) -> Result<(), StoreError> {
     store
-        .commit(Commit { access: &[], approval: None, project, expected_seq: seq, entries: &[], wraps: &[], records })
+        .commit(Commit {
+            rotated: &[],
+            access: &[],
+            approval: None,
+            project,
+            expected_seq: seq,
+            entries: &[],
+            wraps: &[],
+            records,
+        })
         .await
 }
 
@@ -91,6 +101,7 @@ pub async fn stale_head_conflicts<S: Store>(store: S) {
     seeded(&store, &owner, &PROJECT).await;
     let (entries, wraps) = new_project(&owner, &PROJECT);
     let again = Commit {
+        rotated: &[],
         access: &[],
         approval: None,
         project: &PROJECT,
@@ -125,6 +136,7 @@ pub async fn failed_commit_changes_nothing<S: Store>(store: S) {
     let dup = wrap(&PROJECT, &ENV, 1, owner.principal(), &owner.public());
     let r = rec(&owner, &PROJECT, 1, 1, None, "A");
     let commit = Commit {
+        rotated: &[],
         access: &[],
         approval: None,
         project: &PROJECT,
@@ -230,6 +242,7 @@ pub async fn rotation_commit_moves_every_secret<S: Store>(store: S) {
     };
     let (a2, b2) = (at2(1, &a1, "A"), at2(2, &b1, "B"));
     let commit = Commit {
+        rotated: &[],
         access: &[],
         approval: None,
         project: &PROJECT,
@@ -257,6 +270,7 @@ pub async fn wraps_filter_by_recipient_and_env<S: Store>(store: S) {
     let entries =
         chain(&owner, &PROJECT, Some(head), vec![EntryBody::ProjectRename { project_name: "renamed".into() }]);
     let commit = Commit {
+        rotated: &[],
         access: &[],
         approval: None,
         project: &PROJECT,
@@ -295,6 +309,7 @@ pub async fn concurrent_commits_one_wins<S: Store>(store: S) {
     store.put_keys(&owner.public()).await.unwrap();
     let (entries, wraps) = new_project(&owner, &PROJECT);
     let create = Commit {
+        rotated: &[],
         access: &[],
         approval: None,
         project: &PROJECT,
@@ -310,6 +325,7 @@ pub async fn concurrent_commits_one_wins<S: Store>(store: S) {
     let first = chain(&owner, &PROJECT, Some(head), vec![EntryBody::ProjectRename { project_name: "one".into() }]);
     let second = chain(&owner, &PROJECT, Some(head), vec![EntryBody::ProjectRename { project_name: "two".into() }]);
     let c1 = Commit {
+        rotated: &[],
         access: &[],
         approval: None,
         project: &PROJECT,
@@ -319,6 +335,7 @@ pub async fn concurrent_commits_one_wins<S: Store>(store: S) {
         records: &[],
     };
     let c2 = Commit {
+        rotated: &[],
         access: &[],
         approval: None,
         project: &PROJECT,
@@ -432,6 +449,7 @@ pub async fn machine_approval_and_project_index<S: Store>(store: S) {
     let (entries, wraps) = new_project(&owner, &PROJECT);
     let me = [AccessChange { principal: owner.principal(), visible: true }];
     let create = Commit {
+        rotated: &[],
         access: &me,
         approval: None,
         project: &PROJECT,
@@ -453,6 +471,7 @@ pub async fn machine_approval_and_project_index<S: Store>(store: S) {
     let add = [AccessChange { principal: Principal::Device(DEVICE), visible: true }];
     let approval = MachineApproval { user_code: &[2; 32], device: &device };
     let commit = Commit {
+        rotated: &[],
         access: &add,
         approval: Some(approval),
         project: &PROJECT,
@@ -472,6 +491,7 @@ pub async fn machine_approval_and_project_index<S: Store>(store: S) {
     let head = grant.last().unwrap().head().unwrap();
     let again = chain(&owner, &PROJECT, Some(head), vec![EntryBody::ProjectRename { project_name: "again".into() }]);
     let commit = Commit {
+        rotated: &[],
         access: &[],
         approval: Some(approval),
         project: &PROJECT,
@@ -485,6 +505,7 @@ pub async fn machine_approval_and_project_index<S: Store>(store: S) {
 
     let remove = [AccessChange { principal: Principal::Device(DEVICE), visible: false }];
     let commit = Commit {
+        rotated: &[],
         access: &remove,
         approval: None,
         project: &PROJECT,
@@ -581,6 +602,63 @@ const fn jane_principal(user: &UserRecord) -> Principal {
     Principal::User(user.id)
 }
 
+pub async fn revocation<S: Store>(store: S) {
+    let owner = Person::new(1);
+    seeded(&store, &owner, &PROJECT).await;
+    let r1 = rec(&owner, &PROJECT, 1, 1, None, "A");
+    write(&store, &PROJECT, 3, core::slice::from_ref(&r1)).await.unwrap();
+    let (a, b) = (device_request(40), device_request(41));
+    let envelope = Sealed { enc: [5; 32], ciphertext: [6; 64], tag: [7; 16] };
+    for (n, request) in [(1u8, &a), (2, &b)] {
+        store.create_device_request(&[n; 32], &[n + 10; 32], request).await.unwrap();
+        let device = device_record(request, DeviceOwner::User(owner.id));
+        store.approve_user_device(&[n + 10; 32], &device, &envelope).await.unwrap();
+        let token = AccessToken {
+            principal: owner.principal(),
+            device: Some(request.device_id),
+            session: None,
+            jkt: [7; 32],
+            expires: UnixTime(1_800_000_000),
+        };
+        store.put_access_token(&[n + 20; 32], &token).await.unwrap();
+    }
+    let ids = |list: Vec<DeviceRecord>| list.iter().map(|d| (d.id, d.revoked)).collect::<Vec<_>>();
+    assert_eq!(ids(store.user_devices(&owner.id).await.unwrap()), vec![(a.device_id, false), (b.device_id, false)]);
+    assert_eq!(ids(store.user_devices(&Person::new(2).id).await.unwrap()), vec![]);
+    assert_eq!(store.rotation_required(&PROJECT).await.unwrap(), vec![]);
+
+    store.revoke_device(&a.device_id, &[(PROJECT, ENV)]).await.unwrap();
+    assert_eq!(store.revoke_device(&a.device_id, &[]).await, Err(StoreError::Conflict(Conflict::State)));
+    assert_eq!(store.revoke_device(&DEVICE, &[]).await, Err(StoreError::Conflict(Conflict::State)));
+    assert_eq!(ids(store.user_devices(&owner.id).await.unwrap()), vec![(a.device_id, true), (b.device_id, false)]);
+    assert!(store.device(&a.device_id).await.unwrap().unwrap().revoked);
+    assert_eq!(store.access_token(&[21; 32]).await.unwrap(), None);
+    assert!(store.access_token(&[22; 32]).await.unwrap().is_some());
+    assert_eq!(store.identity_envelope(&a.device_id).await.unwrap(), None);
+    assert_eq!(store.identity_envelope(&b.device_id).await.unwrap(), Some(envelope));
+    assert_eq!(store.rotation_required(&PROJECT).await.unwrap(), vec![ENV]);
+    assert_eq!(store.rotation_required(&OTHER).await.unwrap(), vec![]);
+
+    let r2 = rec(&owner, &PROJECT, 1, 2, Some(&r1), "A");
+    let blocked = write(&store, &PROJECT, 3, core::slice::from_ref(&r2)).await;
+    assert_eq!(blocked, Err(StoreError::Conflict(Conflict::RotationRequired)));
+    assert_eq!(store.record_versions(&PROJECT, &ENV, &secret(1)).await.unwrap().len(), 1);
+    store.revoke_device(&b.device_id, &[(PROJECT, ENV)]).await.unwrap();
+    let head = store.log_entries(&PROJECT).await.unwrap().last().unwrap().head().unwrap();
+    let entries = chain(&owner, &PROJECT, Some(head), vec![EntryBody::ProjectRename { project_name: "x".into() }]);
+    let other_env = Commit { entries: &entries, rotated: &[ENV2], ..Commit::new(&PROJECT, 3) };
+    store.commit(other_env).await.unwrap();
+    assert_eq!(store.rotation_required(&PROJECT).await.unwrap(), vec![ENV]);
+    let head = entries.last().unwrap().head().unwrap();
+    let entries = chain(&owner, &PROJECT, Some(head), vec![EntryBody::ProjectRename { project_name: "y".into() }]);
+    let rotated =
+        Commit { entries: &entries, records: core::slice::from_ref(&r2), rotated: &[ENV], ..Commit::new(&PROJECT, 4) };
+    store.commit(rotated).await.unwrap();
+    assert_eq!(store.rotation_required(&PROJECT).await.unwrap(), vec![]);
+    let r3 = rec(&owner, &PROJECT, 1, 3, Some(&r2), "A");
+    write(&store, &PROJECT, 5, core::slice::from_ref(&r3)).await.unwrap();
+}
+
 #[macro_export]
 macro_rules! conformance {
     ($make:expr, $block_on:path) => {
@@ -600,7 +678,8 @@ macro_rules! conformance {
             access_tokens,
             device_requests,
             machine_approval_and_project_index,
-            accounts
+            accounts,
+            revocation
         );
     };
     (@each $make:expr, $block_on:path; $($name:ident),*) => {

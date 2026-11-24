@@ -32,6 +32,7 @@ struct Inner {
     devices: HashMap<Id<Device>, DeviceRecord>,
     envelopes: HashMap<Id<Device>, Sealed<64>>,
     access: HashSet<(Id<Project>, Principal)>,
+    flags: HashSet<(Id<Project>, Id<Env>)>,
     invites: HashMap<[u8; 32], UnixTime>,
     users: HashMap<Id<User>, UserRecord>,
     passkeys: Vec<PasskeyRecord>,
@@ -86,6 +87,12 @@ fn apply(inner: &mut Inner, c: &Commit<'_>) -> Result<(), StoreError> {
         }
     }
     log.extend_from_slice(c.entries);
+    if c.entries.is_empty() && c.records.iter().any(|r| inner.flags.contains(&(*c.project, r.body.env_id))) {
+        return conflict(Conflict::RotationRequired);
+    }
+    for env in c.rotated {
+        inner.flags.remove(&(*c.project, *env));
+    }
     for w in c.wraps {
         let dup = inner
             .wraps
@@ -332,6 +339,35 @@ impl DeviceStore for MemStore {
     async fn projects_for(&self, who: &Principal) -> Result<Vec<Id<Project>>, StoreError> {
         self.read(|i| {
             let mut out: Vec<Id<Project>> = i.access.iter().filter(|(_, p)| p == who).map(|(id, _)| *id).collect();
+            out.sort_unstable();
+            out
+        })
+    }
+
+    async fn user_devices(&self, user: &Id<User>) -> Result<Vec<DeviceRecord>, StoreError> {
+        self.read(|i| {
+            let mut out: Vec<DeviceRecord> =
+                i.devices.values().filter(|d| d.owner == DeviceOwner::User(*user)).cloned().collect();
+            out.sort_unstable_by_key(|d| (d.created, d.id));
+            out
+        })
+    }
+
+    async fn revoke_device(&self, device: &Id<Device>, flags: &[(Id<Project>, Id<Env>)]) -> Result<(), StoreError> {
+        let mut g = self.inner.lock().map_err(|_| StoreError::Backend)?;
+        match g.devices.get_mut(device) {
+            Some(d) if !d.revoked => d.revoked = true,
+            _ => return Err(StoreError::Conflict(Conflict::State)),
+        }
+        g.tokens.retain(|_, t| t.device != Some(*device));
+        g.envelopes.remove(device);
+        g.flags.extend(flags.iter().copied());
+        Ok(())
+    }
+
+    async fn rotation_required(&self, project: &Id<Project>) -> Result<Vec<Id<Env>>, StoreError> {
+        self.read(|i| {
+            let mut out: Vec<Id<Env>> = i.flags.iter().filter(|(p, _)| p == project).map(|(_, e)| *e).collect();
             out.sort_unstable();
             out
         })

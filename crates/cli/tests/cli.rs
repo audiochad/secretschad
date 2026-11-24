@@ -82,12 +82,9 @@ fn world(name: &str) -> World {
 impl World {
     fn device_for(&self, n: u8, handle: &str) -> String {
         let person = Person::new(n);
-        let keys = KeyPair::generate(&mut SeqRng(n.wrapping_mul(31)));
-        let id: Id<Device> = Id::from_bytes([n + 100; 16]);
         secrets_store_tests::block_on(async {
             let s = &self.store;
             s.put_keys(&person.public()).await.unwrap();
-            s.put_keys(&keys.public()).await.unwrap();
             let env = secrets_core::envelope::IdentityEnvelope {
                 salt: [0; 32],
                 nonce: [0; 24],
@@ -113,6 +110,17 @@ impl World {
             };
             s.create_invite(&[n; 32], UnixTime(u64::MAX / 4)).await.unwrap();
             s.create_user(NewUser { user: &user, passkey: &passkey, recovery: &env, invite: &[n; 32] }).await.unwrap();
+        });
+        self.second_device(n, n)
+    }
+
+    fn second_device(&self, user: u8, n: u8) -> String {
+        let person = Person::new(user);
+        let keys = KeyPair::generate(&mut SeqRng(n.wrapping_mul(31)));
+        let id: Id<Device> = Id::from_bytes([n + 100; 16]);
+        secrets_store_tests::block_on(async {
+            let s = &self.store;
+            s.put_keys(&keys.public()).await.unwrap();
             let fpr = keys.public().fingerprint();
             let request = DeviceRequest {
                 device_id: id,
@@ -123,7 +131,7 @@ impl World {
                 created: 1,
                 expires: u64::MAX / 4,
             };
-            s.create_device_request(&[n; 32], &[n + 1; 32], &request).await.unwrap();
+            s.create_device_request(&[n; 32], &[n + 100; 32], &request).await.unwrap();
             let device = DeviceRecord {
                 id,
                 owner: DeviceOwner::User(person.id),
@@ -134,13 +142,16 @@ impl World {
             };
             let sealed =
                 seal_identity_to_device(&mut SeqRng(9), &keys.public().enc, &person.id, &id, &person.keys).unwrap();
-            s.approve_user_device(&[n + 1; 32], &device, &sealed).await.unwrap();
+            s.approve_user_device(&[n + 100; 32], &device, &sealed).await.unwrap();
         });
         DeviceCredential { issuer: self.issuer.clone(), device: id, keys }.encode().unwrap().to_string()
     }
 
     fn run(&self, device: &str, args: &[&str], stdin: &str) -> Output {
-        let config = self.dir.join(format!("config-{}", device.len() + usize::from(device.as_bytes()[30])));
+        let config = self.dir.join(format!(
+            "config-{}",
+            DeviceCredential::decode(device).map_or_else(|_| "none".into(), |d| d.device.to_string())
+        ));
         let mut child = Command::new(env!("CARGO_BIN_EXE_secrets-chad"))
             .args(args)
             .current_dir(&self.dir)
@@ -251,6 +262,40 @@ fn sharing_and_roles() {
     assert_eq!(w.code(&bob, &with(&["get", "A"]), ""), 5);
     assert_eq!(w.ok(&jane, &with(&["get", "A"]), ""), "1");
     assert_eq!(w.code("sdc1_bogus_credential_that_is_long_enough", &with(&["get", "A"]), ""), 1);
+}
+
+#[cfg(unix)]
+#[test]
+fn revoking_devices() {
+    let w = world("revoke");
+    let jane = w.device_for(1, "jane");
+    let phone = w.second_device(1, 60);
+    w.ok(&jane, &["project", "create", "shop", "--env", "production"], "");
+    let at = ["-p", "shop", "-e", "production"];
+    let with = |args: &[&'static str]| [args, &at[..]].concat();
+    w.ok(&jane, &with(&["set", "A"]), "1");
+    assert_eq!(w.ok(&phone, &with(&["get", "A"]), ""), "1");
+    let list = w.ok(&jane, &["device", "ls"], "");
+    assert_eq!(list.lines().count(), 2);
+    assert!(list.contains("this device"));
+    let id = DeviceCredential::decode(&phone).unwrap().device.to_string();
+    let mine = DeviceCredential::decode(&jane).unwrap().device.to_string();
+    assert_eq!(w.code(&jane, &["device", "revoke", &mine, "--yes"], ""), 2);
+    assert_eq!(w.code(&jane, &["device", "revoke", &id], ""), 2, "needs a confirmation");
+    w.ok(&jane, &["device", "revoke", &id, "--yes"], "");
+    assert_eq!(w.code(&phone, &with(&["get", "A"]), ""), 3);
+    assert!(w.ok(&jane, &["device", "ls"], "").contains("revoked"));
+    w.ok(&jane, &with(&["set", "A"]), "2");
+    assert_eq!(w.ok(&jane, &with(&["get", "A"]), ""), "2");
+
+    let tablet = w.second_device(1, 61);
+    w.ok(&tablet, &["logout", "--yes"], "");
+    assert_eq!(w.code(&tablet, &with(&["get", "A"]), ""), 3);
+    assert!(w.ok(&jane, &["env", "ls", "-p", "shop"], "").contains("rotation required"));
+    assert_eq!(w.code(&jane, &with(&["set", "A"]), "3"), 8);
+    w.ok(&jane, &with(&["rotate"]), "");
+    w.ok(&jane, &with(&["set", "A"]), "3");
+    assert!(!w.ok(&jane, &["env", "ls", "-p", "shop"], "").contains("rotation required"));
 }
 
 #[cfg(unix)]

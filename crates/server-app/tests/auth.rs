@@ -4,9 +4,13 @@ use secrets_core::jose::{DpopRequest, dpop_proof, jwk_thumbprint};
 use secrets_core::keys::SigningKey;
 use secrets_core::ports::{FixedClock, UnixTime};
 use secrets_core::testing::SeqRng;
-use secrets_server_app::{AccessToken, AuthError, AuthRequest, Caller, Principal, TokenStore, token_hash};
+use secrets_core::wrap::Sealed;
+use secrets_server_app::{
+    AccessToken, AuthError, AuthRequest, Caller, DeviceOwner, DeviceRecord, DeviceRequest, DeviceStore, Principal,
+    Scope, TokenStore, token_hash,
+};
 use secrets_store_tests::block_on;
-use secrets_store_tests::fixtures::{DEVICE, ISSUER, MemApp, NOW, mem_app};
+use secrets_store_tests::fixtures::{DEVICE, ISSUER, MemApp, NOW, Person, device_keys, mem_app};
 
 const PATH: &str = "/v1/projects";
 const TOKEN: &str = "sat_test_token";
@@ -19,6 +23,29 @@ fn key() -> SigningKey {
 
 fn with_token(expires: u64) -> MemApp {
     let m = mem_app();
+    block_on(async {
+        let fpr = device_keys().public().fingerprint();
+        let request = DeviceRequest {
+            device_id: DEVICE,
+            scope: Scope::User,
+            name: "d".into(),
+            fpr,
+            client_info: String::new(),
+            created: 0,
+            expires: 1,
+        };
+        let device = DeviceRecord {
+            id: DEVICE,
+            owner: DeviceOwner::User(Person::new(1).id),
+            name: "d".into(),
+            fpr,
+            created: UnixTime(0),
+            revoked: false,
+        };
+        m.store.create_device_request(&[1; 32], &[2; 32], &request).await.unwrap();
+        let sealed = Sealed { enc: [0; 32], ciphertext: [0; 64], tag: [0; 16] };
+        m.store.approve_user_device(&[2; 32], &device, &sealed).await.unwrap();
+    });
     let token = AccessToken {
         principal: Principal::Device(DEVICE),
         device: Some(DEVICE),
@@ -111,4 +138,39 @@ fn token_must_exist_be_fresh_and_bound_to_the_key() {
     let unknown = mem_app();
     let n = unknown.app.nonce();
     assert_eq!(check(&unknown, AUTHZ, Some(&proof(&key(), 3, "GET", PATH, Some(&n)))), Err(AuthError::InvalidToken));
+}
+
+#[test]
+fn a_revoked_or_unknown_device_is_refused_even_with_a_stored_token() {
+    let m = with_token(NOW + 900);
+    let store = |hash: &str, device| {
+        let token = AccessToken {
+            principal: Principal::Device(DEVICE),
+            device: Some(device),
+            session: None,
+            jkt: jwk_thumbprint(&key().verifying_key()),
+            expires: UnixTime(NOW + 900),
+        };
+        block_on(m.store.put_access_token(&token_hash(hash), &token)).unwrap();
+    };
+    block_on(m.store.revoke_device(&DEVICE, &[])).unwrap();
+    let n = m.app.nonce();
+    assert_eq!(check(&m, AUTHZ, Some(&proof(&key(), 1, "GET", PATH, Some(&n)))), Err(AuthError::InvalidToken));
+    store(TOKEN, DEVICE);
+    assert_eq!(check(&m, AUTHZ, Some(&proof(&key(), 2, "GET", PATH, Some(&n)))), Err(AuthError::InvalidToken));
+    let other = with_token(NOW + 900);
+    let unknown = secrets_core::id::Id::from_bytes([99; 16]);
+    let token = AccessToken {
+        principal: Principal::Device(unknown),
+        device: Some(unknown),
+        session: None,
+        jkt: jwk_thumbprint(&key().verifying_key()),
+        expires: UnixTime(NOW + 900),
+    };
+    block_on(other.store.put_access_token(&token_hash("sat_unknown"), &token)).unwrap();
+    let htu = format!("{ISSUER}{PATH}");
+    let nonce = other.app.nonce();
+    let req = DpopRequest { htm: "GET", htu: &htu, access_token: Some("sat_unknown"), nonce: Some(&nonce) };
+    let p = dpop_proof(&mut SeqRng(5), &FixedClock(UnixTime(NOW)), &key(), req).unwrap();
+    assert_eq!(check(&other, Some("DPoP sat_unknown"), Some(&p)), Err(AuthError::InvalidToken));
 }

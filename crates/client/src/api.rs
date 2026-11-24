@@ -107,6 +107,10 @@ impl<'a> Call<'a> {
         Self { method: "POST", path, query: "", if_match: None }
     }
 
+    pub const fn delete(path: &'a str) -> Self {
+        Self { method: "DELETE", path, query: "", if_match: None }
+    }
+
     pub const fn put(path: &'a str) -> Self {
         Self { method: "PUT", path, query: "", if_match: None }
     }
@@ -233,7 +237,10 @@ impl<H: Http, C: Clock, E: Entropy> Api<H, C, E> {
         if res.status < 300 {
             return Ok(res);
         }
-        Err(Error::Status { status: res.status, code: problem_code(&res).unwrap_or_default() })
+        match problem_code(&res).unwrap_or_default() {
+            code if code == "rotation_required" => Err(Error::RotationRequired),
+            code => Err(Error::Status { status: res.status, code }),
+        }
     }
 
     pub async fn fetch<T: DeserializeOwned>(&mut self, call: Call<'_>) -> Result<T, Error> {

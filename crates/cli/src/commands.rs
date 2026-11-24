@@ -2,6 +2,7 @@ use std::io::{IsTerminal, Read, Write};
 use std::path::Path;
 use std::time::Duration;
 
+use secrets_api::EnvRefDto;
 use secrets_client::plan::{self, Opened, Owner, Trigger};
 use secrets_client::{Api, DeviceCredential, DeviceParams, EnvKeys, Identity, Pins, Poll, Project, Secret, Session};
 use secrets_core::fingerprint::Fingerprint;
@@ -563,8 +564,10 @@ async fn owner_command<F: Fn(&str) -> Option<String>>(ctx: &Ctx<'_, F>) -> Resul
             print(&format!("{env}\n"))
         }
         Command::Env(EnvCommand::Ls) => {
+            let pending = c.api.pending_rotations(open.project.state.project()).await?;
             for e in open.project.state.envs().iter().filter(|e| e.status != EnvStatus::Deleted) {
-                let note = if e.status == EnvStatus::RotationRequired { "\trotation required" } else { "" };
+                let due = e.status == EnvStatus::RotationRequired || pending.contains(&e.id);
+                let note = if due { "\trotation required" } else { "" };
                 print(&format!("{}\t{}{note}\n", e.name, e.id))?;
             }
             Ok(())
@@ -580,6 +583,46 @@ async fn owner_command<F: Fn(&str) -> Option<String>>(ctx: &Ctx<'_, F>) -> Resul
         }
         _ => Err(Failure::new(2, "not an owner command")),
     }
+}
+
+fn report_flagged(flagged: &[EnvRefDto]) {
+    if !flagged.is_empty() {
+        say("Device revoked. Writes are blocked until an owner rotates these environments:");
+        for f in flagged {
+            say(&format!("  secrets-chad rotate -p {} -e {}", f.project_id, f.env_id));
+        }
+    }
+}
+
+async fn own_device<F: Fn(&str) -> Option<String>>(ctx: &Ctx<'_, F>, device: &str) -> Result<bool> {
+    let mut c = ctx.connect().await?;
+    if !matches!(c.session.identity, Identity::User { .. }) {
+        return Ok(false);
+    }
+    Ok(c.api.my_devices().await?.iter().any(|d| d.device_id.to_string() == device))
+}
+
+async fn revoke_own<F: Fn(&str) -> Option<String>>(ctx: &Ctx<'_, F>, device: &str) -> Result<()> {
+    let device = Id::<Device>::parse(device).map_err(|_| Failure::new(2, "not a device ID"))?;
+    let mut c = ctx.connect().await?;
+    if device == c.session.device {
+        return Err(Failure::new(2, "this is the device you are using: use `secrets-chad logout`"));
+    }
+    ctx.confirm("Revoke this device and rotate every environment you own?")?;
+    let mut left = c.api.revoke_my_device(&device).await?;
+    let mut done = Vec::new();
+    for f in &left {
+        let open = c.load(&f.project_id).await?;
+        let Identity::User { id: me, .. } = &c.session.identity else { continue };
+        if open.project.state.member(me).is_some_and(|m| m.role == Role::Owner) {
+            c.rotate(&open, Trigger::Manual(&f.env_id)).await?;
+            done.push(*f);
+        }
+    }
+    left.retain(|f| !done.contains(f));
+    say(&format!("Device revoked, {} environments rotated.", done.len()));
+    report_flagged(&left);
+    Ok(())
 }
 
 async fn whoami<F: Fn(&str) -> Option<String>>(ctx: &Ctx<'_, F>) -> Result<()> {
@@ -602,14 +645,25 @@ pub async fn run<F: Fn(&str) -> Option<String>>(cli: Cli, env: &F) -> Result<u8>
     let ctx = Ctx { store: Store::new(env)?, file: files::project_file(&cwd)?, cli: &cli, env };
     match &cli.command {
         Command::Login { name } => login(&ctx, name.as_deref()).await?,
-        Command::Logout { .. } => {
+        Command::Logout { local } => {
+            if !*local {
+                let mut c = ctx.connect().await?;
+                if !matches!(c.session.identity, Identity::User { .. }) {
+                    return Err(Failure::new(2, "a machine device is revoked by an owner: use --local here"));
+                }
+                ctx.confirm("Revoke this device? Writes stop in your projects until an owner rotates their keys.")?;
+                let flagged = c.api.revoke_my_device(&c.session.device).await?;
+                report_flagged(&flagged);
+            }
             let host = ctx.host()?;
             let mut config = ctx.store.config()?;
             if let Some(entry) = config.hosts.remove(&host) {
                 ctx.store.remove_device(&entry.device)?;
                 ctx.store.save_config(&config)?;
             }
-            say("Local keys deleted. The server still trusts this device until it is revoked.");
+            if *local {
+                say("Local keys deleted. The server still trusts this device until it is revoked.");
+            }
         }
         Command::Whoami => whoami(&ctx).await?,
         Command::Init => init(&ctx).await?,
@@ -628,6 +682,24 @@ pub async fn run<F: Fn(&str) -> Option<String>>(cli: Cli, env: &F) -> Result<u8>
         }
         Command::Share { handle, role } => share(&ctx, handle, *role).await?,
         Command::Approve { user_code } => approve(&ctx, user_code).await?,
+        Command::Device(DeviceCommand::Ls) => {
+            let mut c = ctx.connect().await?;
+            let here = c.session.device;
+            for d in c.api.my_devices().await? {
+                let name: String = d.device_name.chars().filter(|ch| !ch.is_control()).collect();
+                let note = if d.revoked {
+                    "\trevoked"
+                } else if d.device_id == here {
+                    "\tthis device"
+                } else {
+                    ""
+                };
+                print(&format!("{}\t{name}\t{}{note}\n", d.device_id, d.fingerprint))?;
+            }
+        }
+        Command::Device(DeviceCommand::Revoke { device }) if own_device(&ctx, device).await? => {
+            revoke_own(&ctx, device).await?;
+        }
         Command::Device(DeviceCommand::Enroll { name, access, out }) => {
             enroll(&ctx, name, *access, out.as_deref()).await?;
         }

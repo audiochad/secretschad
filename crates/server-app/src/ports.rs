@@ -43,6 +43,7 @@ pub enum Conflict {
     Name(Id<Secret>),
     Duplicate,
     State,
+    RotationRequired,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug, thiserror::Error)]
@@ -73,12 +74,22 @@ pub struct Commit<'a> {
     pub wraps: &'a [Wrap],
     pub records: &'a [Record],
     pub access: &'a [AccessChange],
+    pub rotated: &'a [Id<Env>],
     pub approval: Option<MachineApproval<'a>>,
 }
 
 impl<'a> Commit<'a> {
     pub const fn new(project: &'a Id<Project>, expected_seq: u64) -> Self {
-        Self { project, expected_seq, entries: &[], wraps: &[], records: &[], access: &[], approval: None }
+        Self {
+            project,
+            expected_seq,
+            entries: &[],
+            wraps: &[],
+            records: &[],
+            access: &[],
+            rotated: &[],
+            approval: None,
+        }
     }
 }
 
@@ -256,6 +267,17 @@ pub trait DeviceStore: Send + Sync {
     ) -> impl Future<Output = Result<Option<Sealed<64>>, StoreError>> + Send;
 
     fn projects_for(&self, who: &Principal) -> impl Future<Output = Result<Vec<Id<Project>>, StoreError>> + Send;
+
+    fn user_devices(&self, user: &Id<User>) -> impl Future<Output = Result<Vec<DeviceRecord>, StoreError>> + Send;
+
+    fn revoke_device(
+        &self,
+        device: &Id<Device>,
+        flags: &[(Id<Project>, Id<Env>)],
+    ) -> impl Future<Output = Result<(), StoreError>> + Send;
+
+    fn rotation_required(&self, project: &Id<Project>)
+    -> impl Future<Output = Result<Vec<Id<Env>>, StoreError>> + Send;
 }
 
 #[derive(Clone, PartialEq, Eq, Debug)]
@@ -501,6 +523,25 @@ impl<T: DeviceStore + ?Sized> DeviceStore for Arc<T> {
 
     fn projects_for(&self, who: &Principal) -> impl Future<Output = Result<Vec<Id<Project>>, StoreError>> + Send {
         (**self).projects_for(who)
+    }
+
+    fn user_devices(&self, user: &Id<User>) -> impl Future<Output = Result<Vec<DeviceRecord>, StoreError>> + Send {
+        (**self).user_devices(user)
+    }
+
+    fn revoke_device(
+        &self,
+        device: &Id<Device>,
+        flags: &[(Id<Project>, Id<Env>)],
+    ) -> impl Future<Output = Result<(), StoreError>> + Send {
+        (**self).revoke_device(device, flags)
+    }
+
+    fn rotation_required(
+        &self,
+        project: &Id<Project>,
+    ) -> impl Future<Output = Result<Vec<Id<Env>>, StoreError>> + Send {
+        (**self).rotation_required(project)
     }
 }
 

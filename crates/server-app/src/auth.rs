@@ -9,7 +9,7 @@ use secrets_core::id::{Device, Id};
 use secrets_core::jose::DpopProof;
 
 use crate::app::App;
-use crate::ports::{Ports, Principal, ReplayGuard, StoreError, TokenStore};
+use crate::ports::{AccountStore, DeviceStore, Ports, Principal, ReplayGuard, StoreError, TokenStore};
 
 pub const NONCE_WINDOW_SECS: u64 = 300;
 const NONCE_LEN: usize = 16;
@@ -101,6 +101,16 @@ impl<P: Ports> App<P> {
         let checked = self.verify_proof(req.method, req.path, Some(token), proof)?;
         let record = self.store.access_token(&token_hash(token)).await?.ok_or(AuthError::InvalidToken)?;
         if record.expires <= self.clock.now() || record.jkt != checked.jkt {
+            return Err(AuthError::InvalidToken);
+        }
+        if let Some(id) = record.device
+            && self.store.device(&id).await?.is_none_or(|d| d.revoked)
+        {
+            return Err(AuthError::InvalidToken);
+        }
+        if let Principal::User(id) = record.principal
+            && self.store.user(&id).await?.is_some_and(|u| u.disabled)
+        {
             return Err(AuthError::InvalidToken);
         }
         Ok(Caller { principal: record.principal, device: record.device, session: record.session })

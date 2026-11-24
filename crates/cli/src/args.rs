@@ -53,9 +53,10 @@ pub enum Command {
         #[arg(long)]
         name: Option<String>,
     },
-    /// Delete this device's local keys
+    /// Revoke this device and delete its keys
     Logout {
-        #[arg(long, required = true)]
+        /// Only delete the local keys; the server keeps trusting them
+        #[arg(long)]
         local: bool,
     },
     /// Show who is logged in
@@ -154,6 +155,8 @@ pub enum DeviceCommand {
         #[arg(long)]
         out: Option<PathBuf>,
     },
-    /// Remove a machine device's grant and rotate the environment
+    /// List your own devices
+    Ls,
+    /// Revoke one of your devices, or a machine device's grant, and rotate
     Revoke { device: String },
 }

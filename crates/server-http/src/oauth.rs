@@ -6,8 +6,8 @@ use axum::extract::{Form, Path, State};
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
 use secrets_api::{
-    ApproveRequest, DeviceAuthorizationResponse, DeviceRequestView, EnvAccessDto, MeKeysResponse, OAuthErrorResponse,
-    PublicKeysDto, ScopeDto, TokenResponse,
+    ApproveRequest, DeviceAuthorizationResponse, DeviceDto, DeviceRequestView, DevicesResponse, EnvAccessDto,
+    EnvRefDto, MeKeysResponse, OAuthErrorResponse, PublicKeysDto, RotationsResponse, ScopeDto, TokenResponse,
 };
 use secrets_core::jose::DpopProof;
 use secrets_server_app::{App, AuthError, AuthorizationRequest, DeviceOwner, Grant, OAuthError, Ports, Scope, Wrap};
@@ -16,7 +16,7 @@ use serde::Deserialize;
 use crate::Fail;
 use crate::error::ApiError;
 use crate::extract::{Authed, Body, dpop_header};
-use crate::routes::to_wrap;
+use crate::routes::{id, to_wrap};
 
 type St<P> = State<Arc<App<P>>>;
 
@@ -186,4 +186,41 @@ pub async fn me_keys<P: Ports>(State(s): St<P>, Authed(caller): Authed) -> Resul
         DeviceOwner::Machine(_) => None,
     };
     Ok(Json(MeKeysResponse { device_id: me.device.id, device_name: me.device.name, user_id, envelope: me.envelope }))
+}
+
+pub async fn devices<P: Ports>(State(s): St<P>, Authed(caller): Authed) -> Result<Json<DevicesResponse>, ApiError> {
+    let list = s.my_devices(&caller).await.map_err(|e| s.fail(e))?;
+    let devices = list
+        .into_iter()
+        .map(|d| DeviceDto {
+            device_id: d.id,
+            device_name: d.name,
+            fingerprint: d.fpr.display().as_str().into(),
+            created: d.created.0,
+            revoked: d.revoked,
+        })
+        .collect();
+    Ok(Json(DevicesResponse { devices }))
+}
+
+pub async fn revoke_device<P: Ports>(
+    State(s): St<P>,
+    Authed(caller): Authed,
+    Path(device): Path<String>,
+) -> Result<Json<RotationsResponse>, ApiError> {
+    let device = id(&s, &device)?;
+    let flags = s.revoke_my_device(&caller, &device).await.map_err(|e| s.fail(e))?;
+    let rotation_required = flags.into_iter().map(|(project_id, env_id)| EnvRefDto { project_id, env_id }).collect();
+    Ok(Json(RotationsResponse { rotation_required }))
+}
+
+pub async fn pending<P: Ports>(
+    State(s): St<P>,
+    Authed(caller): Authed,
+    Path(project): Path<String>,
+) -> Result<Json<RotationsResponse>, ApiError> {
+    let project_id = id(&s, &project)?;
+    let envs = s.pending_rotations(&caller, &project_id).await.map_err(|e| s.fail(e))?;
+    let rotation_required = envs.into_iter().map(|env_id| EnvRefDto { project_id, env_id }).collect();
+    Ok(Json(RotationsResponse { rotation_required }))
 }

@@ -587,3 +587,94 @@ fn a_new_client_rejects_a_project_the_server_invented() {
         assert!(integrity(&a.pairs(&id, &env).await), "and is still refused under the real ID");
     });
 }
+
+#[test]
+fn a_revoked_device_loses_access_and_blocks_writes_until_rotation() {
+    run(async {
+        let w = world();
+        let mut a = w.user(&Person::new(1)).await;
+        let mut b = w.user(&Person::new(2)).await;
+        let (id, env) = a.new_project().await;
+        a.set(&id, &env, &[("A", Some("1"))]).await.unwrap();
+        let (mut api, pending) = w.device("user").await;
+        let code = pending.authorization.user_code.clone();
+        let (view, keys) = a.api.device_request(&code).await.unwrap();
+        a.api.approve_user_device(&code, &a.identity, &view, &keys).await.unwrap();
+        let Ok(Poll::Done(device)) = api.poll_login(&pending).await else { unreachable!() };
+        let credential = api.credential(pending, device);
+        let session = api.open_session(&credential).await.unwrap();
+        let mut laptop = User { api, identity: session.identity, pins: Pins::default() };
+        assert_eq!(laptop.pairs(&id, &env).await.unwrap().len(), 1);
+
+        assert!(matches!(b.api.revoke_my_device(&device).await, Err(Error::Status { status: 404, .. })));
+        assert!(matches!(b.api.pending_rotations(&id).await, Err(Error::Status { status: 404, .. })));
+        let flagged = a.api.revoke_my_device(&device).await.unwrap();
+        assert_eq!(flagged.iter().map(|f| (f.project_id, f.env_id)).collect::<Vec<_>>(), vec![(id, env)]);
+        assert!(matches!(a.api.revoke_my_device(&device).await, Err(Error::Status { status: 404, .. })));
+        let list = a.api.my_devices().await.unwrap();
+        assert_eq!(list.iter().map(|d| (d.device_id, d.revoked)).collect::<Vec<_>>(), vec![(device, true)]);
+        assert!(matches!(laptop.pairs(&id, &env).await, Err(Error::OAuth(_) | Error::Status { status: 401, .. })));
+        w.clock.advance(1000);
+        assert!(matches!(laptop.pairs(&id, &env).await, Err(Error::OAuth(_))));
+
+        assert_eq!(a.api.pending_rotations(&id).await.unwrap(), vec![env]);
+        assert_eq!(a.set(&id, &env, &[("A", Some("2"))]).await, Err(Error::RotationRequired));
+        assert_eq!(a.pairs(&id, &env).await.unwrap(), vec![pair("A", "1")]);
+        a.rotate(&id, Trigger::Manual(&env)).await.unwrap();
+        assert_eq!(a.api.pending_rotations(&id).await.unwrap(), vec![]);
+        a.set(&id, &env, &[("A", Some("2"))]).await.unwrap();
+        assert_eq!(a.pairs(&id, &env).await.unwrap(), vec![pair("A", "2")]);
+    });
+}
+
+#[test]
+fn recovery_with_the_recovery_key() {
+    use secrets_client::accounts::{CreatedPasskey, NewAccount, Recovery, unlock};
+    run(async {
+        let w = world();
+        let (rp, web) = ("secrets.example.com", "https://secrets.example.com");
+        let passkey = |n, challenge: &[u8]| {
+            let soft = secrets_webauthn::testing::SoftAuthenticator::new(n, rp, web).unwrap();
+            let c = soft.create(challenge);
+            CreatedPasskey {
+                id: soft.credential_id,
+                client_data_json: c.client_data_json,
+                attestation_object: c.attestation_object,
+                prf: zeroize::Zeroizing::new([n; 32]),
+            }
+        };
+        let api = |n: u8| {
+            Api::new(
+                w.wire.clone(),
+                Arc::clone(&w.clock),
+                w.random.clone(),
+                ISSUER.into(),
+                SigningKey::from_seed(&[n; 32]),
+            )
+        };
+        let invite = w.app.create_invite().await.unwrap();
+        let mut first = api(70);
+        let options = first.signup_start(&invite, "jane", "Jane Doe").await.unwrap();
+        let account = NewAccount::build(&w.random, &options, &passkey(5, &options.challenge), [9; 32]).unwrap();
+        let key = account.recovery.display().as_str().to_owned();
+        let me = unlock(&first.signup_finish(&account).await.unwrap(), &[5; 32]).unwrap();
+        let new = first.create_project(&me, "shop", "production").await.unwrap();
+
+        let mut later = api(71);
+        assert!(matches!(later.recovery_start("nobody").await, Err(Error::Status { status: 404, .. })));
+        let start = later.recovery_start("jane").await.unwrap();
+        let other = secrets_core::recovery::RecoveryKey::from_bytes([1; 32]).display().as_str().to_owned();
+        assert!(matches!(Recovery::open(&start, &other), Err(Error::Invalid(_))));
+        assert!(matches!(Recovery::open(&start, "nonsense"), Err(Error::Invalid(_))));
+        let recovery = Recovery::open(&start, &key.to_lowercase()).unwrap();
+        let fresh = passkey(6, &start.registration.challenge);
+        let request = recovery.finish(&w.random, &start, &fresh, [8; 32]).unwrap();
+        let session = later.recovery_finish(&request).await.unwrap();
+        assert!(later.recovery_finish(&request).await.is_err(), "one use");
+        let identity = unlock(&session, &[6; 32]).unwrap();
+        assert_eq!(identity.keys().public(), account.keys.public());
+        let mut user = User { api: later, identity, pins: Pins::default() };
+        user.set(&new.id, &new.env, &[("A", Some("1"))]).await.unwrap();
+        assert_eq!(user.pairs(&new.id, &new.env).await.unwrap(), vec![pair("A", "1")]);
+    });
+}

@@ -103,6 +103,7 @@ fn web(args: &[String]) -> Result<(), String> {
         (".well-known/secrets-server", &discovery),
         ("signup/index.html", &index),
         ("device/index.html", &index),
+        ("recover/index.html", &index),
     ] {
         let path = dist.join(name);
         let dir = path.parent().ok_or("bad path")?;

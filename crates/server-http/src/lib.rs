@@ -78,11 +78,14 @@ pub fn router_with<P: Ports, W: LogSink>(app: Arc<App<P>>, options: HttpOptions,
         .route("/v1/me/passkeys", get(accounts::passkeys::<P>).post(accounts::add_passkey::<P>))
         .route("/v1/me/passkeys/start", post(accounts::add_passkey_start::<P>))
         .route("/v1/me/passkeys/{id}", delete(accounts::remove_passkey::<P>))
+        .route("/v1/me/devices", get(oauth::devices::<P>))
+        .route("/v1/me/devices/{id}", delete(oauth::revoke_device::<P>))
         .route("/v1/me/recovery", put(accounts::set_recovery::<P>))
         .route("/v1/users/{handle}", get(accounts::user_by_handle::<P>))
         .route("/v1/projects", get(routes::projects::<P>).post(routes::create_project::<P>).layer(bulk))
         .route("/v1/projects/{p}/log", get(routes::log::<P>).post(routes::append_log::<P>).layer(bulk))
         .route("/v1/projects/{p}/keys", get(routes::project_keys::<P>))
+        .route("/v1/projects/{p}/pending", get(oauth::pending::<P>))
         .route("/v1/projects/{p}/wraps", get(routes::wraps::<P>))
         .route(
             "/v1/projects/{p}/envs/{e}/secrets",

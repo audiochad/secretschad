@@ -81,6 +81,9 @@ fn describe(f: Failure) -> Shape {
         Failure::App(AppError::Conflict(Conflict::Duplicate)) => {
             shape(StatusCode::CONFLICT, "duplicate", "Already exists")
         }
+        Failure::App(AppError::Conflict(Conflict::RotationRequired)) => {
+            shape(StatusCode::CONFLICT, "rotation_required", "An owner must rotate this environment first")
+        }
         Failure::App(AppError::Conflict(Conflict::State)) => {
             shape(StatusCode::CONFLICT, "request_not_pending", "The request is no longer pending")
         }

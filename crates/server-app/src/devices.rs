@@ -427,6 +427,35 @@ impl<P: Ports> App<P> {
         Ok(MeKeys { device, envelope })
     }
 
+    pub async fn my_devices(&self, caller: &Caller) -> Result<Vec<DeviceRecord>, AppError> {
+        let Principal::User(user) = caller.principal else { return Err(AppError::Forbidden) };
+        Ok(self.store.user_devices(&user).await?)
+    }
+
+    pub async fn revoke_my_device(
+        &self,
+        caller: &Caller,
+        id: &Id<Device>,
+    ) -> Result<Vec<(Id<Project>, Id<Env>)>, AppError> {
+        let Principal::User(user) = caller.principal else { return Err(AppError::Forbidden) };
+        let device = self.store.device(id).await?.ok_or(AppError::NotFound)?;
+        if device.owner != DeviceOwner::User(user) || device.revoked {
+            return Err(AppError::NotFound);
+        }
+        let mut flags = Vec::new();
+        for project in self.store.projects_for(&caller.principal).await? {
+            let loaded = self.load(&project, &caller.principal).await?;
+            flags.extend(crate::policy::wrap_slots(&loaded.state).map(|(env, _)| (project, env)));
+        }
+        self.store.revoke_device(id, &flags).await?;
+        Ok(flags)
+    }
+
+    pub async fn pending_rotations(&self, caller: &Caller, project: &Id<Project>) -> Result<Vec<Id<Env>>, AppError> {
+        self.load(project, &caller.principal).await?;
+        Ok(self.store.rotation_required(project).await?)
+    }
+
     pub async fn projects(&self, caller: &Caller) -> Result<Vec<Id<Project>>, AppError> {
         Ok(self.store.projects_for(&caller.principal).await?)
     }

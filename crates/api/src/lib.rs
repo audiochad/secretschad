@@ -323,6 +323,31 @@ pub struct UserKeysResponse {
     pub fingerprint: String,
 }
 
+#[derive(Clone, PartialEq, Eq, Debug, Serialize, Deserialize)]
+pub struct DeviceDto {
+    pub device_id: Id<Device>,
+    pub device_name: String,
+    pub fingerprint: String,
+    pub created: u64,
+    pub revoked: bool,
+}
+
+#[derive(Clone, PartialEq, Eq, Debug, Serialize, Deserialize)]
+pub struct DevicesResponse {
+    pub devices: Vec<DeviceDto>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Serialize, Deserialize)]
+pub struct EnvRefDto {
+    pub project_id: Id<Project>,
+    pub env_id: Id<Env>,
+}
+
+#[derive(Clone, PartialEq, Eq, Debug, Serialize, Deserialize)]
+pub struct RotationsResponse {
+    pub rotation_required: Vec<EnvRefDto>,
+}
+
 #[cfg(test)]
 #[allow(clippy::unwrap_used)]
 mod tests {

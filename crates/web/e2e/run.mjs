@@ -52,7 +52,7 @@ class Page {
   async text(sel) { await this.has(sel); return until(sel + " text", () => this.js(`document.querySelector(${JSON.stringify(sel)})?.textContent`)); }
   async click(sel) { await this.has(sel); await this.js(`document.querySelector(${JSON.stringify(sel)}).click()`); }
   async type(sel, v) { await this.has(sel); await this.js(`{const e=document.querySelector(${JSON.stringify(sel)}); e.value=${JSON.stringify(v)}; e.dispatchEvent(new Event("input",{bubbles:true}))}`); }
-  async go(url) { await this.send("Page.navigate", { url }); await until("load " + url, () => this.js(`location.href === ${JSON.stringify(url)} && !!document.querySelector("main")`)); }
+  async go(url) { await this.send("Page.bringToFront"); await this.send("Page.navigate", { url }); await until("load " + url, () => this.js(`location.href === ${JSON.stringify(url)} && !!document.querySelector("main")`)); }
 }
 
 function cli(args, input = "") {
@@ -79,10 +79,12 @@ try {
   const port = await until("devtools", () => readFileSync(join(dir, "chrome/DevToolsActivePort"), "utf8").split("\n")[0]);
   const target = await until("page", async () => (await (await fetch(`http://127.0.0.1:${port}/json`)).json()).find((t) => t.type === "page"));
   const ws = new WebSocket(target.webSocketDebuggerUrl); await new Promise((r) => (ws.onopen = r));
-  const page = new Page(ws);
+  const page = (globalThis.page = new Page(ws));
   for (const d of ["Page", "Runtime", "Log", "WebAuthn"]) await page.send(d + ".enable");
-  await page.send("WebAuthn.addVirtualAuthenticator", { options: { protocol: "ctap2", ctap2Version: "ctap2_1", transport: "internal", hasResidentKey: true, hasUserVerification: true, hasPrf: true, isUserVerified: true, automaticPresenceSimulation: true } });
+  await page.send("Emulation.setFocusEmulationEnabled", { enabled: true });
+  const { authenticatorId: auth } = await page.send("WebAuthn.addVirtualAuthenticator", { options: { protocol: "ctap2", ctap2Version: "ctap2_1", transport: "internal", hasResidentKey: true, hasUserVerification: true, hasPrf: true, isUserVerified: true, automaticPresenceSimulation: true } });
 
+  await page.send("Page.addScriptToEvaluateOnNewDocument", { source: `for (const n of ["create","get"]) { const f = CredentialsContainer.prototype[n]; CredentialsContainer.prototype[n] = function (o) { return f.call(this, o).then((r) => { window.__last = n + " ok prf=" + !!r?.getClientExtensionResults()?.prf?.results; return r; }, (e) => { window.__last = n + " " + e.name + ": " + e.message; throw e; }); }; }` });
   await page.go(invite);
   await page.type("#new-handle", "jane"); await page.type("#new-name", "Jane Doe"); await page.click("#signup");
   const key = await page.text("#recovery");
@@ -135,11 +137,39 @@ try {
   assert.equal(machine(["get", "API_KEY"]).stdout, "s3cret"); assert.equal(machine(["set", "API_KEY"], "x").status, 4);
   console.log("machine device ok");
 
+  await page.go(WEB + "/"); await page.click("#login"); await page.has("#fingerprint"); await page.click("#devices");
+  await until("device list", async () => (await page.js("document.querySelectorAll('li').length")) === 2);
+  const at = await page.js("[...document.querySelectorAll('li')].findIndex((l) => l.textContent.includes('laptop'))");
+  await page.js(`document.querySelectorAll('li')[${at}].querySelector('.revoke').click()`); await page.has(".revoked");
+  assert.equal(cli(["get", "API_KEY"]).code, 3, "a revoked device loses access");
+  assert.equal(machine(["get", "API_KEY"]).stdout, "s3cret", "machine devices keep working");
+  console.log("revocation ok");
+
+  await page.send("WebAuthn.clearCredentials", { authenticatorId: auth });
+  await page.go(WEB + "/recover/"); await page.type("#recover-handle", "jane");
+  await page.type("#recover-key", key.replace(/.$/, (c) => (c === "0" ? "1" : "0"))); await page.click("#recover");
+  await until("bad key", async () => (await page.text("#message")).includes("recovery key"));
+  await page.type("#recover-key", key); await page.click("#recover");
+  assert.equal(await page.text("#fingerprint"), fingerprint, "recovery gives the same identity");
+  await page.go(WEB + "/"); await page.click("#login"); assert.equal(await page.text("#fingerprint"), fingerprint, "the new passkey works");
+
+  const again = cliLive(["login", "--name", "laptop2"]);
+  const code3 = (await until("user code", () => again.err.match(/code ([A-Z]{4}-[A-Z]{4})/)))[1];
+  await page.go(`${WEB}/device?user_code=${code3}`); await page.click("#login"); await page.has("#fingerprint"); await page.click("#show"); await page.click("#approve"); await page.has("#approved");
+  await until("prompt", () => again.err.includes("from the browser: ")); again.stdin.write(fingerprint + "\n"); await until("login", () => again.code !== null);
+  assert.equal(again.code, 0, again.err);
+  assert.equal(cli(["set", "API_KEY"], "new").code, 8, "writes wait for a rotation"); assert.equal(cli(["rotate"]).code, 0);
+  assert.equal(cli(["set", "API_KEY"], "new").code, 0); assert.equal(machine(["get", "API_KEY"]).stdout, "new");
+  console.log("recovery ok");
+
   const db = ["s.db", "s.db-wal"].map((f) => join(dir, f)).filter(existsSync).map((f) => readFileSync(f, "latin1")).join("");
   assert.ok(!db.includes("s3cret") && !db.includes("API_KEY"), "the database holds no name or value");
   const unexpected = page.problems.filter((p) => !/status of (404|401)|missing at least one of the default algorithm/.test(p));
   assert.deepEqual(unexpected, [], "no CSP violation or exception");
   console.log("all ok");
+} catch (e) {
+  if (globalThis.page) console.error("page:", await page.js("document.querySelector('main')?.innerText").catch(() => ""), page.problems, await page.js("window.__last").catch(() => ""));
+  throw e;
 } finally {
   for (const c of children) c.kill();
   web.close(); await sleep(300); rmSync(dir, { recursive: true, force: true, maxRetries: 5 });

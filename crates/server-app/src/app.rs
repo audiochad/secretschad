@@ -138,14 +138,23 @@ impl<P: Ports> App<P> {
         after.extend(entries, keys.as_slice())?;
         policy::check_wraps(&after, &self.stored_wraps(project, &after).await?, wraps)?;
         let mut latest = Vec::new();
-        for env in policy::rotated_envs(&loaded.state, &after) {
+        let rotated = policy::rotated_envs(&loaded.state, &after);
+        for env in rotated.iter().copied() {
             latest.push(EnvRecords { env, latest: self.store.latest_records(project, &env).await? });
         }
         let author_fpr = policy::current_fingerprint(&loaded.state, who).ok_or(AppError::Forbidden)?;
         let author_keys = keys.iter().find(|k| k.fingerprint() == author_fpr).ok_or(AppError::Forbidden)?;
         policy::check_rotation_records(&after, user, author_keys, &latest, records)?;
         let access = policy::access_changes(Some(&loaded.state), &after);
-        let commit = Commit { entries, wraps, records, access: &access, approval, ..Commit::new(project, head) };
+        let commit = Commit {
+            entries,
+            wraps,
+            records,
+            access: &access,
+            rotated: &rotated,
+            approval,
+            ..Commit::new(project, head)
+        };
         self.store.commit(commit).await?;
         Ok(after.head())
     }

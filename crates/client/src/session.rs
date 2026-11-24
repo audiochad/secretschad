@@ -1,6 +1,7 @@
 use secrets_api::{
-    AppendLogRequest, ApproveRequest, DeviceAuthorizationResponse, DeviceRequestView, MeKeysResponse, ProjectsResponse,
-    TokenResponse, UserKeysResponse, WriteRecordsRequest,
+    AppendLogRequest, ApproveRequest, DeviceAuthorizationResponse, DeviceDto, DeviceRequestView, DevicesResponse,
+    EnvRefDto, MeKeysResponse, ProjectsResponse, RotationsResponse, TokenResponse, UserKeysResponse,
+    WriteRecordsRequest,
 };
 use secrets_core::encoding::{b64_decode, b64_encode};
 use secrets_core::envelope::{open_identity_on_device, seal_identity_to_device};
@@ -169,6 +170,21 @@ impl<H: Http, C: Clock, E: Entropy> Api<H, C, E> {
             _ => return Err(Error::Response),
         };
         Ok(Session { device: me.device_id, device_name: me.device_name, identity })
+    }
+
+    pub async fn my_devices(&mut self) -> Result<Vec<DeviceDto>, Error> {
+        let list: DevicesResponse = self.fetch(Call::get("/v1/me/devices")).await?;
+        Ok(list.devices)
+    }
+
+    pub async fn revoke_my_device(&mut self, device: &Id<Device>) -> Result<Vec<EnvRefDto>, Error> {
+        let list: RotationsResponse = self.fetch(Call::delete(&format!("/v1/me/devices/{device}"))).await?;
+        Ok(list.rotation_required)
+    }
+
+    pub async fn pending_rotations(&mut self, project: &Id<ProjectKind>) -> Result<Vec<Id<Env>>, Error> {
+        let list: RotationsResponse = self.fetch(Call::get(&format!("/v1/projects/{project}/pending"))).await?;
+        Ok(list.rotation_required.into_iter().filter(|e| e.project_id == *project).map(|e| e.env_id).collect())
     }
 
     pub async fn project_ids(&mut self) -> Result<Vec<Id<ProjectKind>>, Error> {

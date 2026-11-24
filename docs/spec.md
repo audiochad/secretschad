@@ -799,6 +799,11 @@ The server enforces this: it rejects a removal entry without the matching rotati
 - A user revokes one of their own devices, but they are not the owner of every project the user is a member of.
 - A member leaves a project (a `member_remove` they author, with empty `rotations`).
 
+`DELETE /v1/me/devices/{id}` revokes one of the caller's user devices. In one transaction the server marks the device
+revoked, deletes its tokens and its identity envelope, and marks every environment of every project of that user
+`rotation_required`. It returns those environments. A commit that rotates an environment clears its mark. Every request
+checks that its device is not revoked and that its user is not disabled.
+
 In those cases the server cuts access at once: it revokes tokens and refuses new ones. It then marks every affected
 environment `rotation_required`, and the web app and CLI show this to the owners until an owner completes the
 rotation. While it is pending, the server refuses new writes to those environments (reads continue), so no new secret
@@ -853,6 +858,7 @@ When a user's identity key must change (lost all unlock methods, or a user devic
   | 404 | `not_found` | Also returned for projects the caller cannot see, so existence does not leak |
   | 409 | `log_changed` | The log changed during the request; retry |
   | 409 | `version_conflict` | `version` is not latest + 1 |
+  | 409 | `rotation_required` | An owner must rotate the environment before it can be written |
   | 409 | `request_not_pending` | The device request was already decided |
   | 409 | `name_exists` | A secret with this `name_hmac` exists (`secret_id` field) |
   | 412 | `log_head_mismatch` | `If-Match` does not match the log head (`head` field) |
@@ -916,7 +922,7 @@ Projects:
 | `GET /v1/projects/{p}/wraps?env=` | EK wraps for the caller |
 | `GET /v1/projects/{p}/devices` | Machine devices with grants (owners) |
 | `GET /v1/projects/{p}/audit?cursor=` | Audit log (owners) |
-| `GET /v1/projects/{p}/pending` | Pending rotations and resets (owners) |
+| `GET /v1/projects/{p}/pending` | Environments that wait for a rotation (members) |
 
 Secrets:
 

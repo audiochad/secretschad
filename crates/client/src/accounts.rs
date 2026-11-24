@@ -1,13 +1,14 @@
 use secrets_api::{
-    CeremonyDto, CredentialDto, LoginFinishRequest, PublicKeysDto, RegistrationOptionsDto, SessionResponse,
-    SignupFinishRequest, SignupStartRequest,
+    CeremonyDto, CredentialDto, LoginFinishRequest, PublicKeysDto, RecoveryFinishRequest, RecoveryStartRequest,
+    RecoveryStartResponse, RegistrationOptionsDto, SessionResponse, SignupFinishRequest, SignupStartRequest,
 };
 use secrets_core::encoding::b64_encode;
 use secrets_core::envelope::{UnlockMethod, open_identity, seal_identity};
 use secrets_core::id::{Id, User};
-use secrets_core::keys::KeyPair;
+use secrets_core::keys::{KeyPair, Purpose};
 use secrets_core::ports::Clock;
 use secrets_core::recovery::RecoveryKey;
+use serde::Serialize;
 use zeroize::Zeroizing;
 
 use crate::api::Api;
@@ -68,6 +69,53 @@ impl NewAccount {
     }
 }
 
+#[derive(Serialize)]
+struct RecoveryProof<'a> {
+    challenge: &'a str,
+    user_id: Id<User>,
+}
+
+pub struct Recovery {
+    keys: KeyPair,
+}
+
+impl Recovery {
+    pub fn open(start: &RecoveryStartResponse, typed: &str) -> Result<Self, Error> {
+        let key = RecoveryKey::parse(typed).map_err(|_| Error::Invalid("that is not a valid recovery key"))?;
+        let user = &start.registration.user_id;
+        let keys = open_identity(key.as_bytes(), user, RECOVERY_KID, UnlockMethod::Recovery, &start.envelope)
+            .map_err(|_| Error::Invalid("this recovery key does not belong to this account"))?;
+        Ok(Self { keys })
+    }
+
+    pub fn finish<E: Entropy>(
+        &self,
+        entropy: &E,
+        start: &RecoveryStartResponse,
+        passkey: &CreatedPasskey,
+        prf_salt: [u8; 32],
+    ) -> Result<RecoveryFinishRequest, Error> {
+        let options = &start.registration;
+        let mut rng = crate::EntropyRng(entropy);
+        let kid = b64_encode(&passkey.id);
+        let envelope = seal_identity(&mut rng, &passkey.prf, &options.user_id, &kid, UnlockMethod::Prf, &self.keys)?;
+        let challenge = b64_encode(&options.challenge);
+        let proof = RecoveryProof { challenge: &challenge, user_id: options.user_id };
+        let signature = self.keys.sig.sign(Purpose::RecoveryProof, &proof)?.0;
+        Ok(RecoveryFinishRequest {
+            ceremony: options.ceremony.clone(),
+            signature,
+            credential: CredentialDto {
+                id: passkey.id.clone(),
+                client_data_json: passkey.client_data_json.clone(),
+                attestation_object: passkey.attestation_object.clone(),
+                prf_salt,
+                envelope,
+            },
+        })
+    }
+}
+
 pub fn unlock(session: &SessionResponse, prf: &[u8; 32]) -> Result<Identity, Error> {
     let user: Id<User> = session.user.user_id;
     let kid = b64_encode(&session.credential_id);
@@ -90,6 +138,16 @@ impl<H: Http, C: Clock, E: Entropy> Api<H, C, E> {
 
     pub async fn signup_finish(&mut self, account: &NewAccount) -> Result<SessionResponse, Error> {
         let session: SessionResponse = self.public("/v1/signup/finish", &account.request).await?;
+        self.set_token(session.access_token.clone(), session.expires_in);
+        Ok(session)
+    }
+
+    pub async fn recovery_start(&mut self, handle: &str) -> Result<RecoveryStartResponse, Error> {
+        self.public("/v1/recovery/start", &RecoveryStartRequest { handle: handle.into() }).await
+    }
+
+    pub async fn recovery_finish(&mut self, request: &RecoveryFinishRequest) -> Result<SessionResponse, Error> {
+        let session: SessionResponse = self.public("/v1/recovery/finish", request).await?;
         self.set_token(session.access_token.clone(), session.expires_in);
         Ok(session)
     }

@@ -6,8 +6,8 @@ use std::rc::Rc;
 
 use leptos::prelude::*;
 use leptos::task::spawn_local;
-use secrets_api::{DeviceRequestView, ScopeDto};
-use secrets_client::accounts::{NewAccount, unlock};
+use secrets_api::{DeviceDto, DeviceRequestView, ScopeDto};
+use secrets_client::accounts::{NewAccount, Recovery, unlock};
 use secrets_client::plan::{self, Opened, Owner};
 use secrets_client::{Api, Entropy, Error, Http, Identity, Pins, Request};
 use secrets_core::keys::{PublicKeys, SigningKey};
@@ -96,6 +96,19 @@ async fn sign_up(invite: &str, handle: &str, name: &str) -> Result<(Login, Strin
     Ok((Login { api, identity, handle: session.user.handle }, recovery))
 }
 
+async fn recover(handle: &str, key: &str) -> Result<Login, Error> {
+    let mut api = connect().await?;
+    let start = api.recovery_start(handle).await?;
+    let recovery = Recovery::open(&start, key)?;
+    let mut salt = [0; 32];
+    BrowserEntropy.fill(&mut salt);
+    let created = passkey::create(&start.registration, &salt).await.ok_or(PASSKEY)?;
+    let request = recovery.finish(&BrowserEntropy, &start, &created, salt)?;
+    let session = api.recovery_finish(&request).await?;
+    let identity = unlock(&session, &created.prf)?;
+    Ok(Login { api, identity, handle: session.user.handle })
+}
+
 async fn approve(login: &mut Login, code: &str, view: &DeviceRequestView, keys: &PublicKeys) -> Result<(), Error> {
     match &view.scope {
         ScopeDto::User => login.api.approve_user_device(code, &login.identity, view, keys).await,
@@ -150,6 +163,7 @@ fn App() -> impl IntoView {
     let path = path.trim_end_matches('/');
     let on_signup = path == "/signup";
     let on_device = path == "/device";
+    let on_recover = path == "/recover";
     view! {
         <main>
             <h1>"secrets"</h1>
@@ -159,9 +173,12 @@ fn App() -> impl IntoView {
                 <p>"Identity fingerprint: " <code id="fingerprint">{move || who.get().map(|w| w.1)}</code></p>
             </Show>
             {on_signup.then(|| view! { <Signup invite=invite who set_message entered /> })}
-            <Show when=move || who.get().is_none() && !on_signup>
+            <Show when=move || who.get().is_none() && !on_signup && !on_recover>
                 <button id="login" on:click=log_in>"Log in with a passkey"</button>
+                <p><a href="/recover/">"Lost your passkey?"</a></p>
             </Show>
+            {on_recover.then(|| view! { <Recover who set_message entered /> })}
+            {(!on_device && !on_signup).then(|| view! { <Devices who set_message shared /> })}
             {on_device.then(|| view! { <Device code=code who set_message shared /> })}
         </main>
     }
@@ -222,6 +239,97 @@ fn Signup<F: Fn(Login) + Copy + Send + Sync + 'static>(
             <button id="saved" on:click=confirm>"I saved it"</button>
         </Show>
         <Show when=move || confirmed.get()><p id="done">"Your account is ready."</p></Show>
+    }
+}
+
+#[component]
+fn Recover<F: Fn(Login) + Copy + Send + Sync + 'static>(
+    who: ReadSignal<Option<(String, String)>>,
+    set_message: WriteSignal<String>,
+    entered: F,
+) -> impl IntoView {
+    let (handle, set_handle) = signal(String::new());
+    let (key, set_key) = signal(String::new());
+    let submit = move |_| {
+        spawn_local(async move {
+            match recover(&handle.get_untracked(), &key.get_untracked()).await {
+                Ok(login) => {
+                    set_key.set(String::new());
+                    entered(login);
+                }
+                Err(e) => set_message.set(e.to_string()),
+            }
+        });
+    };
+    view! {
+        <Show when=move || who.get().is_none()>
+            <p>"The recovery key opens your account and creates a new passkey."</p>
+            <label>"Handle " <input id="recover-handle" on:input=move |e| set_handle.set(event_target_value(&e)) /></label>
+            <label>
+                "Recovery key "
+                <input
+                    id="recover-key"
+                    autocomplete="off"
+                    prop:value=key
+                    on:input=move |e| set_key.set(event_target_value(&e))
+                />
+            </label>
+            <button id="recover" on:click=submit>"Recover"</button>
+        </Show>
+    }
+}
+
+#[component]
+fn Devices(
+    who: ReadSignal<Option<(String, String)>>,
+    set_message: WriteSignal<String>,
+    shared: StoredValue<Shared, LocalStorage>,
+) -> impl IntoView {
+    let (list, set_list) = signal(None::<Vec<DeviceDto>>);
+    let run = move |revoke: Option<DeviceDto>| {
+        spawn_local(async move {
+            let Some(mut login) = shared.with_value(|s| s.borrow_mut().take()) else { return };
+            let result = async {
+                if let Some(d) = revoke {
+                    login.api.revoke_my_device(&d.device_id).await?;
+                }
+                login.api.my_devices().await
+            }
+            .await;
+            match result {
+                Ok(devices) => set_list.set(Some(devices)),
+                Err(e) => set_message.set(e.to_string()),
+            }
+            shared.with_value(|s| *s.borrow_mut() = Some(login));
+        });
+    };
+    view! {
+        <Show when=move || who.get().is_some()>
+            <h2>"Devices"</h2>
+            <button id="devices" on:click=move |_| run(None)>"Show my devices"</button>
+            <p>"After you revoke a device, rotate your projects with secrets-chad. Writes stop until then."</p>
+            <ul>
+                <For each=move || list.get().unwrap_or_default() key=|d| (d.device_id, d.revoked) let:d>
+                    <li>
+                        <span>{d.device_name.clone()}</span>
+                        " "
+                        <code>{d.fingerprint.clone()}</code>
+                        " "
+                        {if d.revoked {
+                            view! { <span class="revoked">"revoked"</span> }.into_any()
+                        } else {
+                            let target = d;
+                            view! {
+                                <button class="revoke" on:click=move |_| run(Some(target.clone()))>
+                                    "Revoke"
+                                </button>
+                            }
+                                .into_any()
+                        }}
+                    </li>
+                </For>
+            </ul>
+        </Show>
     }
 }
 

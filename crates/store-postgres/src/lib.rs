@@ -27,6 +27,7 @@ const SCHEMA: &[&str] = &[
     include_str!("schema_v2.sql"),
     include_str!("schema_v3.sql"),
     include_str!("schema_v4.sql"),
+    include_str!("schema_v5.sql"),
 ];
 const MIGRATION_LOCK: i64 = 0x7365_6372_6574_7301;
 const KIND_USER: i16 = 0;
@@ -217,6 +218,21 @@ async fn approve(tx: &Transaction<'_>, user_code: &[u8; 32], device: &DeviceReco
 }
 
 async fn apply_access(tx: &Transaction<'_>, c: &Commit<'_>, project: &[u8]) -> Result<(), StoreError> {
+    if c.entries.is_empty() {
+        for r in c.records {
+            let env = r.body.env_id.as_bytes().as_slice();
+            let sql = "SELECT 1 FROM rotation_required WHERE project = $1 AND env = $2";
+            if tx.query_opt(sql, &[&project, &env]).await.map_err(backend)?.is_some() {
+                return Err(StoreError::Conflict(Conflict::RotationRequired));
+            }
+        }
+    }
+    for env in c.rotated {
+        let env = env.as_bytes().as_slice();
+        tx.execute("DELETE FROM rotation_required WHERE project = $1 AND env = $2", &[&project, &env])
+            .await
+            .map_err(backend)?;
+    }
     for change in c.access {
         let (kind, who) = principal_parts(&change.principal);
         let sql = if change.visible {
@@ -554,6 +570,21 @@ fn status_from(row: &Row) -> Result<RequestStatus, StoreError> {
     }
 }
 
+const DEVICE_COLUMNS: &str = "SELECT id, kind, owner, name, fpr, created, revoked FROM devices";
+
+fn device_from(r: &Row) -> Result<DeviceRecord, StoreError> {
+    let owner: Id<User> = id(r, 2)?;
+    let user = r.try_get::<_, i16>(1).map_err(backend)? == KIND_USER;
+    Ok(DeviceRecord {
+        id: id(r, 0)?,
+        owner: if user { DeviceOwner::User(owner) } else { DeviceOwner::Machine(owner) },
+        name: r.try_get(3).map_err(backend)?,
+        fpr: Fingerprint::from_bytes(array(r, 4)?),
+        created: UnixTime(unsigned(r.try_get(5).map_err(backend)?)?),
+        revoked: r.try_get(6).map_err(backend)?,
+    })
+}
+
 impl DeviceStore for PostgresStore {
     async fn create_device_request(
         &self,
@@ -653,28 +684,58 @@ impl DeviceStore for PostgresStore {
     async fn device(&self, device: &Id<Device>) -> Result<Option<DeviceRecord>, StoreError> {
         let client = self.client().await?;
         let row = client
-            .query_opt(
-                "SELECT kind, owner, name, fpr, created, revoked FROM devices WHERE id = $1",
-                &[&device.as_bytes().as_slice()],
+            .query_opt(&format!("{DEVICE_COLUMNS} WHERE id = $1"), &[&device.as_bytes().as_slice()])
+            .await
+            .map_err(backend)?;
+        row.as_ref().map(device_from).transpose()
+    }
+
+    async fn user_devices(&self, user: &Id<User>) -> Result<Vec<DeviceRecord>, StoreError> {
+        let client = self.client().await?;
+        let rows = client
+            .query(
+                &format!("{DEVICE_COLUMNS} WHERE kind = $1 AND owner = $2 ORDER BY created, id"),
+                &[&KIND_USER, &user.as_bytes().as_slice()],
             )
             .await
             .map_err(backend)?;
-        row.map(|r| {
-            let owner: Id<User> = id(&r, 1)?;
-            Ok(DeviceRecord {
-                id: *device,
-                owner: if r.try_get::<_, i16>(0).map_err(backend)? == KIND_USER {
-                    DeviceOwner::User(owner)
-                } else {
-                    DeviceOwner::Machine(owner)
-                },
-                name: r.try_get(2).map_err(backend)?,
-                fpr: Fingerprint::from_bytes(array(&r, 3)?),
-                created: UnixTime(unsigned(r.try_get(4).map_err(backend)?)?),
-                revoked: r.try_get(5).map_err(backend)?,
-            })
-        })
-        .transpose()
+        rows.iter().map(device_from).collect()
+    }
+
+    async fn revoke_device(&self, device: &Id<Device>, flags: &[(Id<Project>, Id<Env>)]) -> Result<(), StoreError> {
+        let device = device.as_bytes().as_slice();
+        let mut flags = flags.to_vec();
+        flags.sort_unstable();
+        let mut client = self.client().await?;
+        let tx = client.transaction().await.map_err(backend)?;
+        for (project, _) in &flags {
+            let project = project.as_bytes().as_slice();
+            tx.execute("SELECT 1 FROM projects WHERE id = $1 FOR UPDATE", &[&project]).await.map_err(backend)?;
+        }
+        let sql = "UPDATE devices SET revoked = TRUE WHERE id = $1 AND NOT revoked";
+        if tx.execute(sql, &[&device]).await.map_err(backend)? != 1 {
+            return Err(StoreError::Conflict(Conflict::State));
+        }
+        tx.execute("DELETE FROM access_tokens WHERE device = $1", &[&device]).await.map_err(backend)?;
+        tx.execute("DELETE FROM identity_envelopes WHERE device = $1", &[&device]).await.map_err(backend)?;
+        for (project, env) in &flags {
+            let (project, env) = (project.as_bytes().as_slice(), env.as_bytes().as_slice());
+            let sql = "INSERT INTO rotation_required (project, env) VALUES ($1, $2) ON CONFLICT DO NOTHING";
+            tx.execute(sql, &[&project, &env]).await.map_err(backend)?;
+        }
+        tx.commit().await.map_err(backend)
+    }
+
+    async fn rotation_required(&self, project: &Id<Project>) -> Result<Vec<Id<Env>>, StoreError> {
+        let client = self.client().await?;
+        let rows = client
+            .query(
+                "SELECT env FROM rotation_required WHERE project = $1 ORDER BY env",
+                &[&project.as_bytes().as_slice()],
+            )
+            .await
+            .map_err(backend)?;
+        rows.iter().map(|r| id(r, 0)).collect()
     }
 
     async fn identity_envelope(&self, device: &Id<Device>) -> Result<Option<Sealed<64>>, StoreError> {
