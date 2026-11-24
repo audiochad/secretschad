@@ -38,11 +38,13 @@ jobs:
       - id: affected
         env:
           BASE: ${{ github.event.pull_request.base.sha || github.event.before }}
+          # macOS minutes are limited on private repos: main only until the repo is public.
+          TARGETS: ${{ github.event_name == 'push' && '' || '--linux-only' }}
         run: |
           if git cat-file -e "$BASE^{commit}" 2>/dev/null; then
-            cargo xtask affected --base "$BASE" >> "$GITHUB_OUTPUT"
+            cargo xtask affected $TARGETS --base "$BASE" >> "$GITHUB_OUTPUT"
           else
-            cargo xtask affected --all >> "$GITHUB_OUTPUT"
+            cargo xtask affected $TARGETS --all >> "$GITHUB_OUTPUT"
           fi
           cat "$GITHUB_OUTPUT"
 

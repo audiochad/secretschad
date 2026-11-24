@@ -46,7 +46,7 @@ fn main() -> ExitCode {
         "fmt" => cargo(&["fmt", "--all", "--check"]),
         "deny" => cargo(&["deny", "check"]),
         _ => Err(String::from(
-            "usage: cargo xtask <ci [--all] [--base REF] | affected [--base REF] | check [--native-only] PKG... | fmt | deny>",
+            "usage: cargo xtask <ci [--all] [--base REF] | affected [--linux-only] [--base REF] | check [--native-only] PKG... | fmt | deny>",
         )),
     };
     match result {
@@ -77,13 +77,14 @@ fn ci(args: &[String]) -> Result<(), String> {
 fn affected(args: &[String]) -> Result<(), String> {
     let packages = workspace()?;
     let plan = plan(&packages, args)?;
+    let linux_only = args.iter().any(|a| a == "--linux-only");
     let mut matrix = Vec::new();
     for name in &plan.packages {
         let Some(p) = packages.iter().find(|p| &p.name == name) else { continue };
         matrix.push(
             serde_json::json!({ "package": p.name, "os": "ubuntu-latest", "wasm": p.wasm, "postgres": p.postgres }),
         );
-        if p.macos {
+        if p.macos && !linux_only {
             matrix
                 .push(serde_json::json!({ "package": p.name, "os": "macos-latest", "wasm": false, "postgres": false }));
         }
