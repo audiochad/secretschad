@@ -2,6 +2,7 @@ use secrets_core::encoding::{aad, b64_encode};
 use secrets_core::envelope::{EnvKey, EnvKeyRef, UnlockMethod, seal_identity, seal_identity_to_device, wrap_env_key};
 use secrets_core::fingerprint::Fingerprint;
 use secrets_core::id::{Device, Env, Id, Project, Secret, User};
+use secrets_core::jose::{DpopRequest, access_token_hash, bearer_assertion, dpop_proof, jwk_thumbprint};
 use secrets_core::keys::{KeyPair, PublicKeys, Purpose};
 use secrets_core::log::{Access, EntryBody, Head, RotateReason, Rotation, SignedEntry, replay, sign_entry};
 use secrets_core::ports::{FixedClock, UnixTime};
@@ -18,6 +19,7 @@ pub const FILES: &[(&str, Builder)] = &[
     ("envelopes.json", envelopes),
     ("records.json", records),
     ("log.json", log),
+    ("jose.json", jose),
 ];
 
 fn seq<const N: usize>(start: u8) -> [u8; N] {
@@ -330,6 +332,25 @@ fn build_log() -> Option<Value> {
         },
         "invalid": invalid,
     }))
+}
+
+pub fn jose() -> Value {
+    let key = KeyPair::from_secret_bytes(&seq::<64>(0x40));
+    let clock = FixedClock(UnixTime(1_795_464_840));
+    let device: Id<Device> = Id::from_bytes(seq::<16>(6));
+    let token = "sat_AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8";
+    let htu = "https://secrets-api.example.com/v1/projects";
+    let token_url = "https://secrets-api.example.com/oauth/token";
+    let req = DpopRequest { htm: "GET", htu, access_token: Some(token), nonce: Some("n-1") };
+    let proof = dpop_proof(&mut SeqRng(0x10), &clock, &key.sig, req).unwrap_or_default();
+    let assertion = bearer_assertion(&mut SeqRng(0x20), &clock, &key.sig, &device, token_url).unwrap_or_default();
+    json!({
+        "sig_pub_b64": b64_encode(key.public().sig.as_bytes()),
+        "jwk_thumbprint_b64": b64_encode(&jwk_thumbprint(&key.public().sig)),
+        "now": 1_795_464_840,
+        "dpop": { "htm": "GET", "htu": htu, "access_token": token, "ath": access_token_hash(token), "nonce": "n-1", "proof": proof },
+        "assertion": { "device_id": device, "aud": token_url, "jwt": assertion },
+    })
 }
 
 pub fn render(value: &Value) -> String {

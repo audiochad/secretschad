@@ -500,13 +500,17 @@ The server rejects an invalid entry. A client that sees an invalid log stops wit
 The server implements RFC 9449 with these choices:
 
 - Algorithm `EdDSA` with `Ed25519` keys only. The JWK thumbprint (RFC 7638) of the OKP key identifies it.
-- Proofs MUST include `jti`, `htm`, `htu`, `iat`, and `ath` when an access token is present.
+- Proofs MUST include `jti`, `htm`, `htu`, `iat`, and `ath` when an access token is present. A proof without an access
+  token MUST NOT carry `ath`.
+- The header is `{"typ":"dpop+jwt","alg":"EdDSA","jwk":{"kty":"OKP","crv":"Ed25519","x":…}}`; a `jwk` with a private
+  member (`d`) is rejected. `jti` is 1–64 characters (clients use 16 random bytes in base64url). A proof is at most
+  4096 bytes.
 - The server requires a **server nonce** (`DPoP-Nonce`). Nonces rotate every 5 minutes; the server accepts the current
   and previous nonce. A request with a missing or old nonce gets `401` with `use_dpop_nonce` and a fresh nonce; clients
   retry once.
 - `iat` must be within ±60 seconds of server time. The server rejects a reused `jti` within the nonce window.
-- `htu` is compared to the public URL the server is configured with (not to the `Host` header), because the server
-  sits behind a proxy.
+- `htu` is compared exactly, without query and fragment (RFC 9449 §4.3), to the public URL the server is configured
+  with plus the request path (not to the `Host` header), because the server sits behind a proxy.
 
 ### 7.3 People: passkeys (WebAuthn)
 
@@ -631,8 +635,10 @@ grant_type=urn:ietf:params:oauth:grant-type:jwt-bearer
 assertion=<JWT>
 ```
 
-- The JWT is signed with the device's Ed25519 key (`alg: EdDSA`). Claims: `iss` and `sub` = `device_id`, `aud` = the
-  token endpoint URL, `iat`, `exp` (at most 5 minutes after `iat`), `jti`.
+- The JWT is signed with the device's Ed25519 key. Header: `alg` = `EdDSA`, `typ` = `JWT` or absent, no `jwk`.
+  Claims: `iss` and `sub` = `device_id`, `aud` = the token endpoint URL (a string, or an array that contains it),
+  `iat`, `exp`, `jti` (1–64 characters).
+- The server accepts it when `iat < exp <= iat + 300`, `iat <= now + 60` and `now < exp`.
 - The request carries a DPoP proof with the same key. The issued token is bound to it.
 - The server rejects the request if the device is revoked, its user is disabled, or the `jti` was used before.
 - Response as in step 3, without `device_code` semantics.

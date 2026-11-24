@@ -12,6 +12,7 @@ mod error;
 pub mod fingerprint;
 pub mod id;
 pub mod jcs;
+pub mod jose;
 pub mod keys;
 pub mod log;
 pub mod ports;
@@ -21,4 +22,4 @@ mod serde_b64;
 pub mod time;
 pub mod wrap;
 
-pub use error::{Error, LogError};
+pub use error::{Error, JwtError, LogError};
