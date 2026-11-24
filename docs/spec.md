@@ -1154,7 +1154,7 @@ rendering, no third-party scripts, fonts or analytics.
 ### 12.2 Security requirements
 
 - Content Security Policy:
-  `default-src 'none'; script-src 'self' 'wasm-unsafe-eval'; style-src 'self'; img-src 'self' data:;
+  `default-src 'none'; script-src 'self' 'wasm-unsafe-eval'; style-src 'self'; font-src 'self'; img-src 'self' data:;
   connect-src <api origin>; manifest-src 'self'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'`.
   The build MUST NOT use inline scripts (Trunk's loader is emitted as a file, not inline).
 - Headers: `Strict-Transport-Security`, `X-Content-Type-Options: nosniff`, `Referrer-Policy: no-referrer`,

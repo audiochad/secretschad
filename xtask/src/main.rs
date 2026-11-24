@@ -92,12 +92,17 @@ fn web(args: &[String]) -> Result<(), String> {
         "server_version": version,
     }));
     let headers = format!(
-        "/*\n  Content-Security-Policy: default-src 'none'; script-src 'self' 'wasm-unsafe-eval'; style-src 'self'; img-src 'self' data:; connect-src 'self' {issuer}; manifest-src 'self'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'\n  Strict-Transport-Security: max-age=63072000\n  X-Content-Type-Options: nosniff\n  Referrer-Policy: no-referrer\n  Cross-Origin-Opener-Policy: same-origin\n  Permissions-Policy: publickey-credentials-create=(self), publickey-credentials-get=(self), camera=(), microphone=(), geolocation=()\n  Cache-Control: public, no-cache, no-transform\n/.well-known/secrets-server\n  Content-Type: application/json\n"
+        "/*\n  Content-Security-Policy: default-src 'none'; script-src 'self' 'wasm-unsafe-eval'; style-src 'self'; font-src 'self'; img-src 'self' data:; connect-src 'self' {issuer}; manifest-src 'self'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'\n  Strict-Transport-Security: max-age=63072000\n  X-Content-Type-Options: nosniff\n  Referrer-Policy: no-referrer\n  Cross-Origin-Opener-Policy: same-origin\n  Permissions-Policy: publickey-credentials-create=(self), publickey-credentials-get=(self), camera=(), microphone=(), geolocation=()\n  Cache-Control: public, no-cache, no-transform\n/.well-known/secrets-server\n  Content-Type: application/json\n"
     );
+    for name in ["style.css", "icon.svg", "lock.svg", "geist-pixel.woff2", "geist-mono.woff2", "geist-license.txt"] {
+        let path = Path::new("crates/web/assets").join(name);
+        std::fs::copy(&path, dist.join(name)).map_err(|e| format!("{}: {e}", path.display()))?;
+    }
     let index = read("crates/web/index.html")?;
     for (name, text) in [
         ("index.html", &index),
         ("boot.js", &read("crates/web/boot.js")?),
+        ("theme.js", &read("crates/web/theme.js")?),
         ("config.json", &config),
         ("_headers", &headers),
         (".well-known/secrets-server", &discovery),

@@ -23,7 +23,7 @@ async function until(what, f, ms = 15000) {
 const headers = Object.fromEntries(readFileSync(join(dist, "_headers"), "utf8").split("/.well-known/")[0].split("\n").filter((l) => l.startsWith("  "))
   .map((l) => { const i = l.indexOf(":"); return [l.slice(2, i), l.slice(i + 1).trim()]; }));
 delete headers["Strict-Transport-Security"];
-const types = { ".html": "text/html", ".js": "text/javascript", ".wasm": "application/wasm", ".json": "application/json" };
+const types = { ".html": "text/html", ".js": "text/javascript", ".wasm": "application/wasm", ".json": "application/json", ".css": "text/css", ".svg": "image/svg+xml", ".woff2": "font/woff2", ".txt": "text/plain" };
 const web = createServer((req, res) => {
   let p = join(dist, normalize(new URL(req.url, WEB).pathname));
   if (existsSync(p) && statSync(p).isDirectory()) p = join(p, "index.html");
@@ -141,6 +141,9 @@ try {
   await until("device list", async () => (await page.js("document.querySelectorAll('li').length")) === 2);
   const at = await page.js("[...document.querySelectorAll('li')].findIndex((l) => l.textContent.includes('laptop'))");
   await page.js(`document.querySelectorAll('li')[${at}].querySelector('.revoke').click()`); await page.has(".revoked");
+  const theme = () => page.js("document.documentElement.getAttribute('data-theme')");
+  await page.click("#theme"); const first = await theme(); await page.click("#theme"); assert.notEqual(await theme(), first); assert.ok(["light", "dark"].includes(await theme()));
+  assert.equal(await page.js("document.fonts.ready.then(() => [...document.fonts].filter((f) => f.status === 'loaded').length)"), 2, "both fonts load under the CSP");
   assert.equal(cli(["get", "API_KEY"]).code, 3, "a revoked device loses access");
   assert.equal(machine(["get", "API_KEY"]).stdout, "s3cret", "machine devices keep working");
   console.log("revocation ok");

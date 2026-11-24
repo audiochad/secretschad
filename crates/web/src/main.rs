@@ -193,23 +193,53 @@ fn App() -> impl IntoView {
     let on_device = path == "/device";
     let on_recover = path == "/recover";
     view! {
+        <header>
+            <a class="brand" href="/"><span>"secrets"<b>"."</b></span></a>
+            <button id="theme" aria-label="Switch between light and dark"></button>
+        </header>
         <main>
-            <h1>"secrets"</h1>
             <p id="message" role="alert">{message}</p>
-            <Show when=move || who.get().is_some()>
-                <p>"Logged in as @" <span id="handle">{move || who.get().map(|w| w.0)}</span></p>
-                <p>"Identity fingerprint: " <code id="fingerprint">{move || who.get().map(|w| w.1)}</code></p>
-            </Show>
-            {on_signup.then(|| view! { <Signup invite=invite who set_message entered /> })}
-            <Show when=move || who.get().is_none() && !on_signup && !on_recover>
-                <button id="login" on:click=log_in>"Log in with a passkey"</button>
-                <p><a href="/recover/">"Lost your passkey?"</a></p>
-            </Show>
-            {on_recover.then(|| view! { <Recover who set_message entered /> })}
-            {(!on_device && !on_signup).then(|| view! { <Devices who set_message shared /> })}
-            {(!on_device && !on_signup).then(|| view! { <ReplaceKey who set_who set_message shared /> })}
-            {on_device.then(|| view! { <Device code=code who set_message shared /> })}
+            <div class=move || if who.get().is_some() { "stack" } else { "split" }>
+                <Show when=move || who.get().is_none()><Poster /></Show>
+                {on_signup.then(|| view! { <Signup invite=invite who set_message entered /> })}
+                <Show when=move || who.get().is_none() && !on_signup && !on_recover>
+                    <section class="card">
+                        <p class="eyebrow">{if on_device { "Device login" } else { "Member access" }}</p>
+                        <h1>"Welcome back."</h1>
+                        <p class="soft">
+                            {if on_device { "Log in to see which device asks for access." } else { "Log in to open your account." }}
+                        </p>
+                        <button id="login" on:click=log_in>"Log in with a passkey"</button>
+                        <p class="foot"><a href="/recover/">"Lost your passkey?"</a></p>
+                    </section>
+                </Show>
+                {on_recover.then(|| view! { <Recover who set_message entered /> })}
+                <Show when=move || who.get().is_some()>
+                    <section class="card wide">
+                        <p class="eyebrow">"Account"</p>
+                        <h1>"@" <span id="handle">{move || who.get().map(|w| w.0)}</span></h1>
+                        <dl class="facts">
+                            <dt>"Identity fingerprint"</dt>
+                            <dd><code id="fingerprint">{move || who.get().map(|w| w.1)}</code></dd>
+                        </dl>
+                    </section>
+                </Show>
+                {(!on_device && !on_signup).then(|| view! { <Devices who set_message shared /> })}
+                {(!on_device && !on_signup).then(|| view! { <ReplaceKey who set_who set_message shared /> })}
+                {on_device.then(|| view! { <Device code=code who set_message shared /> })}
+            </div>
         </main>
+    }
+}
+
+#[component]
+fn Poster() -> impl IntoView {
+    view! {
+        <aside class="poster" aria-hidden="true">
+            <p>"Your secrets."</p>
+            <div><img src="/lock.svg" alt="" /></div>
+            <p>"Your keys, and nobody else’s."</p>
+        </aside>
     }
 }
 
@@ -243,12 +273,31 @@ fn Signup<F: Fn(Login) + Copy + Send + Sync + 'static>(
     };
     view! {
         <Show when=move || who.get().is_none()>
-            <label>"Handle " <input id="new-handle" on:input=move |e| set_handle.set(event_target_value(&e)) /></label>
-            <label>"Display name " <input id="new-name" on:input=move |e| set_name.set(event_target_value(&e)) /></label>
-            <button id="signup" on:click=submit>"Create a passkey"</button>
+            <section class="card">
+                <p class="eyebrow">"Invitation"</p>
+                <h1>"Join in."</h1>
+                <p class="soft">"Choose a handle, then create a passkey."</p>
+                <label>
+                    "Handle"
+                    <input id="new-handle" autocomplete="off" on:input=move |e| set_handle.set(event_target_value(&e)) />
+                </label>
+                <label>
+                    "Display name"
+                    <input id="new-name" autocomplete="off" on:input=move |e| set_name.set(event_target_value(&e)) />
+                </label>
+                <button id="signup" on:click=submit>"Create a passkey"</button>
+            </section>
         </Show>
-        <SaveKey recovery set_message saved />
-        <Show when=move || confirmed.get()><p id="done">"Your account is ready."</p></Show>
+        <section class="card wide" hidden=move || recovery.get().is_none()>
+            <p class="eyebrow">"Recovery key"</p>
+            <h2>"Write this down."</h2>
+            <SaveKey recovery set_message saved />
+        </section>
+        <Show when=move || confirmed.get()>
+            <section class="card wide">
+                <h2 id="done">"Your account is ready."</h2>
+            </section>
+        </Show>
     }
 }
 
@@ -276,9 +325,9 @@ fn SaveKey<F: Fn() + Copy + Send + Sync + 'static>(
     view! {
         <Show when=move || recovery.get().is_some()>
             <p>"Save this recovery key now. It is shown only once, and it is the only way back if you lose your passkeys."</p>
-            <p><code id="recovery">{move || recovery.get()}</code></p>
+            <code id="recovery" class="key">{move || recovery.get()}</code>
             <label>
-                "Type groups " <span id="wanted">{wanted.map(|i| i.to_string()).join(", ")}</span> ": "
+                <span>"Type groups " <span id="wanted">{wanted.map(|i| i.to_string()).join(", ")}</span></span>
                 <input id="groups" autocomplete="off" on:input=move |e| set_typed.set(event_target_value(&e)) />
             </label>
             <button id="saved" on:click=confirm>"I saved it"</button>
@@ -323,11 +372,14 @@ fn ReplaceKey(
     };
     view! {
         <Show when=move || who.get().is_some()>
-            <h2>"Identity key"</h2>
-            <p>"Replace your key if someone took one of your devices. This logs out all your devices, removes your other passkeys, and changes your recovery key and your fingerprint. Your secrets stay. In projects that others own, writes stop until an owner rotates."</p>
-            <button id="rekey" on:click=begin>"Replace my identity key"</button>
-            <SaveKey recovery set_message saved />
-            <Show when=move || replaced.get()><p id="replaced">"Your identity key is new. Log in again on your devices."</p></Show>
+            <section class="card wide">
+                <p class="eyebrow">"Identity key"</p>
+                <h2>"Lost a device?"</h2>
+                <p class="soft">"Replace your key if someone took one of your devices. This logs out all your devices, removes your other passkeys, and changes your recovery key and your fingerprint. Your secrets stay. In projects that others own, writes stop until an owner rotates."</p>
+                <button id="rekey" class="coral" on:click=begin>"Replace my identity key"</button>
+                <SaveKey recovery set_message saved />
+                <Show when=move || replaced.get()><p id="replaced" class="key">"Your identity key is new. Log in again on your devices."</p></Show>
+            </section>
         </Show>
     }
 }
@@ -353,18 +405,26 @@ fn Recover<F: Fn(Login) + Copy + Send + Sync + 'static>(
     };
     view! {
         <Show when=move || who.get().is_none()>
-            <p>"The recovery key opens your account and creates a new passkey."</p>
-            <label>"Handle " <input id="recover-handle" on:input=move |e| set_handle.set(event_target_value(&e)) /></label>
-            <label>
-                "Recovery key "
-                <input
-                    id="recover-key"
-                    autocomplete="off"
-                    prop:value=key
-                    on:input=move |e| set_key.set(event_target_value(&e))
-                />
-            </label>
-            <button id="recover" on:click=submit>"Recover"</button>
+            <section class="card">
+                <p class="eyebrow">"Recovery"</p>
+                <h1>"Get back in."</h1>
+                <p class="soft">"The recovery key opens your account and creates a new passkey."</p>
+                <label>
+                    "Handle"
+                    <input id="recover-handle" autocomplete="off" on:input=move |e| set_handle.set(event_target_value(&e)) />
+                </label>
+                <label>
+                    "Recovery key"
+                    <input
+                        id="recover-key"
+                        autocomplete="off"
+                        prop:value=key
+                        on:input=move |e| set_key.set(event_target_value(&e))
+                    />
+                </label>
+                <button id="recover" on:click=submit>"Recover"</button>
+                <p class="foot"><a href="/">"Back to login"</a></p>
+            </section>
         </Show>
     }
 }
@@ -395,30 +455,31 @@ fn Devices(
     };
     view! {
         <Show when=move || who.get().is_some()>
-            <h2>"Devices"</h2>
-            <button id="devices" on:click=move |_| run(None)>"Show my devices"</button>
-            <p>"A revoked device keeps a copy of your identity key. If you lost control of it, replace your identity key below. Otherwise rotate your projects with secrets-chad. Writes stop until then."</p>
-            <ul>
-                <For each=move || list.get().unwrap_or_default() key=|d| (d.device_id, d.revoked) let:d>
-                    <li>
-                        <span>{d.device_name.clone()}</span>
-                        " "
-                        <code>{d.fingerprint.clone()}</code>
-                        " "
-                        {if d.revoked {
-                            view! { <span class="revoked">"revoked"</span> }.into_any()
-                        } else {
-                            let target = d;
-                            view! {
-                                <button class="revoke" on:click=move |_| run(Some(target.clone()))>
-                                    "Revoke"
-                                </button>
-                            }
-                                .into_any()
-                        }}
-                    </li>
-                </For>
-            </ul>
+            <section class="card wide">
+                <p class="eyebrow">"Devices"</p>
+                <h2>"Where you are logged in."</h2>
+                <p class="soft">"A revoked device keeps a copy of your identity key. If you lost control of it, replace your identity key below. Otherwise rotate your projects with secrets-chad. Writes stop until then."</p>
+                <button id="devices" on:click=move |_| run(None)>"Show my devices"</button>
+                <ul class="rows">
+                    <For each=move || list.get().unwrap_or_default() key=|d| (d.device_id, d.revoked) let:d>
+                        <li>
+                            <span>{d.device_name.clone()}</span>
+                            <code>{d.fingerprint.clone()}</code>
+                            {if d.revoked {
+                                view! { <span class="revoked">"revoked"</span> }.into_any()
+                            } else {
+                                let target = d;
+                                view! {
+                                    <button class="revoke small plain" on:click=move |_| run(Some(target.clone()))>
+                                        "Revoke"
+                                    </button>
+                                }
+                                    .into_any()
+                            }}
+                        </li>
+                    </For>
+                </ul>
+            </section>
         </Show>
     }
 }
@@ -459,19 +520,35 @@ fn Device(
     };
     view! {
         <Show when=move || who.get().is_some() && !done.get()>
-            <label>
-                "Code "
-                <input id="code" prop:value=code on:input=move |e| set_code.set(event_target_value(&e)) />
-            </label>
-            <button id="show" on:click=show>"Show the request"</button>
+            <section class="card wide">
+                <p class="eyebrow">"Device login"</p>
+                <h2>"Which device?"</h2>
+                <label>
+                    "Code"
+                    <input id="code" autocomplete="off" prop:value=code on:input=move |e| set_code.set(event_target_value(&e)) />
+                </label>
+                <button id="show" on:click=show>"Show the request"</button>
+            </section>
         </Show>
         <Show when=move || request.get().is_some()>
-            <p>"Approve only if you started this on a device you control, just now."</p>
-            <p>"Device: " <span id="device-name">{move || request.get().map(|r| r.0.device_name)}</span></p>
-            <p>"Device fingerprint: " <code id="device-fingerprint">{move || request.get().map(|r| r.0.fingerprint)}</code></p>
-            <p>"It asks for: " <span id="device-scope">{move || request.get().map(|r| describe(&r.0))}</span></p>
-            <button id="approve" on:click=accept>"Approve"</button>
+            <section class="card wide">
+                <p class="eyebrow">"Request"</p>
+                <h2 id="device-name">{move || request.get().map(|r| r.0.device_name)}</h2>
+                <p class="warn">"Approve only if you started this on a device you control, just now."</p>
+                <dl class="facts">
+                    <dt>"Device fingerprint"</dt>
+                    <dd><code id="device-fingerprint">{move || request.get().map(|r| r.0.fingerprint)}</code></dd>
+                    <dt>"It asks for"</dt>
+                    <dd id="device-scope">{move || request.get().map(|r| describe(&r.0))}</dd>
+                </dl>
+                <button id="approve" class="lime" on:click=accept>"Approve"</button>
+            </section>
         </Show>
-        <Show when=move || done.get()><p id="approved">"Approved. Compare the identity fingerprint above with your terminal."</p></Show>
+        <Show when=move || done.get()>
+            <section class="card wide">
+                <h2>"Approved."</h2>
+                <p id="approved">"Compare the identity fingerprint above with your terminal."</p>
+            </section>
+        </Show>
     }
 }

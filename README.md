@@ -31,3 +31,6 @@ See [`AGENTS.md`](AGENTS.md) for the code rules.
 ## License
 
 [MIT](LICENSE), copyright audiochad.com.
+
+The web app includes the fonts Geist Mono and Geist Pixel under the
+[SIL Open Font License 1.1](crates/web/assets/geist-license.txt).
