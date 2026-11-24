@@ -26,6 +26,7 @@ struct Package {
     native: bool,
     wasm: bool,
     macos: bool,
+    postgres: bool,
     inputs: Vec<PathBuf>,
 }
 
@@ -78,9 +79,12 @@ fn affected(args: &[String]) -> Result<(), String> {
     let mut matrix = Vec::new();
     for name in &plan.packages {
         let Some(p) = packages.iter().find(|p| &p.name == name) else { continue };
-        matrix.push(serde_json::json!({ "package": p.name, "os": "ubuntu-latest", "wasm": p.wasm }));
+        matrix.push(
+            serde_json::json!({ "package": p.name, "os": "ubuntu-latest", "wasm": p.wasm, "postgres": p.postgres }),
+        );
         if p.macos {
-            matrix.push(serde_json::json!({ "package": p.name, "os": "macos-latest", "wasm": false }));
+            matrix
+                .push(serde_json::json!({ "package": p.name, "os": "macos-latest", "wasm": false, "postgres": false }));
         }
     }
     println!("matrix={}", Value::Array(matrix));
@@ -208,6 +212,7 @@ fn package(p: &Value, root: &Path) -> Package {
         native: x["native"].as_bool().unwrap_or(true),
         wasm: x["wasm"].as_bool().unwrap_or(false),
         macos: x["macos"].as_bool().unwrap_or(false),
+        postgres: items(&x["services"]).iter().any(|s| s == "postgres"),
         inputs: items(&x["inputs"]).iter().filter_map(Value::as_str).map(PathBuf::from).collect(),
     }
 }
@@ -238,6 +243,7 @@ mod tests {
             native: true,
             wasm: false,
             macos: false,
+            postgres: false,
             inputs: inputs.iter().map(PathBuf::from).collect(),
         }
     }

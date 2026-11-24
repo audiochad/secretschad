@@ -244,6 +244,25 @@ pub async fn projects_are_isolated<S: Store>(store: S) {
     assert_eq!(store.log_entries(&OTHER).await.unwrap().len(), 3);
 }
 
+pub async fn concurrent_commits_one_wins<S: Store>(store: S) {
+    let owner = Person::new(1);
+    store.put_keys(&owner.public()).await.unwrap();
+    let (entries, wraps) = new_project(&owner, &PROJECT);
+    let create = Commit { project: &PROJECT, expected_seq: 0, entries: &entries, wraps: &wraps, records: &[] };
+    let (a, b) = crate::join(store.commit(create), store.commit(create)).await;
+    assert_eq!([a, b].iter().filter(|r| r.is_ok()).count(), 1);
+    assert!([a, b].contains(&Err(StoreError::Conflict(Conflict::Head))));
+    let head = entries.last().unwrap().head().unwrap();
+    let first = chain(&owner, &PROJECT, Some(head), vec![EntryBody::ProjectRename { project_name: "one".into() }]);
+    let second = chain(&owner, &PROJECT, Some(head), vec![EntryBody::ProjectRename { project_name: "two".into() }]);
+    let c1 = Commit { project: &PROJECT, expected_seq: 3, entries: &first, wraps: &[], records: &[] };
+    let c2 = Commit { project: &PROJECT, expected_seq: 3, entries: &second, wraps: &[], records: &[] };
+    let (a, b) = crate::join(store.commit(c1), store.commit(c2)).await;
+    assert_eq!([a, b].iter().filter(|r| r.is_ok()).count(), 1);
+    assert!([a, b].contains(&Err(StoreError::Conflict(Conflict::Head))));
+    assert_eq!(store.log_entries(&PROJECT).await.unwrap().len(), 4);
+}
+
 #[macro_export]
 macro_rules! conformance {
     ($make:expr, $block_on:path) => {
@@ -258,7 +277,8 @@ macro_rules! conformance {
             name_conflict_names_the_existing_secret,
             rotation_commit_moves_every_secret,
             wraps_filter_by_recipient_and_env,
-            projects_are_isolated
+            projects_are_isolated,
+            concurrent_commits_one_wins
         );
     };
     (@each $make:expr, $block_on:path; $($name:ident),*) => {

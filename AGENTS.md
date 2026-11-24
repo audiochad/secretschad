@@ -10,6 +10,8 @@ Read `docs/spec.md` first. The spec is the contract; change it in the same PR as
 - `crates/store-tests`: the `Store` conformance suite (`conformance!` macro), the in-memory reference `MemStore`, and
   shared test fixtures.
 - `crates/store-sqlite`: `Store` adapter for SQLite (`rusqlite`, bundled).
+- `crates/store-postgres`: `Store` adapter for PostgreSQL (`tokio-postgres`). Its tests run when `SECRETS_TEST_PG`
+  holds a connection URL to a disposable database (CI starts one), and skip otherwise.
 - `crates/server`: `secrets-server`, the composition root.
 - `crates/cli`: the `secrets` CLI.
 - `crates/web`: the web app (Leptos CSR). Visual design is not decided yet; do not add styles.
