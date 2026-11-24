@@ -44,11 +44,15 @@ impl Http for Wire {
             req = req.header(*k, v);
         }
         let res = tower::ServiceExt::oneshot(self.router.clone(), req.body(Body::from(r.body)).unwrap()).await.unwrap();
-        let status = res.status().as_u16();
+        let mut status = res.status().as_u16();
         let dpop_nonce = res.headers().get("dpop-nonce").and_then(|v| v.to_str().ok()).map(String::from);
         let mut body = res.into_body().collect().await.unwrap().to_bytes().to_vec();
         if let (Some(f), Ok(mut json)) = (&*self.tamper.borrow(), serde_json::from_slice::<Value>(&body)) {
+            let honest = json.clone();
             f(&path, &mut json);
+            if json != honest {
+                status = 200;
+            }
             body = serde_json::to_vec(&json).unwrap();
         }
         Ok(Response { status, dpop_nonce, body })
