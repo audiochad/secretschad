@@ -1,0 +1,446 @@
+#![allow(
+    clippy::unwrap_used,
+    clippy::indexing_slicing,
+    clippy::many_single_char_names,
+    clippy::semicolon_if_nothing_returned
+)]
+
+use std::cell::RefCell;
+use std::rc::Rc;
+use std::sync::Arc;
+
+use axum::Router;
+use axum::body::Body;
+use http_body_util::BodyExt;
+use secrets_client::api::Call;
+use secrets_client::plan::{self, Opened, Owner, Trigger};
+use secrets_client::{
+    Api, DeviceCredential, DeviceParams, Entropy, EnvKeys, Error, Http, Identity, Pins, Poll, Request, Response, Secret,
+};
+use secrets_core::envelope::{EnvKey, EnvKeyRef, wrap_env_key};
+use secrets_core::id::{Env, Id, Project as ProjectKind};
+use secrets_core::keys::SigningKey;
+use secrets_core::log::{Access, EntryBody, EnvStatus, Role};
+use secrets_core::ports::UnixTime;
+use secrets_core::testing::ManualClock;
+use secrets_server_app::{AccessToken, App, KeyStore, TokenStore, token_hash};
+use secrets_server_http::{HttpOptions, NoLog, RateLimits, router_with};
+use secrets_store_tests::fixtures::{ISSUER, MemPorts, NOW, Person, mem_app};
+use serde_json::{Value, json};
+
+type Tamper = Rc<RefCell<Option<Box<dyn Fn(&str, &mut Value)>>>>;
+
+#[derive(Clone)]
+struct Wire {
+    router: Router,
+    tamper: Tamper,
+}
+
+impl Http for Wire {
+    async fn send(&self, r: Request) -> Result<Response, Error> {
+        let path = r.url.strip_prefix(ISSUER).unwrap().to_owned();
+        let mut req = axum::http::Request::builder().method(r.method).uri(&path);
+        for (k, v) in &r.headers {
+            req = req.header(*k, v);
+        }
+        let res = tower::ServiceExt::oneshot(self.router.clone(), req.body(Body::from(r.body)).unwrap()).await.unwrap();
+        let status = res.status().as_u16();
+        let dpop_nonce = res.headers().get("dpop-nonce").and_then(|v| v.to_str().ok()).map(String::from);
+        let mut body = res.into_body().collect().await.unwrap().to_bytes().to_vec();
+        if let (Some(f), Ok(mut json)) = (&*self.tamper.borrow(), serde_json::from_slice::<Value>(&body)) {
+            f(&path, &mut json);
+            body = serde_json::to_vec(&json).unwrap();
+        }
+        Ok(Response { status, dpop_nonce, body })
+    }
+}
+
+#[derive(Clone)]
+struct Random(Rc<RefCell<u64>>);
+
+impl Entropy for Random {
+    fn fill(&self, buf: &mut [u8]) {
+        for chunk in buf.chunks_mut(8) {
+            let mut s = self.0.borrow_mut();
+            *s = s.wrapping_add(0x9e37_79b9_7f4a_7c15);
+            let mut z = *s;
+            z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+            z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+            chunk.copy_from_slice(&(z ^ (z >> 31)).to_le_bytes()[..chunk.len()]);
+        }
+    }
+}
+
+type TestApi = Api<Wire, Arc<ManualClock>, Random>;
+
+struct World {
+    app: Arc<App<MemPorts>>,
+    clock: Arc<ManualClock>,
+    wire: Wire,
+    random: Random,
+}
+
+struct User {
+    api: TestApi,
+    identity: Identity,
+    pins: Pins,
+}
+
+fn identity(p: &Person) -> Identity {
+    Identity::User { id: p.id, keys: secrets_core::keys::KeyPair::from_secret_bytes(&p.keys.secret_bytes()) }
+}
+
+fn world() -> World {
+    let m = mem_app();
+    let app = Arc::new(m.app);
+    let options = HttpOptions {
+        rate_limits: RateLimits { auth_per_minute: 10_000, writes_per_minute: 10_000 },
+        ..HttpOptions::default()
+    };
+    let wire = Wire { router: router_with(Arc::clone(&app), options, NoLog), tamper: Rc::default() };
+    World { app, clock: m.clock, wire, random: Random(Rc::new(RefCell::new(1))) }
+}
+
+impl World {
+    async fn user(&self, p: &Person) -> User {
+        let store = self.app.store();
+        store.put_keys(&p.public()).await.unwrap();
+        let key = SigningKey::from_seed(&[p.id.as_bytes()[0].wrapping_add(100); 32]);
+        let value = format!("sat_{}", p.id);
+        let token = AccessToken {
+            principal: p.principal(),
+            device: None,
+            session: None,
+            jkt: secrets_core::jose::jwk_thumbprint(&key.verifying_key()),
+            expires: UnixTime(NOW + 1_000_000),
+        };
+        store.put_access_token(&token_hash(&value), &token).await.ok();
+        let mut api = Api::new(self.wire.clone(), Arc::clone(&self.clock), self.random.clone(), ISSUER.into(), key);
+        api.set_token(value, 1_000_000);
+        User { api, identity: identity(p), pins: Pins::default() }
+    }
+
+    async fn device(&self, scope: &str) -> (TestApi, secrets_client::PendingLogin) {
+        let params = DeviceParams { scope, name: "laptop", client_info: "test" };
+        Api::begin_login(self.wire.clone(), Arc::clone(&self.clock), self.random.clone(), ISSUER.into(), params)
+            .await
+            .unwrap()
+    }
+
+    fn tamper(&self, f: impl Fn(&str, &mut Value) + 'static) {
+        *self.wire.tamper.borrow_mut() = Some(Box::new(f));
+    }
+
+    fn honest(&self) {
+        *self.wire.tamper.borrow_mut() = None;
+    }
+}
+
+impl User {
+    async fn open(&mut self, id: &Id<ProjectKind>) -> Result<(secrets_client::Project, EnvKeys), Error> {
+        let project = self.api.project(id, &mut self.pins).await?;
+        let keys = self.api.env_keys(&project, &self.identity).await?;
+        Ok((project, keys))
+    }
+
+    async fn read(&mut self, id: &Id<ProjectKind>, env: &Id<Env>) -> Result<Vec<Secret>, Error> {
+        let (project, keys) = self.open(id).await?;
+        self.api.secrets(&project, env, &keys, &mut self.pins).await
+    }
+
+    async fn pairs(&mut self, id: &Id<ProjectKind>, env: &Id<Env>) -> Result<Vec<(String, Option<String>)>, Error> {
+        let list = self.read(id, env).await?;
+        Ok(list.iter().map(|s| (s.name.to_string(), s.value.as_ref().map(|v| v.to_string()))).collect())
+    }
+
+    async fn set(
+        &mut self,
+        id: &Id<ProjectKind>,
+        env: &Id<Env>,
+        changes: &[(&str, Option<&str>)],
+    ) -> Result<(), Error> {
+        let (project, env_keys) = self.open(id).await?;
+        let existing = self.api.secrets(&project, env, &env_keys, &mut self.pins).await?;
+        let opened = Opened { project: &project, env_keys: &env_keys };
+        let clock = Arc::clone(&self.api.clock);
+        let req = plan::write(&mut self.api.rng(), &clock, &self.identity, opened, env, &existing, changes)?;
+        self.api.write(&project, env, &req).await
+    }
+
+    async fn share(&mut self, id: &Id<ProjectKind>, who: &Person, role: Role) -> Result<(), Error> {
+        let (project, env_keys) = self.open(id).await?;
+        let opened = Opened { project: &project, env_keys: &env_keys };
+        let clock = Arc::clone(&self.api.clock);
+        let owner = Owner::of(&self.identity)?;
+        let req = plan::add_member(&mut self.api.rng(), &clock, owner, opened, &who.id, &who.public(), role)?;
+        self.api.append(&project, &req).await
+    }
+
+    async fn rotate(&mut self, id: &Id<ProjectKind>, trigger: Trigger<'_>) -> Result<(), Error> {
+        let (project, env_keys) = self.open(id).await?;
+        let mut latest = Vec::new();
+        for env in plan::affected(&project, trigger) {
+            latest.extend(self.api.secrets(&project, &env, &env_keys, &mut self.pins).await?);
+        }
+        let clock = Arc::clone(&self.api.clock);
+        let req = plan::rotate(&mut self.api.rng(), &clock, Owner::of(&self.identity)?, &project, trigger, &latest)?;
+        self.api.append(&project, &req).await
+    }
+
+    async fn new_project(&mut self) -> (Id<ProjectKind>, Id<Env>) {
+        let new = self.api.create_project(&self.identity, "shop", "production").await.unwrap();
+        (new.id, new.env)
+    }
+}
+
+fn pair(n: &str, v: &str) -> (String, Option<String>) {
+    (n.into(), Some(v.into()))
+}
+
+fn run(f: impl Future<Output = ()>) {
+    tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap().block_on(f);
+}
+
+#[test]
+fn two_users_share_and_remove_with_rotation() {
+    run(async {
+        let w = world();
+        let (pa, pb) = (Person::new(1), Person::new(2));
+        let (mut a, mut b) = (w.user(&pa).await, w.user(&pb).await);
+        let (id, env) = a.new_project().await;
+        assert_eq!(a.api.project_ids().await.unwrap(), vec![id]);
+        a.set(&id, &env, &[("DB", Some("one")), ("API", Some("two"))]).await.unwrap();
+        assert!(matches!(b.open(&id).await, Err(Error::Status { status: 404, .. })));
+        a.share(&id, &pb, Role::Writer).await.unwrap();
+        assert_eq!(b.pairs(&id, &env).await.unwrap(), vec![pair("API", "two"), pair("DB", "one")]);
+        b.set(&id, &env, &[("API", Some("three")), ("DB", None)]).await.unwrap();
+        assert_eq!(a.pairs(&id, &env).await.unwrap(), vec![pair("API", "three"), ("DB".into(), None)]);
+        a.set(&id, &env, &[("DB", Some("back"))]).await.unwrap();
+
+        let (before, old_keys) = b.open(&id).await.unwrap();
+        a.rotate(&id, Trigger::RemoveMember(&pb.id)).await.unwrap();
+        assert!(matches!(b.open(&id).await, Err(Error::Status { status: 404, .. })));
+        assert_eq!(a.pairs(&id, &env).await.unwrap(), vec![pair("API", "three"), pair("DB", "back")]);
+        let after = a.read(&id, &env).await.unwrap();
+        assert!(after.iter().all(|s| s.record.body.epoch == 2));
+        assert!(after.iter().all(|s| before.open(&old_keys, &s.record).is_err()));
+    });
+}
+
+#[test]
+fn leaving_blocks_writes_until_rotation() {
+    run(async {
+        let w = world();
+        let (pa, pb) = (Person::new(1), Person::new(2));
+        let (mut a, mut b) = (w.user(&pa).await, w.user(&pb).await);
+        let (id, env) = a.new_project().await;
+        a.set(&id, &env, &[("A", Some("1"))]).await.unwrap();
+        a.share(&id, &pb, Role::Reader).await.unwrap();
+        assert!(matches!(b.set(&id, &env, &[("A", Some("2"))]).await, Err(Error::Status { status: 403, .. })));
+        let (project, _) = b.open(&id).await.unwrap();
+        let leave = EntryBody::MemberRemove { user_id: pb.id, rotations: vec![] };
+        let req = plan::change(&w.clock, Owner::of(&b.identity).unwrap(), &project, leave).unwrap();
+        b.api.append(&project, &req).await.unwrap();
+        assert_eq!(a.set(&id, &env, &[("A", Some("2"))]).await, Err(Error::RotationRequired));
+        assert_eq!(a.pairs(&id, &env).await.unwrap(), vec![pair("A", "1")]);
+        a.rotate(&id, Trigger::Manual(&env)).await.unwrap();
+        a.set(&id, &env, &[("A", Some("2"))]).await.unwrap();
+        assert_eq!(a.pairs(&id, &env).await.unwrap(), vec![pair("A", "2")]);
+    });
+}
+
+#[test]
+fn devices_log_in_work_and_lose_access() {
+    run(async {
+        let w = world();
+        let pa = Person::new(1);
+        let mut a = w.user(&pa).await;
+        let (id, env) = a.new_project().await;
+        a.set(&id, &env, &[("A", Some("1"))]).await.unwrap();
+
+        let (mut api, pending) = w.device("user").await;
+        assert!(matches!(api.poll_login(&pending).await, Ok(Poll::Wait { slow_down: false })));
+        assert!(matches!(api.poll_login(&pending).await, Ok(Poll::Wait { slow_down: true })));
+        let code = pending.authorization.user_code.clone();
+        let (view, keys) = a.api.device_request(&code).await.unwrap();
+        assert_eq!(keys.fingerprint(), pending.fingerprint());
+        a.api.approve_user_device(&code, &a.identity, &view, &keys).await.unwrap();
+        let Ok(Poll::Done(device)) = api.poll_login(&pending).await else { unreachable!() };
+        let text = api.credential(pending, device).encode().unwrap();
+        let credential = DeviceCredential::decode(&text).unwrap();
+        assert!(DeviceCredential::decode(&text[1..]).is_err() && DeviceCredential::decode("sdc1_AAAA").is_err());
+
+        let mut fresh = Api::new(
+            w.wire.clone(),
+            Arc::clone(&w.clock),
+            w.random.clone(),
+            ISSUER.into(),
+            credential.copy_signing_key(),
+        );
+        let session = fresh.open_session(&credential).await.unwrap();
+        assert_eq!(session.identity.keys().public(), pa.public());
+        let mut laptop = User { api: fresh, identity: session.identity, pins: Pins::default() };
+        laptop.set(&id, &env, &[("B", Some("2"))]).await.unwrap();
+        w.clock.advance(901);
+        assert_eq!(laptop.pairs(&id, &env).await.unwrap(), vec![pair("A", "1"), pair("B", "2")]);
+
+        let (mut api, pending) = w.device(&format!("env:{id}/{env}:read")).await;
+        let code = pending.authorization.user_code.clone();
+        let (view, keys) = laptop.api.device_request(&code).await.unwrap();
+        let (project, env_keys) = laptop.open(&id).await.unwrap();
+        let opened = Opened { project: &project, env_keys: &env_keys };
+        let owner = Owner::of(&laptop.identity).unwrap();
+        let req = plan::grant_device(
+            &mut laptop.api.rng(),
+            &w.clock,
+            owner,
+            opened,
+            &view.device_id,
+            &keys,
+            &[(env, Access::Read)],
+        )
+        .unwrap();
+        laptop.api.approve_machine_device(&code, req).await.unwrap();
+        let Ok(Poll::Done(device)) = api.poll_login(&pending).await else { unreachable!() };
+        let credential = api.credential(pending, device);
+        let session = api.open_session(&credential).await.unwrap();
+        let mut server = User { api, identity: session.identity, pins: Pins::default() };
+        assert_eq!(server.pairs(&id, &env).await.unwrap(), vec![pair("A", "1"), pair("B", "2")]);
+        assert!(matches!(server.set(&id, &env, &[("A", Some("x"))]).await, Err(Error::Status { status: 403, .. })));
+
+        a.rotate(&id, Trigger::RevokeGrant(&device, &env)).await.unwrap();
+        assert!(server.pairs(&id, &env).await.is_err());
+        assert_eq!(a.pairs(&id, &env).await.unwrap().len(), 2);
+    });
+}
+
+#[test]
+fn environments() {
+    run(async {
+        let w = world();
+        let mut a = w.user(&Person::new(1)).await;
+        let (id, _) = a.new_project().await;
+        let (project, _) = a.open(&id).await.unwrap();
+        let (env2, req) =
+            plan::create_env(&mut a.api.rng(), &w.clock, Owner::of(&a.identity).unwrap(), &project, "staging").unwrap();
+        a.api.append(&project, &req).await.unwrap();
+        assert!(matches!(a.api.append(&project, &req).await, Err(Error::Status { status: 412, .. })));
+        a.set(&id, &env2, &[("A", Some("s"))]).await.unwrap();
+        let (project, _) = a.open(&id).await.unwrap();
+        assert_eq!(project.env_by_name("staging"), Some(env2));
+        assert_eq!(project.env_by_name(&env2.to_string()), Some(env2));
+        let req =
+            plan::change(&w.clock, Owner::of(&a.identity).unwrap(), &project, EntryBody::EnvDelete { env_id: env2 })
+                .unwrap();
+        a.api.append(&project, &req).await.unwrap();
+        let (project, _) = a.open(&id).await.unwrap();
+        assert_eq!(project.env_by_name("staging"), None);
+        assert!(project.state.envs().iter().any(|e| e.status == EnvStatus::Deleted));
+    });
+}
+
+fn integrity(e: &Result<Vec<(String, Option<String>)>, Error>) -> bool {
+    matches!(e, Err(Error::Integrity(_)))
+}
+
+#[test]
+fn a_malicious_server_is_caught() {
+    run(async {
+        let w = world();
+        let mut a = w.user(&Person::new(1)).await;
+        let (id, env) = a.new_project().await;
+        a.set(&id, &env, &[("A", Some("1")), ("B", Some("2"))]).await.unwrap();
+        let path = format!("/v1/projects/{id}/envs/{env}/secrets");
+        let snapshot: Value = a.api.fetch(Call::get(&path)).await.unwrap();
+        let log: Value = a.api.fetch(Call::get(&format!("/v1/projects/{id}/log"))).await.unwrap();
+        a.set(&id, &env, &[("A", Some("new"))]).await.unwrap();
+        a.rotate(&id, Trigger::Manual(&env)).await.unwrap();
+        assert_eq!(a.pairs(&id, &env).await.unwrap(), vec![pair("A", "new"), pair("B", "2")]);
+
+        let old = snapshot.clone();
+        w.tamper(move |p, v| {
+            if p.ends_with("/secrets") {
+                *v = old.clone();
+            }
+        });
+        assert!(integrity(&a.pairs(&id, &env).await), "old secrets");
+        let old = log.clone();
+        w.tamper(move |p, v| {
+            if p.ends_with("/log") {
+                *v = old.clone();
+            }
+        });
+        assert!(integrity(&a.pairs(&id, &env).await), "truncated log");
+        let mut new_device =
+            User { api: w.user(&Person::new(1)).await.api, identity: identity(&Person::new(1)), pins: Pins::default() };
+        let old = snapshot.clone();
+        w.tamper(move |p, v| {
+            if p.ends_with("/secrets") {
+                *v = old.clone();
+            }
+        });
+        assert!(integrity(&new_device.pairs(&id, &env).await), "old epoch without pins");
+
+        w.tamper(|p, v| {
+            if p.ends_with("/secrets") {
+                let r = &mut v["records"];
+                let (x, y) = (r[0]["ciphertext"].clone(), r[1]["ciphertext"].clone());
+                r[0]["ciphertext"] = y;
+                r[1]["ciphertext"] = x;
+            }
+        });
+        assert!(integrity(&a.pairs(&id, &env).await), "swapped ciphertexts");
+        w.tamper(|p, v| {
+            if p.ends_with("/secrets") {
+                let r = v["records"][0].clone();
+                v["records"][1] = r
+            }
+        });
+        assert!(integrity(&a.pairs(&id, &env).await), "duplicated secret");
+        w.tamper(|p, v| {
+            if p.ends_with("/log") {
+                v["entries"][0]["body"]["project_name"] = json!("evil")
+            }
+        });
+        assert!(integrity(&a.pairs(&id, &env).await), "edited log");
+        w.tamper(|p, v| {
+            if p.ends_with("/keys") {
+                v["keys"] = json!([])
+            }
+        });
+        assert!(integrity(&a.pairs(&id, &env).await), "missing keys");
+
+        let mine = a.identity.keys().public();
+        let Identity::User { id: me, .. } = &a.identity else { unreachable!() };
+        let mut rng = secrets_core::testing::SeqRng(9);
+        let at = EnvKeyRef { project: &id, env: &env, epoch: 2 };
+        let evil = wrap_env_key(&mut rng, &EnvKey::from_bytes([0x66; 32]), at, me, &mine.enc).unwrap();
+        w.tamper(move |p, v| {
+            if p.ends_with("/wraps") {
+                for wrap in v["wraps"].as_array_mut().unwrap() {
+                    if wrap["epoch"] == 2 {
+                        wrap["sealed"] = json!(evil);
+                    }
+                }
+            }
+        });
+        assert_eq!(
+            a.set(&id, &env, &[("NEW", Some("secret"))]).await,
+            Err(Error::Integrity("an environment key does not match the signed log")),
+            "server-chosen key"
+        );
+
+        let mut other = w.user(&Person::new(1)).await;
+        w.honest();
+        let (id2, _) = other.new_project().await;
+        let foreign: Value = other.api.fetch(Call::get(&format!("/v1/projects/{id2}/log"))).await.unwrap();
+        w.tamper(move |p, v| {
+            if p.ends_with("/log") {
+                *v = foreign.clone();
+            }
+        });
+        assert!(integrity(&a.pairs(&id, &env).await), "another project's log");
+        w.honest();
+        assert_eq!(a.pairs(&id, &env).await.unwrap().len(), 2);
+    });
+}

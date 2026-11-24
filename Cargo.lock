@@ -2177,6 +2177,26 @@ name = "secrets-cli"
 version = "0.0.0"
 
 [[package]]
+name = "secrets-client"
+version = "0.0.0"
+dependencies = [
+ "axum",
+ "http-body-util",
+ "rand_core",
+ "secrets-api",
+ "secrets-core",
+ "secrets-server-app",
+ "secrets-server-http",
+ "secrets-store-tests",
+ "serde",
+ "serde_json",
+ "thiserror 2.0.21",
+ "tokio",
+ "tower",
+ "zeroize",
+]
+
+[[package]]
 name = "secrets-core"
 version = "0.0.0"
 dependencies = [
