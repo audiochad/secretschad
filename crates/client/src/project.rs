@@ -2,9 +2,10 @@ use std::collections::BTreeSet;
 
 use secrets_api::{KeysResponse, LogResponse, RecordsResponse, WrapDto, WrapsResponse};
 use secrets_core::envelope::{EnvKey, EnvKeyRef, unwrap_env_key};
+use secrets_core::fingerprint::Fingerprint;
 use secrets_core::id::{Device, Env, Id, Project as ProjectKind, User};
 use secrets_core::keys::{KeyPair, PublicKeys};
-use secrets_core::log::{EnvStatus, Head, ProjectState, SignedEntry, replay};
+use secrets_core::log::{EntryBody, EnvStatus, Head, ProjectState, SignedEntry, replay};
 use secrets_core::ports::Clock;
 use secrets_core::record::{EnvSubkeys, Record, Writer, open_record};
 use zeroize::Zeroizing;
@@ -77,9 +78,29 @@ pub struct Secret {
     pub value: Option<Zeroizing<String>>,
 }
 
+pub struct Rekeyed {
+    pub user: Id<User>,
+    pub fpr: Fingerprint,
+}
+
 pub struct Project {
     pub state: ProjectState,
     pub keys: Vec<PublicKeys>,
+    pub rekeyed: Vec<Rekeyed>,
+}
+
+fn rekeyed_since(entries: &[SignedEntry], pinned: Option<Head>) -> Vec<Rekeyed> {
+    let Some(pin) = pinned else { return Vec::new() };
+    entries
+        .iter()
+        .filter(|e| e.entry.seq > pin.seq)
+        .filter_map(|e| match &e.entry.body {
+            EntryBody::MemberRekey { user_id, identity_fpr, .. } => {
+                Some(Rekeyed { user: *user_id, fpr: *identity_fpr })
+            }
+            _ => None,
+        })
+        .collect()
 }
 
 impl Project {
@@ -96,7 +117,7 @@ impl Project {
         if pinned.is_some_and(|p| state.check_checkpoint(&p).is_err()) {
             return Err(Error::Integrity("the project log was rolled back or forked"));
         }
-        Ok(Self { state, keys })
+        Ok(Self { state, keys, rekeyed: rekeyed_since(entries, pinned) })
     }
 
     pub fn check_self(&self, identity: &Identity) -> Result<(), Error> {

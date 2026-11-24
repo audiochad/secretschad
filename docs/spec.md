@@ -486,7 +486,8 @@ The server rejects an invalid entry. A client that sees an invalid log stops wit
 
 - `member_add` pins the member's identity fingerprint. It changes only with a
   `member_rekey` that the old identity key signs, or with a `member_remove` and a new `member_add`
-  (see [§9.6](#96-account-reset)).
+  (see [§9.6](#96-account-reset)). A client that sees a `member_rekey` of another member after its cached log head MUST
+  warn the user and show the new fingerprint.
 - When an owner adds a user, the owner's client fetches the user's public keys from the server, shows the fingerprint,
   and pins it in the entry. If the client has seen this user before (in another project, or cached), it MUST warn
   loudly when the fingerprint differs.

@@ -9,7 +9,7 @@ use secrets_core::fingerprint::Fingerprint;
 use secrets_core::id::{Device, Env, Id, Project as ProjectKind};
 use secrets_core::log::{Access, EnvStatus, Role};
 use secrets_core::ports::Clock;
-use secrets_core::record::validate_name;
+use secrets_core::record::{Writer, validate_name};
 use secrets_core::time::rfc3339;
 use zeroize::Zeroizing;
 
@@ -139,6 +139,12 @@ impl Client<'_> {
 
     async fn load(&mut self, id: &Id<ProjectKind>) -> Result<Open> {
         let project = self.api.project(id, &mut self.pins).await?;
+        for r in &project.rekeyed {
+            if self.session.identity.writer() != Writer::User(r.user) {
+                say(&format!("WARNING: member {} of project {id} replaced their identity key.", r.user));
+                say(&format!("Compare the new fingerprint with them over another channel: {}", r.fpr));
+            }
+        }
         let keys = self.api.env_keys(&project, &self.session.identity).await?;
         self.save()?;
         Ok(Open { project, keys })

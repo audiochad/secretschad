@@ -9,15 +9,16 @@ use secrets_client::DeviceCredential;
 use secrets_core::envelope::seal_identity_to_device;
 use secrets_core::id::{Device, Id};
 use secrets_core::keys::KeyPair;
+use secrets_core::log::EntryBody;
 use secrets_core::ports::{Clock, UnixTime};
 use secrets_core::testing::SeqRng;
 use secrets_server_app::{
-    AccountStore, App, DeviceOwner, DeviceRecord, DeviceRequest, DeviceStore, KeyStore, MemoryReplayGuard, NewUser,
-    PasskeyRecord, Ports, Random, Scope, Settings, UserRecord,
+    AccountStore, App, Commit, DeviceOwner, DeviceRecord, DeviceRequest, DeviceStore, KeyStore, MemoryReplayGuard,
+    NewUser, PasskeyRecord, Ports, ProjectStore, Random, Scope, Settings, UserRecord,
 };
 use secrets_server_http::{HttpOptions, NoLog, RateLimits, router_with};
 use secrets_store_tests::MemStore;
-use secrets_store_tests::fixtures::Person;
+use secrets_store_tests::fixtures::{Person, chain};
 
 struct Real;
 
@@ -296,6 +297,38 @@ fn revoking_devices() {
     w.ok(&jane, &with(&["rotate"]), "");
     w.ok(&jane, &with(&["set", "A"]), "3");
     assert!(!w.ok(&jane, &["env", "ls", "-p", "shop"], "").contains("rotation required"));
+}
+
+#[cfg(unix)]
+#[test]
+fn a_replaced_identity_key_is_reported_once() {
+    let w = world("rekeyed");
+    let (jane, bob) = (w.device_for(1, "jane"), w.device_for(2, "bob"));
+    w.ok(&jane, &["project", "create", "shop", "--env", "production"], "");
+    w.ok(&jane, &["share", "@bob", "--role", "reader", "--yes", "-p", "shop"], "");
+    let list = ["env", "ls", "-p", "shop"];
+    let warned = |device: &str| {
+        let out = w.run(device, &list, "");
+        String::from_utf8(out.stderr).unwrap()
+    };
+    assert!(!warned(&jane).contains("WARNING"));
+    w.ok(&bob, &list, "");
+    let old = Person::new(2);
+    let new = KeyPair::generate(&mut SeqRng(77)).public();
+    secrets_store_tests::block_on(async {
+        let project = w.store.projects_for(&old.principal()).await.unwrap()[0];
+        let head = w.store.log_entries(&project).await.unwrap().last().unwrap().head().unwrap();
+        let body = EntryBody::MemberRekey { user_id: old.id, identity_fpr: new.fingerprint(), rotations: vec![] };
+        let entries = chain(&old, &project, Some(head), vec![body]);
+        w.store.put_keys(&new).await.unwrap();
+        w.store.commit(Commit { entries: &entries, ..Commit::new(&project, head.seq) }).await.unwrap();
+    });
+    let text = warned(&jane);
+    assert!(text.contains("replaced their identity key"), "{text}");
+    assert!(text.contains(&old.id.to_string()) && text.contains(new.fingerprint().display().as_str()), "{text}");
+    assert!(!warned(&jane).contains("WARNING"), "only once");
+    assert!(!warned(&bob).contains("WARNING"), "not about yourself");
+    assert!(!warned(&w.second_device(1, 60)).contains("WARNING"), "nothing to compare with");
 }
 
 #[cfg(unix)]
