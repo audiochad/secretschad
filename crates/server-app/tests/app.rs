@@ -4,7 +4,7 @@ use secrets_core::id::{Env, Id};
 use secrets_core::log::{Access, EntryBody, Role, RotateReason, Rotation, SignedEntry};
 use secrets_core::record::{Record, Writer};
 use secrets_core::{Error, LogError};
-use secrets_server_app::{App, AppError, Conflict, Principal, Store, Wrap};
+use secrets_server_app::{App, AppError, Conflict, KeyStore, Principal, ProjectStore, Wrap};
 use secrets_store_tests::fixtures::{
     DEVICE, ENV, ENV2, PROJECT, Person, RecordSpec, chain, device_keys, new_project, record, secret, wrap,
 };

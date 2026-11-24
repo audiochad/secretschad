@@ -96,7 +96,7 @@ pub fn open<const N: usize>(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::keys::tests::SeqRng;
+    use crate::testing::SeqRng;
 
     fn pair(seed: u8) -> (EncryptionSecret, EncryptionPublic) {
         let secret = EncryptionSecret::from_bytes([seed; 32]);

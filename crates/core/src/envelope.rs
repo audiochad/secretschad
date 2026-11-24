@@ -171,7 +171,7 @@ pub fn unwrap_env_key<K: IdKind>(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::keys::tests::SeqRng;
+    use crate::testing::SeqRng;
 
     fn user() -> Id<User> {
         Id::from_bytes([1; 16])

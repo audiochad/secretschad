@@ -9,7 +9,7 @@ use secrets_core::keys::{EncryptionPublic, PublicKeys, VerifyingKey};
 use secrets_core::log::SignedEntry;
 use secrets_core::record::{HASH_LEN, Record};
 use secrets_core::wrap::Sealed;
-use secrets_server_app::{Commit, Conflict, Principal, Store, StoreError, Wrap};
+use secrets_server_app::{Commit, Conflict, KeyStore, Principal, ProjectStore, StoreError, Wrap};
 
 const SCHEMA: &[&str] = &[include_str!("schema_v1.sql")];
 const KIND_USER: i64 = 0;
@@ -266,13 +266,7 @@ fn apply(tx: &Transaction<'_>, c: &OwnedCommit) -> Result<(), StoreError> {
     Ok(())
 }
 
-impl Store for SqliteStore {
-    async fn log_entries(&self, project: &Id<Project>) -> Result<Vec<SignedEntry>, StoreError> {
-        let project = blob(project);
-        self.read(move |c| query_bodies(c, "SELECT body FROM log_entries WHERE project = ?1 ORDER BY seq", [&project]))
-            .await
-    }
-
+impl KeyStore for SqliteStore {
     async fn keys(&self, fingerprints: &[Fingerprint]) -> Result<Vec<PublicKeys>, StoreError> {
         let fprs: Vec<[u8; 20]> = fingerprints.iter().map(|f| *f.as_bytes()).collect();
         self.read(move |c| {
@@ -301,6 +295,14 @@ impl Store for SqliteStore {
                 .map_err(backend)
         })
         .await
+    }
+}
+
+impl ProjectStore for SqliteStore {
+    async fn log_entries(&self, project: &Id<Project>) -> Result<Vec<SignedEntry>, StoreError> {
+        let project = blob(project);
+        self.read(move |c| query_bodies(c, "SELECT body FROM log_entries WHERE project = ?1 ORDER BY seq", [&project]))
+            .await
     }
 
     async fn wraps(
@@ -469,7 +471,7 @@ mod tests {
 
     #[test]
     fn file_database_persists_and_migrates_once() {
-        use secrets_server_app::Store;
+        use secrets_server_app::KeyStore;
         let dir = std::env::temp_dir().join(format!("secrets-store-sqlite-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let path = dir.join("test.db");

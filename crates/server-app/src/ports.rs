@@ -56,12 +56,14 @@ pub struct Commit<'a> {
     pub records: &'a [Record],
 }
 
-pub trait Store: Send + Sync {
-    fn log_entries(&self, project: &Id<Project>) -> impl Future<Output = Result<Vec<SignedEntry>, StoreError>> + Send;
-
+pub trait KeyStore: Send + Sync {
     fn keys(&self, fingerprints: &[Fingerprint]) -> impl Future<Output = Result<Vec<PublicKeys>, StoreError>> + Send;
 
     fn put_keys(&self, keys: &PublicKeys) -> impl Future<Output = Result<(), StoreError>> + Send;
+}
+
+pub trait ProjectStore: Send + Sync {
+    fn log_entries(&self, project: &Id<Project>) -> impl Future<Output = Result<Vec<SignedEntry>, StoreError>> + Send;
 
     fn wraps(
         &self,
@@ -106,3 +108,7 @@ pub trait Store: Send + Sync {
 
     fn commit(&self, commit: Commit<'_>) -> impl Future<Output = Result<(), StoreError>> + Send;
 }
+
+pub trait Store: KeyStore + ProjectStore {}
+
+impl<T: KeyStore + ProjectStore> Store for T {}

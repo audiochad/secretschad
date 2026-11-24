@@ -11,8 +11,7 @@ publish.workspace = true
 inputs = ["docs/test-vectors"]
 
 [dependencies]
-secrets-core.workspace = true
-rand_core.workspace = true
+secrets-core = { workspace = true, features = ["testing"] }
 serde_json = { workspace = true, features = ["std"] }
 
 [[bin]]

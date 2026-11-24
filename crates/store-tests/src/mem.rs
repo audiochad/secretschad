@@ -8,7 +8,7 @@ use secrets_core::id::{Env, Id, Project, Secret};
 use secrets_core::keys::PublicKeys;
 use secrets_core::log::SignedEntry;
 use secrets_core::record::{HASH_LEN, Record};
-use secrets_server_app::{Commit, Conflict, Principal, Store, StoreError, Wrap};
+use secrets_server_app::{Commit, Conflict, KeyStore, Principal, ProjectStore, StoreError, Wrap};
 
 type SecretKey = (Id<Project>, Id<Env>, Id<Secret>);
 type NameKey = (Id<Project>, Id<Env>, [u8; HASH_LEN]);
@@ -80,11 +80,7 @@ fn apply(inner: &mut Inner, c: &Commit<'_>) -> Result<(), StoreError> {
     Ok(())
 }
 
-impl Store for MemStore {
-    async fn log_entries(&self, project: &Id<Project>) -> Result<Vec<SignedEntry>, StoreError> {
-        self.read(|i| i.logs.get(project).cloned().unwrap_or_default())
-    }
-
+impl KeyStore for MemStore {
     async fn keys(&self, fingerprints: &[Fingerprint]) -> Result<Vec<PublicKeys>, StoreError> {
         self.read(|i| fingerprints.iter().filter_map(|f| i.keys.get(f).copied()).collect())
     }
@@ -93,6 +89,12 @@ impl Store for MemStore {
         let mut g = self.inner.lock().map_err(|_| StoreError::Backend)?;
         g.keys.insert(keys.fingerprint(), *keys);
         Ok(())
+    }
+}
+
+impl ProjectStore for MemStore {
+    async fn log_entries(&self, project: &Id<Project>) -> Result<Vec<SignedEntry>, StoreError> {
+        self.read(|i| i.logs.get(project).cloned().unwrap_or_default())
     }
 
     async fn wraps(

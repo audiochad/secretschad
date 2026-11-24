@@ -1,6 +1,6 @@
 use super::*;
-use crate::keys::tests::SeqRng;
 use crate::ports::FixedClock;
+use crate::testing::SeqRng;
 
 const RFC8032_SEED: [u8; 32] = *b"\x9d\x61\xb1\x9d\xef\xfd\x5a\x60\xba\x84\x4a\xf4\x92\xec\x2c\xc4\x44\x49\xc5\x69\x7b\x32\x69\x19\x70\x3b\xac\x03\x1c\xae\x7f\x60";
 const NOW: u64 = 1_795_464_840;

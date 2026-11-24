@@ -4,6 +4,7 @@ use secrets_core::keys::{KeyPair, PublicKeys};
 use secrets_core::log::{EntryBody, Head, RotateReason, SignedEntry, sign_entry};
 use secrets_core::ports::{FixedClock, UnixTime};
 use secrets_core::record::{EnvSubkeys, Record, RecordContext, Writer, seal_record};
+pub use secrets_core::testing::SeqRng;
 use secrets_server_app::{Principal, Wrap};
 
 pub const CLOCK: FixedClock = FixedClock(UnixTime(1_795_464_840));
@@ -11,31 +12,6 @@ pub const PROJECT: Id<Project> = Id::from_bytes([10; 16]);
 pub const ENV: Id<Env> = Id::from_bytes([20; 16]);
 pub const ENV2: Id<Env> = Id::from_bytes([21; 16]);
 pub const DEVICE: Id<Device> = Id::from_bytes([30; 16]);
-
-pub struct SeqRng(pub u8);
-
-impl rand_core::TryRng for SeqRng {
-    type Error = core::convert::Infallible;
-    fn try_next_u32(&mut self) -> Result<u32, Self::Error> {
-        let mut b = [0; 4];
-        self.try_fill_bytes(&mut b)?;
-        Ok(u32::from_le_bytes(b))
-    }
-    fn try_next_u64(&mut self) -> Result<u64, Self::Error> {
-        let mut b = [0; 8];
-        self.try_fill_bytes(&mut b)?;
-        Ok(u64::from_le_bytes(b))
-    }
-    fn try_fill_bytes(&mut self, dst: &mut [u8]) -> Result<(), Self::Error> {
-        for b in dst {
-            *b = self.0;
-            self.0 = self.0.wrapping_add(1);
-        }
-        Ok(())
-    }
-}
-
-impl rand_core::TryCryptoRng for SeqRng {}
 
 pub struct Person {
     pub id: Id<User>,

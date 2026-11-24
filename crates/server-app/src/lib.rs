@@ -5,4 +5,4 @@ pub mod ports;
 
 pub use app::App;
 pub use error::AppError;
-pub use ports::{Commit, Conflict, Principal, Store, StoreError, Wrap};
+pub use ports::{Commit, Conflict, KeyStore, Principal, ProjectStore, Store, StoreError, Wrap};

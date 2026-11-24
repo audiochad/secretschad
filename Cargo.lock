@@ -1719,7 +1719,6 @@ version = "0.0.0"
 name = "secrets-server-app"
 version = "0.0.0"
 dependencies = [
- "rand_core",
  "secrets-core",
  "secrets-store-tests",
  "thiserror 2.0.21",
@@ -1755,7 +1754,6 @@ dependencies = [
 name = "secrets-store-tests"
 version = "0.0.0"
 dependencies = [
- "rand_core",
  "secrets-core",
  "secrets-server-app",
 ]
@@ -1764,7 +1762,6 @@ dependencies = [
 name = "secrets-test-vectors"
 version = "0.0.0"
 dependencies = [
- "rand_core",
  "secrets-core",
  "serde_json",
 ]

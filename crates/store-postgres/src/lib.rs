@@ -7,7 +7,7 @@ use secrets_core::keys::{EncryptionPublic, PublicKeys, VerifyingKey};
 use secrets_core::log::SignedEntry;
 use secrets_core::record::{HASH_LEN, Record};
 use secrets_core::wrap::Sealed;
-use secrets_server_app::{Commit, Conflict, Principal, Store, StoreError, Wrap};
+use secrets_server_app::{Commit, Conflict, KeyStore, Principal, ProjectStore, StoreError, Wrap};
 use tokio::sync::{Mutex, MutexGuard};
 use tokio_postgres::error::SqlState;
 use tokio_postgres::{Client, Config, NoTls, Row, Transaction};
@@ -223,16 +223,7 @@ async fn apply(tx: &Transaction<'_>, c: &Commit<'_>, entries: &[String], records
     Ok(())
 }
 
-impl Store for PostgresStore {
-    async fn log_entries(&self, project: &Id<Project>) -> Result<Vec<SignedEntry>, StoreError> {
-        let client = self.client().await?;
-        let rows = client
-            .query("SELECT body FROM log_entries WHERE project = $1 ORDER BY seq", &[&project.as_bytes().as_slice()])
-            .await
-            .map_err(backend)?;
-        bodies(&rows)
-    }
-
+impl KeyStore for PostgresStore {
     async fn keys(&self, fingerprints: &[Fingerprint]) -> Result<Vec<PublicKeys>, StoreError> {
         let fprs: Vec<&[u8]> = fingerprints.iter().map(|f| f.as_bytes().as_slice()).collect();
         let client = self.client().await?;
@@ -259,6 +250,17 @@ impl Store for PostgresStore {
             .await
             .map(|_| ())
             .map_err(backend)
+    }
+}
+
+impl ProjectStore for PostgresStore {
+    async fn log_entries(&self, project: &Id<Project>) -> Result<Vec<SignedEntry>, StoreError> {
+        let client = self.client().await?;
+        let rows = client
+            .query("SELECT body FROM log_entries WHERE project = $1 ORDER BY seq", &[&project.as_bytes().as_slice()])
+            .await
+            .map_err(backend)?;
+        bodies(&rows)
     }
 
     async fn wraps(

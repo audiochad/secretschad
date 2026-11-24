@@ -2,8 +2,8 @@ use alloc::vec;
 
 use super::*;
 use crate::keys::KeyPair;
-use crate::keys::tests::SeqRng;
 use crate::ports::{FixedClock, UnixTime};
+use crate::testing::SeqRng;
 
 struct Person {
     id: Id<User>,

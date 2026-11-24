@@ -266,8 +266,8 @@ pub fn check_successor(prev: &Record, next: &Record) -> Result<(), Error> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::keys::tests::SeqRng;
     use crate::ports::{FixedClock, UnixTime};
+    use crate::testing::SeqRng;
 
     struct Fixture {
         project: Id<Project>,
