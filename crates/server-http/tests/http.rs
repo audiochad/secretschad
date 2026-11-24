@@ -8,37 +8,29 @@ use axum::body::Body;
 use axum::http::{HeaderMap, Method, Request, StatusCode};
 use http_body_util::BodyExt;
 use secrets_api::{CreateProjectRequest, WrapDto};
+use secrets_core::envelope::seal_identity_to_device;
 use secrets_core::jose::{DpopRequest, dpop_proof, jwk_thumbprint};
+use secrets_core::keys::KeyPair;
 use secrets_core::keys::SigningKey;
 use secrets_core::log::{EntryBody, SignedEntry};
 use secrets_core::ports::{FixedClock, UnixTime};
 use secrets_core::record::{Record, Writer};
 use secrets_core::testing::SeqRng;
-use secrets_server_app::{AccessToken, App, Auth, KeyStore, MemoryReplayGuard, TokenStore, Wrap, token_hash};
-use secrets_server_http::{Ports, Services, Site, router};
-use secrets_store_tests::MemStore;
-use secrets_store_tests::fixtures::{ENV, PROJECT, Person, RecordSpec, chain, new_project, record, secret};
+use secrets_server_app::{AccessToken, App, KeyStore, TokenStore, Wrap, token_hash};
+use secrets_server_http::router;
+use secrets_store_tests::fixtures::{
+    ENV, ISSUER, MemPorts, NOW, PROJECT, Person, RecordSpec, chain, mem_app, new_project, record, secret,
+};
 use serde_json::{Value, json};
 
-const NOW: u64 = 1_795_464_840;
-const ISSUER: &str = "https://secrets-api.example.com";
-
-struct TestPorts;
-
-impl Ports for TestPorts {
-    type Store = Arc<MemStore>;
-    type Replay = MemoryReplayGuard;
-    type Clock = FixedClock;
-}
-
 struct Client {
-    token: &'static str,
+    token: String,
     key: SigningKey,
 }
 
 struct World {
     router: Router,
-    services: Arc<Services<TestPorts>>,
+    app: Arc<App<MemPorts>>,
     owner: Person,
     as_owner: Client,
     as_outsider: Client,
@@ -46,28 +38,24 @@ struct World {
 }
 
 async fn world() -> World {
-    let store = Arc::new(MemStore::default());
+    let m = mem_app();
     let owner = Person::new(1);
     let outsider = Person::new(2);
-    store.put_keys(&owner.public()).await.unwrap();
-    store.put_keys(&outsider.public()).await.unwrap();
-    let as_owner = Client { token: "sat_owner", key: SigningKey::from_seed(&[50; 32]) };
-    let as_outsider = Client { token: "sat_outsider", key: SigningKey::from_seed(&[51; 32]) };
+    m.store.put_keys(&owner.public()).await.unwrap();
+    m.store.put_keys(&outsider.public()).await.unwrap();
+    let as_owner = Client { token: "sat_owner".into(), key: SigningKey::from_seed(&[50; 32]) };
+    let as_outsider = Client { token: "sat_outsider".into(), key: SigningKey::from_seed(&[51; 32]) };
     for (client, who) in [(&as_owner, &owner), (&as_outsider, &outsider)] {
         let token = AccessToken {
             principal: who.principal(),
+            device: None,
             jkt: jwk_thumbprint(&client.key.verifying_key()),
             expires: UnixTime(NOW + 900),
         };
-        store.put_access_token(&token_hash(client.token), &token).await.unwrap();
+        m.store.put_access_token(&token_hash(&client.token), &token).await.unwrap();
     }
-    let clock = FixedClock(UnixTime(NOW));
-    let services = Arc::new(Services::<TestPorts> {
-        app: App::new(Arc::clone(&store)),
-        auth: Auth::new(Arc::clone(&store), MemoryReplayGuard::default(), clock, [3; 32], ISSUER),
-        site: Site { issuer: ISSUER.into(), web_app: "https://secrets.example.com".into(), server_version: "0.0.0" },
-    });
-    World { router: router(Arc::clone(&services)), services, owner, as_owner, as_outsider, seed: AtomicU8::new(0) }
+    let app = Arc::new(m.app);
+    World { router: router(Arc::clone(&app)), app, owner, as_owner, as_outsider, seed: AtomicU8::new(0) }
 }
 
 struct Reply {
@@ -79,7 +67,7 @@ struct Reply {
 impl World {
     fn proof(&self, client: &Client, method: &Method, path: &str, nonce: Option<&str>) -> String {
         let htu = format!("{ISSUER}{path}");
-        let req = DpopRequest { htm: method.as_str(), htu: &htu, access_token: Some(client.token), nonce };
+        let req = DpopRequest { htm: method.as_str(), htu: &htu, access_token: Some(&client.token), nonce };
         let seed = self.seed.fetch_add(17, Ordering::Relaxed);
         dpop_proof(&mut SeqRng(seed), &FixedClock(UnixTime(NOW)), &client.key, req).unwrap()
     }
@@ -101,7 +89,7 @@ impl World {
         body: Option<Value>,
         if_match: Option<u64>,
     ) -> Reply {
-        let nonce = self.services.auth.nonce();
+        let nonce = self.app.nonce();
         let path_only = path.split('?').next().unwrap();
         let mut req = Request::builder()
             .method(method.clone())
@@ -162,7 +150,7 @@ async fn public_endpoints_and_headers() {
     assert_eq!(r.body["verification_uri"], "https://secrets.example.com/device");
     assert_eq!(r.body["protocol_versions"], json!(["1"]));
     assert_eq!(r.headers["cache-control"], "no-store");
-    assert_eq!(r.headers["dpop-nonce"].to_str().unwrap(), w.services.auth.nonce());
+    assert_eq!(r.headers["dpop-nonce"].to_str().unwrap(), w.app.nonce());
     let r = w.send(Request::get("/healthz").body(Body::empty()).unwrap()).await;
     assert_eq!(r.status, StatusCode::OK);
     let r = w.send(Request::get("/nope").body(Body::empty()).unwrap()).await;
@@ -188,7 +176,7 @@ async fn authentication_failures_are_401_with_challenges() {
     assert_eq!(r.body["code"], "use_dpop_nonce");
     assert!(r.headers["www-authenticate"].to_str().unwrap().contains("use_dpop_nonce"));
     assert!(r.headers.contains_key("dpop-nonce"));
-    let nonce = w.services.auth.nonce();
+    let nonce = w.app.nonce();
     let proof = w.proof(&w.as_owner, &Method::GET, &path, Some(&nonce));
     let twice = Request::get(&path)
         .header("authorization", "DPoP sat_owner")
@@ -197,7 +185,7 @@ async fn authentication_failures_are_401_with_challenges() {
         .body(Body::empty())
         .unwrap();
     assert_eq!(w.send(twice).await.body["code"], "invalid_dpop_proof");
-    let wrong_key = Client { token: "sat_owner", key: SigningKey::from_seed(&[52; 32]) };
+    let wrong_key = Client { token: "sat_owner".into(), key: SigningKey::from_seed(&[52; 32]) };
     assert_eq!(w.call(&wrong_key, Method::GET, &path, None, None).await.body["code"], "invalid_token");
 }
 
@@ -289,4 +277,80 @@ async fn malformed_and_oversized_bodies() {
     assert_eq!((r.status, r.body["code"].as_str()), (StatusCode::PAYLOAD_TOO_LARGE, Some("payload_too_large")));
     let r = w.call(&w.as_owner, Method::PUT, &secrets_path(), Some(json!({ "records": [] })), None).await;
     assert_eq!(r.status, StatusCode::NO_CONTENT);
+}
+
+async fn form(w: &World, path: &str, key: &SigningKey, body: &str, nonce: Option<&str>) -> Reply {
+    let htu = format!("{ISSUER}{path}");
+    let req = DpopRequest { htm: "POST", htu: &htu, access_token: None, nonce };
+    let seed = w.seed.fetch_add(17, Ordering::Relaxed);
+    let proof = dpop_proof(&mut SeqRng(seed), &FixedClock(UnixTime(NOW)), key, req).unwrap();
+    let req = Request::post(path)
+        .header("content-type", "application/x-www-form-urlencoded")
+        .header("dpop", proof)
+        .body(Body::from(body.to_owned()))
+        .unwrap();
+    w.send(req).await
+}
+
+#[tokio::test]
+async fn device_login_over_http() {
+    let w = world().await;
+    let device = KeyPair::generate(&mut SeqRng(160));
+    let public = device.public();
+    let b64 = secrets_core::encoding::b64_encode;
+    let body = format!(
+        "client_id=secrets-cli&scope=user&device_name=laptop&device_sig_key={}&device_enc_key={}&dpop_jkt={}&client_info=test",
+        b64(public.sig.as_bytes()),
+        b64(&public.enc.0),
+        b64(&jwk_thumbprint(&public.sig))
+    );
+    let r = form(&w, "/oauth/device_authorization", &device.sig, &body, None).await;
+    assert_eq!((r.status, r.body["error"].as_str()), (StatusCode::BAD_REQUEST, Some("use_dpop_nonce")));
+    let nonce = r.headers["dpop-nonce"].to_str().unwrap().to_owned();
+    let r = form(&w, "/oauth/device_authorization", &device.sig, &body, Some(&nonce)).await;
+    assert_eq!(r.status, StatusCode::OK);
+    assert_eq!(r.body["verification_uri"], "https://secrets.example.com/device");
+    let user_code = r.body["user_code"].as_str().unwrap().to_owned();
+    let device_code = r.body["device_code"].as_str().unwrap().to_owned();
+    assert_eq!(
+        r.body["verification_uri_complete"],
+        format!("https://secrets.example.com/device?user_code={user_code}")
+    );
+
+    let poll = format!(
+        "grant_type=urn:ietf:params:oauth:grant-type:device_code&client_id=secrets-cli&device_code={device_code}"
+    );
+    let r = form(&w, "/oauth/token", &device.sig, &poll, Some(&nonce)).await;
+    assert_eq!(r.body["error"], "authorization_pending");
+    let r = form(&w, "/oauth/token", &device.sig, "grant_type=password", Some(&nonce)).await;
+    assert_eq!(r.body["error"], "unsupported_grant_type");
+
+    let r = w.call(&w.as_owner, Method::GET, &format!("/v1/device_requests/{user_code}"), None, None).await;
+    assert_eq!(r.status, StatusCode::OK);
+    assert_eq!(r.body["scope"]["kind"], "user");
+    assert_eq!(r.body["fingerprint"], public.fingerprint().display().as_str());
+    let device_id: secrets_core::id::Id<secrets_core::id::Device> =
+        serde_json::from_value(r.body["device_id"].clone()).unwrap();
+    let envelope =
+        seal_identity_to_device(&mut SeqRng(1), &public.enc, &w.owner.id, &device_id, &w.owner.keys).unwrap();
+    let approve = json!({ "kind": "user", "envelope": envelope });
+    let path = format!("/v1/device_requests/{user_code}/approve");
+    assert_eq!(
+        w.call(&w.as_owner, Method::POST, &path, Some(approve.clone()), None).await.status,
+        StatusCode::NO_CONTENT
+    );
+    assert_eq!(w.call(&w.as_owner, Method::POST, &path, Some(approve), None).await.status, StatusCode::NOT_FOUND);
+
+    let r = form(&w, "/oauth/token", &device.sig, &poll, Some(&nonce)).await;
+    assert_eq!(r.status, StatusCode::OK);
+    assert_eq!(r.body["token_type"], "DPoP");
+    assert_eq!(r.body["user_id"], json!(w.owner.id));
+    let as_device = Client { token: r.body["access_token"].as_str().unwrap().to_owned(), key: device.sig };
+    let r = w.call(&as_device, Method::GET, "/v1/me/keys", None, None).await;
+    assert_eq!(r.status, StatusCode::OK);
+    assert_eq!(r.body["envelope"], json!(envelope));
+    w.create().await;
+    let r = w.call(&as_device, Method::GET, "/v1/projects", None, None).await;
+    assert_eq!(r.body["projects"], json!([PROJECT]));
+    assert_eq!(w.call(&w.as_outsider, Method::GET, "/v1/projects", None, None).await.body["projects"], json!([]));
 }

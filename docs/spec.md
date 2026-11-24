@@ -581,6 +581,10 @@ the requester holds the key it asks to register.
 }
 ```
 
+The server assigns the `device_id` at this step; the approving owner signs it into `device_grant` entries. The DPoP
+nonce rules of [§7.2](#72-dpop) apply to both OAuth endpoints; a missing or stale nonce returns
+`400 {"error": "use_dpop_nonce"}` with a fresh `DPoP-Nonce` header (RFC 9449 §8).
+
 The CLI prints the URI, the user code, and the device fingerprint, and offers to open the browser. It MUST NOT treat
 `verification_uri_complete` as a substitute for showing the code (RFC 8628 §3.3.1).
 
@@ -615,13 +619,28 @@ On success:
   "access_token": "sat_…",
   "token_type": "DPoP",
   "expires_in": 900,
-  "scope": "user",
+  "scope": "user",                 // "user" or "machine"
   "device_id": "dev_…",
   "user_id": "usr_…"               // user devices only
 }
 ```
 
-The device then fetches its key material (`GET /v1/me/keys`) and verifies it.
+The device then fetches its key material (`GET /v1/me/keys`) and verifies it. The response has `device_id`,
+`device_name`, `user_id` (user devices) and `envelope` (the identity key sealed to the device, user devices only).
+A machine device lists its projects with `GET /v1/projects` and fetches its EK wraps per project.
+
+The approval API used by the web app:
+
+- `GET /v1/device_requests/{user_code}` returns `device_id`, `device_name`, `scope`
+  (`{"kind":"user"}` or `{"kind":"machine","project_id":…,"envs":[{"env_id":…,"access":…}]}`), `fingerprint`
+  (display form), `keys`, `client_info`, `created` and `expires`. For a machine scope, only an owner of the project
+  sees it; anyone else gets `403` (members) or `404`.
+- `POST /v1/device_requests/{user_code}/approve` with `{"kind":"user","envelope":…}` or
+  `{"kind":"machine","entries":[…],"wraps":[…]}`. The machine entries MUST be exactly one `device_grant` per
+  requested environment, in scope order, with the request's `device_id`, fingerprint and access. The server commits
+  them, the wraps, the device and the approval in one transaction.
+- `POST /v1/device_requests/{user_code}/deny`.
+- A request that is no longer pending returns `404` (or `409 request_not_pending` if it changed during the call).
 
 **Abuse limits (RFC 8628 §5):**
 

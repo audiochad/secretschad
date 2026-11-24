@@ -9,7 +9,8 @@ use secrets_core::ports::UnixTime;
 use secrets_core::record::{HASH_LEN, Record};
 use secrets_core::wrap::Sealed;
 use secrets_server_app::{
-    AccessToken, Commit, Conflict, Health, KeyStore, Principal, ProjectStore, StoreError, TokenStore, Wrap,
+    AccessToken, Code, Commit, Conflict, DeviceOwner, DeviceRecord, DeviceRequest, DeviceStore, Health, KeyStore,
+    Principal, ProjectStore, RequestStatus, StoreError, StoredRequest, TokenStore, Wrap,
 };
 use tokio::sync::{Mutex, MutexGuard};
 use tokio_postgres::error::SqlState;
@@ -17,7 +18,7 @@ use tokio_postgres::{Client, Config, NoTls, Row, Transaction};
 
 pub use tokio_postgres::Config as PostgresConfig;
 
-const SCHEMA: &[&str] = &[include_str!("schema_v1.sql"), include_str!("schema_v2.sql")];
+const SCHEMA: &[&str] = &[include_str!("schema_v1.sql"), include_str!("schema_v2.sql"), include_str!("schema_v3.sql")];
 const MIGRATION_LOCK: i64 = 0x7365_6372_6574_7301;
 const KIND_USER: i16 = 0;
 const KIND_DEVICE: i16 = 1;
@@ -134,6 +135,63 @@ fn unsigned(n: i64) -> Result<u64, StoreError> {
     u64::try_from(n).map_err(backend)
 }
 
+const STATUS_PENDING: i16 = 0;
+const STATUS_APPROVED: i16 = 1;
+const STATUS_DENIED: i16 = 2;
+const STATUS_REDEEMED: i16 = 3;
+
+fn owner_parts(o: &DeviceOwner) -> (i16, &[u8]) {
+    match o {
+        DeviceOwner::User(u) => (KIND_USER, u.as_bytes()),
+        DeviceOwner::Machine(u) => (KIND_DEVICE, u.as_bytes()),
+    }
+}
+
+async fn approve(tx: &Transaction<'_>, user_code: &[u8; 32], device: &DeviceRecord) -> Result<(), StoreError> {
+    let (kind, owner) = owner_parts(&device.owner);
+    let changed = tx
+        .execute(
+            "UPDATE device_requests SET status = $1, approver = $2 WHERE user_code = $3 AND status = $4",
+            &[&STATUS_APPROVED, &owner, &user_code.as_slice(), &STATUS_PENDING],
+        )
+        .await
+        .map_err(backend)?;
+    if changed != 1 {
+        return Err(StoreError::Conflict(Conflict::State));
+    }
+    tx.execute(
+        "INSERT INTO devices (id, kind, owner, name, fpr, created, revoked) VALUES ($1, $2, $3, $4, $5, $6, $7)",
+        &[
+            &device.id.as_bytes().as_slice(),
+            &kind,
+            &owner,
+            &device.name,
+            &device.fpr.as_bytes().as_slice(),
+            &big(device.created.0)?,
+            &device.revoked,
+        ],
+    )
+    .await
+    .map(|_| ())
+    .map_err(on_unique(Conflict::Duplicate))
+}
+
+async fn apply_access(tx: &Transaction<'_>, c: &Commit<'_>, project: &[u8]) -> Result<(), StoreError> {
+    for change in c.access {
+        let (kind, who) = principal_parts(&change.principal);
+        let sql = if change.visible {
+            "INSERT INTO project_access (project, kind, principal) VALUES ($1, $2, $3) ON CONFLICT DO NOTHING"
+        } else {
+            "DELETE FROM project_access WHERE project = $1 AND kind = $2 AND principal = $3"
+        };
+        tx.execute(sql, &[&project, &kind, &who]).await.map_err(backend)?;
+    }
+    if let Some(approval) = c.approval {
+        approve(tx, approval.user_code, approval.device).await?;
+    }
+    Ok(())
+}
+
 async fn apply(tx: &Transaction<'_>, c: &Commit<'_>, entries: &[String], records: &[String]) -> Result<(), StoreError> {
     let conflict = |k| Err(StoreError::Conflict(k));
     let project = c.project.as_bytes().as_slice();
@@ -223,7 +281,7 @@ async fn apply(tx: &Transaction<'_>, c: &Commit<'_>, entries: &[String], records
             .await
             .map_err(on_unique(Conflict::Duplicate))?;
     }
-    Ok(())
+    apply_access(tx, c, project).await
 }
 
 impl KeyStore for PostgresStore {
@@ -398,12 +456,20 @@ impl TokenStore for PostgresStore {
     async fn access_token(&self, hash: &[u8; 32]) -> Result<Option<AccessToken>, StoreError> {
         let client = self.client().await?;
         let row = client
-            .query_opt("SELECT kind, principal, jkt, expires FROM access_tokens WHERE hash = $1", &[&hash.as_slice()])
+            .query_opt(
+                "SELECT kind, principal, jkt, expires, device FROM access_tokens WHERE hash = $1",
+                &[&hash.as_slice()],
+            )
             .await
             .map_err(backend)?;
         row.map(|r| {
             Ok(AccessToken {
                 principal: principal(&r, 0, 1)?,
+                device: r
+                    .try_get::<_, Option<&[u8]>>(4)
+                    .map_err(backend)?
+                    .map(|b| b.try_into().map(Id::from_bytes).map_err(backend))
+                    .transpose()?,
                 jkt: array(&r, 2)?,
                 expires: UnixTime(unsigned(r.try_get(3).map_err(backend)?)?),
             })
@@ -416,12 +482,175 @@ impl TokenStore for PostgresStore {
         let client = self.client().await?;
         client
             .execute(
-                "INSERT INTO access_tokens (hash, kind, principal, jkt, expires) VALUES ($1, $2, $3, $4, $5)",
-                &[&hash.as_slice(), &kind, &who, &token.jkt.as_slice(), &big(token.expires.0)?],
+                "INSERT INTO access_tokens (hash, kind, principal, jkt, expires, device) VALUES ($1, $2, $3, $4, $5, $6)",
+                &[
+                    &hash.as_slice(),
+                    &kind,
+                    &who,
+                    &token.jkt.as_slice(),
+                    &big(token.expires.0)?,
+                    &token.device.as_ref().map(|d| d.as_bytes().as_slice()),
+                ],
             )
             .await
             .map(|_| ())
             .map_err(on_unique(Conflict::Duplicate))
+    }
+}
+
+fn status_from(row: &Row) -> Result<RequestStatus, StoreError> {
+    match row.try_get::<_, i16>(1).map_err(backend)? {
+        STATUS_PENDING => Ok(RequestStatus::Pending),
+        STATUS_APPROVED => id::<User>(row, 2).map(RequestStatus::Approved),
+        STATUS_DENIED => Ok(RequestStatus::Denied),
+        STATUS_REDEEMED => Ok(RequestStatus::Redeemed),
+        _ => Err(StoreError::Backend),
+    }
+}
+
+impl DeviceStore for PostgresStore {
+    async fn create_device_request(
+        &self,
+        device_code: &[u8; 32],
+        user_code: &[u8; 32],
+        request: &DeviceRequest,
+    ) -> Result<(), StoreError> {
+        let body = serde_json::to_string(request).map_err(backend)?;
+        let client = self.client().await?;
+        client
+            .execute(
+                "INSERT INTO device_requests (device_code, user_code, body, status) VALUES ($1, $2, $3, $4)",
+                &[&device_code.as_slice(), &user_code.as_slice(), &body, &STATUS_PENDING],
+            )
+            .await
+            .map(|_| ())
+            .map_err(on_unique(Conflict::Duplicate))
+    }
+
+    async fn device_request(&self, code: Code<'_>) -> Result<Option<StoredRequest>, StoreError> {
+        let (sql, hash) = match code {
+            Code::Device(h) => {
+                ("SELECT body, status, approver, last_poll FROM device_requests WHERE device_code = $1", h)
+            }
+            Code::User(h) => ("SELECT body, status, approver, last_poll FROM device_requests WHERE user_code = $1", h),
+        };
+        let client = self.client().await?;
+        let row = client.query_opt(sql, &[&hash.as_slice()]).await.map_err(backend)?;
+        row.map(|r| {
+            Ok(StoredRequest {
+                request: serde_json::from_str(r.try_get::<_, &str>(0).map_err(backend)?).map_err(backend)?,
+                status: status_from(&r)?,
+                last_poll: r
+                    .try_get::<_, Option<i64>>(3)
+                    .map_err(backend)?
+                    .map(|t| unsigned(t).map(UnixTime))
+                    .transpose()?,
+            })
+        })
+        .transpose()
+    }
+
+    async fn record_poll(&self, device_code: &[u8; 32], now: UnixTime) -> Result<(), StoreError> {
+        let client = self.client().await?;
+        client
+            .execute(
+                "UPDATE device_requests SET last_poll = $1 WHERE device_code = $2",
+                &[&big(now.0)?, &device_code.as_slice()],
+            )
+            .await
+            .map(|_| ())
+            .map_err(backend)
+    }
+
+    async fn deny_device_request(&self, user_code: &[u8; 32]) -> Result<(), StoreError> {
+        let client = self.client().await?;
+        let changed = client
+            .execute(
+                "UPDATE device_requests SET status = $1 WHERE user_code = $2 AND status = $3",
+                &[&STATUS_DENIED, &user_code.as_slice(), &STATUS_PENDING],
+            )
+            .await
+            .map_err(backend)?;
+        if changed == 1 { Ok(()) } else { Err(StoreError::Conflict(Conflict::State)) }
+    }
+
+    async fn approve_user_device(
+        &self,
+        user_code: &[u8; 32],
+        device: &DeviceRecord,
+        envelope: &Sealed<64>,
+    ) -> Result<(), StoreError> {
+        let mut client = self.client().await?;
+        let tx = client.transaction().await.map_err(backend)?;
+        approve(&tx, user_code, device).await?;
+        tx.execute(
+            "INSERT INTO identity_envelopes (device, sealed) VALUES ($1, $2)",
+            &[&device.id.as_bytes().as_slice(), &envelope.to_vec()],
+        )
+        .await
+        .map_err(backend)?;
+        tx.commit().await.map_err(backend)
+    }
+
+    async fn redeem_device_request(&self, device_code: &[u8; 32]) -> Result<bool, StoreError> {
+        let client = self.client().await?;
+        client
+            .execute(
+                "UPDATE device_requests SET status = $1 WHERE device_code = $2 AND status = $3",
+                &[&STATUS_REDEEMED, &device_code.as_slice(), &STATUS_APPROVED],
+            )
+            .await
+            .map(|n| n == 1)
+            .map_err(backend)
+    }
+
+    async fn device(&self, device: &Id<Device>) -> Result<Option<DeviceRecord>, StoreError> {
+        let client = self.client().await?;
+        let row = client
+            .query_opt(
+                "SELECT kind, owner, name, fpr, created, revoked FROM devices WHERE id = $1",
+                &[&device.as_bytes().as_slice()],
+            )
+            .await
+            .map_err(backend)?;
+        row.map(|r| {
+            let owner: Id<User> = id(&r, 1)?;
+            Ok(DeviceRecord {
+                id: *device,
+                owner: if r.try_get::<_, i16>(0).map_err(backend)? == KIND_USER {
+                    DeviceOwner::User(owner)
+                } else {
+                    DeviceOwner::Machine(owner)
+                },
+                name: r.try_get(2).map_err(backend)?,
+                fpr: Fingerprint::from_bytes(array(&r, 3)?),
+                created: UnixTime(unsigned(r.try_get(4).map_err(backend)?)?),
+                revoked: r.try_get(5).map_err(backend)?,
+            })
+        })
+        .transpose()
+    }
+
+    async fn identity_envelope(&self, device: &Id<Device>) -> Result<Option<Sealed<64>>, StoreError> {
+        let client = self.client().await?;
+        let row = client
+            .query_opt("SELECT sealed FROM identity_envelopes WHERE device = $1", &[&device.as_bytes().as_slice()])
+            .await
+            .map_err(backend)?;
+        row.map(|r| Sealed::from_slice(r.try_get::<_, &[u8]>(0).map_err(backend)?).map_err(backend)).transpose()
+    }
+
+    async fn projects_for(&self, who: &Principal) -> Result<Vec<Id<Project>>, StoreError> {
+        let (kind, principal) = principal_parts(who);
+        let client = self.client().await?;
+        let rows = client
+            .query(
+                "SELECT project FROM project_access WHERE kind = $1 AND principal = $2 ORDER BY project",
+                &[&kind, &principal],
+            )
+            .await
+            .map_err(backend)?;
+        rows.iter().map(|r| id(r, 0)).collect()
     }
 }
 

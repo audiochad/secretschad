@@ -9,6 +9,7 @@ publish.workspace = true
 
 [dependencies]
 secrets-core.workspace = true
+serde.workspace = true
 sha2.workspace = true
 zeroize.workspace = true
 thiserror.workspace = true

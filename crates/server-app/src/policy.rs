@@ -5,7 +5,7 @@ use secrets_core::log::{Access, EntryBody, EnvStatus, ProjectState, SignedEntry}
 use secrets_core::record::{MAX_NAME_LEN, MAX_VALUE_LEN, Record, Writer, check_successor};
 
 use crate::error::AppError;
-use crate::ports::{Principal, Wrap};
+use crate::ports::{AccessChange, Principal, Wrap};
 
 const TAG_LEN: usize = 16;
 
@@ -161,4 +161,24 @@ pub fn check_rotation_records(
         check_successor(prev, record)?;
     }
     Ok(())
+}
+
+fn visible(state: &ProjectState) -> Vec<Principal> {
+    let mut out: Vec<Principal> = state
+        .members()
+        .iter()
+        .map(|m| Principal::User(m.user))
+        .chain(state.grants().iter().map(|g| Principal::Device(g.device)))
+        .collect();
+    out.sort_unstable();
+    out.dedup();
+    out
+}
+
+pub fn access_changes(before: Option<&ProjectState>, after: &ProjectState) -> Vec<AccessChange> {
+    let old = before.map_or_default(visible);
+    let new = visible(after);
+    let added = new.iter().filter(|p| !old.contains(p)).map(|p| AccessChange { principal: *p, visible: true });
+    let removed = old.iter().filter(|p| !new.contains(p)).map(|p| AccessChange { principal: *p, visible: false });
+    added.chain(removed).collect()
 }

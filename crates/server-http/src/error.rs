@@ -80,6 +80,9 @@ fn describe(f: Failure) -> Shape {
         Failure::App(AppError::Conflict(Conflict::Duplicate)) => {
             shape(StatusCode::CONFLICT, "duplicate", "Already exists")
         }
+        Failure::App(AppError::Conflict(Conflict::State)) => {
+            shape(StatusCode::CONFLICT, "request_not_pending", "The request is no longer pending")
+        }
         Failure::App(AppError::Precondition(head)) => Shape {
             head: Some(head),
             ..shape(StatusCode::PRECONDITION_FAILED, "log_head_mismatch", "Log head mismatch")
@@ -111,8 +114,8 @@ fn describe(f: Failure) -> Shape {
 }
 
 impl ApiError {
-    pub const fn new(issuer: Arc<str>, failure: Failure) -> Self {
-        Self { issuer, failure }
+    pub fn new(issuer: &str, failure: Failure) -> Self {
+        Self { issuer: issuer.into(), failure }
     }
 
     pub const fn failure(&self) -> Failure {

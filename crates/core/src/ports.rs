@@ -12,6 +12,13 @@ impl<C: Clock + ?Sized> Clock for &C {
     }
 }
 
+impl<C: Clock + ?Sized> Clock for alloc::sync::Arc<C> {
+    #[inline]
+    fn now(&self) -> UnixTime {
+        (**self).now()
+    }
+}
+
 #[derive(Clone, Copy, Debug)]
 pub struct FixedClock(pub UnixTime);
 

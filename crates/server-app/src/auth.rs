@@ -4,9 +4,12 @@ use secrets_core::jose::{DpopPolicy, verify_dpop};
 use secrets_core::ports::{Clock, UnixTime};
 use secrets_core::{Error, JwtError};
 use sha2::{Digest, Sha256};
-use zeroize::Zeroizing;
 
-use crate::ports::{Principal, ReplayGuard, StoreError, TokenStore};
+use secrets_core::id::{Device, Id};
+use secrets_core::jose::DpopProof;
+
+use crate::app::App;
+use crate::ports::{Ports, Principal, ReplayGuard, StoreError, TokenStore};
 
 pub const NONCE_WINDOW_SECS: u64 = 300;
 const NONCE_LEN: usize = 16;
@@ -43,23 +46,13 @@ pub fn token_hash(token: &str) -> [u8; 32] {
     Sha256::digest(token.as_bytes()).into()
 }
 
-pub struct Auth<T, G, C> {
-    tokens: T,
-    replay: G,
-    clock: C,
-    nonce_key: Zeroizing<[u8; 32]>,
-    issuer: Box<str>,
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct Caller {
+    pub principal: Principal,
+    pub device: Option<Id<Device>>,
 }
 
-impl<T: TokenStore, G: ReplayGuard, C: Clock + Send + Sync> Auth<T, G, C> {
-    pub fn new(tokens: T, replay: G, clock: C, nonce_key: [u8; 32], issuer: &str) -> Self {
-        Self { tokens, replay, clock, nonce_key: Zeroizing::new(nonce_key), issuer: issuer.into() }
-    }
-
-    pub const fn clock(&self) -> &C {
-        &self.clock
-    }
-
+impl<P: Ports> App<P> {
     fn nonce_at(&self, window: u64) -> String {
         let info = aad(b"secrets/v1/dpop-nonce", &[&window.to_be_bytes()]).unwrap_or_default();
         let prf = hkdf_sha256(self.nonce_key.as_ref(), None, &info).unwrap_or_default();
@@ -74,16 +67,21 @@ impl<T: TokenStore, G: ReplayGuard, C: Clock + Send + Sync> Auth<T, G, C> {
         self.nonce_at(self.window())
     }
 
-    pub async fn authenticate(&self, req: AuthRequest<'_>) -> Result<Principal, AuthError> {
-        let token = req.authorization.and_then(|a| a.strip_prefix("DPoP ")).ok_or(AuthError::Missing)?;
-        let proof = req.dpop.ok_or(AuthError::Missing)?;
-        let mut htu = String::with_capacity(self.issuer.len() + req.path.len());
-        htu.push_str(&self.issuer);
-        htu.push_str(req.path);
+    pub fn verify_proof(
+        &self,
+        method: &str,
+        path: &str,
+        access_token: Option<&str>,
+        proof: &str,
+    ) -> Result<DpopProof, AuthError> {
+        let issuer = &self.settings.issuer;
+        let mut htu = String::with_capacity(issuer.len() + path.len());
+        htu.push_str(issuer);
+        htu.push_str(path);
         let window = self.window();
         let (current, previous) = (self.nonce_at(window), self.nonce_at(window.saturating_sub(1)));
         let nonces = [current.as_str(), previous.as_str()];
-        let policy = DpopPolicy { htm: req.method, htu: &htu, access_token: Some(token), nonces: &nonces };
+        let policy = DpopPolicy { htm: method, htu: &htu, access_token, nonces: &nonces };
         let checked = verify_dpop(&self.clock, proof, policy).map_err(|e| match e {
             Error::Jwt(JwtError::Nonce) => AuthError::UseNonce,
             _ => AuthError::InvalidProof,
@@ -93,10 +91,17 @@ impl<T: TokenStore, G: ReplayGuard, C: Clock + Send + Sync> Auth<T, G, C> {
         if !self.replay.first_use(&checked.jti, now, until) {
             return Err(AuthError::InvalidProof);
         }
-        let record = self.tokens.access_token(&token_hash(token)).await?.ok_or(AuthError::InvalidToken)?;
-        if record.expires <= now || record.jkt != checked.jkt {
+        Ok(checked)
+    }
+
+    pub async fn authenticate(&self, req: AuthRequest<'_>) -> Result<Caller, AuthError> {
+        let token = req.authorization.and_then(|a| a.strip_prefix("DPoP ")).ok_or(AuthError::Missing)?;
+        let proof = req.dpop.ok_or(AuthError::Missing)?;
+        let checked = self.verify_proof(req.method, req.path, Some(token), proof)?;
+        let record = self.store.access_token(&token_hash(token)).await?.ok_or(AuthError::InvalidToken)?;
+        if record.expires <= self.clock.now() || record.jkt != checked.jkt {
             return Err(AuthError::InvalidToken);
         }
-        Ok(record.principal)
+        Ok(Caller { principal: record.principal, device: record.device })
     }
 }

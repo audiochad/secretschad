@@ -1,7 +1,8 @@
 use std::borrow::Cow;
 
-use secrets_core::id::{Env, Id, Secret};
+use secrets_core::id::{Device, Env, Id, Project, Secret, User};
 use secrets_core::keys::{EncryptionPublic, PublicKeys, VerifyingKey};
+use secrets_core::log::Access;
 use secrets_core::log::SignedEntry;
 use secrets_core::record::{HASH_LEN, Record, Writer};
 use secrets_core::wrap::Sealed;
@@ -110,6 +111,78 @@ pub struct Problem<'a> {
     pub head: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub secret_id: Option<Id<Secret>>,
+}
+
+#[derive(Clone, PartialEq, Eq, Debug, Serialize, Deserialize)]
+pub struct DeviceAuthorizationResponse {
+    pub device_code: String,
+    pub user_code: String,
+    pub verification_uri: String,
+    pub verification_uri_complete: String,
+    pub expires_in: u64,
+    pub interval: u64,
+}
+
+#[derive(Clone, PartialEq, Eq, Debug, Serialize, Deserialize)]
+pub struct TokenResponse {
+    pub access_token: String,
+    pub token_type: String,
+    pub expires_in: u64,
+    pub scope: String,
+    pub device_id: Id<Device>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub user_id: Option<Id<User>>,
+}
+
+#[derive(Clone, PartialEq, Eq, Debug, Serialize, Deserialize)]
+pub struct OAuthErrorResponse {
+    pub error: String,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Serialize, Deserialize)]
+pub struct EnvAccessDto {
+    pub env_id: Id<Env>,
+    pub access: Access,
+}
+
+#[derive(Clone, PartialEq, Eq, Debug, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "lowercase")]
+pub enum ScopeDto {
+    User,
+    Machine { project_id: Id<Project>, envs: Vec<EnvAccessDto> },
+}
+
+#[derive(Clone, PartialEq, Eq, Debug, Serialize, Deserialize)]
+pub struct DeviceRequestView {
+    pub device_id: Id<Device>,
+    pub device_name: String,
+    pub scope: ScopeDto,
+    pub fingerprint: String,
+    pub keys: PublicKeysDto,
+    pub client_info: String,
+    pub created: u64,
+    pub expires: u64,
+}
+
+#[derive(Clone, PartialEq, Eq, Debug, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "lowercase")]
+pub enum ApproveRequest {
+    User { envelope: Sealed<64> },
+    Machine { entries: Vec<SignedEntry>, wraps: Vec<WrapDto> },
+}
+
+#[derive(Clone, PartialEq, Eq, Debug, Serialize, Deserialize)]
+pub struct MeKeysResponse {
+    pub device_id: Id<Device>,
+    pub device_name: String,
+    pub user_id: Option<Id<User>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub envelope: Option<Sealed<64>>,
+}
+
+#[derive(Clone, PartialEq, Eq, Debug, Serialize, Deserialize)]
+pub struct ProjectsResponse<'a> {
+    pub projects: Cow<'a, [Id<Project>]>,
 }
 
 #[cfg(test)]

@@ -2,7 +2,11 @@ use secrets_core::id::{Id, Project};
 use secrets_core::log::{EntryBody, RotateReason};
 use secrets_core::ports::UnixTime;
 use secrets_core::record::{Record, Writer};
-use secrets_server_app::{AccessToken, Commit, Conflict, Principal, Store, StoreError};
+use secrets_core::wrap::Sealed;
+use secrets_server_app::{
+    AccessChange, AccessToken, Code, Commit, Conflict, DeviceOwner, DeviceRecord, DeviceRequest, MachineApproval,
+    Principal, RequestStatus, Scope, Store, StoreError,
+};
 
 use crate::fixtures::{
     DEVICE, ENV, ENV2, PROJECT, Person, RecordSpec, chain, device_keys, new_project, record, secret, wrap,
@@ -13,7 +17,15 @@ const OTHER: Id<Project> = Id::from_bytes([11; 16]);
 async fn seeded<S: Store>(store: &S, owner: &Person, project: &Id<Project>) {
     store.put_keys(&owner.public()).await.unwrap();
     let (entries, wraps) = new_project(owner, project);
-    let commit = Commit { project, expected_seq: 0, entries: &entries, wraps: &wraps, records: &[] };
+    let commit = Commit {
+        access: &[],
+        approval: None,
+        project,
+        expected_seq: 0,
+        entries: &entries,
+        wraps: &wraps,
+        records: &[],
+    };
     store.commit(commit).await.unwrap();
 }
 
@@ -33,7 +45,9 @@ fn rec(owner: &Person, project: &Id<Project>, n: u8, version: u64, prev: Option<
 }
 
 async fn write<S: Store>(store: &S, project: &Id<Project>, seq: u64, records: &[Record]) -> Result<(), StoreError> {
-    store.commit(Commit { project, expected_seq: seq, entries: &[], wraps: &[], records }).await
+    store
+        .commit(Commit { access: &[], approval: None, project, expected_seq: seq, entries: &[], wraps: &[], records })
+        .await
 }
 
 pub async fn empty_store<S: Store>(store: S) {
@@ -76,7 +90,15 @@ pub async fn stale_head_conflicts<S: Store>(store: S) {
     let owner = Person::new(1);
     seeded(&store, &owner, &PROJECT).await;
     let (entries, wraps) = new_project(&owner, &PROJECT);
-    let again = Commit { project: &PROJECT, expected_seq: 0, entries: &entries, wraps: &wraps, records: &[] };
+    let again = Commit {
+        access: &[],
+        approval: None,
+        project: &PROJECT,
+        expected_seq: 0,
+        entries: &entries,
+        wraps: &wraps,
+        records: &[],
+    };
     assert_eq!(store.commit(again).await, Err(StoreError::Conflict(Conflict::Head)));
     let r = rec(&owner, &PROJECT, 1, 1, None, "A");
     assert_eq!(write(&store, &PROJECT, 2, core::slice::from_ref(&r)).await, Err(StoreError::Conflict(Conflict::Head)));
@@ -98,6 +120,8 @@ pub async fn failed_commit_changes_nothing<S: Store>(store: S) {
     let dup = wrap(&PROJECT, &ENV, 1, owner.principal(), &owner.public());
     let r = rec(&owner, &PROJECT, 1, 1, None, "A");
     let commit = Commit {
+        access: &[],
+        approval: None,
         project: &PROJECT,
         expected_seq: 3,
         entries: &entries,
@@ -196,6 +220,8 @@ pub async fn rotation_commit_moves_every_secret<S: Store>(store: S) {
     };
     let (a2, b2) = (at2(1, &a1, "A"), at2(2, &b1, "B"));
     let commit = Commit {
+        access: &[],
+        approval: None,
         project: &PROJECT,
         expected_seq: 3,
         entries: &entries,
@@ -220,7 +246,15 @@ pub async fn wraps_filter_by_recipient_and_env<S: Store>(store: S) {
     let head = store.log_entries(&PROJECT).await.unwrap().last().unwrap().head().unwrap();
     let entries =
         chain(&owner, &PROJECT, Some(head), vec![EntryBody::ProjectRename { project_name: "renamed".into() }]);
-    let commit = Commit { project: &PROJECT, expected_seq: 3, entries: &entries, wraps: &[device_wrap], records: &[] };
+    let commit = Commit {
+        access: &[],
+        approval: None,
+        project: &PROJECT,
+        expected_seq: 3,
+        entries: &entries,
+        wraps: &[device_wrap],
+        records: &[],
+    };
     store.commit(commit).await.unwrap();
     assert_eq!(store.wraps(&PROJECT, &Principal::Device(DEVICE), None).await.unwrap(), vec![device_wrap]);
     assert_eq!(store.wraps(&PROJECT, &owner.principal(), None).await.unwrap().len(), 1);
@@ -250,15 +284,39 @@ pub async fn concurrent_commits_one_wins<S: Store>(store: S) {
     let owner = Person::new(1);
     store.put_keys(&owner.public()).await.unwrap();
     let (entries, wraps) = new_project(&owner, &PROJECT);
-    let create = Commit { project: &PROJECT, expected_seq: 0, entries: &entries, wraps: &wraps, records: &[] };
+    let create = Commit {
+        access: &[],
+        approval: None,
+        project: &PROJECT,
+        expected_seq: 0,
+        entries: &entries,
+        wraps: &wraps,
+        records: &[],
+    };
     let (a, b) = crate::join(store.commit(create), store.commit(create)).await;
     assert_eq!([a, b].iter().filter(|r| r.is_ok()).count(), 1);
     assert!([a, b].contains(&Err(StoreError::Conflict(Conflict::Head))));
     let head = entries.last().unwrap().head().unwrap();
     let first = chain(&owner, &PROJECT, Some(head), vec![EntryBody::ProjectRename { project_name: "one".into() }]);
     let second = chain(&owner, &PROJECT, Some(head), vec![EntryBody::ProjectRename { project_name: "two".into() }]);
-    let c1 = Commit { project: &PROJECT, expected_seq: 3, entries: &first, wraps: &[], records: &[] };
-    let c2 = Commit { project: &PROJECT, expected_seq: 3, entries: &second, wraps: &[], records: &[] };
+    let c1 = Commit {
+        access: &[],
+        approval: None,
+        project: &PROJECT,
+        expected_seq: 3,
+        entries: &first,
+        wraps: &[],
+        records: &[],
+    };
+    let c2 = Commit {
+        access: &[],
+        approval: None,
+        project: &PROJECT,
+        expected_seq: 3,
+        entries: &second,
+        wraps: &[],
+        records: &[],
+    };
     let (a, b) = crate::join(store.commit(c1), store.commit(c2)).await;
     assert_eq!([a, b].iter().filter(|r| r.is_ok()).count(), 1);
     assert!([a, b].contains(&Err(StoreError::Conflict(Conflict::Head))));
@@ -266,8 +324,13 @@ pub async fn concurrent_commits_one_wins<S: Store>(store: S) {
 }
 
 pub async fn access_tokens<S: Store>(store: S) {
-    let token = AccessToken { principal: Principal::Device(DEVICE), jkt: [7; 32], expires: UnixTime(1_800_000_000) };
-    let user_token = AccessToken { principal: Person::new(1).principal(), ..token };
+    let token = AccessToken {
+        principal: Principal::Device(DEVICE),
+        device: Some(DEVICE),
+        jkt: [7; 32],
+        expires: UnixTime(1_800_000_000),
+    };
+    let user_token = AccessToken { principal: Person::new(1).principal(), device: None, ..token };
     assert_eq!(store.access_token(&[1; 32]).await.unwrap(), None);
     store.put_access_token(&[1; 32], &token).await.unwrap();
     store.put_access_token(&[2; 32], &user_token).await.unwrap();
@@ -275,6 +338,152 @@ pub async fn access_tokens<S: Store>(store: S) {
     assert_eq!(store.access_token(&[2; 32]).await.unwrap(), Some(user_token));
     assert_eq!(store.put_access_token(&[1; 32], &user_token).await, Err(StoreError::Conflict(Conflict::Duplicate)));
     assert_eq!(store.access_token(&[1; 32]).await.unwrap(), Some(token));
+}
+
+fn device_request(n: u8) -> DeviceRequest {
+    DeviceRequest {
+        device_id: secrets_core::id::Id::from_bytes([n; 16]),
+        scope: Scope::User,
+        name: "laptop".into(),
+        fpr: device_keys().public().fingerprint(),
+        client_info: "secrets/0.1.0 linux-x86_64".into(),
+        created: 100,
+        expires: 700,
+    }
+}
+
+fn device_record(request: &DeviceRequest, owner: DeviceOwner) -> DeviceRecord {
+    DeviceRecord {
+        id: request.device_id,
+        owner,
+        name: request.name.clone(),
+        fpr: request.fpr,
+        created: UnixTime(200),
+        revoked: false,
+    }
+}
+
+pub async fn device_requests<S: Store>(store: S) {
+    let owner = Person::new(1);
+    let (a, b) = (device_request(40), device_request(41));
+    store.create_device_request(&[1; 32], &[2; 32], &a).await.unwrap();
+    assert_eq!(
+        store.create_device_request(&[1; 32], &[3; 32], &b).await,
+        Err(StoreError::Conflict(Conflict::Duplicate))
+    );
+    assert_eq!(
+        store.create_device_request(&[4; 32], &[2; 32], &b).await,
+        Err(StoreError::Conflict(Conflict::Duplicate))
+    );
+    let by_device = store.device_request(Code::Device(&[1; 32])).await.unwrap().unwrap();
+    assert_eq!(
+        (by_device.request.clone(), by_device.status, by_device.last_poll),
+        (a.clone(), RequestStatus::Pending, None)
+    );
+    assert_eq!(store.device_request(Code::User(&[2; 32])).await.unwrap(), Some(by_device));
+    assert_eq!(store.device_request(Code::User(&[1; 32])).await.unwrap(), None);
+    store.record_poll(&[1; 32], UnixTime(150)).await.unwrap();
+    assert_eq!(store.device_request(Code::Device(&[1; 32])).await.unwrap().unwrap().last_poll, Some(UnixTime(150)));
+    assert!(!store.redeem_device_request(&[1; 32]).await.unwrap());
+    store.deny_device_request(&[2; 32]).await.unwrap();
+    assert_eq!(store.device_request(Code::Device(&[1; 32])).await.unwrap().unwrap().status, RequestStatus::Denied);
+    assert_eq!(store.deny_device_request(&[2; 32]).await, Err(StoreError::Conflict(Conflict::State)));
+    let envelope = Sealed { enc: [5; 32], ciphertext: [6; 64], tag: [7; 16] };
+    let denied = device_record(&a, DeviceOwner::User(owner.id));
+    assert_eq!(
+        store.approve_user_device(&[2; 32], &denied, &envelope).await,
+        Err(StoreError::Conflict(Conflict::State))
+    );
+    assert_eq!(store.device(&a.device_id).await.unwrap(), None);
+
+    store.create_device_request(&[8; 32], &[9; 32], &b).await.unwrap();
+    let device = device_record(&b, DeviceOwner::User(owner.id));
+    store.approve_user_device(&[9; 32], &device, &envelope).await.unwrap();
+    assert_eq!(
+        store.device_request(Code::Device(&[8; 32])).await.unwrap().unwrap().status,
+        RequestStatus::Approved(owner.id)
+    );
+    assert_eq!(store.device(&b.device_id).await.unwrap(), Some(device.clone()));
+    assert_eq!(store.identity_envelope(&b.device_id).await.unwrap(), Some(envelope));
+    assert_eq!(
+        store.approve_user_device(&[9; 32], &device, &envelope).await,
+        Err(StoreError::Conflict(Conflict::State))
+    );
+    assert!(store.redeem_device_request(&[8; 32]).await.unwrap());
+    assert!(!store.redeem_device_request(&[8; 32]).await.unwrap());
+    assert_eq!(store.device_request(Code::Device(&[8; 32])).await.unwrap().unwrap().status, RequestStatus::Redeemed);
+}
+
+pub async fn machine_approval_and_project_index<S: Store>(store: S) {
+    let owner = Person::new(1);
+    store.put_keys(&owner.public()).await.unwrap();
+    let (entries, wraps) = new_project(&owner, &PROJECT);
+    let me = [AccessChange { principal: owner.principal(), visible: true }];
+    let create = Commit {
+        access: &me,
+        approval: None,
+        project: &PROJECT,
+        expected_seq: 0,
+        entries: &entries,
+        wraps: &wraps,
+        records: &[],
+    };
+    store.commit(create).await.unwrap();
+    assert_eq!(store.projects_for(&owner.principal()).await.unwrap(), vec![PROJECT]);
+    assert_eq!(store.projects_for(&Principal::Device(DEVICE)).await.unwrap(), vec![]);
+
+    let mut request = device_request(30);
+    request.device_id = DEVICE;
+    store.create_device_request(&[1; 32], &[2; 32], &request).await.unwrap();
+    let device = device_record(&request, DeviceOwner::Machine(owner.id));
+    let head = entries.last().unwrap().head().unwrap();
+    let grant = chain(&owner, &PROJECT, Some(head), vec![EntryBody::ProjectRename { project_name: "granted".into() }]);
+    let add = [AccessChange { principal: Principal::Device(DEVICE), visible: true }];
+    let approval = MachineApproval { user_code: &[2; 32], device: &device };
+    let commit = Commit {
+        access: &add,
+        approval: Some(approval),
+        project: &PROJECT,
+        expected_seq: 3,
+        entries: &grant,
+        wraps: &[],
+        records: &[],
+    };
+    store.commit(commit).await.unwrap();
+    assert_eq!(store.device(&DEVICE).await.unwrap(), Some(device.clone()));
+    assert_eq!(
+        store.device_request(Code::User(&[2; 32])).await.unwrap().unwrap().status,
+        RequestStatus::Approved(owner.id)
+    );
+    assert_eq!(store.projects_for(&Principal::Device(DEVICE)).await.unwrap(), vec![PROJECT]);
+
+    let head = grant.last().unwrap().head().unwrap();
+    let again = chain(&owner, &PROJECT, Some(head), vec![EntryBody::ProjectRename { project_name: "again".into() }]);
+    let commit = Commit {
+        access: &[],
+        approval: Some(approval),
+        project: &PROJECT,
+        expected_seq: 4,
+        entries: &again,
+        wraps: &[],
+        records: &[],
+    };
+    assert!(store.commit(commit).await.is_err());
+    assert_eq!(store.log_entries(&PROJECT).await.unwrap().len(), 4);
+
+    let remove = [AccessChange { principal: Principal::Device(DEVICE), visible: false }];
+    let commit = Commit {
+        access: &remove,
+        approval: None,
+        project: &PROJECT,
+        expected_seq: 4,
+        entries: &again,
+        wraps: &[],
+        records: &[],
+    };
+    store.commit(commit).await.unwrap();
+    assert_eq!(store.projects_for(&Principal::Device(DEVICE)).await.unwrap(), vec![]);
+    assert_eq!(store.projects_for(&owner.principal()).await.unwrap(), vec![PROJECT]);
 }
 
 #[macro_export]
@@ -293,7 +502,9 @@ macro_rules! conformance {
             wraps_filter_by_recipient_and_env,
             projects_are_isolated,
             concurrent_commits_one_wins,
-            access_tokens
+            access_tokens,
+            device_requests,
+            machine_approval_and_project_index
         );
     };
     (@each $make:expr, $block_on:path; $($name:ident),*) => {

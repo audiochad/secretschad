@@ -5,36 +5,31 @@ use axum::extract::{FromRequest, FromRequestParts, Request};
 use axum::http::StatusCode;
 use axum::http::header::AUTHORIZATION;
 use axum::http::request::Parts;
-use secrets_server_app::{AuthError, AuthRequest, Principal};
+use secrets_server_app::{App, AuthError, AuthRequest, Caller, Ports};
 use serde::de::DeserializeOwned;
 
+use crate::Fail;
 use crate::error::{ApiError, Failure};
-use crate::{Ports, Services};
 
-pub struct Authed(pub Principal);
+pub struct Authed(pub Caller);
 
-impl<P: Ports> FromRequestParts<Arc<Services<P>>> for Authed {
+impl<P: Ports> FromRequestParts<Arc<App<P>>> for Authed {
     type Rejection = ApiError;
 
-    async fn from_request_parts(parts: &mut Parts, s: &Arc<Services<P>>) -> Result<Self, ApiError> {
-        let mut proofs = parts.headers.get_all("dpop").iter();
-        let dpop = match (proofs.next(), proofs.next()) {
-            (Some(v), None) => v.to_str().ok(),
-            (None, _) => None,
-            (Some(_), Some(_)) => return Err(s.fail(AuthError::InvalidProof)),
-        };
+    async fn from_request_parts(parts: &mut Parts, s: &Arc<App<P>>) -> Result<Self, ApiError> {
+        let dpop = dpop_header(&parts.headers).map_err(|e| s.fail(e))?;
         let authorization = parts.headers.get(AUTHORIZATION).and_then(|v| v.to_str().ok());
         let req = AuthRequest { method: parts.method.as_str(), path: parts.uri.path(), authorization, dpop };
-        s.auth.authenticate(req).await.map(Authed).map_err(|e| s.fail(e))
+        s.authenticate(req).await.map(Authed).map_err(|e| s.fail(e))
     }
 }
 
 pub struct Body<T>(pub T);
 
-impl<P: Ports, T: DeserializeOwned> FromRequest<Arc<Services<P>>> for Body<T> {
+impl<P: Ports, T: DeserializeOwned> FromRequest<Arc<App<P>>> for Body<T> {
     type Rejection = ApiError;
 
-    async fn from_request(req: Request, s: &Arc<Services<P>>) -> Result<Self, ApiError> {
+    async fn from_request(req: Request, s: &Arc<App<P>>) -> Result<Self, ApiError> {
         match Json::<T>::from_request(req, s).await {
             Ok(Json(v)) => Ok(Self(v)),
             Err(r) => Err(s.fail(match r.status() {
@@ -43,5 +38,14 @@ impl<P: Ports, T: DeserializeOwned> FromRequest<Arc<Services<P>>> for Body<T> {
                 _ => Failure::BadRequest,
             })),
         }
+    }
+}
+
+pub fn dpop_header(parts: &axum::http::HeaderMap) -> Result<Option<&str>, AuthError> {
+    let mut proofs = parts.get_all("dpop").iter();
+    match (proofs.next(), proofs.next()) {
+        (Some(v), None) => Ok(v.to_str().ok()),
+        (None, _) => Ok(None),
+        (Some(_), Some(_)) => Err(AuthError::InvalidProof),
     }
 }

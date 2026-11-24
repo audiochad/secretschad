@@ -8,19 +8,19 @@ use axum::middleware::Next;
 use axum::response::{IntoResponse, Response};
 use secrets_api::{
     AppendLogRequest, CreateProjectRequest, Discovery, HeadResponse, KeysResponse, LogResponse, PROTOCOL_VERSION,
-    PublicKeysDto, RecordsResponse, WrapDto, WrapsResponse, WriteRecordsRequest,
+    ProjectsResponse, PublicKeysDto, RecordsResponse, WrapDto, WrapsResponse, WriteRecordsRequest,
 };
 use secrets_core::encoding::b64_decode_array;
 use secrets_core::id::{Env, Id, IdKind, Project, Secret};
 use secrets_core::log::Head;
 use secrets_core::record::{Record, Writer};
-use secrets_server_app::{Health, Principal, Wrap};
+use secrets_server_app::{App, Health, Ports, Principal, Wrap};
 
+use crate::Fail;
 use crate::error::{ApiError, Failure};
 use crate::extract::{Authed, Body};
-use crate::{Ports, Services};
 
-type St<P> = State<Arc<Services<P>>>;
+type St<P> = State<Arc<App<P>>>;
 type Result<T> = core::result::Result<T, ApiError>;
 
 const fn principal(w: Writer) -> Principal {
@@ -30,7 +30,7 @@ const fn principal(w: Writer) -> Principal {
     }
 }
 
-fn to_wrap(w: &WrapDto) -> Wrap {
+pub(crate) fn to_wrap(w: &WrapDto) -> Wrap {
     Wrap { env: w.env_id, epoch: w.epoch, recipient: principal(w.recipient), sealed: w.sealed }
 }
 
@@ -46,7 +46,7 @@ fn query<'a>(raw: Option<&'a str>, key: &str) -> Option<&'a str> {
     raw?.split('&').filter_map(|kv| kv.split_once('=')).find(|(k, _)| *k == key).map(|(_, v)| v)
 }
 
-fn id<P: Ports, K: IdKind>(s: &Services<P>, raw: &str) -> Result<Id<K>> {
+pub(crate) fn id<P: Ports, K: IdKind>(s: &App<P>, raw: &str) -> Result<Id<K>> {
     Id::parse(raw).map_err(|_| s.fail(Failure::NotFound))
 }
 
@@ -54,7 +54,7 @@ fn records(list: Vec<Record>) -> Json<RecordsResponse<'static>> {
     Json(RecordsResponse { records: Cow::Owned(list) })
 }
 
-fn if_match<P: Ports>(s: &Services<P>, headers: &HeaderMap) -> Result<u64> {
+fn if_match<P: Ports>(s: &App<P>, headers: &HeaderMap) -> Result<u64> {
     let value = headers.get(header::IF_MATCH).ok_or_else(|| s.fail(Failure::PreconditionRequired))?;
     value
         .to_str()
@@ -67,7 +67,7 @@ fn if_match<P: Ports>(s: &Services<P>, headers: &HeaderMap) -> Result<u64> {
 
 pub async fn nonce_header<P: Ports>(State(s): St<P>, req: Request, next: Next) -> Response {
     let mut res = next.run(req).await;
-    if let Ok(nonce) = HeaderValue::from_str(&s.auth.nonce()) {
+    if let Ok(nonce) = HeaderValue::from_str(&s.nonce()) {
         res.headers_mut().insert("dpop-nonce", nonce);
     }
     res
@@ -78,8 +78,8 @@ pub async fn not_found<P: Ports>(State(s): St<P>) -> ApiError {
 }
 
 pub async fn discovery<P: Ports>(State(s): St<P>) -> Json<Discovery<'static>> {
-    let issuer = &s.site.issuer;
-    let web = &s.site.web_app;
+    let issuer = &s.settings().issuer;
+    let web = &s.settings().web_app;
     Json(Discovery {
         issuer: Cow::Owned(issuer.to_string()),
         api_base: Cow::Owned(format!("{issuer}/v1")),
@@ -89,27 +89,32 @@ pub async fn discovery<P: Ports>(State(s): St<P>) -> Json<Discovery<'static>> {
         verification_uri: Cow::Owned(format!("{web}/device")),
         protocol_versions: Cow::Owned(vec![Cow::Borrowed(PROTOCOL_VERSION)]),
         dpop_signing_alg_values_supported: Cow::Owned(vec![Cow::Borrowed("EdDSA")]),
-        server_version: Cow::Borrowed(s.site.server_version),
+        server_version: Cow::Borrowed(s.settings().server_version),
     })
 }
 
 pub async fn health<P: Ports>(State(s): St<P>) -> Result<&'static str> {
-    s.app.store().ping().await.map(|()| "ok").map_err(|e| s.fail(secrets_server_app::AppError::from(e)))
+    s.store().ping().await.map(|()| "ok").map_err(|e| s.fail(secrets_server_app::AppError::from(e)))
+}
+
+pub async fn projects<P: Ports>(State(s): St<P>, Authed(caller): Authed) -> Result<Json<ProjectsResponse<'static>>> {
+    let list = s.projects(&caller).await.map_err(|e| s.fail(e))?;
+    Ok(Json(ProjectsResponse { projects: Cow::Owned(list) }))
 }
 
 pub async fn create_project<P: Ports>(
     State(s): St<P>,
-    Authed(who): Authed,
+    Authed(caller): Authed,
     Body(req): Body<CreateProjectRequest>,
 ) -> Result<Response> {
     let wraps: Vec<Wrap> = req.wraps.iter().map(to_wrap).collect();
-    let h = s.app.create_project(&who, &req.entries, &wraps).await.map_err(|e| s.fail(e))?;
+    let h = s.create_project(&caller.principal, &req.entries, &wraps).await.map_err(|e| s.fail(e))?;
     Ok((StatusCode::CREATED, head(h)).into_response())
 }
 
 pub async fn log<P: Ports>(
     State(s): St<P>,
-    Authed(who): Authed,
+    Authed(caller): Authed,
     Path(p): Path<String>,
     RawQuery(q): RawQuery,
 ) -> Result<Json<LogResponse<'static>>> {
@@ -118,13 +123,13 @@ pub async fn log<P: Ports>(
         Some(v) => v.parse().map_err(|_| s.fail(Failure::BadRequest))?,
         None => 0,
     };
-    let entries = s.app.log(&who, &project, after).await.map_err(|e| s.fail(e))?;
+    let entries = s.log(&caller.principal, &project, after).await.map_err(|e| s.fail(e))?;
     Ok(Json(LogResponse { entries: Cow::Owned(entries) }))
 }
 
 pub async fn append_log<P: Ports>(
     State(s): St<P>,
-    Authed(who): Authed,
+    Authed(caller): Authed,
     Path(p): Path<String>,
     headers: HeaderMap,
     Body(req): Body<AppendLogRequest>,
@@ -132,46 +137,48 @@ pub async fn append_log<P: Ports>(
     let project: Id<Project> = id(&s, &p)?;
     let expected = if_match(&s, &headers)?;
     let wraps: Vec<Wrap> = req.wraps.iter().map(to_wrap).collect();
-    let h =
-        s.app.append_log(&who, &project, expected, &req.entries, &wraps, &req.records).await.map_err(|e| s.fail(e))?;
+    let h = s
+        .append_log(&caller.principal, &project, expected, &req.entries, &wraps, &req.records)
+        .await
+        .map_err(|e| s.fail(e))?;
     Ok(head(h))
 }
 
 pub async fn project_keys<P: Ports>(
     State(s): St<P>,
-    Authed(who): Authed,
+    Authed(caller): Authed,
     Path(p): Path<String>,
 ) -> Result<Json<KeysResponse<'static>>> {
     let project: Id<Project> = id(&s, &p)?;
-    let keys = s.app.project_keys(&who, &project).await.map_err(|e| s.fail(e))?;
+    let keys = s.project_keys(&caller.principal, &project).await.map_err(|e| s.fail(e))?;
     Ok(Json(KeysResponse { keys: Cow::Owned(keys.iter().map(PublicKeysDto::from).collect()) }))
 }
 
 pub async fn wraps<P: Ports>(
     State(s): St<P>,
-    Authed(who): Authed,
+    Authed(caller): Authed,
     Path(p): Path<String>,
     RawQuery(q): RawQuery,
 ) -> Result<Json<WrapsResponse<'static>>> {
     let project: Id<Project> = id(&s, &p)?;
     let env: Option<Id<Env>> = query(q.as_deref(), "env").map(|e| id(&s, e)).transpose()?;
-    let list = s.app.wraps(&who, &project, env.as_ref()).await.map_err(|e| s.fail(e))?;
+    let list = s.wraps(&caller.principal, &project, env.as_ref()).await.map_err(|e| s.fail(e))?;
     Ok(Json(WrapsResponse { wraps: Cow::Owned(list.iter().map(to_dto).collect()) }))
 }
 
 pub async fn secrets<P: Ports>(
     State(s): St<P>,
-    Authed(who): Authed,
+    Authed(caller): Authed,
     Path((p, e)): Path<(String, String)>,
     RawQuery(q): RawQuery,
 ) -> Result<Json<RecordsResponse<'static>>> {
     let (project, env): (Id<Project>, Id<Env>) = (id(&s, &p)?, id(&s, &e)?);
     if let Some(raw) = query(q.as_deref(), "name_hmac") {
         let hmac = b64_decode_array(raw).map_err(|_| s.fail(Failure::BadRequest))?;
-        let found = s.app.record_by_name(&who, &project, &env, &hmac).await.map_err(|e| s.fail(e))?;
+        let found = s.record_by_name(&caller.principal, &project, &env, &hmac).await.map_err(|e| s.fail(e))?;
         return Ok(records(vec![found]));
     }
-    let mut list = s.app.latest_records(&who, &project, &env).await.map_err(|e| s.fail(e))?;
+    let mut list = s.latest_records(&caller.principal, &project, &env).await.map_err(|e| s.fail(e))?;
     if query(q.as_deref(), "values") == Some("0") {
         for r in &mut list {
             r.body.nonce.clear();
@@ -183,40 +190,40 @@ pub async fn secrets<P: Ports>(
 
 pub async fn write_secrets<P: Ports>(
     State(s): St<P>,
-    Authed(who): Authed,
+    Authed(caller): Authed,
     Path((p, e)): Path<(String, String)>,
     Body(req): Body<WriteRecordsRequest>,
 ) -> Result<StatusCode> {
     let (project, env): (Id<Project>, Id<Env>) = (id(&s, &p)?, id(&s, &e)?);
-    s.app.write_records(&who, &project, &env, &req.records).await.map_err(|e| s.fail(e))?;
+    s.write_records(&caller.principal, &project, &env, &req.records).await.map_err(|e| s.fail(e))?;
     Ok(StatusCode::NO_CONTENT)
 }
 
 pub async fn secret<P: Ports>(
     State(s): St<P>,
-    Authed(who): Authed,
+    Authed(caller): Authed,
     Path((p, e, sec)): Path<(String, String, String)>,
 ) -> Result<Json<Record>> {
     let (project, env, secret): (Id<Project>, Id<Env>, Id<Secret>) = (id(&s, &p)?, id(&s, &e)?, id(&s, &sec)?);
-    s.app.latest_record(&who, &project, &env, &secret).await.map(Json).map_err(|e| s.fail(e))
+    s.latest_record(&caller.principal, &project, &env, &secret).await.map(Json).map_err(|e| s.fail(e))
 }
 
 pub async fn versions<P: Ports>(
     State(s): St<P>,
-    Authed(who): Authed,
+    Authed(caller): Authed,
     Path((p, e, sec)): Path<(String, String, String)>,
 ) -> Result<Json<RecordsResponse<'static>>> {
     let (project, env, secret): (Id<Project>, Id<Env>, Id<Secret>) = (id(&s, &p)?, id(&s, &e)?, id(&s, &sec)?);
-    s.app.record_versions(&who, &project, &env, &secret).await.map(records).map_err(|e| s.fail(e))
+    s.record_versions(&caller.principal, &project, &env, &secret).await.map(records).map_err(|e| s.fail(e))
 }
 
 pub async fn version<P: Ports>(
     State(s): St<P>,
-    Authed(who): Authed,
+    Authed(caller): Authed,
     Path((p, e, sec, v)): Path<(String, String, String, String)>,
 ) -> Result<Json<Record>> {
     let (project, env, secret): (Id<Project>, Id<Env>, Id<Secret>) = (id(&s, &p)?, id(&s, &e)?, id(&s, &sec)?);
     let wanted: u64 = v.parse().map_err(|_| s.fail(Failure::NotFound))?;
-    let list = s.app.record_versions(&who, &project, &env, &secret).await.map_err(|e| s.fail(e))?;
+    let list = s.record_versions(&caller.principal, &project, &env, &secret).await.map_err(|e| s.fail(e))?;
     list.into_iter().find(|r| r.body.version == wanted).map(Json).ok_or_else(|| s.fail(Failure::NotFound))
 }

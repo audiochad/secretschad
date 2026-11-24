@@ -4,10 +4,12 @@ use std::sync::Arc;
 use secrets_core::fingerprint::Fingerprint;
 use secrets_core::id::{Device, Env, Id, Project, Secret, User};
 use secrets_core::keys::PublicKeys;
+use secrets_core::log::Access;
 use secrets_core::log::SignedEntry;
-use secrets_core::ports::UnixTime;
+use secrets_core::ports::{Clock, UnixTime};
 use secrets_core::record::{HASH_LEN, Record, Writer};
 use secrets_core::wrap::Sealed;
+use serde::{Deserialize, Serialize};
 
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Debug)]
 pub enum Principal {
@@ -39,6 +41,7 @@ pub enum Conflict {
     Version,
     Name(Id<Secret>),
     Duplicate,
+    State,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug, thiserror::Error)]
@@ -49,6 +52,18 @@ pub enum StoreError {
     Backend,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct AccessChange {
+    pub principal: Principal,
+    pub visible: bool,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct MachineApproval<'a> {
+    pub user_code: &'a [u8; 32],
+    pub device: &'a DeviceRecord,
+}
+
 #[derive(Clone, Copy, Debug)]
 pub struct Commit<'a> {
     pub project: &'a Id<Project>,
@@ -56,6 +71,76 @@ pub struct Commit<'a> {
     pub entries: &'a [SignedEntry],
     pub wraps: &'a [Wrap],
     pub records: &'a [Record],
+    pub access: &'a [AccessChange],
+    pub approval: Option<MachineApproval<'a>>,
+}
+
+impl<'a> Commit<'a> {
+    pub const fn new(project: &'a Id<Project>, expected_seq: u64) -> Self {
+        Self { project, expected_seq, entries: &[], wraps: &[], records: &[], access: &[], approval: None }
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Serialize, Deserialize)]
+#[serde(tag = "kind", content = "user", rename_all = "lowercase")]
+pub enum DeviceOwner {
+    User(Id<User>),
+    Machine(Id<User>),
+}
+
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub struct DeviceRecord {
+    pub id: Id<Device>,
+    pub owner: DeviceOwner,
+    pub name: String,
+    pub fpr: Fingerprint,
+    pub created: UnixTime,
+    pub revoked: bool,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Serialize, Deserialize)]
+pub struct EnvAccess {
+    pub env: Id<Env>,
+    pub access: Access,
+}
+
+#[derive(Clone, PartialEq, Eq, Debug, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "lowercase")]
+pub enum Scope {
+    User,
+    Machine { project: Id<Project>, envs: Vec<EnvAccess> },
+}
+
+#[derive(Clone, PartialEq, Eq, Debug, Serialize, Deserialize)]
+pub struct DeviceRequest {
+    pub device_id: Id<Device>,
+    pub scope: Scope,
+    pub name: String,
+    pub fpr: Fingerprint,
+    pub client_info: String,
+    pub created: u64,
+    pub expires: u64,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum RequestStatus {
+    Pending,
+    Approved(Id<User>),
+    Denied,
+    Redeemed,
+}
+
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub struct StoredRequest {
+    pub request: DeviceRequest,
+    pub status: RequestStatus,
+    pub last_poll: Option<UnixTime>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Code<'a> {
+    Device(&'a [u8; 32]),
+    User(&'a [u8; 32]),
 }
 
 pub trait Health: Send + Sync {
@@ -118,6 +203,7 @@ pub trait ProjectStore: Send + Sync {
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct AccessToken {
     pub principal: Principal,
+    pub device: Option<Id<Device>>,
     pub jkt: [u8; 32],
     pub expires: UnixTime,
 }
@@ -136,9 +222,54 @@ pub trait ReplayGuard: Send + Sync {
     fn first_use(&self, jti: &str, now: UnixTime, until: UnixTime) -> bool;
 }
 
-pub trait Store: Health + KeyStore + ProjectStore + TokenStore {}
+pub trait DeviceStore: Send + Sync {
+    fn create_device_request(
+        &self,
+        device_code: &[u8; 32],
+        user_code: &[u8; 32],
+        request: &DeviceRequest,
+    ) -> impl Future<Output = Result<(), StoreError>> + Send;
 
-impl<T: Health + KeyStore + ProjectStore + TokenStore> Store for T {}
+    fn device_request(&self, code: Code<'_>) -> impl Future<Output = Result<Option<StoredRequest>, StoreError>> + Send;
+
+    fn record_poll(&self, device_code: &[u8; 32], now: UnixTime)
+    -> impl Future<Output = Result<(), StoreError>> + Send;
+
+    fn deny_device_request(&self, user_code: &[u8; 32]) -> impl Future<Output = Result<(), StoreError>> + Send;
+
+    fn approve_user_device(
+        &self,
+        user_code: &[u8; 32],
+        device: &DeviceRecord,
+        envelope: &Sealed<64>,
+    ) -> impl Future<Output = Result<(), StoreError>> + Send;
+
+    fn redeem_device_request(&self, device_code: &[u8; 32]) -> impl Future<Output = Result<bool, StoreError>> + Send;
+
+    fn device(&self, id: &Id<Device>) -> impl Future<Output = Result<Option<DeviceRecord>, StoreError>> + Send;
+
+    fn identity_envelope(
+        &self,
+        device: &Id<Device>,
+    ) -> impl Future<Output = Result<Option<Sealed<64>>, StoreError>> + Send;
+
+    fn projects_for(&self, who: &Principal) -> impl Future<Output = Result<Vec<Id<Project>>, StoreError>> + Send;
+}
+
+pub trait Random: Send + Sync {
+    fn fill(&self, buf: &mut [u8]);
+}
+
+pub trait Ports: Send + Sync + 'static {
+    type Store: Store + 'static;
+    type Replay: ReplayGuard + 'static;
+    type Clock: Clock + Send + Sync + 'static;
+    type Random: Random + 'static;
+}
+
+pub trait Store: Health + KeyStore + ProjectStore + TokenStore + DeviceStore {}
+
+impl<T: Health + KeyStore + ProjectStore + TokenStore + DeviceStore> Store for T {}
 
 impl<T: Health + ?Sized> Health for Arc<T> {
     fn ping(&self) -> impl Future<Output = Result<(), StoreError>> + Send {
@@ -230,5 +361,60 @@ impl<T: ProjectStore + ?Sized> ProjectStore for Arc<T> {
 
     fn commit(&self, commit: Commit<'_>) -> impl Future<Output = Result<(), StoreError>> + Send {
         (**self).commit(commit)
+    }
+}
+
+impl<T: DeviceStore + ?Sized> DeviceStore for Arc<T> {
+    fn create_device_request(
+        &self,
+        device_code: &[u8; 32],
+        user_code: &[u8; 32],
+        request: &DeviceRequest,
+    ) -> impl Future<Output = Result<(), StoreError>> + Send {
+        (**self).create_device_request(device_code, user_code, request)
+    }
+
+    fn device_request(&self, code: Code<'_>) -> impl Future<Output = Result<Option<StoredRequest>, StoreError>> + Send {
+        (**self).device_request(code)
+    }
+
+    fn record_poll(
+        &self,
+        device_code: &[u8; 32],
+        now: UnixTime,
+    ) -> impl Future<Output = Result<(), StoreError>> + Send {
+        (**self).record_poll(device_code, now)
+    }
+
+    fn deny_device_request(&self, user_code: &[u8; 32]) -> impl Future<Output = Result<(), StoreError>> + Send {
+        (**self).deny_device_request(user_code)
+    }
+
+    fn approve_user_device(
+        &self,
+        user_code: &[u8; 32],
+        device: &DeviceRecord,
+        envelope: &Sealed<64>,
+    ) -> impl Future<Output = Result<(), StoreError>> + Send {
+        (**self).approve_user_device(user_code, device, envelope)
+    }
+
+    fn redeem_device_request(&self, device_code: &[u8; 32]) -> impl Future<Output = Result<bool, StoreError>> + Send {
+        (**self).redeem_device_request(device_code)
+    }
+
+    fn device(&self, id: &Id<Device>) -> impl Future<Output = Result<Option<DeviceRecord>, StoreError>> + Send {
+        (**self).device(id)
+    }
+
+    fn identity_envelope(
+        &self,
+        device: &Id<Device>,
+    ) -> impl Future<Output = Result<Option<Sealed<64>>, StoreError>> + Send {
+        (**self).identity_envelope(device)
+    }
+
+    fn projects_for(&self, who: &Principal) -> impl Future<Output = Result<Vec<Id<Project>>, StoreError>> + Send {
+        (**self).projects_for(who)
     }
 }

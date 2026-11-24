@@ -25,3 +25,26 @@ impl rand_core::TryRng for SeqRng {
 }
 
 impl rand_core::TryCryptoRng for SeqRng {}
+
+#[derive(Debug, Default)]
+pub struct ManualClock(core::sync::atomic::AtomicU64);
+
+impl ManualClock {
+    pub const fn new(now: u64) -> Self {
+        Self(core::sync::atomic::AtomicU64::new(now))
+    }
+
+    pub fn set(&self, now: u64) {
+        self.0.store(now, core::sync::atomic::Ordering::Relaxed);
+    }
+
+    pub fn advance(&self, secs: u64) {
+        self.0.fetch_add(secs, core::sync::atomic::Ordering::Relaxed);
+    }
+}
+
+impl crate::ports::Clock for ManualClock {
+    fn now(&self) -> crate::ports::UnixTime {
+        crate::ports::UnixTime(self.0.load(core::sync::atomic::Ordering::Relaxed))
+    }
+}

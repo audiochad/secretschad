@@ -5,21 +5,21 @@ use secrets_core::log::{Access, EntryBody, Role, RotateReason, Rotation, SignedE
 use secrets_core::record::{Record, Writer};
 use secrets_core::{Error, LogError};
 use secrets_server_app::{App, AppError, Conflict, KeyStore, Principal, ProjectStore, Wrap};
+use secrets_store_tests::block_on;
 use secrets_store_tests::fixtures::{
-    DEVICE, ENV, ENV2, PROJECT, Person, RecordSpec, chain, device_keys, new_project, record, secret, wrap,
+    DEVICE, ENV, ENV2, MemPorts, PROJECT, Person, RecordSpec, chain, device_keys, mem_app, new_project, record, secret,
+    wrap,
 };
-use secrets_store_tests::{MemStore, block_on};
 
 struct World {
-    app: App<MemStore>,
+    app: App<MemPorts>,
     owner: Person,
     bob: Person,
     carol: Person,
 }
 
 fn world() -> World {
-    let w =
-        World { app: App::new(MemStore::default()), owner: Person::new(1), bob: Person::new(2), carol: Person::new(3) };
+    let w = World { app: mem_app().app, owner: Person::new(1), bob: Person::new(2), carol: Person::new(3) };
     block_on(async {
         for p in [&w.owner, &w.bob, &w.carol] {
             w.app.store().put_keys(&p.public()).await.unwrap();

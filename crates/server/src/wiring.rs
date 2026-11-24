@@ -2,8 +2,8 @@ use std::future::Future;
 use std::sync::Arc;
 
 use secrets_core::ports::{Clock, UnixTime};
-use secrets_server_app::{App, Auth, MemoryReplayGuard, Store};
-use secrets_server_http::{Ports, Services, Site, router};
+use secrets_server_app::{App, MemoryReplayGuard, Ports, Random, Settings, Store};
+use secrets_server_http::router;
 use tokio::net::TcpListener;
 
 use crate::config::{Config, ConfigError, Database};
@@ -14,6 +14,17 @@ pub struct SystemClock;
 impl Clock for SystemClock {
     fn now(&self) -> UnixTime {
         UnixTime(std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs()))
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default)]
+pub struct OsRandom;
+
+impl Random for OsRandom {
+    fn fill(&self, buf: &mut [u8]) {
+        if getrandom::fill(buf).is_err() {
+            std::process::abort();
+        }
     }
 }
 
@@ -42,18 +53,18 @@ impl<S: Store + Clone + 'static> Ports for Wired<S> {
     type Store = S;
     type Replay = MemoryReplayGuard;
     type Clock = SystemClock;
+    type Random = OsRandom;
 }
 
-fn services<S: Store + Clone + 'static>(store: S, config: &Config) -> Result<Arc<Services<Wired<S>>>, StartError> {
-    let mut nonce_key = [0u8; 32];
-    getrandom::fill(&mut nonce_key).map_err(|_| StartError::Random)?;
-    let issuer: Arc<str> = config.issuer.as_str().into();
-    let web_app: Arc<str> = config.web_origins.first().map_or("", String::as_str).into();
-    Ok(Arc::new(Services {
-        app: App::new(store.clone()),
-        auth: Auth::new(store, MemoryReplayGuard::default(), SystemClock, nonce_key, &issuer),
-        site: Site { issuer, web_app, server_version: env!("CARGO_PKG_VERSION") },
-    }))
+fn app<S: Store + Clone + 'static>(store: S, config: &Config) -> Result<Arc<App<Wired<S>>>, StartError> {
+    let mut probe = [0u8; 1];
+    getrandom::fill(&mut probe).map_err(|_| StartError::Random)?;
+    let settings = Settings {
+        issuer: config.issuer.as_str().into(),
+        web_app: config.web_origins.first().map_or("", String::as_str).into(),
+        server_version: env!("CARGO_PKG_VERSION"),
+    };
+    Ok(Arc::new(App::new(settings, store, MemoryReplayGuard::default(), SystemClock, OsRandom)))
 }
 
 async fn serve<S: Store + Clone + 'static>(
@@ -62,8 +73,8 @@ async fn serve<S: Store + Clone + 'static>(
     listener: TcpListener,
     shutdown: impl Future<Output = ()> + Send + 'static,
 ) -> Result<(), StartError> {
-    let app = router(services(store, config)?);
-    axum::serve(listener, app).with_graceful_shutdown(shutdown).await.map_err(|_| StartError::Serve)
+    let routes = router(app(store, config)?);
+    axum::serve(listener, routes).with_graceful_shutdown(shutdown).await.map_err(|_| StartError::Serve)
 }
 
 #[cfg(feature = "postgres")]

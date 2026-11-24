@@ -5,7 +5,13 @@ use secrets_core::log::{EntryBody, Head, RotateReason, SignedEntry, sign_entry};
 use secrets_core::ports::{FixedClock, UnixTime};
 use secrets_core::record::{EnvSubkeys, Record, RecordContext, Writer, seal_record};
 pub use secrets_core::testing::SeqRng;
-use secrets_server_app::{Principal, Wrap};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU8, Ordering};
+
+use secrets_core::testing::ManualClock;
+use secrets_server_app::{App, MemoryReplayGuard, Ports, Principal, Random, Settings, Wrap};
+
+use crate::MemStore;
 
 pub const CLOCK: FixedClock = FixedClock(UnixTime(1_795_464_840));
 pub const PROJECT: Id<Project> = Id::from_bytes([10; 16]);
@@ -126,4 +132,43 @@ pub fn record(signer: &KeyPair, writer: Writer, spec: &RecordSpec<'_>) -> Record
 
 pub fn secret(n: u8) -> Id<Secret> {
     Id::from_bytes([n; 16])
+}
+
+pub const ISSUER: &str = "https://secrets-api.example.com";
+pub const WEB_APP: &str = "https://secrets.example.com";
+pub const NOW: u64 = 1_795_464_840;
+
+#[derive(Default)]
+pub struct SeqRandom(AtomicU8);
+
+impl Random for SeqRandom {
+    fn fill(&self, buf: &mut [u8]) {
+        let start = self.0.fetch_add(1, Ordering::Relaxed);
+        let mut rng = SeqRng(start.wrapping_mul(97));
+        rand_core::Rng::fill_bytes(&mut rng, buf);
+    }
+}
+
+pub struct MemPorts;
+
+impl Ports for MemPorts {
+    type Store = Arc<MemStore>;
+    type Replay = MemoryReplayGuard;
+    type Clock = Arc<ManualClock>;
+    type Random = SeqRandom;
+}
+
+pub struct MemApp {
+    pub app: App<MemPorts>,
+    pub store: Arc<MemStore>,
+    pub clock: Arc<ManualClock>,
+}
+
+pub fn mem_app() -> MemApp {
+    let store = Arc::new(MemStore::default());
+    let clock = Arc::new(ManualClock::new(NOW));
+    let settings = Settings { issuer: ISSUER.into(), web_app: WEB_APP.into(), server_version: "0.0.0" };
+    let app =
+        App::new(settings, Arc::clone(&store), MemoryReplayGuard::default(), Arc::clone(&clock), SeqRandom::default());
+    MemApp { app, store, clock }
 }

@@ -4,6 +4,7 @@ use std::sync::{Arc, Mutex};
 
 use rusqlite::{Connection, ErrorCode, OpenFlags, OptionalExtension, Transaction, TransactionBehavior, params};
 use secrets_core::fingerprint::Fingerprint;
+use secrets_core::id::Device as DeviceKind;
 use secrets_core::id::{Device, Env, Id, IdKind, Project, Secret, User};
 use secrets_core::keys::{EncryptionPublic, PublicKeys, VerifyingKey};
 use secrets_core::log::SignedEntry;
@@ -11,10 +12,11 @@ use secrets_core::ports::UnixTime;
 use secrets_core::record::{HASH_LEN, Record};
 use secrets_core::wrap::Sealed;
 use secrets_server_app::{
-    AccessToken, Commit, Conflict, Health, KeyStore, Principal, ProjectStore, StoreError, TokenStore, Wrap,
+    AccessToken, Code, Commit, Conflict, DeviceOwner, DeviceRecord, DeviceRequest, DeviceStore, Health, KeyStore,
+    Principal, ProjectStore, RequestStatus, StoreError, StoredRequest, TokenStore, Wrap,
 };
 
-const SCHEMA: &[&str] = &[include_str!("schema_v1.sql"), include_str!("schema_v2.sql")];
+const SCHEMA: &[&str] = &[include_str!("schema_v1.sql"), include_str!("schema_v2.sql"), include_str!("schema_v3.sql")];
 const KIND_USER: i64 = 0;
 const KIND_DEVICE: i64 = 1;
 
@@ -161,6 +163,9 @@ fn is_constraint(e: &rusqlite::Error) -> bool {
 }
 
 type WrapRow = (Vec<u8>, u32, i64, [u8; 16], Vec<u8>);
+type TokenRow = (i64, [u8; 16], [u8; 32], i64, Option<[u8; 16]>);
+type RequestRow = (String, i64, Option<[u8; 16]>, Option<i64>);
+type DeviceRow = (i64, [u8; 16], String, [u8; 20], i64, bool);
 type RecordRow = (Id<Env>, Id<Secret>, u64, [u8; HASH_LEN], String);
 
 fn wrap_from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<WrapRow> {
@@ -183,6 +188,48 @@ struct OwnedCommit {
     entries: Vec<(u64, String)>,
     wraps: Vec<(Wrap, Vec<u8>)>,
     records: Vec<RecordRow>,
+    access: Vec<(Principal, bool)>,
+    approval: Option<([u8; 32], DeviceRecord)>,
+}
+
+const STATUS_PENDING: i64 = 0;
+const STATUS_APPROVED: i64 = 1;
+const STATUS_DENIED: i64 = 2;
+const STATUS_REDEEMED: i64 = 3;
+
+fn owner_parts(o: &DeviceOwner) -> (i64, [u8; 16]) {
+    match o {
+        DeviceOwner::User(u) => (KIND_USER, blob(u)),
+        DeviceOwner::Machine(u) => (KIND_DEVICE, blob(u)),
+    }
+}
+
+fn approve(tx: &Transaction<'_>, user_code: &[u8; 32], device: &DeviceRecord) -> Result<(), StoreError> {
+    let (kind, owner) = owner_parts(&device.owner);
+    let changed = tx
+        .execute(
+            "UPDATE device_requests SET status = ?1, approver = ?2 WHERE user_code = ?3 AND status = ?4",
+            params![STATUS_APPROVED, owner, user_code, STATUS_PENDING],
+        )
+        .map_err(backend)?;
+    if changed != 1 {
+        return Err(StoreError::Conflict(Conflict::State));
+    }
+    match tx.execute(
+        "INSERT INTO devices (id, kind, owner, name, fpr, created, revoked) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+        params![
+            blob(&device.id),
+            kind,
+            owner,
+            device.name,
+            device.fpr.as_bytes(),
+            seq(device.created.0)?,
+            device.revoked
+        ],
+    ) {
+        Err(e) if is_constraint(&e) => Err(StoreError::Conflict(Conflict::Duplicate)),
+        other => other.map(|_| ()).map_err(backend),
+    }
 }
 
 fn apply(tx: &Transaction<'_>, c: &OwnedCommit) -> Result<(), StoreError> {
@@ -265,6 +312,18 @@ fn apply(tx: &Transaction<'_>, c: &OwnedCommit) -> Result<(), StoreError> {
             return conflict(Conflict::Name(Id::from_bytes(other)));
         }
         upsert.execute(params![&c.project, blob(env), blob(secret), seq(*version)?, name_hmac]).map_err(backend)?;
+    }
+    for (principal, visible) in &c.access {
+        let (kind, who) = principal_parts(principal);
+        let sql = if *visible {
+            "INSERT OR IGNORE INTO project_access (project, kind, principal) VALUES (?1, ?2, ?3)"
+        } else {
+            "DELETE FROM project_access WHERE project = ?1 AND kind = ?2 AND principal = ?3"
+        };
+        tx.execute(sql, params![&c.project, kind, who]).map_err(backend)?;
+    }
+    if let Some((user_code, device)) = &c.approval {
+        approve(tx, user_code, device)?;
     }
     Ok(())
 }
@@ -450,6 +509,8 @@ impl ProjectStore for SqliteStore {
             entries,
             wraps: commit.wraps.iter().map(|w| (*w, w.sealed.to_vec())).collect(),
             records,
+            access: commit.access.iter().map(|a| (a.principal, a.visible)).collect(),
+            approval: commit.approval.map(|a| (*a.user_code, a.device.clone())),
         };
         self.write(move |tx| apply(tx, &owned)).await
     }
@@ -465,15 +526,16 @@ impl TokenStore for SqliteStore {
     async fn access_token(&self, hash: &[u8; 32]) -> Result<Option<AccessToken>, StoreError> {
         let hash = *hash;
         self.read(move |c| {
-            let row: Option<(i64, [u8; 16], [u8; 32], i64)> = c
-                .prepare_cached("SELECT kind, principal, jkt, expires FROM access_tokens WHERE hash = ?1")
+            let row: Option<TokenRow> = c
+                .prepare_cached("SELECT kind, principal, jkt, expires, device FROM access_tokens WHERE hash = ?1")
                 .map_err(backend)?
-                .query_row([hash], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))
+                .query_row([hash], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)))
                 .optional()
                 .map_err(backend)?;
-            row.map(|(kind, who, jkt, expires)| {
+            row.map(|(kind, who, jkt, expires, device)| {
                 Ok(AccessToken {
                     principal: principal_from(kind, who)?,
+                    device: device.map(Id::from_bytes),
                     jkt,
                     expires: UnixTime(u64::try_from(expires).map_err(backend)?),
                 })
@@ -489,12 +551,178 @@ impl TokenStore for SqliteStore {
         self.write(move |tx| {
             let (kind, who) = principal_parts(&token.principal);
             match tx.execute(
-                "INSERT INTO access_tokens (hash, kind, principal, jkt, expires) VALUES (?1, ?2, ?3, ?4, ?5)",
-                params![hash, kind, who, token.jkt, expires],
+                "INSERT INTO access_tokens (hash, kind, principal, jkt, expires, device) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+                params![hash, kind, who, token.jkt, expires, token.device.as_ref().map(blob)],
             ) {
                 Err(e) if is_constraint(&e) => Err(StoreError::Conflict(Conflict::Duplicate)),
                 other => other.map(|_| ()).map_err(backend),
             }
+        })
+        .await
+    }
+}
+
+fn status_from(code: i64, approver: Option<[u8; 16]>) -> Result<RequestStatus, StoreError> {
+    match (code, approver) {
+        (STATUS_PENDING, _) => Ok(RequestStatus::Pending),
+        (STATUS_APPROVED, Some(u)) => Ok(RequestStatus::Approved(Id::from_bytes(u))),
+        (STATUS_DENIED, _) => Ok(RequestStatus::Denied),
+        (STATUS_REDEEMED, _) => Ok(RequestStatus::Redeemed),
+        _ => Err(StoreError::Backend),
+    }
+}
+
+impl DeviceStore for SqliteStore {
+    async fn create_device_request(
+        &self,
+        device_code: &[u8; 32],
+        user_code: &[u8; 32],
+        request: &DeviceRequest,
+    ) -> Result<(), StoreError> {
+        let (device_code, user_code, body) = (*device_code, *user_code, to_json(request)?);
+        self.write(move |tx| {
+            match tx.execute(
+                "INSERT INTO device_requests (device_code, user_code, body, status) VALUES (?1, ?2, ?3, ?4)",
+                params![device_code, user_code, body, STATUS_PENDING],
+            ) {
+                Err(e) if is_constraint(&e) => Err(StoreError::Conflict(Conflict::Duplicate)),
+                other => other.map(|_| ()).map_err(backend),
+            }
+        })
+        .await
+    }
+
+    async fn device_request(&self, code: Code<'_>) -> Result<Option<StoredRequest>, StoreError> {
+        let (sql, hash) = match code {
+            Code::Device(h) => {
+                ("SELECT body, status, approver, last_poll FROM device_requests WHERE device_code = ?1", *h)
+            }
+            Code::User(h) => ("SELECT body, status, approver, last_poll FROM device_requests WHERE user_code = ?1", *h),
+        };
+        self.read(move |c| {
+            let row: Option<RequestRow> = c
+                .prepare_cached(sql)
+                .map_err(backend)?
+                .query_row([hash], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))
+                .optional()
+                .map_err(backend)?;
+            row.map(|(body, status, approver, last_poll)| {
+                Ok(StoredRequest {
+                    request: from_json(&body)?,
+                    status: status_from(status, approver)?,
+                    last_poll: last_poll.map(|t| u64::try_from(t).map(UnixTime)).transpose().map_err(backend)?,
+                })
+            })
+            .transpose()
+        })
+        .await
+    }
+
+    async fn record_poll(&self, device_code: &[u8; 32], now: UnixTime) -> Result<(), StoreError> {
+        let (code, now) = (*device_code, seq(now.0)?);
+        self.write(move |tx| {
+            tx.execute("UPDATE device_requests SET last_poll = ?1 WHERE device_code = ?2", params![now, code])
+                .map(|_| ())
+                .map_err(backend)
+        })
+        .await
+    }
+
+    async fn deny_device_request(&self, user_code: &[u8; 32]) -> Result<(), StoreError> {
+        let code = *user_code;
+        self.write(move |tx| {
+            let changed = tx
+                .execute(
+                    "UPDATE device_requests SET status = ?1 WHERE user_code = ?2 AND status = ?3",
+                    params![STATUS_DENIED, code, STATUS_PENDING],
+                )
+                .map_err(backend)?;
+            if changed == 1 { Ok(()) } else { Err(StoreError::Conflict(Conflict::State)) }
+        })
+        .await
+    }
+
+    async fn approve_user_device(
+        &self,
+        user_code: &[u8; 32],
+        device: &DeviceRecord,
+        envelope: &Sealed<64>,
+    ) -> Result<(), StoreError> {
+        let (code, device, sealed) = (*user_code, device.clone(), envelope.to_vec());
+        self.write(move |tx| {
+            approve(tx, &code, &device)?;
+            tx.execute(
+                "INSERT INTO identity_envelopes (device, sealed) VALUES (?1, ?2)",
+                params![blob(&device.id), sealed],
+            )
+            .map(|_| ())
+            .map_err(backend)
+        })
+        .await
+    }
+
+    async fn redeem_device_request(&self, device_code: &[u8; 32]) -> Result<bool, StoreError> {
+        let code = *device_code;
+        self.write(move |tx| {
+            tx.execute(
+                "UPDATE device_requests SET status = ?1 WHERE device_code = ?2 AND status = ?3",
+                params![STATUS_REDEEMED, code, STATUS_APPROVED],
+            )
+            .map(|n| n == 1)
+            .map_err(backend)
+        })
+        .await
+    }
+
+    async fn device(&self, id: &Id<DeviceKind>) -> Result<Option<DeviceRecord>, StoreError> {
+        let id = *id;
+        self.read(move |c| {
+            let row: Option<DeviceRow> = c
+                .prepare_cached("SELECT kind, owner, name, fpr, created, revoked FROM devices WHERE id = ?1")
+                .map_err(backend)?
+                .query_row([blob(&id)], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?)))
+                .optional()
+                .map_err(backend)?;
+            row.map(|(kind, owner, name, fpr, created, revoked)| {
+                let owner = Id::<User>::from_bytes(owner);
+                Ok(DeviceRecord {
+                    id,
+                    owner: if kind == KIND_USER { DeviceOwner::User(owner) } else { DeviceOwner::Machine(owner) },
+                    name,
+                    fpr: Fingerprint::from_bytes(fpr),
+                    created: UnixTime(u64::try_from(created).map_err(backend)?),
+                    revoked,
+                })
+            })
+            .transpose()
+        })
+        .await
+    }
+
+    async fn identity_envelope(&self, device: &Id<DeviceKind>) -> Result<Option<Sealed<64>>, StoreError> {
+        let id = blob(device);
+        self.read(move |c| {
+            let row: Option<Vec<u8>> = c
+                .prepare_cached("SELECT sealed FROM identity_envelopes WHERE device = ?1")
+                .map_err(backend)?
+                .query_row([id], |r| r.get(0))
+                .optional()
+                .map_err(backend)?;
+            row.map(|b| Sealed::from_slice(&b).map_err(backend)).transpose()
+        })
+        .await
+    }
+
+    async fn projects_for(&self, who: &Principal) -> Result<Vec<Id<Project>>, StoreError> {
+        let (kind, principal) = principal_parts(who);
+        self.read(move |c| {
+            let mut stmt = c
+                .prepare_cached(
+                    "SELECT project FROM project_access WHERE kind = ?1 AND principal = ?2 ORDER BY project",
+                )
+                .map_err(backend)?;
+            let rows = stmt.query_map(params![kind, principal], |r| r.get::<_, [u8; 16]>(0)).map_err(backend)?;
+            rows.map(|r| r.map(Id::from_bytes).map_err(backend)).collect()
         })
         .await
     }
@@ -533,7 +761,7 @@ mod tests {
         let conn = rusqlite::Connection::open(&path).unwrap();
         let mode: String = conn.pragma_query_value(None, "journal_mode", |r| r.get(0)).unwrap();
         let version: i64 = conn.pragma_query_value(None, "user_version", |r| r.get(0)).unwrap();
-        assert_eq!((mode.as_str(), version), ("wal", 2));
+        assert_eq!((mode.as_str(), version), ("wal", 3));
         drop((store, conn));
         std::fs::remove_dir_all(&dir).unwrap();
     }

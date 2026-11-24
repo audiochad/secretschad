@@ -2,30 +2,59 @@ use secrets_core::id::{Env, Id, Project, Secret};
 use secrets_core::keys::PublicKeys;
 use secrets_core::log::{Head, ProjectState, SignedEntry, replay};
 use secrets_core::record::{HASH_LEN, Record};
+use zeroize::Zeroizing;
 
 use crate::error::AppError;
 use crate::policy::{self, EnvRecords, StoredWraps};
-use crate::ports::{Commit, Principal, Store, Wrap};
+use crate::ports::{Commit, KeyStore, MachineApproval, Ports, Principal, ProjectStore, Random, Wrap};
 
-pub struct App<S> {
-    store: S,
+#[derive(Clone, Debug)]
+pub struct Settings {
+    pub issuer: Box<str>,
+    pub web_app: Box<str>,
+    pub server_version: &'static str,
 }
 
-struct Loaded {
-    entries: Vec<SignedEntry>,
-    state: ProjectState,
+pub struct App<P: Ports> {
+    pub(crate) store: P::Store,
+    pub(crate) replay: P::Replay,
+    pub(crate) clock: P::Clock,
+    pub(crate) random: P::Random,
+    pub(crate) settings: Settings,
+    pub(crate) nonce_key: Zeroizing<[u8; 32]>,
 }
 
-impl<S: Store> App<S> {
-    pub const fn new(store: S) -> Self {
-        Self { store }
+pub(crate) struct Loaded {
+    pub(crate) entries: Vec<SignedEntry>,
+    pub(crate) state: ProjectState,
+}
+
+impl<P: Ports> App<P> {
+    pub fn new(settings: Settings, store: P::Store, replay: P::Replay, clock: P::Clock, random: P::Random) -> Self {
+        let mut nonce_key = Zeroizing::new([0u8; 32]);
+        random.fill(nonce_key.as_mut());
+        Self { store, replay, clock, random, settings, nonce_key }
     }
 
-    pub const fn store(&self) -> &S {
+    pub const fn store(&self) -> &P::Store {
         &self.store
     }
 
-    async fn load(&self, project: &Id<Project>, who: &Principal) -> Result<Loaded, AppError> {
+    pub const fn settings(&self) -> &Settings {
+        &self.settings
+    }
+
+    pub const fn clock(&self) -> &P::Clock {
+        &self.clock
+    }
+
+    pub(crate) fn random_bytes<const N: usize>(&self) -> [u8; N] {
+        let mut out = [0u8; N];
+        self.random.fill(&mut out);
+        out
+    }
+
+    pub(crate) async fn load(&self, project: &Id<Project>, who: &Principal) -> Result<Loaded, AppError> {
         let entries = self.store.log_entries(project).await?;
         if entries.is_empty() {
             return Err(AppError::NotFound);
@@ -60,7 +89,8 @@ impl<S: Store> App<S> {
         let keys = self.store.keys(&policy::pinned_fingerprints(entries)).await?;
         let state = replay(entries, keys.as_slice())?;
         policy::check_wraps(&state, &[], wraps)?;
-        let commit = Commit { project: state.project(), expected_seq: 0, entries, wraps, records: &[] };
+        let access = policy::access_changes(None, &state);
+        let commit = Commit { entries, wraps, access: &access, ..Commit::new(state.project(), 0) };
         self.store.commit(commit).await?;
         Ok(state.head())
     }
@@ -74,10 +104,25 @@ impl<S: Store> App<S> {
         wraps: &[Wrap],
         records: &[Record],
     ) -> Result<Head, AppError> {
+        self.append(who, project, Some(expected_seq), entries, wraps, records, None).await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) async fn append(
+        &self,
+        who: &Principal,
+        project: &Id<Project>,
+        expected_seq: Option<u64>,
+        entries: &[SignedEntry],
+        wraps: &[Wrap],
+        records: &[Record],
+        approval: Option<MachineApproval<'_>>,
+    ) -> Result<Head, AppError> {
         let Principal::User(user) = who else { return Err(AppError::Forbidden) };
         let loaded = self.load(project, who).await?;
-        if loaded.state.head().seq != expected_seq {
-            return Err(AppError::Precondition(loaded.state.head().seq));
+        let head = loaded.state.head().seq;
+        if expected_seq.is_some_and(|e| e != head) {
+            return Err(AppError::Precondition(head));
         }
         if entries.is_empty() || entries.iter().any(|e| e.entry.author != *user) {
             return Err(AppError::Forbidden);
@@ -93,7 +138,8 @@ impl<S: Store> App<S> {
         let author_fpr = policy::current_fingerprint(&loaded.state, who).ok_or(AppError::Forbidden)?;
         let author_keys = keys.iter().find(|k| k.fingerprint() == author_fpr).ok_or(AppError::Forbidden)?;
         policy::check_rotation_records(&after, user, author_keys, &latest, records)?;
-        let commit = Commit { project, expected_seq: loaded.state.head().seq, entries, wraps, records };
+        let access = policy::access_changes(Some(&loaded.state), &after);
+        let commit = Commit { entries, wraps, records, access: &access, approval, ..Commit::new(project, head) };
         self.store.commit(commit).await?;
         Ok(after.head())
     }
@@ -126,7 +172,7 @@ impl<S: Store> App<S> {
         if records.is_empty() {
             return Ok(());
         }
-        let commit = Commit { project, expected_seq: loaded.state.head().seq, entries: &[], wraps: &[], records };
+        let commit = Commit { records, ..Commit::new(project, loaded.state.head().seq) };
         Ok(self.store.commit(commit).await?)
     }
 

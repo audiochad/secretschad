@@ -1,15 +1,18 @@
 #![allow(clippy::unused_async_trait_impl)]
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::Mutex;
 
 use secrets_core::fingerprint::Fingerprint;
-use secrets_core::id::{Env, Id, Project, Secret};
+use secrets_core::id::{Device, Env, Id, Project, Secret};
 use secrets_core::keys::PublicKeys;
 use secrets_core::log::SignedEntry;
+use secrets_core::ports::UnixTime;
 use secrets_core::record::{HASH_LEN, Record};
+use secrets_core::wrap::Sealed;
 use secrets_server_app::{
-    AccessToken, Commit, Conflict, Health, KeyStore, Principal, ProjectStore, StoreError, TokenStore, Wrap,
+    AccessToken, Code, Commit, Conflict, DeviceOwner, DeviceRecord, DeviceRequest, DeviceStore, Health, KeyStore,
+    Principal, ProjectStore, RequestStatus, StoreError, StoredRequest, TokenStore, Wrap,
 };
 
 type SecretKey = (Id<Project>, Id<Env>, Id<Secret>);
@@ -23,6 +26,34 @@ struct Inner {
     records: HashMap<SecretKey, Vec<Record>>,
     names: HashMap<NameKey, Id<Secret>>,
     tokens: HashMap<[u8; 32], AccessToken>,
+    requests: HashMap<[u8; 32], ([u8; 32], StoredRequest)>,
+    devices: HashMap<Id<Device>, DeviceRecord>,
+    envelopes: HashMap<Id<Device>, Sealed<64>>,
+    access: HashSet<(Id<Project>, Principal)>,
+}
+
+impl Inner {
+    fn request_by_user_code(&mut self, user_code: &[u8; 32]) -> Option<&mut StoredRequest> {
+        self.requests.values_mut().find(|(u, _)| u == user_code).map(|(_, r)| r)
+    }
+
+    fn approve(&mut self, user_code: &[u8; 32], device: &DeviceRecord) -> Result<(), StoreError> {
+        let approver = match device.owner {
+            DeviceOwner::User(u) | DeviceOwner::Machine(u) => u,
+        };
+        let pending = self.request_by_user_code(user_code).is_some_and(|r| r.status == RequestStatus::Pending);
+        if !pending {
+            return Err(StoreError::Conflict(Conflict::State));
+        }
+        if self.devices.contains_key(&device.id) {
+            return Err(StoreError::Conflict(Conflict::Duplicate));
+        }
+        if let Some(request) = self.request_by_user_code(user_code) {
+            request.status = RequestStatus::Approved(approver);
+        }
+        self.devices.insert(device.id, device.clone());
+        Ok(())
+    }
 }
 
 #[derive(Default)]
@@ -72,6 +103,16 @@ fn apply(inner: &mut Inner, c: &Commit<'_>) -> Result<(), StoreError> {
             inner.names.remove(&(*c.project, b.env_id, old.body.name_hmac));
         }
         versions.push(r.clone());
+    }
+    for change in c.access {
+        if change.visible {
+            inner.access.insert((*c.project, change.principal));
+        } else {
+            inner.access.remove(&(*c.project, change.principal));
+        }
+    }
+    if let Some(approval) = c.approval {
+        inner.approve(approval.user_code, approval.device)?;
     }
     for r in c.records {
         let b = &r.body;
@@ -205,5 +246,87 @@ impl TokenStore for MemStore {
 impl Health for MemStore {
     async fn ping(&self) -> Result<(), StoreError> {
         self.read(|_| ())
+    }
+}
+
+impl DeviceStore for MemStore {
+    async fn create_device_request(
+        &self,
+        device_code: &[u8; 32],
+        user_code: &[u8; 32],
+        request: &DeviceRequest,
+    ) -> Result<(), StoreError> {
+        let mut g = self.inner.lock().map_err(|_| StoreError::Backend)?;
+        if g.requests.contains_key(device_code) || g.requests.values().any(|(u, _)| u == user_code) {
+            return Err(StoreError::Conflict(Conflict::Duplicate));
+        }
+        let stored = StoredRequest { request: request.clone(), status: RequestStatus::Pending, last_poll: None };
+        g.requests.insert(*device_code, (*user_code, stored));
+        Ok(())
+    }
+
+    async fn device_request(&self, code: Code<'_>) -> Result<Option<StoredRequest>, StoreError> {
+        self.read(|i| match code {
+            Code::Device(h) => i.requests.get(h).map(|(_, r)| r.clone()),
+            Code::User(h) => i.requests.values().find(|(u, _)| u == h).map(|(_, r)| r.clone()),
+        })
+    }
+
+    async fn record_poll(&self, device_code: &[u8; 32], now: UnixTime) -> Result<(), StoreError> {
+        let mut g = self.inner.lock().map_err(|_| StoreError::Backend)?;
+        if let Some((_, r)) = g.requests.get_mut(device_code) {
+            r.last_poll = Some(now);
+        }
+        Ok(())
+    }
+
+    async fn deny_device_request(&self, user_code: &[u8; 32]) -> Result<(), StoreError> {
+        let mut g = self.inner.lock().map_err(|_| StoreError::Backend)?;
+        match g.request_by_user_code(user_code) {
+            Some(r) if r.status == RequestStatus::Pending => {
+                r.status = RequestStatus::Denied;
+                Ok(())
+            }
+            _ => Err(StoreError::Conflict(Conflict::State)),
+        }
+    }
+
+    async fn approve_user_device(
+        &self,
+        user_code: &[u8; 32],
+        device: &DeviceRecord,
+        envelope: &Sealed<64>,
+    ) -> Result<(), StoreError> {
+        let mut g = self.inner.lock().map_err(|_| StoreError::Backend)?;
+        g.approve(user_code, device)?;
+        g.envelopes.insert(device.id, *envelope);
+        Ok(())
+    }
+
+    async fn redeem_device_request(&self, device_code: &[u8; 32]) -> Result<bool, StoreError> {
+        let mut g = self.inner.lock().map_err(|_| StoreError::Backend)?;
+        match g.requests.get_mut(device_code) {
+            Some((_, r)) if matches!(r.status, RequestStatus::Approved(_)) => {
+                r.status = RequestStatus::Redeemed;
+                Ok(true)
+            }
+            _ => Ok(false),
+        }
+    }
+
+    async fn device(&self, id: &Id<Device>) -> Result<Option<DeviceRecord>, StoreError> {
+        self.read(|i| i.devices.get(id).cloned())
+    }
+
+    async fn identity_envelope(&self, device: &Id<Device>) -> Result<Option<Sealed<64>>, StoreError> {
+        self.read(|i| i.envelopes.get(device).copied())
+    }
+
+    async fn projects_for(&self, who: &Principal) -> Result<Vec<Id<Project>>, StoreError> {
+        self.read(|i| {
+            let mut out: Vec<Id<Project>> = i.access.iter().filter(|(_, p)| p == who).map(|(id, _)| *id).collect();
+            out.sort_unstable();
+            out
+        })
     }
 }
