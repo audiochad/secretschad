@@ -254,7 +254,18 @@ fn build_log() -> Option<Value> {
         entries: Vec::new(),
     };
     let fpr = |k: &KeyPair| k.public().fingerprint();
-    let rotate = |env_id, epoch, reason| EntryBody::Rotate { env_id, epoch, reason };
+    let env_key = |env: &Id<Env>, epoch: u32| {
+        let mut bytes = seq::<32>(0x30);
+        bytes[0] = env.as_bytes()[0];
+        bytes[1] = u8::try_from(epoch).unwrap_or(0);
+        EnvKey::from_bytes(bytes)
+    };
+    let project_id = Id::from_bytes(seq::<16>(3));
+    let commit = |env: &Id<Env>, epoch: u32| {
+        env_key(env, epoch).commitment(EnvKeyRef { project: &project_id, env, epoch }).unwrap_or_default()
+    };
+    let rotate =
+        |env_id, epoch, reason| EntryBody::Rotate { env_id, epoch, reason, key_commitment: commit(&env_id, epoch) };
     log.push(&owner, a, EntryBody::Genesis { project_name: "app".into(), user_id: a, identity_fpr: fpr(&owner) })?;
     log.push(&owner, a, EntryBody::EnvCreate { env_id: prod, env_name: "production".into() })?;
     log.push(&owner, a, rotate(prod, 1, RotateReason::Create))?;
@@ -296,8 +307,15 @@ fn build_log() -> Option<Value> {
         .iter()
         .map(|k| json!({ "sig_pub_b64": b64_encode(k.sig.as_bytes()), "enc_pub_b64": b64_encode(&k.enc.0), "fingerprint_b64": b64_encode(k.fingerprint().as_bytes()) }))
         .collect();
+    let env_keys: Vec<Value> = [(prod, 1), (prod, 2), (staging, 1), (staging, 2)]
+        .iter()
+        .map(|(env, epoch)| {
+            json!({ "env_id": env, "epoch": epoch, "key_b64": b64_encode(env_key(env, *epoch).as_bytes()) })
+        })
+        .collect();
     Some(json!({
         "keys": key_json,
+        "env_keys": env_keys,
         "entries": log.entries,
         "entry_hashes_b64": hashes(&log.entries),
         "final": {

@@ -10,6 +10,7 @@ use crate::wrap::{self, Sealed};
 
 pub const UNLOCK_SECRET_LEN: usize = 32;
 pub const SALT_LEN: usize = 32;
+pub const COMMITMENT_LEN: usize = 32;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum UnlockMethod {
@@ -126,6 +127,14 @@ impl EnvKey {
     pub const fn as_bytes(&self) -> &[u8; 32] {
         &self.0
     }
+
+    pub fn commitment(&self, at: EnvKeyRef<'_>) -> Result<[u8; COMMITMENT_LEN], Error> {
+        let info = aad(
+            b"secrets/v1/ek-commit",
+            &[at.project.encode().as_str().as_bytes(), at.env.encode().as_str().as_bytes(), &at.epoch.to_be_bytes()],
+        )?;
+        Ok(*hkdf_sha256(&self.0, None, &info)?)
+    }
 }
 
 impl core::fmt::Debug for EnvKey {
@@ -231,6 +240,22 @@ mod tests {
         assert!(unwrap_env_key(&recipient.enc, EnvKeyRef { env: &other_e, ..at }, &user(), &sealed).is_err());
         let as_device: Id<Device> = Id::from_bytes(*user().as_bytes());
         assert!(unwrap_env_key(&recipient.enc, at, &as_device, &sealed).is_err());
+    }
+
+    #[test]
+    fn env_key_commitment_is_bound_to_key_and_context() {
+        let (p, e): (Id<Project>, Id<Env>) = (Id::from_bytes([6; 16]), Id::from_bytes([7; 16]));
+        let at = EnvKeyRef { project: &p, env: &e, epoch: 3 };
+        let ek = EnvKey::from_bytes([1; 32]);
+        let c = ek.commitment(at).unwrap();
+        let other_p: Id<Project> = Id::from_bytes([8; 16]);
+        let other_e: Id<Env> = Id::from_bytes([8; 16]);
+        assert_eq!(EnvKey::from_bytes([1; 32]).commitment(at).unwrap(), c);
+        assert_ne!(EnvKey::from_bytes([2; 32]).commitment(at).unwrap(), c);
+        assert_ne!(ek.commitment(EnvKeyRef { epoch: 4, ..at }).unwrap(), c);
+        assert_ne!(ek.commitment(EnvKeyRef { project: &other_p, ..at }).unwrap(), c);
+        assert_ne!(ek.commitment(EnvKeyRef { env: &other_e, ..at }).unwrap(), c);
+        assert_ne!(&c, ek.as_bytes());
     }
 
     #[test]

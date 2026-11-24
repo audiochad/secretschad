@@ -63,7 +63,7 @@ impl Log {
         let mut log = Self { dir, entries: vec![first], state };
         log.commit(&[
             (&p.a, EntryBody::EnvCreate { env_id: ENV, env_name: "production".into() }),
-            (&p.a, EntryBody::Rotate { env_id: ENV, epoch: 1, reason: RotateReason::Create }),
+            (&p.a, EntryBody::Rotate { env_id: ENV, epoch: 1, reason: RotateReason::Create, key_commitment: [0; 32] }),
         ])
         .unwrap();
         log
@@ -106,7 +106,15 @@ impl Log {
             .collect();
         let mut out = vec![("remove", EntryBody::MemberRemove { user_id: who.id, rotations: rotations.clone() })];
         out.extend(rotations.into_iter().map(|r| {
-            ("rotate", EntryBody::Rotate { env_id: r.env_id, epoch: r.epoch, reason: RotateReason::Removal })
+            (
+                "rotate",
+                EntryBody::Rotate {
+                    env_id: r.env_id,
+                    epoch: r.epoch,
+                    reason: RotateReason::Removal,
+                    key_commitment: [0; 32],
+                },
+            )
         }));
         out
     }
@@ -244,7 +252,7 @@ fn only_owners_manage_the_project() {
             env_id: ENV,
             access: Access::Read,
         },
-        EntryBody::Rotate { env_id: ENV, epoch: 2, reason: RotateReason::Manual },
+        EntryBody::Rotate { env_id: ENV, epoch: 2, reason: RotateReason::Manual, key_commitment: [0; 32] },
         EntryBody::ProjectRename { project_name: "mine".into() },
     ];
     for body in attempts {
@@ -274,7 +282,7 @@ fn removal_must_rotate_every_live_env_in_the_same_commit() {
     let mut log = Log::new(&p);
     log.commit(&[
         (&p.a, EntryBody::EnvCreate { env_id: ENV2, env_name: "staging".into() }),
-        (&p.a, EntryBody::Rotate { env_id: ENV2, epoch: 1, reason: RotateReason::Create }),
+        (&p.a, EntryBody::Rotate { env_id: ENV2, epoch: 1, reason: RotateReason::Create, key_commitment: [0; 32] }),
     ])
     .unwrap();
     log.add(&p.a, &p.b, Role::Writer).unwrap();
@@ -292,7 +300,7 @@ fn removal_must_rotate_every_live_env_in_the_same_commit() {
     wrong_order.swap(1, 2);
     assert_eq!(log.commit(&by(&p.a, wrong_order)), log_err(LogError::Inconsistent));
     let mut manual = full.clone();
-    manual[1].1 = EntryBody::Rotate { env_id: ENV, epoch: 2, reason: RotateReason::Manual };
+    manual[1].1 = EntryBody::Rotate { env_id: ENV, epoch: 2, reason: RotateReason::Manual, key_commitment: [0; 32] };
     assert_eq!(log.commit(&by(&p.a, manual)), log_err(LogError::Inconsistent));
     let mut sneaky = full.clone();
     sneaky.insert(1, ("rename", EntryBody::ProjectRename { project_name: "x".into() }));
@@ -345,9 +353,14 @@ fn leaving_requires_a_later_rotation() {
         log.commit(&[(&p.b, EntryBody::ProjectRename { project_name: "x".into() })]),
         log_err(LogError::NotMember)
     );
-    let removal_reason = EntryBody::Rotate { env_id: ENV, epoch: 2, reason: RotateReason::Removal };
+    let removal_reason =
+        EntryBody::Rotate { env_id: ENV, epoch: 2, reason: RotateReason::Removal, key_commitment: [0; 32] };
     assert_eq!(log.commit(&[(&p.a, removal_reason)]), log_err(LogError::Inconsistent));
-    log.commit(&[(&p.a, EntryBody::Rotate { env_id: ENV, epoch: 2, reason: RotateReason::Manual })]).unwrap();
+    log.commit(&[(
+        &p.a,
+        EntryBody::Rotate { env_id: ENV, epoch: 2, reason: RotateReason::Manual, key_commitment: [0; 32] },
+    )])
+    .unwrap();
     assert_eq!(log.state.env(&ENV).map(|e| e.status), Some(EnvStatus::Active));
 }
 
@@ -370,7 +383,8 @@ fn environment_rules() {
     let p = people();
     let mut log = Log::new(&p);
     let create = |id, name: &str| EntryBody::EnvCreate { env_id: id, env_name: name.into() };
-    let first_rotate = |id| EntryBody::Rotate { env_id: id, epoch: 1, reason: RotateReason::Create };
+    let first_rotate =
+        |id| EntryBody::Rotate { env_id: id, epoch: 1, reason: RotateReason::Create, key_commitment: [0; 32] };
     assert_eq!(log.commit(&[(&p.a, create(ENV2, "staging"))]), log_err(LogError::PendingRotation));
     assert_eq!(
         log.commit(&[(&p.a, create(ENV2, "production")), (&p.a, first_rotate(ENV2))]),
@@ -378,7 +392,7 @@ fn environment_rules() {
     );
     assert_eq!(log.commit(&[(&p.a, create(ENV, "other")), (&p.a, first_rotate(ENV))]), log_err(LogError::Inconsistent));
     assert_eq!(log.commit(&[(&p.a, create(ENV2, "Bad Name"))]), Err(Error::InvalidName));
-    let manual = EntryBody::Rotate { env_id: ENV2, epoch: 1, reason: RotateReason::Manual };
+    let manual = EntryBody::Rotate { env_id: ENV2, epoch: 1, reason: RotateReason::Manual, key_commitment: [0; 32] };
     assert_eq!(log.commit(&[(&p.a, create(ENV2, "staging")), (&p.a, manual)]), log_err(LogError::Inconsistent));
     log.commit(&[(&p.a, create(ENV2, "staging")), (&p.a, first_rotate(ENV2))]).unwrap();
 
@@ -387,14 +401,15 @@ fn environment_rules() {
     assert_eq!(log.commit(&[(&p.a, rename(ENV2, "staging"))]), log_err(LogError::Inconsistent));
     log.commit(&[(&p.a, rename(ENV2, "preview"))]).unwrap();
 
-    let skip = EntryBody::Rotate { env_id: ENV2, epoch: 3, reason: RotateReason::Manual };
+    let skip = EntryBody::Rotate { env_id: ENV2, epoch: 3, reason: RotateReason::Manual, key_commitment: [0; 32] };
     assert_eq!(log.commit(&[(&p.a, skip)]), log_err(LogError::Inconsistent));
 
     log.commit(&[(&p.a, EntryBody::EnvDelete { env_id: ENV2 })]).unwrap();
     assert!(log.state.env(&ENV2).is_none());
     assert_eq!(log.commit(&[(&p.a, EntryBody::EnvDelete { env_id: ENV2 })]), log_err(LogError::Inconsistent));
     assert_eq!(log.commit(&[(&p.a, rename(ENV2, "again"))]), log_err(LogError::Inconsistent));
-    let rotate_deleted = EntryBody::Rotate { env_id: ENV2, epoch: 2, reason: RotateReason::Manual };
+    let rotate_deleted =
+        EntryBody::Rotate { env_id: ENV2, epoch: 2, reason: RotateReason::Manual, key_commitment: [0; 32] };
     assert_eq!(log.commit(&[(&p.a, rotate_deleted)]), log_err(LogError::Inconsistent));
     assert_eq!(
         log.commit(&[(&p.a, create(ENV2, "reused")), (&p.a, first_rotate(ENV2))]),
@@ -417,7 +432,7 @@ fn device_grants() {
     );
     log.commit(&[
         (&p.a, EntryBody::EnvCreate { env_id: ENV2, env_name: "staging".into() }),
-        (&p.a, EntryBody::Rotate { env_id: ENV2, epoch: 1, reason: RotateReason::Create }),
+        (&p.a, EntryBody::Rotate { env_id: ENV2, epoch: 1, reason: RotateReason::Create, key_commitment: [0; 32] }),
     ])
     .unwrap();
     let other_fpr = p.c.fpr();
@@ -435,7 +450,7 @@ fn device_grants() {
     assert_eq!(log.commit(&[(&p.a, ungrant(vec![r]))]), log_err(LogError::PendingRotation));
     log.commit(&[
         (&p.a, ungrant(vec![r])),
-        (&p.a, EntryBody::Rotate { env_id: ENV, epoch: 2, reason: RotateReason::Removal }),
+        (&p.a, EntryBody::Rotate { env_id: ENV, epoch: 2, reason: RotateReason::Removal, key_commitment: [0; 32] }),
     ])
     .unwrap();
     assert_eq!(log.state.grants().iter().map(|g| g.env).collect::<Vec<_>>(), vec![ENV2]);
@@ -534,7 +549,11 @@ fn no_writes_while_rotation_is_required() {
     let left = log.state.head().seq;
     let a = Writer::User(p.a.id);
     assert_eq!(log.state.authorize_record(&record(a, ENV, 1, left), &p.a.keys.public()), Err(Error::Integrity));
-    log.commit(&[(&p.a, EntryBody::Rotate { env_id: ENV, epoch: 2, reason: RotateReason::Manual })]).unwrap();
+    log.commit(&[(
+        &p.a,
+        EntryBody::Rotate { env_id: ENV, epoch: 2, reason: RotateReason::Manual, key_commitment: [0; 32] },
+    )])
+    .unwrap();
     let head = log.state.head().seq;
     assert_eq!(log.state.authorize_record(&record(a, ENV, 2, head), &p.a.keys.public()), Ok(()));
     assert_eq!(log.state.authorize_record(&record(a, ENV, 1, left - 1), &p.a.keys.public()), Ok(()));
@@ -567,4 +586,24 @@ fn labels() {
     for bad in ["", "-a", "_a", "A", "a b", "a.b", "é", &"a".repeat(65)] {
         assert_eq!(validate_label(bad), Err(Error::InvalidName), "{bad}");
     }
+}
+
+#[test]
+fn env_keys_must_match_the_signed_commitment() {
+    let p = people();
+    let mut log = Log::new(&p);
+    let key = EnvKey::from_bytes([9; 32]);
+    let at = EnvKeyRef { project: &PROJECT, env: &ENV, epoch: 2 };
+    let rotate = EntryBody::Rotate {
+        env_id: ENV,
+        epoch: 2,
+        reason: RotateReason::Manual,
+        key_commitment: key.commitment(at).unwrap(),
+    };
+    log.commit(&[(&p.a, rotate)]).unwrap();
+    assert_eq!(log.state.check_env_key(&ENV, 2, &key), Ok(()));
+    assert_eq!(log.state.check_env_key(&ENV, 2, &EnvKey::from_bytes([8; 32])), Err(Error::Integrity));
+    assert_eq!(log.state.check_env_key(&ENV, 1, &key), Err(Error::Integrity));
+    assert_eq!(log.state.check_env_key(&ENV, 3, &key), Err(Error::Integrity));
+    assert_eq!(log.state.check_env_key(&ENV2, 2, &key), Err(Error::Integrity));
 }

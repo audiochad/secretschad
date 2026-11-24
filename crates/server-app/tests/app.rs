@@ -7,8 +7,8 @@ use secrets_core::{Error, LogError};
 use secrets_server_app::{App, AppError, Conflict, KeyStore, Principal, ProjectStore, Wrap};
 use secrets_store_tests::block_on;
 use secrets_store_tests::fixtures::{
-    DEVICE, ENV, ENV2, MemPorts, PROJECT, Person, RecordSpec, chain, device_keys, mem_app, new_project, record, secret,
-    wrap,
+    DEVICE, ENV, ENV2, MemPorts, PROJECT, Person, RecordSpec, chain, commitment, device_keys, mem_app, new_project,
+    record, secret, wrap,
 };
 
 struct World {
@@ -197,7 +197,12 @@ fn secret_writes_follow_roles_epochs_and_versions() {
 fn removal(w: &World, who: &Person, with_records: impl Fn(u64) -> Vec<Record>) -> Result<(), AppError> {
     let bodies = vec![
         EntryBody::MemberRemove { user_id: who.id, rotations: vec![Rotation { env_id: ENV, epoch: 2 }] },
-        EntryBody::Rotate { env_id: ENV, epoch: 2, reason: RotateReason::Removal },
+        EntryBody::Rotate {
+            env_id: ENV,
+            epoch: 2,
+            reason: RotateReason::Removal,
+            key_commitment: commitment(&PROJECT, &ENV, 2),
+        },
     ];
     let head_after = w.head() + 2;
     let wraps = [wrap(&PROJECT, &ENV, 2, w.owner.principal(), &w.owner.public())];
@@ -232,7 +237,12 @@ fn removal_must_reencrypt_every_secret_and_cut_access() {
     assert_eq!(removal(&w, &w.bob, |s| vec![at2(1, &a1, "A", s), at2(2, &b1, "B", s - 1)]), Err(AppError::Records));
     let bodies = vec![
         EntryBody::MemberRemove { user_id: w.bob.id, rotations: vec![Rotation { env_id: ENV, epoch: 2 }] },
-        EntryBody::Rotate { env_id: ENV, epoch: 2, reason: RotateReason::Removal },
+        EntryBody::Rotate {
+            env_id: ENV,
+            epoch: 2,
+            reason: RotateReason::Removal,
+            key_commitment: commitment(&PROJECT, &ENV, 2),
+        },
     ];
     let s = w.head() + 2;
     let keep_bob = [
@@ -258,7 +268,12 @@ fn leaving_blocks_writes_until_an_owner_rotates() {
     w.append(&w.bob, vec![EntryBody::MemberRemove { user_id: w.bob.id, rotations: vec![] }], &[], &[]).unwrap();
     let r = w.rec(&w.owner, 1, 1, None, "A");
     assert_eq!(w.write(&w.owner.principal(), &[r]), Err(AppError::Forbidden));
-    let rotate = EntryBody::Rotate { env_id: ENV, epoch: 2, reason: RotateReason::Manual };
+    let rotate = EntryBody::Rotate {
+        env_id: ENV,
+        epoch: 2,
+        reason: RotateReason::Manual,
+        key_commitment: commitment(&PROJECT, &ENV, 2),
+    };
     w.append(&w.owner, vec![rotate], &[wrap(&PROJECT, &ENV, 2, w.owner.principal(), &w.owner.public())], &[]).unwrap();
     w.write(&w.owner.principal(), &[w.rec(&w.owner, 1, 1, None, "A")]).unwrap();
 }

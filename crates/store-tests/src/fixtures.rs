@@ -49,6 +49,10 @@ pub fn env_key(env: &Id<Env>, epoch: u32) -> EnvKey {
     EnvKey::from_bytes(bytes)
 }
 
+pub fn commitment(project: &Id<Project>, env: &Id<Env>, epoch: u32) -> [u8; 32] {
+    env_key(env, epoch).commitment(EnvKeyRef { project, env, epoch }).unwrap()
+}
+
 pub fn wrap(project: &Id<Project>, env: &Id<Env>, epoch: u32, recipient: Principal, keys: &PublicKeys) -> Wrap {
     let at = EnvKeyRef { project, env, epoch };
     let key = env_key(env, epoch);
@@ -88,7 +92,12 @@ pub fn new_project(owner: &Person, project: &Id<Project>) -> (Vec<SignedEntry>, 
                 identity_fpr: owner.public().fingerprint(),
             },
             EntryBody::EnvCreate { env_id: ENV, env_name: "production".into() },
-            EntryBody::Rotate { env_id: ENV, epoch: 1, reason: RotateReason::Create },
+            EntryBody::Rotate {
+                env_id: ENV,
+                epoch: 1,
+                reason: RotateReason::Create,
+                key_commitment: commitment(project, &ENV, 1),
+            },
         ],
     );
     (entries, vec![wrap(project, &ENV, 1, owner.principal(), &owner.public())])

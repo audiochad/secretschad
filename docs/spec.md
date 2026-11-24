@@ -301,6 +301,11 @@ If a user loses all passkeys, the recovery key and all user devices, the identit
 - Every HPKE wrap in this spec uses single-shot base mode with empty AAD (the context is in `info`) and is encoded as
   `enc (32 B) || ciphertext || tag (16 B)`, the RFC 9180 single-shot output. An EK wrap is 80 bytes; an identity
   key sealed to a device is 112 bytes.
+- **Key commitment.** HPKE base mode does not authenticate the sender, so a wrap alone proves nothing about who made
+  the key: the server could seal a key of its own to a member. Every `rotate` entry therefore carries
+  `key_commitment = HKDF-SHA256(ikm = EK, salt = none, info = AAD("secrets/v1/ek-commit", project_id, env_id,
+  u32_be(epoch)))`, 32 bytes in base64url, signed by the owner with the entry. A client MUST check every EK it unwraps
+  against the commitment in the verified log before it uses the key to read or write.
 - A recipient gets wraps for the epochs from its join epoch onward. History before a recipient joined stays unreadable
   to it, by design.
 - User devices do not get their own EK wraps: they hold the user's identity key and use the member wraps.
@@ -426,7 +431,7 @@ Entry types and bodies:
 | `env_delete` | `env_id` | Owner |
 | `device_grant` | `device_id`, `device_fpr`, `env_id`, `access` (`read` / `read-write`) | Owner |
 | `device_ungrant` | `device_id`, `env_id`, `rotations` | Owner |
-| `rotate` | `env_id`, `epoch`, `reason` (`create` / `manual` / `removal`) | Owner |
+| `rotate` | `env_id`, `epoch`, `reason` (`create` / `manual` / `removal`), `key_commitment` | Owner |
 | `project_rename` | `project_name` | Owner |
 
 Field encodings: fingerprints (`identity_fpr`, `device_fpr`) are the 20 fingerprint bytes in base64url; `prev_hash` is

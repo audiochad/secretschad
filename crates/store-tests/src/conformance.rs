@@ -9,7 +9,7 @@ use secrets_server_app::{
 };
 
 use crate::fixtures::{
-    DEVICE, ENV, ENV2, PROJECT, Person, RecordSpec, chain, device_keys, new_project, record, secret, wrap,
+    DEVICE, ENV, ENV2, PROJECT, Person, RecordSpec, chain, commitment, device_keys, new_project, record, secret, wrap,
 };
 
 const OTHER: Id<Project> = Id::from_bytes([11; 16]);
@@ -115,7 +115,12 @@ pub async fn failed_commit_changes_nothing<S: Store>(store: S) {
         &owner,
         &PROJECT,
         Some(head),
-        vec![EntryBody::Rotate { env_id: ENV, epoch: 2, reason: RotateReason::Manual }],
+        vec![EntryBody::Rotate {
+            env_id: ENV,
+            epoch: 2,
+            reason: RotateReason::Manual,
+            key_commitment: commitment(&PROJECT, &ENV, 2),
+        }],
     );
     let dup = wrap(&PROJECT, &ENV, 1, owner.principal(), &owner.public());
     let r = rec(&owner, &PROJECT, 1, 1, None, "A");
@@ -201,7 +206,12 @@ pub async fn rotation_commit_moves_every_secret<S: Store>(store: S) {
         &owner,
         &PROJECT,
         Some(head),
-        vec![EntryBody::Rotate { env_id: ENV, epoch: 2, reason: RotateReason::Manual }],
+        vec![EntryBody::Rotate {
+            env_id: ENV,
+            epoch: 2,
+            reason: RotateReason::Manual,
+            key_commitment: commitment(&PROJECT, &ENV, 2),
+        }],
     );
     let wraps = [wrap(&PROJECT, &ENV, 2, owner.principal(), &owner.public())];
     let at2 = |n, prev: &Record, name| {

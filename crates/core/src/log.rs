@@ -5,6 +5,7 @@ use alloc::vec::Vec;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
+use crate::envelope::{COMMITMENT_LEN, EnvKey, EnvKeyRef};
 use crate::fingerprint::Fingerprint;
 use crate::id::{Device, Env, Id, Project, User};
 use crate::keys::{PublicKeys, Purpose, Signature, SigningKey};
@@ -61,17 +62,56 @@ pub struct Rotation {
 #[derive(Clone, PartialEq, Eq, Debug, Serialize, Deserialize)]
 #[serde(tag = "type", content = "body", rename_all = "snake_case")]
 pub enum EntryBody {
-    Genesis { project_name: String, user_id: Id<User>, identity_fpr: Fingerprint },
-    MemberAdd { user_id: Id<User>, identity_fpr: Fingerprint, role: Role },
-    MemberRole { user_id: Id<User>, role: Role },
-    MemberRemove { user_id: Id<User>, rotations: Vec<Rotation> },
-    EnvCreate { env_id: Id<Env>, env_name: String },
-    EnvRename { env_id: Id<Env>, env_name: String },
-    EnvDelete { env_id: Id<Env> },
-    DeviceGrant { device_id: Id<Device>, device_fpr: Fingerprint, env_id: Id<Env>, access: Access },
-    DeviceUngrant { device_id: Id<Device>, env_id: Id<Env>, rotations: Vec<Rotation> },
-    Rotate { env_id: Id<Env>, epoch: u32, reason: RotateReason },
-    ProjectRename { project_name: String },
+    Genesis {
+        project_name: String,
+        user_id: Id<User>,
+        identity_fpr: Fingerprint,
+    },
+    MemberAdd {
+        user_id: Id<User>,
+        identity_fpr: Fingerprint,
+        role: Role,
+    },
+    MemberRole {
+        user_id: Id<User>,
+        role: Role,
+    },
+    MemberRemove {
+        user_id: Id<User>,
+        rotations: Vec<Rotation>,
+    },
+    EnvCreate {
+        env_id: Id<Env>,
+        env_name: String,
+    },
+    EnvRename {
+        env_id: Id<Env>,
+        env_name: String,
+    },
+    EnvDelete {
+        env_id: Id<Env>,
+    },
+    DeviceGrant {
+        device_id: Id<Device>,
+        device_fpr: Fingerprint,
+        env_id: Id<Env>,
+        access: Access,
+    },
+    DeviceUngrant {
+        device_id: Id<Device>,
+        env_id: Id<Env>,
+        rotations: Vec<Rotation>,
+    },
+    Rotate {
+        env_id: Id<Env>,
+        epoch: u32,
+        reason: RotateReason,
+        #[serde(with = "crate::serde_b64::array")]
+        key_commitment: [u8; COMMITMENT_LEN],
+    },
+    ProjectRename {
+        project_name: String,
+    },
 }
 
 #[derive(Clone, PartialEq, Eq, Debug, Serialize, Deserialize)]
@@ -201,6 +241,13 @@ struct EnvEvent {
     writable: bool,
 }
 
+#[derive(Clone, Copy, Debug)]
+struct KeyCommitment {
+    env: Id<Env>,
+    epoch: u32,
+    value: [u8; COMMITMENT_LEN],
+}
+
 #[derive(Clone, Debug)]
 struct Pending {
     author: Id<User>,
@@ -219,6 +266,7 @@ pub struct ProjectState {
     pending: Option<Pending>,
     access: Vec<AccessEvent>,
     env_events: Vec<EnvEvent>,
+    commitments: Vec<KeyCommitment>,
 }
 
 fn check(ok: bool, err: LogError) -> Result<(), Error> {
@@ -261,6 +309,7 @@ impl ProjectState {
             pending: None,
             access: alloc::vec![AccessEvent { seq: 1, writer, env: None, fpr: *identity_fpr, write: true }],
             env_events: Vec::new(),
+            commitments: Vec::new(),
         })
     }
 
@@ -316,6 +365,15 @@ impl ProjectState {
         let index = usize::try_from(checkpoint.seq).ok().and_then(|s| s.checked_sub(1));
         let found = index.and_then(|i| self.hashes.get(i));
         check(found == Some(&checkpoint.hash), LogError::Rollback)
+    }
+
+    pub fn check_env_key(&self, env: &Id<Env>, epoch: u32, key: &EnvKey) -> Result<(), Error> {
+        let at = EnvKeyRef { project: &self.project, env, epoch };
+        let committed = self.commitments.iter().find(|c| c.env == *env && c.epoch == epoch);
+        match committed {
+            Some(c) if c.value == key.commitment(at)? => Ok(()),
+            _ => Err(Error::Integrity),
+        }
     }
 
     pub fn authorize_record(&self, record: &RecordBody, writer_keys: &PublicKeys) -> Result<(), Error> {
@@ -419,8 +477,9 @@ impl ProjectState {
             EntryBody::DeviceUngrant { device_id, env_id, rotations } => {
                 self.device_ungrant(seq, &e.author, device_id, env_id, rotations)?;
             }
-            EntryBody::Rotate { env_id, epoch, reason } => {
+            EntryBody::Rotate { env_id, epoch, reason, key_commitment } => {
                 self.rotate(seq, Rotation { env_id: *env_id, epoch: *epoch }, *reason)?;
+                self.commitments.push(KeyCommitment { env: *env_id, epoch: *epoch, value: *key_commitment });
             }
             EntryBody::ProjectRename { project_name } => {
                 validate_label(project_name)?;
