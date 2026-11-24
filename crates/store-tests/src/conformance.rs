@@ -1,12 +1,12 @@
+use auth_chad_core::rows::Used;
+use auth_chad_core::{Row, Write};
 use secrets_core::id::{Id, Project};
 use secrets_core::log::{EntryBody, RotateReason};
 use secrets_core::ports::UnixTime;
 use secrets_core::record::{Record, Writer};
 use secrets_core::wrap::Sealed;
 use secrets_server_app::{
-    AccessChange, AccessToken, AuditAction, AuditEvent, AuditScope, Code, Commit, Conflict, DeviceOwner, DeviceRecord,
-    DeviceRequest, IdentityReplacement, InviteRecord, MachineApproval, NewUser, PasskeyRecord, Principal,
-    RequestStatus, Scope, Session, Store, StoreError, UserRecord,
+    AccessChange, AuditAction, AuditEvent, Batch, Commit, Conflict, Principal, Profile, Store, StoreError,
 };
 
 use crate::fixtures::{
@@ -14,6 +14,10 @@ use crate::fixtures::{
 };
 
 const OTHER: Id<Project> = Id::from_bytes([11; 16]);
+
+async fn one<S: Store>(store: &S, commit: Commit<'_>) -> Result<(), StoreError> {
+    store.commit(Batch { projects: &[commit], ..Batch::default() }).await
+}
 
 async fn seeded<S: Store>(store: &S, owner: &Person, project: &Id<Project>) {
     store.put_keys(&owner.public()).await.unwrap();
@@ -23,14 +27,13 @@ async fn seeded<S: Store>(store: &S, owner: &Person, project: &Id<Project>) {
         rewrapped: None,
         audit: &[],
         access: &[],
-        approval: None,
         project,
         expected_seq: 0,
         entries: &entries,
         wraps: &wraps,
         records: &[],
     };
-    store.commit(commit).await.unwrap();
+    one(store, commit).await.unwrap();
 }
 
 fn rec(owner: &Person, project: &Id<Project>, n: u8, version: u64, prev: Option<&Record>, name: &str) -> Record {
@@ -49,20 +52,18 @@ fn rec(owner: &Person, project: &Id<Project>, n: u8, version: u64, prev: Option<
 }
 
 async fn write<S: Store>(store: &S, project: &Id<Project>, seq: u64, records: &[Record]) -> Result<(), StoreError> {
-    store
-        .commit(Commit {
-            rotated: &[],
-            rewrapped: None,
-            audit: &[],
-            access: &[],
-            approval: None,
-            project,
-            expected_seq: seq,
-            entries: &[],
-            wraps: &[],
-            records,
-        })
-        .await
+    let commit = Commit {
+        rotated: &[],
+        rewrapped: None,
+        audit: &[],
+        access: &[],
+        project,
+        expected_seq: seq,
+        entries: &[],
+        wraps: &[],
+        records,
+    };
+    one(store, commit).await
 }
 
 pub async fn empty_store<S: Store>(store: S) {
@@ -110,14 +111,13 @@ pub async fn stale_head_conflicts<S: Store>(store: S) {
         rewrapped: None,
         audit: &[],
         access: &[],
-        approval: None,
         project: &PROJECT,
         expected_seq: 0,
         entries: &entries,
         wraps: &wraps,
         records: &[],
     };
-    assert_eq!(store.commit(again).await, Err(StoreError::Conflict(Conflict::Head)));
+    assert_eq!(one(&store, again).await, Err(StoreError::Conflict(Conflict::Head)));
     let r = rec(&owner, &PROJECT, 1, 1, None, "A");
     assert_eq!(write(&store, &PROJECT, 2, core::slice::from_ref(&r)).await, Err(StoreError::Conflict(Conflict::Head)));
     assert_eq!(write(&store, &PROJECT, 4, core::slice::from_ref(&r)).await, Err(StoreError::Conflict(Conflict::Head)));
@@ -147,14 +147,13 @@ pub async fn failed_commit_changes_nothing<S: Store>(store: S) {
         rewrapped: None,
         audit: &[],
         access: &[],
-        approval: None,
         project: &PROJECT,
         expected_seq: 3,
         entries: &entries,
         wraps: &[dup],
         records: core::slice::from_ref(&r),
     };
-    assert_eq!(store.commit(commit).await, Err(StoreError::Conflict(Conflict::Duplicate)));
+    assert_eq!(one(&store, commit).await, Err(StoreError::Conflict(Conflict::Duplicate)));
     assert_eq!(store.log_entries(&PROJECT).await.unwrap().len(), 3);
     assert_eq!(store.latest_record(&PROJECT, &ENV, &secret(1)).await.unwrap(), None);
     assert_eq!(store.wrap_recipients(&PROJECT, &ENV, 1).await.unwrap().len(), 1);
@@ -255,14 +254,13 @@ pub async fn rotation_commit_moves_every_secret<S: Store>(store: S) {
         rewrapped: None,
         audit: &[],
         access: &[],
-        approval: None,
         project: &PROJECT,
         expected_seq: 3,
         entries: &entries,
         wraps: &wraps,
         records: &[a2.clone(), b2.clone()],
     };
-    store.commit(commit).await.unwrap();
+    one(&store, commit).await.unwrap();
     assert_eq!(store.log_entries(&PROJECT).await.unwrap().len(), 4);
     assert_eq!(store.wrap_recipients(&PROJECT, &ENV, 2).await.unwrap(), vec![owner.principal()]);
     assert_eq!(store.record_by_name(&PROJECT, &ENV, &a2.body.name_hmac).await.unwrap(), Some(a2.clone()));
@@ -285,14 +283,13 @@ pub async fn wraps_filter_by_recipient_and_env<S: Store>(store: S) {
         rewrapped: None,
         audit: &[],
         access: &[],
-        approval: None,
         project: &PROJECT,
         expected_seq: 3,
         entries: &entries,
         wraps: &[device_wrap],
         records: &[],
     };
-    store.commit(commit).await.unwrap();
+    one(&store, commit).await.unwrap();
     assert_eq!(store.wraps(&PROJECT, &Principal::Device(DEVICE), None).await.unwrap(), vec![device_wrap]);
     assert_eq!(store.wraps(&PROJECT, &owner.principal(), None).await.unwrap().len(), 1);
     let mut recipients = store.wrap_recipients(&PROJECT, &ENV, 1).await.unwrap();
@@ -326,14 +323,13 @@ pub async fn concurrent_commits_one_wins<S: Store>(store: S) {
         rewrapped: None,
         audit: &[],
         access: &[],
-        approval: None,
         project: &PROJECT,
         expected_seq: 0,
         entries: &entries,
         wraps: &wraps,
         records: &[],
     };
-    let (a, b) = crate::join(store.commit(create), store.commit(create)).await;
+    let (a, b) = crate::join(one(&store, create), one(&store, create)).await;
     assert_eq!([a, b].iter().filter(|r| r.is_ok()).count(), 1);
     assert!([a, b].contains(&Err(StoreError::Conflict(Conflict::Head))));
     let head = entries.last().unwrap().head().unwrap();
@@ -344,7 +340,6 @@ pub async fn concurrent_commits_one_wins<S: Store>(store: S) {
         rewrapped: None,
         audit: &[],
         access: &[],
-        approval: None,
         project: &PROJECT,
         expected_seq: 3,
         entries: &first,
@@ -356,477 +351,162 @@ pub async fn concurrent_commits_one_wins<S: Store>(store: S) {
         rewrapped: None,
         audit: &[],
         access: &[],
-        approval: None,
         project: &PROJECT,
         expected_seq: 3,
         entries: &second,
         wraps: &[],
         records: &[],
     };
-    let (a, b) = crate::join(store.commit(c1), store.commit(c2)).await;
+    let (a, b) = crate::join(one(&store, c1), one(&store, c2)).await;
     assert_eq!([a, b].iter().filter(|r| r.is_ok()).count(), 1);
     assert!([a, b].contains(&Err(StoreError::Conflict(Conflict::Head))));
     assert_eq!(store.log_entries(&PROJECT).await.unwrap().len(), 4);
 }
 
-pub async fn access_tokens<S: Store>(store: S) {
-    let token = AccessToken {
-        principal: Principal::Device(DEVICE),
-        device: Some(DEVICE),
-        session: None,
-        jkt: [7; 32],
-        expires: UnixTime(1_800_000_000),
-    };
-    let user_token =
-        AccessToken { principal: Person::new(1).principal(), device: None, session: Some([9; 16]), ..token };
-    assert_eq!(store.access_token(&[1; 32]).await.unwrap(), None);
-    store.put_access_token(&[1; 32], &token).await.unwrap();
-    store.put_access_token(&[2; 32], &user_token).await.unwrap();
-    assert_eq!(store.access_token(&[1; 32]).await.unwrap(), Some(token));
-    assert_eq!(store.access_token(&[2; 32]).await.unwrap(), Some(user_token));
-    assert_eq!(store.put_access_token(&[1; 32], &user_token).await, Err(StoreError::Conflict(Conflict::Duplicate)));
-    assert_eq!(store.access_token(&[1; 32]).await.unwrap(), Some(token));
+fn mark(n: u8) -> Used {
+    Used { hash: [n; 32], expires: auth_chad_core::UnixTime(1000) }
 }
 
-fn device_request(n: u8) -> DeviceRequest {
-    DeviceRequest {
-        device_id: secrets_core::id::Id::from_bytes([n; 16]),
-        scope: Scope::User,
-        name: "laptop".into(),
-        fpr: device_keys().public().fingerprint(),
-        client_info: "secrets-chad/0.1.0 linux-x86_64".into(),
-        created: 100,
-        expires: 700,
-    }
+async fn marked<S: Store>(store: &S, n: u8) -> bool {
+    store.get::<Used>(&mark(n).key()).await.unwrap().is_some()
 }
 
-fn device_record(request: &DeviceRequest, owner: DeviceOwner) -> DeviceRecord {
-    DeviceRecord {
-        id: request.device_id,
-        owner,
-        name: request.name.clone(),
-        fpr: request.fpr,
-        created: UnixTime(200),
-        revoked: false,
-    }
+fn profile(n: u8) -> Profile {
+    let person = Person::new(n);
+    Profile { user: person.id, display_name: "Jane Doe".into(), fpr: person.public().fingerprint(), admin: n == 1 }
 }
 
-pub async fn device_requests<S: Store>(store: S) {
-    let owner = Person::new(1);
-    let (a, b) = (device_request(40), device_request(41));
-    store.create_device_request(&[1; 32], &[2; 32], &a).await.unwrap();
-    assert_eq!(
-        store.create_device_request(&[1; 32], &[3; 32], &b).await,
-        Err(StoreError::Conflict(Conflict::Duplicate))
-    );
-    assert_eq!(
-        store.create_device_request(&[4; 32], &[2; 32], &b).await,
-        Err(StoreError::Conflict(Conflict::Duplicate))
-    );
-    let by_device = store.device_request(Code::Device(&[1; 32])).await.unwrap().unwrap();
-    assert_eq!(
-        (by_device.request.clone(), by_device.status, by_device.last_poll),
-        (a.clone(), RequestStatus::Pending, None)
-    );
-    assert_eq!(store.device_request(Code::User(&[2; 32])).await.unwrap(), Some(by_device));
-    assert_eq!(store.device_request(Code::User(&[1; 32])).await.unwrap(), None);
-    store.record_poll(&[1; 32], UnixTime(150)).await.unwrap();
-    assert_eq!(store.device_request(Code::Device(&[1; 32])).await.unwrap().unwrap().last_poll, Some(UnixTime(150)));
-    assert!(!store.redeem_device_request(&[1; 32], &[]).await.unwrap());
-    store.deny_device_request(&[2; 32], &[]).await.unwrap();
-    assert_eq!(store.device_request(Code::Device(&[1; 32])).await.unwrap().unwrap().status, RequestStatus::Denied);
-    assert_eq!(store.deny_device_request(&[2; 32], &[]).await, Err(StoreError::Conflict(Conflict::State)));
-    let envelope = Sealed { enc: [5; 32], ciphertext: [6; 64], tag: [7; 16] };
-    let denied = device_record(&a, DeviceOwner::User(owner.id));
-    assert_eq!(
-        store.approve_user_device(&[2; 32], &denied, &envelope, &[]).await,
-        Err(StoreError::Conflict(Conflict::State))
-    );
-    assert_eq!(store.device(&a.device_id).await.unwrap(), None);
-
-    store.create_device_request(&[8; 32], &[9; 32], &b).await.unwrap();
-    let device = device_record(&b, DeviceOwner::User(owner.id));
-    store.approve_user_device(&[9; 32], &device, &envelope, &[]).await.unwrap();
-    assert_eq!(
-        store.device_request(Code::Device(&[8; 32])).await.unwrap().unwrap().status,
-        RequestStatus::Approved(owner.id)
-    );
-    assert_eq!(store.device(&b.device_id).await.unwrap(), Some(device.clone()));
-    assert_eq!(store.identity_envelope(&b.device_id).await.unwrap(), Some(envelope));
-    assert_eq!(
-        store.approve_user_device(&[9; 32], &device, &envelope, &[]).await,
-        Err(StoreError::Conflict(Conflict::State))
-    );
-    assert!(store.redeem_device_request(&[8; 32], &[]).await.unwrap());
-    assert!(!store.redeem_device_request(&[8; 32], &[]).await.unwrap());
-    assert_eq!(store.device_request(Code::Device(&[8; 32])).await.unwrap().unwrap().status, RequestStatus::Redeemed);
-}
-
-pub async fn machine_approval_and_project_index<S: Store>(store: S) {
+pub async fn project_index<S: Store>(store: S) {
     let owner = Person::new(1);
     store.put_keys(&owner.public()).await.unwrap();
     let (entries, wraps) = new_project(&owner, &PROJECT);
     let me = [AccessChange { principal: owner.principal(), visible: true }];
-    let create = Commit {
-        rotated: &[],
-        rewrapped: None,
-        audit: &[],
-        access: &me,
-        approval: None,
-        project: &PROJECT,
-        expected_seq: 0,
-        entries: &entries,
-        wraps: &wraps,
-        records: &[],
-    };
-    store.commit(create).await.unwrap();
+    let device = Principal::Device(DEVICE);
+    let add = [AccessChange { principal: device, visible: true }];
+    let remove = [AccessChange { principal: device, visible: false }];
+    one(&store, Commit { access: &me, entries: &entries, wraps: &wraps, ..Commit::new(&PROJECT, 0) }).await.unwrap();
     assert_eq!(store.projects_for(&owner.principal()).await.unwrap(), vec![PROJECT]);
-    assert_eq!(store.projects_for(&Principal::Device(DEVICE)).await.unwrap(), vec![]);
-
-    let mut request = device_request(30);
-    request.device_id = DEVICE;
-    store.create_device_request(&[1; 32], &[2; 32], &request).await.unwrap();
-    let device = device_record(&request, DeviceOwner::Machine(owner.id));
-    let head = entries.last().unwrap().head().unwrap();
-    let grant = chain(&owner, &PROJECT, Some(head), vec![EntryBody::ProjectRename { project_name: "granted".into() }]);
-    let add = [AccessChange { principal: Principal::Device(DEVICE), visible: true }];
-    let approval = MachineApproval { user_code: &[2; 32], device: &device };
-    let commit = Commit {
-        rotated: &[],
-        rewrapped: None,
-        audit: &[],
-        access: &add,
-        approval: Some(approval),
-        project: &PROJECT,
-        expected_seq: 3,
-        entries: &grant,
-        wraps: &[],
-        records: &[],
-    };
-    store.commit(commit).await.unwrap();
-    assert_eq!(store.device(&DEVICE).await.unwrap(), Some(device.clone()));
-    assert_eq!(
-        store.device_request(Code::User(&[2; 32])).await.unwrap().unwrap().status,
-        RequestStatus::Approved(owner.id)
-    );
-    assert_eq!(store.projects_for(&Principal::Device(DEVICE)).await.unwrap(), vec![PROJECT]);
-
-    let head = grant.last().unwrap().head().unwrap();
-    let again = chain(&owner, &PROJECT, Some(head), vec![EntryBody::ProjectRename { project_name: "again".into() }]);
-    let commit = Commit {
-        rotated: &[],
-        rewrapped: None,
-        audit: &[],
-        access: &[],
-        approval: Some(approval),
-        project: &PROJECT,
-        expected_seq: 4,
-        entries: &again,
-        wraps: &[],
-        records: &[],
-    };
-    assert!(store.commit(commit).await.is_err());
-    assert_eq!(store.log_entries(&PROJECT).await.unwrap().len(), 4);
-
-    let remove = [AccessChange { principal: Principal::Device(DEVICE), visible: false }];
-    let commit = Commit {
-        rotated: &[],
-        rewrapped: None,
-        audit: &[],
-        access: &remove,
-        approval: None,
-        project: &PROJECT,
-        expected_seq: 4,
-        entries: &again,
-        wraps: &[],
-        records: &[],
-    };
-    store.commit(commit).await.unwrap();
-    assert_eq!(store.projects_for(&Principal::Device(DEVICE)).await.unwrap(), vec![]);
+    assert_eq!(store.projects_for(&device).await.unwrap(), vec![]);
+    one(&store, Commit { access: &add, ..Commit::new(&PROJECT, 3) }).await.unwrap();
+    assert_eq!(store.projects_for(&device).await.unwrap(), vec![PROJECT]);
+    one(&store, Commit { access: &remove, ..Commit::new(&PROJECT, 3) }).await.unwrap();
+    assert_eq!(store.projects_for(&device).await.unwrap(), vec![]);
     assert_eq!(store.projects_for(&owner.principal()).await.unwrap(), vec![PROJECT]);
 }
 
-fn envelope(n: u8) -> secrets_core::envelope::IdentityEnvelope {
-    secrets_core::envelope::IdentityEnvelope { salt: [n; 32], nonce: [n; 24], ciphertext: [n; 64], tag: [n; 16] }
-}
-
-fn user_record(n: u8, handle: &str) -> UserRecord {
-    UserRecord {
-        id: secrets_core::id::Id::from_bytes([n; 16]),
-        handle: handle.into(),
-        display_name: "Jane Doe".into(),
-        fpr: Person::new(n).public().fingerprint(),
-        created: UnixTime(100),
-        disabled: false,
-        admin: false,
-    }
-}
-
-fn passkey(user: &UserRecord, cred: &[u8]) -> PasskeyRecord {
-    PasskeyRecord {
-        credential_id: cred.to_vec(),
-        user: user.id,
-        public_key: vec![1, 2, 3],
-        sign_count: 0,
-        envelope: envelope(5),
-        created: UnixTime(100),
-    }
-}
-
-const fn invite(n: u8) -> InviteRecord {
-    InviteRecord { hash: [n; 32], admin: false, expires: UnixTime(1000) }
-}
-
-pub async fn invites<S: Store>(store: S) {
-    let jane = UserRecord { admin: true, ..user_record(1, "jane") };
-    let event = |n: u64, action| AuditEvent {
-        time: UnixTime(n),
-        actor: Some(jane_principal(&jane)),
-        device: None,
-        ip: None,
-        action,
-        project: None,
-        env: None,
-        secret: None,
-        number: None,
-        target: None,
+pub async fn batches_are_atomic<S: Store>(store: S) {
+    let owner = Person::new(1);
+    store.put_keys(&owner.public()).await.unwrap();
+    let (entries, wraps) = new_project(&owner, &PROJECT);
+    let create = [Commit { entries: &entries, wraps: &wraps, ..Commit::new(&PROJECT, 0) }];
+    let jane = profile(1);
+    let sealed = Sealed { enc: [5; 32], ciphertext: [6; 64], tag: [7; 16] };
+    let flags = [(PROJECT, ENV)];
+    let batch = || Batch {
+        projects: &create,
+        auth: vec![Write::insert(mark(1))],
+        new_profile: Some(&jane),
+        device_envelope: Some((&DEVICE, &jane.user, &sealed)),
+        rotation_flags: &flags,
+        ..Batch::default()
     };
-    let (created, cancelled) = (event(1, AuditAction::InviteCreate), event(2, AuditAction::InviteCancel));
-    let admin = InviteRecord { admin: true, ..invite(3) };
-    let late = InviteRecord { expires: UnixTime(2000), ..invite(1) };
-    store.create_invite(&late, &[]).await.unwrap();
-    store.create_invite(&admin, &[]).await.unwrap();
-    store.create_invite(&invite(2), &[created]).await.unwrap();
-    let again = store.create_invite(&admin, &[cancelled]).await;
-    assert_eq!(again, Err(StoreError::Conflict(Conflict::Duplicate)));
-    assert_eq!(store.invite(&[3; 32]).await.unwrap(), Some(admin));
-    assert_eq!(store.invites(UnixTime(999)).await.unwrap(), vec![invite(2), admin, late]);
-    assert_eq!(store.invites(UnixTime(1000)).await.unwrap(), vec![late]);
-    assert_eq!(store.invites(UnixTime(2000)).await.unwrap(), vec![]);
-    store.delete_invite(&[2; 32], &[cancelled]).await.unwrap();
-    let gone = store.delete_invite(&[2; 32], &[created]).await;
-    assert_eq!(gone, Err(StoreError::Conflict(Conflict::State)));
-    assert_eq!(store.invites(UnixTime(0)).await.unwrap(), vec![admin, late]);
-    let rows = store.audit(AuditScope::Account(jane.id), None, 50).await.unwrap();
-    assert_eq!(rows.into_iter().map(|(_, e)| e).collect::<Vec<_>>(), vec![cancelled, created]);
+    let twice = Batch { auth: vec![Write::insert(mark(1)), Write::insert(mark(1))], ..batch() };
+    assert_eq!(store.commit(twice).await, Err(StoreError::Conflict(Conflict::Duplicate)));
+    assert_eq!(store.log_entries(&PROJECT).await.unwrap(), vec![], "a refused account change stops the project");
+    assert_eq!(store.profile(&jane.user).await.unwrap(), None);
+    assert!(!marked(&store, 1).await);
 
-    let key = passkey(&jane, b"cred-a");
-    let new = NewUser { user: &jane, passkey: &key, recovery: &envelope(6), invite: &[3; 32], audit: &[] };
-    store.create_user(new).await.unwrap();
-    assert_eq!(store.user(&jane.id).await.unwrap(), Some(jane.clone()));
-    assert_eq!(store.user_by_handle("jane").await.unwrap(), Some(jane));
+    store.commit(batch()).await.unwrap();
+    assert_eq!(store.log_entries(&PROJECT).await.unwrap(), entries);
+    assert_eq!(store.profile(&jane.user).await.unwrap(), Some(jane.clone()));
+    assert_eq!(store.device_envelope(&DEVICE).await.unwrap(), Some(sealed));
+    assert_eq!(store.rotation_required(&PROJECT).await.unwrap(), vec![ENV]);
+    assert!(marked(&store, 1).await);
+
+    let stale = Batch { projects: &create, ..Batch::auth(vec![Write::insert(mark(2))]) };
+    assert_eq!(store.commit(stale).await, Err(StoreError::Conflict(Conflict::Head)));
+    assert!(!marked(&store, 2).await, "a refused project change stops the account");
+    let row = store.get::<Used>(&mark(1).key()).await.unwrap().unwrap();
+    store.commit(Batch::auth(vec![row.delete()])).await.unwrap();
+    assert_eq!(store.commit(Batch::auth(vec![row.delete()])).await, Err(StoreError::Conflict(Conflict::State)));
+    store.commit(Batch { drop_device_envelope: Some(&DEVICE), ..Batch::default() }).await.unwrap();
+    assert_eq!(store.device_envelope(&DEVICE).await.unwrap(), None);
+    store.commit(Batch::auth(vec![Write::insert(mark(3))])).await.unwrap();
+    assert_eq!(store.prune_expired(UnixTime(999)).await, Ok(0));
+    assert_eq!(store.prune_expired(UnixTime(1000)).await, Ok(1));
+    assert!(!marked(&store, 3).await);
 }
 
-pub async fn accounts<S: Store>(store: S) {
-    store.create_invite(&invite(1), &[]).await.unwrap();
-    store.create_invite(&invite(2), &[]).await.unwrap();
-    assert_eq!(store.create_invite(&invite(1), &[]).await, Err(StoreError::Conflict(Conflict::Duplicate)));
-    assert_eq!(store.invite(&[1; 32]).await.unwrap(), Some(invite(1)));
-    assert_eq!(store.invite(&[9; 32]).await.unwrap(), None);
-    let jane = user_record(1, "jane");
-    let key_a = passkey(&jane, b"cred-a");
-    let new = NewUser { user: &jane, passkey: &key_a, recovery: &envelope(6), invite: &[1; 32], audit: &[] };
-    store.create_user(new).await.unwrap();
-    assert_eq!(store.invite(&[1; 32]).await.unwrap(), None);
-    assert_eq!(store.create_user(new).await, Err(StoreError::Conflict(Conflict::State)));
-    let clash = user_record(2, "jane");
-    let key_c = passkey(&clash, b"cred-c");
-    let dup = NewUser { user: &clash, passkey: &key_c, recovery: &envelope(6), invite: &[2; 32], audit: &[] };
-    assert_eq!(store.create_user(dup).await, Err(StoreError::Conflict(Conflict::Duplicate)));
-    assert_eq!(store.invite(&[2; 32]).await.unwrap(), Some(invite(2)));
-    assert_eq!(store.user(&jane.id).await.unwrap(), Some(jane.clone()));
-    assert_eq!(store.user_by_handle("jane").await.unwrap(), Some(jane.clone()));
-    assert_eq!(store.user_by_handle("nobody").await.unwrap(), None);
-    assert_eq!(store.passkey(b"cred-a").await.unwrap(), Some(key_a.clone()));
-    store.set_sign_count(b"cred-a", 7).await.unwrap();
-    assert_eq!(store.passkey(b"cred-a").await.unwrap().unwrap().sign_count, 7);
-    assert_eq!(store.remove_passkey(&jane.id, b"cred-a", &[]).await, Err(StoreError::Conflict(Conflict::State)));
-    let key_b = passkey(&jane, b"cred-b");
-    store.add_passkey(&key_b, &[]).await.unwrap();
-    assert_eq!(store.add_passkey(&key_b, &[]).await, Err(StoreError::Conflict(Conflict::Duplicate)));
-    assert_eq!(store.passkeys(&jane.id).await.unwrap().len(), 2);
-    store.remove_passkey(&jane.id, b"cred-a", &[]).await.unwrap();
-    assert_eq!(store.passkeys(&jane.id).await.unwrap(), vec![key_b]);
-    assert_eq!(store.recovery_envelope(&jane.id).await.unwrap(), Some(envelope(6)));
-    store.set_recovery_envelope(&jane.id, &envelope(8), &[]).await.unwrap();
-    assert_eq!(store.recovery_envelope(&jane.id).await.unwrap(), Some(envelope(8)));
-
-    let session = Session { id: [3; 16], user: jane.id, jkt: [4; 32], created: UnixTime(100), renewed: UnixTime(100) };
-    store.create_session(&session, &[]).await.unwrap();
-    assert_eq!(store.session(&[3; 16]).await.unwrap(), Some(session));
-    store.renew_session(&[3; 16], UnixTime(150)).await.unwrap();
-    assert_eq!(store.session(&[3; 16]).await.unwrap().unwrap().renewed, UnixTime(150));
-    let token = AccessToken {
-        principal: jane_principal(&jane),
-        device: None,
-        session: Some([3; 16]),
-        jkt: [4; 32],
-        expires: UnixTime(999),
-    };
-    store.put_access_token(&[5; 32], &token).await.unwrap();
-    store.delete_session(&[3; 16]).await.unwrap();
-    assert_eq!(store.session(&[3; 16]).await.unwrap(), None);
-    assert_eq!(store.access_token(&[5; 32]).await.unwrap(), None);
-}
-
-const fn jane_principal(user: &UserRecord) -> Principal {
-    Principal::User(user.id)
-}
-
-pub async fn revocation<S: Store>(store: S) {
+pub async fn flags_stop_writes_until_a_rotation<S: Store>(store: S) {
     let owner = Person::new(1);
     seeded(&store, &owner, &PROJECT).await;
     let r1 = rec(&owner, &PROJECT, 1, 1, None, "A");
     write(&store, &PROJECT, 3, core::slice::from_ref(&r1)).await.unwrap();
-    let (a, b) = (device_request(40), device_request(41));
-    let envelope = Sealed { enc: [5; 32], ciphertext: [6; 64], tag: [7; 16] };
-    for (n, request) in [(1u8, &a), (2, &b)] {
-        store.create_device_request(&[n; 32], &[n + 10; 32], request).await.unwrap();
-        let device = device_record(request, DeviceOwner::User(owner.id));
-        store.approve_user_device(&[n + 10; 32], &device, &envelope, &[]).await.unwrap();
-        let token = AccessToken {
-            principal: owner.principal(),
-            device: Some(request.device_id),
-            session: None,
-            jkt: [7; 32],
-            expires: UnixTime(1_800_000_000),
-        };
-        store.put_access_token(&[n + 20; 32], &token).await.unwrap();
-    }
-    let ids = |list: Vec<DeviceRecord>| list.iter().map(|d| (d.id, d.revoked)).collect::<Vec<_>>();
-    assert_eq!(ids(store.user_devices(&owner.id).await.unwrap()), vec![(a.device_id, false), (b.device_id, false)]);
-    assert_eq!(ids(store.user_devices(&Person::new(2).id).await.unwrap()), vec![]);
-    assert_eq!(store.rotation_required(&PROJECT).await.unwrap(), vec![]);
-
-    store.revoke_device(&a.device_id, &[(PROJECT, ENV)], &[]).await.unwrap();
-    assert_eq!(store.revoke_device(&a.device_id, &[], &[]).await, Err(StoreError::Conflict(Conflict::State)));
-    assert_eq!(store.revoke_device(&DEVICE, &[], &[]).await, Err(StoreError::Conflict(Conflict::State)));
-    assert_eq!(ids(store.user_devices(&owner.id).await.unwrap()), vec![(a.device_id, true), (b.device_id, false)]);
-    assert!(store.device(&a.device_id).await.unwrap().unwrap().revoked);
-    assert_eq!(store.access_token(&[21; 32]).await.unwrap(), None);
-    assert!(store.access_token(&[22; 32]).await.unwrap().is_some());
-    assert_eq!(store.identity_envelope(&a.device_id).await.unwrap(), None);
-    assert_eq!(store.identity_envelope(&b.device_id).await.unwrap(), Some(envelope));
-    assert_eq!(store.rotation_required(&PROJECT).await.unwrap(), vec![ENV]);
-    assert_eq!(store.rotation_required(&OTHER).await.unwrap(), vec![]);
-
+    store.commit(Batch { rotation_flags: &[(PROJECT, ENV)], ..Batch::default() }).await.unwrap();
+    store.commit(Batch { rotation_flags: &[(PROJECT, ENV)], ..Batch::default() }).await.unwrap();
     let r2 = rec(&owner, &PROJECT, 1, 2, Some(&r1), "A");
-    let blocked = write(&store, &PROJECT, 3, core::slice::from_ref(&r2)).await;
-    assert_eq!(blocked, Err(StoreError::Conflict(Conflict::RotationRequired)));
-    assert_eq!(store.record_versions(&PROJECT, &ENV, &secret(1)).await.unwrap().len(), 1);
-    store.revoke_device(&b.device_id, &[(PROJECT, ENV)], &[]).await.unwrap();
+    let refused = write(&store, &PROJECT, 3, core::slice::from_ref(&r2)).await;
+    assert_eq!(refused, Err(StoreError::Conflict(Conflict::RotationRequired)));
     let head = store.log_entries(&PROJECT).await.unwrap().last().unwrap().head().unwrap();
-    let entries = chain(&owner, &PROJECT, Some(head), vec![EntryBody::ProjectRename { project_name: "x".into() }]);
-    let other_env = Commit { entries: &entries, rotated: &[ENV2], ..Commit::new(&PROJECT, 3) };
-    store.commit(other_env).await.unwrap();
-    assert_eq!(store.rotation_required(&PROJECT).await.unwrap(), vec![ENV]);
-    let head = entries.last().unwrap().head().unwrap();
-    let entries = chain(&owner, &PROJECT, Some(head), vec![EntryBody::ProjectRename { project_name: "y".into() }]);
-    let rotated =
-        Commit { entries: &entries, records: core::slice::from_ref(&r2), rotated: &[ENV], ..Commit::new(&PROJECT, 4) };
-    store.commit(rotated).await.unwrap();
+    let rename = vec![EntryBody::ProjectRename { project_name: "x".into() }];
+    let entries = chain(&owner, &PROJECT, Some(head), rename);
+    let records = core::slice::from_ref(&r2);
+    one(&store, Commit { entries: &entries, records, rotated: &[ENV], ..Commit::new(&PROJECT, 3) }).await.unwrap();
     assert_eq!(store.rotation_required(&PROJECT).await.unwrap(), vec![]);
     let r3 = rec(&owner, &PROJECT, 1, 3, Some(&r2), "A");
-    write(&store, &PROJECT, 5, core::slice::from_ref(&r3)).await.unwrap();
+    write(&store, &PROJECT, 4, core::slice::from_ref(&r3)).await.unwrap();
 }
 
 pub async fn identity_replacement<S: Store>(store: S) {
     let owner = Person::new(1);
     seeded(&store, &owner, &PROJECT).await;
     seeded(&store, &owner, &OTHER).await;
-    let (jane, bob) = (user_record(1, "jane"), user_record(2, "bob"));
-    let (key_a, key_b) = (passkey(&jane, b"cred-a"), passkey(&jane, b"cred-b"));
-    let key_bob = passkey(&bob, b"cred-bob");
-    for (n, user, key) in [(1, &jane, &key_a), (2, &bob, &key_bob)] {
-        store.create_invite(&invite(n), &[]).await.unwrap();
-        store
-            .create_user(NewUser { user, passkey: key, recovery: &envelope(6), invite: &[n; 32], audit: &[] })
-            .await
-            .unwrap();
-    }
-    store.add_passkey(&key_b, &[]).await.unwrap();
-    for (n, user) in [(3u8, &jane), (4, &jane), (5, &bob)] {
-        let session = Session { id: [n; 16], user: user.id, jkt: [4; 32], created: UnixTime(1), renewed: UnixTime(1) };
-        store.create_session(&session, &[]).await.unwrap();
-        let principal = jane_principal(user);
-        let token = AccessToken { principal, device: None, session: Some([n; 16]), jkt: [4; 32], expires: UnixTime(9) };
-        store.put_access_token(&[n; 32], &token).await.unwrap();
-    }
-    let request = device_request(40);
-    store.create_device_request(&[1; 32], &[2; 32], &request).await.unwrap();
+    let (jane, bob) = (profile(1), profile(2));
     let sealed = Sealed { enc: [5; 32], ciphertext: [6; 64], tag: [7; 16] };
-    store
-        .approve_user_device(&[2; 32], &device_record(&request, DeviceOwner::User(jane.id)), &sealed, &[])
-        .await
-        .unwrap();
-
+    let (hers, his) = (Id::from_bytes([40; 16]), Id::from_bytes([41; 16]));
+    for (p, d) in [(&jane, &hers), (&bob, &his)] {
+        let envelope = Some((d, &p.user, &sealed));
+        store.commit(Batch { new_profile: Some(p), device_envelope: envelope, ..Batch::default() }).await.unwrap();
+    }
+    let access = [AccessChange { principal: owner.principal(), visible: true }];
     for id in [PROJECT, OTHER] {
-        let access = [AccessChange { principal: owner.principal(), visible: true }];
-        let rename = EntryBody::ProjectRename { project_name: "seen".into() };
-        let head = store.log_entries(&id).await.unwrap().last().unwrap().head().unwrap();
-        let entries = chain(&owner, &id, Some(head), vec![rename]);
-        store.commit(Commit { entries: &entries, access: &access, ..Commit::new(&id, 3) }).await.unwrap();
+        one(&store, Commit { access: &access, ..Commit::new(&id, 3) }).await.unwrap();
     }
     let new = Person { id: owner.id, keys: secrets_core::keys::KeyPair::generate(&mut crate::fixtures::SeqRng(99)) };
+    let fpr = new.public().fingerprint();
     let mut logs = Vec::new();
     for id in [PROJECT, OTHER] {
         let head = store.log_entries(&id).await.unwrap().last().unwrap().head().unwrap();
-        let rename = EntryBody::ProjectRename { project_name: "renamed".into() };
-        logs.push((
-            id,
-            chain(&owner, &id, Some(head), vec![rename]),
-            wrap(&id, &ENV, 1, owner.principal(), &new.public()),
-        ));
+        let rename = vec![EntryBody::ProjectRename { project_name: "renamed".into() }];
+        let w = wrap(&id, &ENV, 1, owner.principal(), &new.public());
+        logs.push((id, chain(&owner, &id, Some(head), rename), w));
     }
-    let fpr = new.public().fingerprint();
-    let replacement = IdentityReplacement {
-        user: &jane.id,
-        fpr: &fpr,
-        credential_id: b"cred-a",
-        sign_count: 12,
-        envelope: &envelope(20),
-        recovery: &envelope(21),
-        keep_session: &[3; 16],
-        audit: &[],
-    };
-    let commits = |second_head| {
-        let heads = [4, second_head];
+    let commits = |seq: u64| {
         logs.iter()
-            .zip(heads)
-            .map(|((id, entries, w), head)| Commit {
+            .map(|(id, entries, w)| Commit {
                 entries,
                 wraps: core::slice::from_ref(w),
                 rewrapped: Some(owner.principal()),
-                ..Commit::new(id, head)
+                ..Commit::new(id, seq)
             })
             .collect::<Vec<_>>()
     };
-    assert_eq!(store.replace_identity(&commits(9), replacement).await, Err(StoreError::Conflict(Conflict::Head)));
-    let wrong = IdentityReplacement { credential_id: b"cred-bob", ..replacement };
-    assert_eq!(store.replace_identity(&commits(4), wrong).await, Err(StoreError::Conflict(Conflict::State)));
-    let some = commits(4);
-    let missing = store.replace_identity(&some[..1], replacement).await;
-    assert_eq!(missing, Err(StoreError::Conflict(Conflict::Projects)));
-    assert_eq!(store.log_entries(&PROJECT).await.unwrap().len(), 4, "all or nothing");
-    assert_eq!(store.user(&jane.id).await.unwrap().unwrap().fpr, jane.fpr);
-    assert_eq!(store.passkeys(&jane.id).await.unwrap().len(), 2);
-
-    store.replace_identity(&commits(4), replacement).await.unwrap();
+    let batch = |projects| Batch { projects, new_fingerprint: Some((&jane.user, &fpr)), ..Batch::default() };
+    let late = commits(9);
+    assert_eq!(store.commit(batch(&late)).await, Err(StoreError::Conflict(Conflict::Head)));
+    let some = commits(3);
+    assert_eq!(store.commit(batch(&some[..1])).await, Err(StoreError::Conflict(Conflict::Projects)));
+    assert_eq!(store.log_entries(&PROJECT).await.unwrap().len(), 3, "all or nothing");
+    assert_eq!(store.profile(&jane.user).await.unwrap(), Some(jane.clone()));
+    store.commit(batch(&some)).await.unwrap();
     for (id, _, w) in &logs {
-        assert_eq!(store.log_entries(id).await.unwrap().len(), 5);
+        assert_eq!(store.log_entries(id).await.unwrap().len(), 4);
         assert_eq!(store.wraps(id, &owner.principal(), None).await.unwrap(), vec![*w]);
     }
-    assert_eq!(store.user(&jane.id).await.unwrap(), Some(UserRecord { fpr, ..jane.clone() }));
-    assert_eq!(store.recovery_envelope(&jane.id).await.unwrap(), Some(envelope(21)));
-    let kept = PasskeyRecord { envelope: envelope(20), sign_count: 12, ..key_a };
-    assert_eq!(store.passkeys(&jane.id).await.unwrap(), vec![kept]);
-    assert!(store.session(&[3; 16]).await.unwrap().is_some() && store.access_token(&[3; 32]).await.unwrap().is_some());
-    assert!(store.session(&[4; 16]).await.unwrap().is_none() && store.access_token(&[4; 32]).await.unwrap().is_none());
-    assert!(store.device(&request.device_id).await.unwrap().unwrap().revoked);
-    assert_eq!(store.identity_envelope(&request.device_id).await.unwrap(), None);
-    assert_eq!(store.user(&bob.id).await.unwrap(), Some(bob.clone()));
-    assert_eq!(store.passkeys(&bob.id).await.unwrap(), vec![key_bob]);
-    assert!(store.session(&[5; 16]).await.unwrap().is_some() && store.access_token(&[5; 32]).await.unwrap().is_some());
+    assert_eq!(store.profile(&jane.user).await.unwrap(), Some(Profile { fpr, ..jane }));
+    assert_eq!(store.profile(&bob.user).await.unwrap(), Some(bob));
+    assert_eq!(store.device_envelope(&hers).await.unwrap(), None);
+    assert_eq!(store.device_envelope(&his).await.unwrap(), Some(sealed));
 }
 
 pub async fn audit_rows<S: Store>(store: S) {
@@ -842,7 +522,6 @@ pub async fn audit_rows<S: Store>(store: S) {
         env: Some(ENV),
         secret: Some(secret(1)),
         number: Some(n),
-        target: None,
     };
     let v4 = Some([203, 0, 113, 7].into());
     let v6 = Some(std::net::IpAddr::V6(std::net::Ipv6Addr::LOCALHOST));
@@ -857,146 +536,41 @@ pub async fn audit_rows<S: Store>(store: S) {
     };
     let nobody = AuditEvent { actor: None, ..event(4, None) };
     let rows = |list: Vec<(u64, AuditEvent)>| list.into_iter().map(|(_, e)| e).collect::<Vec<_>>();
-    assert_eq!(store.audit(AuditScope::Project(PROJECT), None, 10).await.unwrap(), vec![]);
+    assert_eq!(store.audit(&PROJECT, None, 10).await.unwrap(), vec![]);
     store.append_audit(&[]).await.unwrap();
 
     let first = [event(1, v4)];
     let commit = Commit { entries: &entries, wraps: &wraps, audit: &first, ..Commit::new(&PROJECT, 0) };
-    store.commit(commit).await.unwrap();
-    assert_eq!(store.commit(commit).await, Err(StoreError::Conflict(Conflict::Head)));
-    assert_eq!(
-        rows(store.audit(AuditScope::Project(PROJECT), None, 10).await.unwrap()),
-        first,
-        "a failed commit leaves no row"
-    );
+    one(&store, commit).await.unwrap();
+    assert_eq!(one(&store, commit).await, Err(StoreError::Conflict(Conflict::Head)));
+    assert_eq!(rows(store.audit(&PROJECT, None, 10).await.unwrap()), first, "a failed commit leaves no row");
     let bad = rec(&owner, &PROJECT, 1, 2, None, "A");
     let late = Commit { records: core::slice::from_ref(&bad), audit: &first, ..Commit::new(&PROJECT, 3) };
-    assert_eq!(store.commit(late).await, Err(StoreError::Conflict(Conflict::Version)));
+    assert_eq!(one(&store, late).await, Err(StoreError::Conflict(Conflict::Version)));
     let elsewhere = AuditEvent { project: Some(OTHER), ..event(9, None) };
     let nowhere = AuditEvent { project: None, ..event(9, None) };
     store.append_audit(&[event(2, v6), elsewhere, nowhere, bare, nobody]).await.unwrap();
-    let all = store.audit(AuditScope::Project(PROJECT), None, 10).await.unwrap();
+    let all = store.audit(&PROJECT, None, 10).await.unwrap();
     assert_eq!(rows(all.clone()), vec![nobody, bare, event(2, v6), event(1, v4)], "newest first");
     assert!(all.windows(2).all(|w| w[0].0 > w[1].0));
-    assert_eq!(rows(store.audit(AuditScope::Project(OTHER), None, 10).await.unwrap()), vec![elsewhere]);
+    assert_eq!(rows(store.audit(&OTHER, None, 10).await.unwrap()), vec![elsewhere]);
 
-    let page = store.audit(AuditScope::Project(PROJECT), None, 3).await.unwrap();
+    let page = store.audit(&PROJECT, None, 3).await.unwrap();
     assert_eq!(page, all[..3]);
-    assert_eq!(store.audit(AuditScope::Project(PROJECT), Some(page[2].0), 3).await.unwrap(), all[3..]);
-    assert_eq!(store.audit(AuditScope::Project(PROJECT), Some(all[3].0), 3).await.unwrap(), vec![]);
-    assert_eq!(store.audit(AuditScope::Project(PROJECT), Some(u64::MAX), 10).await.unwrap(), all);
+    assert_eq!(store.audit(&PROJECT, Some(page[2].0), 3).await.unwrap(), all[3..]);
+    assert_eq!(store.audit(&PROJECT, Some(all[3].0), 3).await.unwrap(), vec![]);
+    assert_eq!(store.audit(&PROJECT, Some(u64::MAX), 10).await.unwrap(), all);
 
     store.prune_audit(UnixTime(1), UnixTime(2)).await.unwrap();
-    let left = rows(store.audit(AuditScope::Project(PROJECT), None, 10).await.unwrap());
+    let left = rows(store.audit(&PROJECT, None, 10).await.unwrap());
     assert_eq!(left, vec![nobody, bare, event(2, v6), event(1, None)], "only the old address goes");
     store.prune_audit(UnixTime(3), UnixTime(3)).await.unwrap();
-    assert_eq!(rows(store.audit(AuditScope::Project(PROJECT), None, 10).await.unwrap()), vec![nobody, bare]);
-    assert_eq!(rows(store.audit(AuditScope::Project(OTHER), None, 10).await.unwrap()), vec![elsewhere]);
+    assert_eq!(rows(store.audit(&PROJECT, None, 10).await.unwrap()), vec![nobody, bare]);
+    assert_eq!(rows(store.audit(&OTHER, None, 10).await.unwrap()), vec![elsewhere]);
     store.prune_audit(UnixTime(100), UnixTime(100)).await.unwrap();
     store.append_audit(&[event(200, None)]).await.unwrap();
-    let again = store.audit(AuditScope::Project(PROJECT), None, 10).await.unwrap();
+    let again = store.audit(&PROJECT, None, 10).await.unwrap();
     assert!(again.len() == 1 && again[0].0 > all[0].0, "IDs are never reused");
-}
-
-pub async fn account_audit_rows<S: Store>(store: S) {
-    let (jane, bob) = (user_record(1, "jane"), user_record(2, "bob"));
-    let row = |n: u64, user: &UserRecord, action| AuditEvent {
-        time: UnixTime(n),
-        actor: Some(jane_principal(user)),
-        device: None,
-        ip: Some([203, 0, 113, 7].into()),
-        action,
-        project: None,
-        env: None,
-        secret: None,
-        number: None,
-        target: None,
-    };
-    let at = |n, action| [row(n, &jane, action)];
-    let account = |user: &UserRecord| AuditScope::Account(user.id);
-    let rows = |list: Vec<(u64, AuditEvent)>| list.into_iter().rev().map(|(_, e)| e).collect::<Vec<_>>();
-    let mut want = Vec::new();
-    macro_rules! stored {
-        ($event:expr, $call:expr) => {
-            $call.await.unwrap();
-            want.extend($event);
-            assert_eq!(rows(store.audit(account(&jane), None, 50).await.unwrap()), want);
-        };
-    }
-    macro_rules! refused {
-        ($call:expr) => {
-            assert!($call.await.is_err());
-            assert_eq!(rows(store.audit(account(&jane), None, 50).await.unwrap()), want, "no row for a refused change");
-        };
-    }
-
-    let (key_a, key_b) = (passkey(&jane, b"cred-a"), passkey(&jane, b"cred-b"));
-    let refusal = at(99, AuditAction::Login);
-    let e = at(1, AuditAction::Signup);
-    let new = NewUser { user: &jane, passkey: &key_a, recovery: &envelope(6), invite: &[1; 32], audit: &e };
-    refused!(store.create_user(NewUser { audit: &refusal, ..new }));
-    store.create_invite(&invite(1), &[]).await.unwrap();
-    stored!(e, store.create_user(new));
-    store.create_invite(&invite(1), &[]).await.unwrap();
-    refused!(store.create_user(NewUser { audit: &refusal, ..new }));
-
-    let session = Session { id: [3; 16], user: jane.id, jkt: [4; 32], created: UnixTime(1), renewed: UnixTime(1) };
-    let e = at(2, AuditAction::Login);
-    stored!(e, store.create_session(&session, &e));
-    refused!(store.remove_passkey(&jane.id, b"cred-a", &refusal));
-    let e = at(3, AuditAction::PasskeyAdd);
-    stored!(e, store.add_passkey(&key_b, &e));
-    refused!(store.add_passkey(&key_b, &refusal));
-    let e = at(4, AuditAction::PasskeyRemove);
-    stored!(e, store.remove_passkey(&jane.id, b"cred-b", &e));
-    let e = at(5, AuditAction::RecoveryKeySet);
-    stored!(e, store.set_recovery_envelope(&jane.id, &envelope(8), &e));
-
-    let sealed = Sealed { enc: [5; 32], ciphertext: [6; 64], tag: [7; 16] };
-    let (a, b) = (device_request(40), device_request(41));
-    store.create_device_request(&[1; 32], &[2; 32], &a).await.unwrap();
-    store.create_device_request(&[3; 32], &[4; 32], &b).await.unwrap();
-    let device = device_record(&a, DeviceOwner::User(jane.id));
-    assert!(!store.redeem_device_request(&[1; 32], &refusal).await.unwrap());
-    let e = [AuditEvent { target: Some(a.device_id), ..row(6, &jane, AuditAction::DeviceApprove) }];
-    stored!(e, store.approve_user_device(&[2; 32], &device, &sealed, &e));
-    refused!(store.approve_user_device(&[2; 32], &device, &sealed, &refusal));
-    let e = [AuditEvent { device: Some(a.device_id), ..row(7, &jane, AuditAction::DeviceLogin) }];
-    stored!(e, store.redeem_device_request(&[1; 32], &e));
-    assert!(!store.redeem_device_request(&[1; 32], &refusal).await.unwrap());
-    let e = [AuditEvent { target: Some(b.device_id), ..row(8, &jane, AuditAction::DeviceDeny) }];
-    stored!(e, store.deny_device_request(&[4; 32], &e));
-    refused!(store.deny_device_request(&[4; 32], &refusal));
-    let e = [AuditEvent { target: Some(a.device_id), ..row(9, &jane, AuditAction::DeviceRevoke) }];
-    stored!(e, store.revoke_device(&a.device_id, &[], &e));
-    refused!(store.revoke_device(&a.device_id, &[], &refusal));
-
-    let fpr = Person::new(9).public().fingerprint();
-    let e = at(10, AuditAction::IdentityReplace);
-    let replacement = IdentityReplacement {
-        user: &jane.id,
-        fpr: &fpr,
-        credential_id: b"cred-a",
-        sign_count: 1,
-        envelope: &envelope(20),
-        recovery: &envelope(21),
-        keep_session: &[3; 16],
-        audit: &e,
-    };
-    let wrong = IdentityReplacement { credential_id: b"cred-x", audit: &refusal, ..replacement };
-    refused!(store.replace_identity(&[], wrong));
-    stored!(e, store.replace_identity(&[], replacement));
-
-    let theirs = row(11, &bob, AuditAction::Login);
-    let machine = AuditEvent { actor: Some(Principal::Device(Id::from_bytes(*jane.id.as_bytes()))), ..theirs };
-    let project = AuditEvent { project: Some(PROJECT), ..row(12, &jane, AuditAction::SecretRead) };
-    store.append_audit(&[theirs, machine, project]).await.unwrap();
-    assert_eq!(rows(store.audit(account(&bob), None, 50).await.unwrap()), vec![theirs]);
-    assert_eq!(rows(store.audit(AuditScope::Project(PROJECT), None, 50).await.unwrap()), vec![project]);
-    let all = store.audit(account(&jane), None, 50).await.unwrap();
-    assert_eq!(rows(all.clone()), want, "only the account's own rows");
-    assert_eq!(store.audit(account(&jane), None, 4).await.unwrap(), all[..4]);
-    assert_eq!(store.audit(account(&jane), Some(all[3].0), 50).await.unwrap(), all[4..]);
 }
 
 #[macro_export]
@@ -1015,14 +589,10 @@ macro_rules! conformance {
             wraps_filter_by_recipient_and_env,
             projects_are_isolated,
             concurrent_commits_one_wins,
-            access_tokens,
-            device_requests,
-            machine_approval_and_project_index,
-            accounts,
-            revocation,
+            project_index,
+            batches_are_atomic,
+            flags_stop_writes_until_a_rotation,
             identity_replacement,
-            invites,
-            account_audit_rows,
             audit_rows
         );
     };

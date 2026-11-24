@@ -181,7 +181,7 @@ The web origin and the API origin MAY be the same (the server can serve the web 
   "token_endpoint": "https://secrets-api.example.com/oauth/token",
   "verification_uri": "https://secrets.example.com/device",
   "protocol_versions": ["1"],
-  "dpop_signing_alg_values_supported": ["EdDSA"],
+  "dpop_signing_alg_values_supported": ["ES256", "EdDSA"],
   "server_version": "0.1.0"
 }
 ```
@@ -506,7 +506,10 @@ The server rejects an invalid entry. A client that sees an invalid log stops wit
 | User device (CLI on a laptop) | Device grant once; then JWT bearer assertions | DPoP, device Ed25519 key |
 | Machine device (server, CI) | Device grant once; then JWT bearer assertions | DPoP, device Ed25519 key |
 
-- **Access tokens** are opaque, 32 random bytes, prefixed `sat_`, valid 15 minutes. The server stores only their
+- **Accounts, sessions, invites, devices and tokens are `auth-chad`** (its specification, profile `AC1`), with namespace
+  `secrets/v1`, invite-only signup, key-bound sessions only, and the limits of this section. This document has what is
+  different or added. `auth-chad` knows nothing of projects or secrets.
+- **Access tokens** are opaque, 32 random bytes, valid 15 minutes. The server stores only their
   SHA-256 hash. Every access token is DPoP-bound (`cnf.jkt` semantics, RFC 9449); a request with a token and no valid
   proof is rejected.
 - **There are no refresh tokens.** A device proves possession of its device key to get a new access token (RFC 7523,
@@ -517,11 +520,11 @@ The server rejects an invalid entry. A client that sees an invalid log stops wit
 
 The server implements RFC 9449 with these choices:
 
-- Algorithm `EdDSA` with `Ed25519` keys only. The JWK thumbprint (RFC 7638) of the OKP key identifies it.
+- Algorithms `EdDSA` (Ed25519) and `ES256`. The key fixes the algorithm. The JWK thumbprint (RFC 7638) identifies it. A
+  device's key is Ed25519, because it also signs records.
 - Proofs MUST include `jti`, `htm`, `htu`, `iat`, and `ath` when an access token is present. A proof without an access
   token MUST NOT carry `ath`.
-- The header is `{"typ":"dpop+jwt","alg":"EdDSA","jwk":{"kty":"OKP","crv":"Ed25519","x":…}}`; a `jwk` with a private
-  member (`d`) is rejected. `jti` is 1–64 characters (clients use 16 random bytes in base64url). A proof is at most
+- The header has `typ` = `dpop+jwt`, `alg` and a public `jwk`; a `jwk` with a private member (`d`) is rejected. `jti` is 1–64 characters (clients use 16 random bytes in base64url). A proof is at most
   4096 bytes.
 - The server requires a **server nonce** (`DPoP-Nonce`). Nonces rotate every 5 minutes; the server accepts the current
   and previous nonce. A request with a missing or old nonce gets `401` with `use_dpop_nonce` and a fresh nonce; clients
@@ -550,7 +553,7 @@ The server implements RFC 9449 with these choices:
   2. The server verifies the assertion and returns a **browser session**: an access token bound to the browser DPoP
      key, the user's envelope for that credential, and the user's public data.
   3. The web app unwraps the identity key in memory.
-- **Credential algorithms and attestation:** the server offers ES256 (`-7`) and EdDSA (`-8`) in
+- **Credential algorithms and attestation:** the server offers ES256 (`-7`), EdDSA (`-8`) and RS256 (`-257`) in
   `pubKeyCredParams` and accepts attestation format `none` only. It follows WebAuthn Level 3 §7.1 and §7.2 with this
   policy:
   - UP and UV are required. BS without BE is rejected.
@@ -579,6 +582,9 @@ The server implements RFC 9449 with these choices:
   not change this, because the same script can read the identity key, which is worth more. The defence against such
   a script is the CSP and the absence of third-party code ([§12.2](#122-security-requirements)). After a suspected
   compromise, the user replaces the identity key ([§9.6](#96-account-reset)).
+- **Fresh login:** adding or removing a passkey, setting the recovery key and approving a device need a passkey assertion
+  that is at most 15 minutes old. Otherwise the answer is `401 step_up_required`, and the client asks for the passkey
+  with `POST /v1/step-up/start` and `/finish`, for a named action. A device can never do these things.
 - **More passkeys:** a logged-in user can add passkeys (each with its own PRF envelope) and remove them, as long as one
   passkey remains.
 - **Recovery:** a user with the recovery key logs in with any new passkey: the server issues a one-time
@@ -601,10 +607,9 @@ and machine devices.
 | `device_name` | A label chosen by the user, for example `alice-laptop` or `shop-prod-web` (1–64 chars) |
 | `device_sig_key` | Ed25519 public key, base64url |
 | `device_enc_key` | X25519 public key, base64url |
-| `dpop_jkt` | JWK thumbprint of `device_sig_key` (as in RFC 9449 §10) |
 | `client_info` | CLI name, version, OS and architecture, for example `secrets-chad/0.1.0 linux-aarch64` |
 
-The request MUST carry a DPoP proof made with `device_sig_key`; the server checks it matches `dpop_jkt`. This proves
+The request MUST carry a DPoP proof made with `device_sig_key`; its key MUST be `device_sig_key`. This proves
 the requester holds the key it asks to register.
 
 **Step 1 response** (RFC 8628 §3.2):
@@ -649,7 +654,7 @@ device_code=…
 client_id=secrets-cli
 ```
 
-with a DPoP proof made with the device key (it MUST match `dpop_jkt`). Responses follow RFC 8628 §3.5:
+with a DPoP proof made with the device key. Responses follow RFC 8628 §3.5:
 `authorization_pending`, `slow_down` (the client adds 5 seconds to its interval), `access_denied`, `expired_token`.
 On success:
 
@@ -699,7 +704,7 @@ grant_type=urn:ietf:params:oauth:grant-type:jwt-bearer
 assertion=<JWT>
 ```
 
-- The JWT is signed with the device's Ed25519 key. Header: `alg` = `EdDSA`, `typ` = `JWT` or absent, no `jwk`.
+- `iss` and `sub` are the device ID as base64url of its 16 bytes. The JWT is signed with the device's Ed25519 key. Header: `alg` = `EdDSA`, `typ` = `JWT` or absent, no `jwk`.
   Claims: `iss` and `sub` = `device_id`, `aud` = the token endpoint URL (a string, or an array that contains it),
   `iat`, `exp`, `jti` (1–64 characters).
 - The server accepts it when `iat < exp <= iat + 300`, `iat <= now + 60` and `now < exp`.
@@ -927,6 +932,7 @@ Accounts and sessions:
 | `POST /v1/login/start`, `POST /v1/login/finish` | WebAuthn assertion → browser session |
 | `POST /v1/recovery/start`, `POST /v1/recovery/finish` | Recovery-key login ([§7.3](#73-people-passkeys-webauthn)) |
 | `POST /v1/session/renew` | Renew a browser session token |
+| `POST /v1/step-up/start`, `POST /v1/step-up/finish` | A new passkey assertion in a session, for a named action |
 | `POST /v1/logout` | End the browser session |
 | `GET /v1/me` | Profile and admin flag |
 | `GET /v1/me/keys` | Identity public keys, and for the caller: its envelope (user device) or its EK wraps (machine device) |
@@ -987,7 +993,7 @@ written secret). It does not record the user agent: a client can send any text t
   The server keeps these rows in memory and stores them at least once per second and at shutdown. A crash can lose the
   last second of reads, but never a change. When the rows cannot be stored and the memory buffer (16,384 rows) is
   full, the server answers reads with `503`: it does not serve what it cannot record.
-- **Account:** one row per account action, in the same transaction as the action: `signup`, `login` (passkey), `recovery`,
+- **Account:** one row per account action, in the same transaction as the action: `signup`, `login` (passkey), `logout`, `step_up`, `recovered`,
   `recovery_key_set`, `passkey_add`, `passkey_remove`, `identity_replace`, `device_approve`, `device_deny`, `device_login`
   (the approved device collects its first token), `device_revoke`, `invite_create` and `invite_cancel`. Approve, deny and revoke rows name the target
   device. These rows belong to no project. Refused attempts, token refreshes and logouts get no row. A machine device's
@@ -1127,7 +1133,11 @@ When `SECRETS_DEVICE` is set, the CLI uses that credential and ignores the keyri
 | `secrets-chad env create NAME` / `ls` / `rename` / `rm` | Environments. |
 | `secrets-chad share @handle --role owner\|writer\|reader` | Add a member ([§9.2](#92-share-a-project-with-a-user)). |
 | `secrets-chad unshare @handle` | Remove a member, with rotation. |
-| `secrets-chad approve [USER_CODE]` | Approve a device request from the terminal (same checks and display as the web app). |
+| `secrets-chad approve USER_CODE` | Prints where to approve: a device has no passkey, so it cannot approve another one. |
+| `secrets-chad generate NAME [--kind alnum\|hex\|base64url] [--length N] [--overwrite]` | Creates a random value and stores it without showing it. |
+| `secrets-chad request NAME… [--no-wait] [--timeout S]` | Prints a web app link where a person enters the values, and waits for them. |
+| `secrets-chad check [NAME…] [--json]` | Which names are missing: these, or `required` in `.secrets.toml`. Exit code 1 if any is. |
+| `secrets-chad agent` | Prints the guide for coding agents ([§11.11](#1111-coding-agents)). |
 | `secrets-chad rotate [--env E \| --all]` | Rotate keys, and complete pending required rotations. |
 | `secrets-chad activity [--limit N]` | Own account activity, newest first, one tab-separated line per row: time, acting device, IP address, action, target device. |
 | `secrets-chad audit [--limit N]` | Project audit log, newest first, one tab-separated line per row: time, actor, device, IP address, action, environment, secret, number. Showing secret names fetches them, which is itself a recorded read. |
@@ -1152,6 +1162,22 @@ When `SECRETS_DEVICE` is set, the CLI uses that credential and ignores the keyri
 - `devices/`: device key files (machine devices without a keyring).
 
 No local cache of secret values or EKs.
+
+### 11.11 Coding agents
+
+A coding agent runs commands and reads their output, so a value that a command prints is in the agent's context, and often
+at a third party. The CLI detects an agent by `SECRETS_AGENT` (`1` or `0`), or by variables that known agents set. Then:
+
+- `get`, `export` to stdout and `device enroll` without `--out` are refused with exit code 9.
+- `run` replaces each value in the output of the command with `[NAME]`: the value, each of its lines, and its JSON and
+  base64 forms, from 6 characters on, also across write boundaries. `--mask` does the same for a person. The exit code is
+  the command's.
+- `share` is refused: a person compares the fingerprint.
+
+An agent that wants to can defeat this: it can run a program that transforms a value. It prevents accidents. The
+boundary is access: give an agent's machine a device with read access to one environment.
+
+`skills/secrets-chad/SKILL.md` is the guide for agents.
 
 ---
 
@@ -1321,6 +1347,8 @@ A release binary includes both. The server refuses to start if the URL scheme na
 
 **Both:**
 
+- Account tables are those of `auth-chad`, with the prefix `auth_`, in the same database. A change that needs both, such as
+  a signup, a device approval or a new identity key, is one transaction.
 - Migrations are embedded per backend and run at startup in a transaction. The schema version is stored in the
   database (`PRAGMA user_version` for SQLite, a `schema_version` table for PostgreSQL).
 - Backups and dumps contain no plaintext secrets and no credentials (see [§3](#3-threat-model)).
@@ -1413,7 +1441,7 @@ in-memory fakes without HTTP or a database.
 - Stable Rust, MSRV pinned in `rust-toolchain.toml` and `Cargo.toml` (`rust-version`).
 - `#![forbid(unsafe_code)]` in `core`, `cli` and `web`; `server` allows `unsafe` only through dependencies.
 - Planned dependencies: `axum`, `tokio`, `tower`, `tower-http`, `rusqlite` (bundled), `tokio-postgres`, `rustls`,
-  `p256` and `ciborium` (for the in-repo WebAuthn verifier, `crates/webauthn`), `serde`,
+  `auth-chad` (accounts, passkeys, sessions, devices), `serde`,
   `serde_json`, `tracing`, `clap`, `reqwest` (rustls only), `keyring`, `leptos`, crypto crates from
   [§5.1](#51-primitives). Any new dependency needs a reason in the PR.
 - `cargo-deny` checks licenses (permissive only: MIT, Apache-2.0, BSD, ISC, Zlib, Unicode, CC0, BSL-1.0, CDLA-Permissive-2.0), advisories and duplicate versions.

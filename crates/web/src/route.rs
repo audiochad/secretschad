@@ -1,4 +1,4 @@
-use secrets_core::id::{Id, Project};
+use secrets_core::id::{Env, Id, Project};
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum Tab {
@@ -44,6 +44,7 @@ pub enum Route {
 }
 
 pub fn parse(hash: &str) -> Route {
+    let hash = hash.split('?').next().unwrap_or_default();
     let mut parts = hash.trim_start_matches('#').split('/').filter(|p| !p.is_empty());
     match (parts.next(), parts.next(), parts.next()) {
         (Some("account"), _, _) => Route::Account,
@@ -57,4 +58,13 @@ pub fn parse(hash: &str) -> Route {
 
 pub fn project(id: &Id<Project>, tab: Tab) -> String {
     format!("#/p/{id}/{}", tab.path())
+}
+
+/// A request from the command line: the environment, and the names to add.
+pub fn requested(hash: &str) -> Option<(Id<Env>, Vec<String>)> {
+    let (_, query) = hash.split_once('?')?;
+    let get = |key: &str| query.split('&').filter_map(|p| p.split_once('=')).find(|(k, _)| *k == key).map(|(_, v)| v);
+    let names: Vec<String> =
+        get("add")?.split(',').filter(|n| secrets_core::record::validate_name(n).is_ok()).map(Into::into).collect();
+    Some((Id::parse(get("env")?).ok()?, names)).filter(|(_, n)| !n.is_empty())
 }

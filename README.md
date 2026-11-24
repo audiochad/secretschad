@@ -14,7 +14,15 @@ A small, self-hostable, end-to-end encrypted secrets manager for projects and th
 
 ## Status
 
-Early development: the spec is written and the workspace is being built. Read [`docs/spec.md`](docs/spec.md); reviews and issues are welcome.
+Before a first release. The server, the CLI and the web app work and are tested. There was no external security review
+yet. Read [`docs/spec.md`](docs/spec.md).
+
+Accounts, passkeys, sessions and devices come from [`auth-chad`](https://github.com/audiochad/auth-chad).
+
+## For coding agents
+
+[`skills/secrets-chad/SKILL.md`](skills/secrets-chad/SKILL.md): set up a project, add secrets and run programs with them,
+without a value in the context. [`AGENTS.md`](AGENTS.md): work on this repository.
 
 The project is `secrets` and the CLI is `secrets-chad`.
 

@@ -1,6 +1,6 @@
 use std::borrow::Cow;
 
-use secrets_core::envelope::IdentityEnvelope;
+use auth_chad_e2ee::Envelope as IdentityEnvelope;
 use secrets_core::id::{Device, Env, Id, Project, Secret, User};
 use secrets_core::keys::{EncryptionPublic, PublicKeys, VerifyingKey};
 use secrets_core::log::Access;
@@ -378,13 +378,40 @@ pub struct AuditEventDto {
     pub env_id: Option<Id<Env>>,
     pub secret_id: Option<Id<Secret>>,
     pub number: Option<u64>,
-    pub target_device_id: Option<Id<Device>>,
 }
 
 #[derive(Clone, PartialEq, Eq, Debug, Serialize, Deserialize)]
 pub struct AuditResponse {
     pub events: Vec<AuditEventDto>,
     pub next: Option<u64>,
+}
+
+#[derive(Clone, PartialEq, Eq, Debug, Serialize, Deserialize)]
+pub struct AccountEventDto {
+    pub id: String,
+    pub time: u64,
+    pub action: String,
+    pub device_id: Option<Id<Device>>,
+    pub target_device_id: Option<Id<Device>>,
+    pub ip: Option<String>,
+}
+
+#[derive(Clone, PartialEq, Eq, Debug, Serialize, Deserialize)]
+pub struct AccountEventsResponse {
+    pub events: Vec<AccountEventDto>,
+    /// Ask for more with this.
+    pub next: Option<String>,
+}
+
+#[derive(Clone, PartialEq, Eq, Debug, Serialize, Deserialize)]
+pub struct StepUpStartRequest {
+    pub action: String,
+}
+
+#[derive(Clone, PartialEq, Eq, Debug, Serialize, Deserialize)]
+pub struct StepUpFinishRequest {
+    pub action: String,
+    pub assertion: LoginFinishRequest,
 }
 
 #[derive(Clone, PartialEq, Eq, Debug, Serialize, Deserialize)]

@@ -1,101 +1,44 @@
 use std::net::IpAddr;
 
-use hmac::{KeyInit, Mac};
-use secrets_core::aead::hkdf_sha256;
-use secrets_core::encoding::{b64_decode, b64_encode};
-use secrets_core::envelope::IdentityEnvelope;
+use auth_chad_core::encoding::b64;
+use auth_chad_core::row::Field;
+use auth_chad_core::rows::{Device, Event, Invite, Passkey, Session, Token, User as Account};
+use auth_chad_core::store::Query;
+use auth_chad_core::{Code, Decision, Reader, Row, SessionId, Write, Writes, ceremony, token_hash};
+use auth_chad_dpop::Proof;
+use auth_chad_e2ee::{self as e2ee, Envelope};
+use auth_chad_passkey::{self as passkey, Assertion, CreationOptions, Names, NewCredential, RequestOptions};
+use auth_chad_session::{self as session, Bind, Opened};
+use auth_chad_signup::{self as signup, NewInvite, Permission};
 use secrets_core::id::{Id, Project, User};
-use secrets_core::jose::DpopProof;
 use secrets_core::keys::{PublicKeys, Purpose, Signature};
 use secrets_core::log::{EntryBody, SignedEntry};
-use secrets_core::ports::{Clock, UnixTime};
 use secrets_core::record::Record;
-use secrets_webauthn::{AssertionInput, Registration, RelyingParty, verify_assertion, verify_registration};
-use serde::{Deserialize, Serialize};
-use sha2::Sha256;
+use serde::Serialize;
 
 use crate::app::{App, Change};
-use crate::audit::{Actor, AuditAction, AuditEvent};
-use crate::auth::{Caller, token_hash};
+use crate::auth::{Caller, device_id, from_user, user_id};
 use crate::error::AppError;
 use crate::policy;
-use crate::ports::{
-    AccessToken, AccountStore, Commit, Conflict, DeviceStore, IdentityReplacement, KeyStore, NewUser, PasskeyRecord,
-    Ports, Principal, ProjectStore, ReplayGuard, Session, StoreError, TokenStore, UserRecord, Wrap,
-};
+use crate::ports::{Batch, Commit, Conflict, KeyStore, Ports, Principal, Profile, ProfileStore, ProjectStore, Wrap};
 
-pub const CEREMONY_TTL_SECS: u64 = 300;
-pub const SESSION_TOKEN_TTL_SECS: u64 = 900;
-pub const SESSION_IDLE_SECS: u64 = 3600;
-pub const SESSION_MAX_SECS: u64 = 43_200;
-
-#[derive(Clone, PartialEq, Eq, Debug, Serialize, Deserialize)]
-#[serde(tag = "kind", rename_all = "snake_case")]
-enum CeremonyKind {
-    Signup {
-        #[serde(with = "secrets_core::serde_b64::array")]
-        invite: [u8; 32],
-        handle: String,
-        display_name: String,
-        user: Id<User>,
-    },
-    Login,
-    Recovery {
-        user: Id<User>,
-    },
-    AddPasskey {
-        user: Id<User>,
-    },
-    ReplaceIdentity {
-        user: Id<User>,
-    },
-}
-
-#[derive(Clone, PartialEq, Eq, Debug, Serialize, Deserialize)]
-struct CeremonyState {
-    #[serde(with = "secrets_core::serde_b64::array")]
-    challenge: [u8; 32],
-    expires: u64,
-    #[serde(flatten)]
-    kind: CeremonyKind,
-}
+/// The data of an invite whose account gets the admin flag. Only the host makes one.
+const ADMIN_INVITE: &str = "admin";
+const REPLACE_IDENTITY: &str = "replace_identity";
+const EVENTS_PAGE: u32 = 100;
 
 #[derive(Serialize)]
-struct RecoveryProofBody<'a> {
+struct IdentityProofBody<'a> {
     challenge: &'a str,
     user_id: Id<User>,
 }
 
 #[derive(Clone, PartialEq, Eq, Debug)]
-pub struct Ceremony {
-    pub token: String,
-    pub challenge: [u8; 32],
-}
-
-#[derive(Clone, PartialEq, Eq, Debug)]
-pub struct RegistrationOptions {
-    pub ceremony: Ceremony,
-    pub user_id: Id<User>,
-    pub user_name: String,
-    pub display_name: String,
-    pub rp_id: String,
-}
-
-#[derive(Clone, Copy, Debug)]
-pub struct NewCredential<'a> {
-    pub credential_id: &'a [u8],
-    pub client_data_json: &'a [u8],
-    pub attestation_object: &'a [u8],
-    pub envelope: IdentityEnvelope,
-}
-
-#[derive(Clone, Copy, Debug)]
-pub struct AssertionData<'a> {
-    pub credential_id: &'a [u8],
-    pub user_handle: &'a [u8],
-    pub client_data_json: &'a [u8],
-    pub authenticator_data: &'a [u8],
-    pub signature: &'a [u8],
+pub struct UserRecord {
+    pub id: Id<User>,
+    pub handle: String,
+    pub profile: Profile,
+    pub disabled: bool,
 }
 
 #[derive(Clone, PartialEq, Eq, Debug)]
@@ -106,28 +49,36 @@ pub struct ProjectRekey {
     pub records: Vec<Record>,
 }
 
+/// What a browser sends to finish a signup.
+#[derive(Clone, Copy, Debug)]
+pub struct NewAccount<'a> {
+    pub credential: &'a NewCredential,
+    pub envelope: &'a Envelope,
+    pub keys: &'a PublicKeys,
+    pub recovery: &'a Envelope,
+}
+
 #[derive(Clone, Copy, Debug)]
 pub struct NewIdentity<'a> {
     pub keys: PublicKeys,
     pub signature: [u8; 64],
-    pub envelope: IdentityEnvelope,
-    pub recovery: IdentityEnvelope,
+    pub envelope: Envelope,
+    pub recovery: Envelope,
     pub projects: &'a [ProjectRekey],
 }
 
 #[derive(Clone, PartialEq, Eq, Debug)]
 pub struct SessionGrant {
-    pub access_token: String,
-    pub expires_in: u64,
+    pub opened: Opened,
     pub user: UserRecord,
     pub credential_id: Vec<u8>,
-    pub envelope: IdentityEnvelope,
+    pub envelope: Envelope,
 }
 
 #[derive(Clone, PartialEq, Eq, Debug)]
 pub struct RecoveryOptions {
-    pub registration: RegistrationOptions,
-    pub envelope: IdentityEnvelope,
+    pub registration: CreationOptions,
+    pub envelope: Envelope,
 }
 
 pub fn valid_handle(handle: &str) -> bool {
@@ -139,110 +90,96 @@ fn valid_display_name(name: &str) -> bool {
     !name.trim().is_empty() && name.chars().count() <= 64 && !name.chars().any(char::is_control)
 }
 
-pub const RECOVERY_KID: &str = "recovery";
+const fn browser(proof: &Proof) -> Bind {
+    Bind::Key { jkt: proof.jkt, native: false }
+}
 
-type HmacSha256 = hmac::Hmac<Sha256>;
+/// The identity key signs a challenge, to recover or to take its place.
+fn check_identity(
+    keys: &PublicKeys,
+    purpose: Purpose,
+    challenge: &[u8; 32],
+    user: Id<User>,
+    signature: [u8; 64],
+) -> Result<(), AppError> {
+    let challenge = b64(challenge);
+    Ok(keys.sig.verify(purpose, &IdentityProofBody { challenge: &challenge, user_id: user }, &Signature(signature))?)
+}
 
 impl<P: Ports> App<P> {
-    fn ceremony_mac(&self) -> Result<HmacSha256, AppError> {
-        let key = hkdf_sha256(self.nonce_key.as_ref(), None, b"secrets/v1/ceremony-key")?;
-        HmacSha256::new_from_slice(key.as_ref()).map_err(|_| AppError::Backend)
+    async fn settle<T>(&self, decision: Decision<T>) -> Result<T, AppError> {
+        self.store.commit(Batch::auth(decision.writes)).await?;
+        Ok(decision.out)
     }
 
-    fn rp(&self) -> (Vec<&str>, &str) {
-        (self.settings.web_origins.iter().map(AsRef::as_ref).collect(), &self.settings.rp_id)
+    async fn record(&self, account: Account) -> Result<UserRecord, AppError> {
+        let id = from_user(account.id);
+        let profile = self.store.profile(&id).await?.ok_or(AppError::Backend)?;
+        let handle = account.identifier.unwrap_or_default();
+        Ok(UserRecord { id, handle, profile, disabled: account.disabled })
     }
 
-    fn start_ceremony(&self, kind: CeremonyKind) -> Result<Ceremony, AppError> {
-        let state =
-            CeremonyState { challenge: self.random_bytes(), expires: self.clock.now().0 + CEREMONY_TTL_SECS, kind };
-        let json = serde_json::to_vec(&state).map_err(|_| AppError::Backend)?;
-        let mut mac = self.ceremony_mac()?;
-        mac.update(&json);
-        let tag = mac.finalize().into_bytes();
-        Ok(Ceremony { token: format!("{}.{}", b64_encode(&json), b64_encode(&tag)), challenge: state.challenge })
+    async fn account(&self, id: &Id<User>) -> Result<Option<Account>, AppError> {
+        Ok(self.store.get::<Account>(&[user_id(id).store()]).await?.map(|s| s.row))
     }
 
-    fn finish_ceremony(&self, token: &str) -> Result<CeremonyState, AppError> {
-        let invalid = AppError::Invalid(secrets_core::Error::Integrity);
-        let (body, tag) = token.split_once('.').ok_or(invalid)?;
-        let json = b64_decode(body).map_err(|_| invalid)?;
-        let tag = b64_decode(tag).map_err(|_| invalid)?;
-        let mut mac = self.ceremony_mac()?;
-        mac.update(&json);
-        mac.verify_slice(&tag).map_err(|_| invalid)?;
-        let state: CeremonyState = serde_json::from_slice(&json).map_err(|_| invalid)?;
-        let now = self.clock.now();
-        if state.expires <= now.0 {
-            return Err(invalid);
-        }
-        let key = format!("ceremony:{}", b64_encode(&state.challenge));
-        if !self.replay.first_use(&key, now, UnixTime(state.expires)) {
-            return Err(invalid);
-        }
-        Ok(state)
+    async fn find(&self, handle: &str) -> Result<UserRecord, AppError> {
+        let found = self.store.find_by::<Account>("identifier", String::from(handle).store()).await?;
+        let account = found.into_iter().next().map(|s| s.row).filter(|u| !u.disabled).ok_or(AppError::NotFound)?;
+        self.record(account).await
     }
 
-    fn check_credential(&self, challenge: &[u8; 32], credential: &NewCredential<'_>) -> Result<Registration, AppError> {
-        let (origins, rp_id) = self.rp();
-        let rp = RelyingParty { id: rp_id, origins: &origins, require_user_verification: true };
-        let reg = verify_registration(&rp, challenge, credential.client_data_json, credential.attestation_object)
-            .map_err(|_| AppError::Invalid(secrets_core::Error::Integrity))?;
-        if reg.credential_id != credential.credential_id {
-            return Err(AppError::Invalid(secrets_core::Error::Integrity));
-        }
-        Ok(reg)
+    async fn identity(&self, user: &UserRecord) -> Result<PublicKeys, AppError> {
+        self.store.keys(&[user.profile.fpr]).await?.into_iter().next().ok_or(AppError::NotFound)
     }
 
-    fn passkey_record(&self, user: Id<User>, reg: Registration, credential: &NewCredential<'_>) -> PasskeyRecord {
-        PasskeyRecord {
-            credential_id: credential.credential_id.to_vec(),
-            user,
-            public_key: reg.public_key,
-            sign_count: reg.sign_count,
-            envelope: credential.envelope,
-            created: self.clock.now(),
-        }
+    /// An invite from the host. Only this can make an admin.
+    pub async fn host_invite(&self, admin: bool) -> Result<String, AppError> {
+        let data = if admin { ADMIN_INVITE } else { "" };
+        let made = signup::create_invite(&self.ctx(None), &mut self.dice(), None, None, data);
+        Ok(self.settle(made).await?.token)
     }
 
-    async fn open_session(
-        &self,
-        user: UserRecord,
-        passkey: &PasskeyRecord,
-        jkt: [u8; 32],
-        audit: &[AuditEvent],
-    ) -> Result<SessionGrant, AppError> {
-        let now = self.clock.now();
-        let session = Session { id: self.random_bytes(), user: user.id, jkt, created: now, renewed: now };
-        self.store.create_session(&session, audit).await?;
-        let access_token = self.session_token(&session).await?;
-        Ok(SessionGrant {
-            access_token,
-            expires_in: SESSION_TOKEN_TTL_SECS,
-            user,
-            credential_id: passkey.credential_id.clone(),
-            envelope: passkey.envelope,
-        })
+    async fn check_admin(&self, caller: &Caller) -> Result<Id<User>, AppError> {
+        let user = caller.user()?;
+        let profile = self.store.profile(&user).await?.ok_or(AppError::Forbidden)?;
+        if profile.admin { Ok(user) } else { Err(AppError::Forbidden) }
     }
 
-    async fn session_token(&self, session: &Session) -> Result<String, AppError> {
-        let expires = UnixTime(self.clock.now().0 + SESSION_TOKEN_TTL_SECS);
-        let record = AccessToken {
-            principal: Principal::User(session.user),
-            device: None,
-            session: Some(session.id),
-            jkt: session.jkt,
-            expires,
-        };
-        for _ in 0..3 {
-            let token = format!("sat_{}", b64_encode(&self.random_bytes::<32>()));
-            match self.store.put_access_token(&token_hash(&token), &record).await {
-                Ok(()) => return Ok(token),
-                Err(StoreError::Conflict(Conflict::Duplicate)) => {}
-                Err(e) => return Err(e.into()),
-            }
-        }
-        Err(AppError::Backend)
+    pub async fn create_invite(&self, caller: &Caller) -> Result<NewInvite, AppError> {
+        let ip = caller.address();
+        let user = self.check_admin(caller).await?;
+        let made = signup::create_invite(
+            &self.ctx_of(caller, ip.as_deref()),
+            &mut self.dice(),
+            Some(user_id(&user)),
+            None,
+            "",
+        );
+        self.settle(made).await
+    }
+
+    pub async fn invites(&self, caller: &Caller) -> Result<Vec<Invite>, AppError> {
+        let ip = caller.address();
+        self.check_admin(caller).await?;
+        Ok(signup::invites(&self.ctx_of(caller, ip.as_deref()), &self.store).await?)
+    }
+
+    pub fn makes_admin(invite: &Invite) -> bool {
+        invite.data == ADMIN_INVITE
+    }
+
+    pub async fn cancel_invite(&self, caller: &Caller, hash: &[u8; 32]) -> Result<(), AppError> {
+        let ip = caller.address();
+        let user = self.check_admin(caller).await?;
+        let ctx = self.ctx_of(caller, ip.as_deref());
+        let done = signup::cancel_invite(&ctx, &self.store, &mut self.dice(), user_id(&user), *hash).await?;
+        self.settle(done).await
+    }
+
+    pub async fn check_invite(&self, token: &str) -> Result<(), AppError> {
+        signup::invite(&self.ctx(None), &self.store, token_hash(token)).await?;
+        Ok(())
     }
 
     pub async fn signup_start(
@@ -250,259 +187,286 @@ impl<P: Ports> App<P> {
         invite: &str,
         handle: &str,
         display_name: &str,
-    ) -> Result<RegistrationOptions, AppError> {
+    ) -> Result<CreationOptions, AppError> {
         if !valid_handle(handle) || !valid_display_name(display_name) {
             return Err(AppError::Invalid(secrets_core::Error::InvalidName));
         }
-        self.open_invite(&token_hash(invite)).await?;
-        if self.store.user_by_handle(handle).await?.is_some() {
-            return Err(AppError::Conflict(Conflict::Duplicate));
-        }
-        let user: Id<User> = Id::from_bytes(self.random_bytes());
-        let kind = CeremonyKind::Signup {
-            invite: token_hash(invite),
-            handle: handle.into(),
-            display_name: display_name.into(),
-            user,
-        };
-        Ok(RegistrationOptions {
-            ceremony: self.start_ceremony(kind)?,
-            user_id: user,
-            user_name: handle.into(),
-            display_name: display_name.into(),
-            rp_id: self.settings.rp_id.to_string(),
-        })
+        let names = Names { user_name: handle, display_name };
+        let permission = Permission::Invite(invite);
+        let ctx = self.ctx(None);
+        Ok(signup::start(&ctx, &self.store, &mut self.dice(), permission, Some(handle), names).await?)
     }
 
     pub async fn signup_finish(
         &self,
         ceremony: &str,
-        credential: &NewCredential<'_>,
-        keys: &PublicKeys,
-        recovery: &IdentityEnvelope,
-        proof: &DpopProof,
+        new: NewAccount<'_>,
+        proof: &Proof,
         ip: Option<IpAddr>,
     ) -> Result<SessionGrant, AppError> {
-        let state = self.finish_ceremony(ceremony)?;
-        let CeremonyKind::Signup { invite, handle, display_name, user } = state.kind else {
-            return Err(AppError::Invalid(secrets_core::Error::Integrity));
-        };
-        let reg = self.check_credential(&state.challenge, credential)?;
-        let admin = self.open_invite(&invite).await?.admin;
-        let record = UserRecord {
-            id: user,
-            handle,
-            display_name,
+        let NewAccount { credential, envelope, keys, recovery } = new;
+        let ip = ip.map(|i| i.to_string());
+        let ctx = self.ctx(ip.as_deref());
+        let made = signup::finish(&ctx, &self.store, &mut self.dice(), ceremony, credential).await?;
+        let created = made.out;
+        let id = created.user.id;
+        let opened = session::open(&ctx, &self.store, &mut self.dice(), &created.proved, browser(proof)).await?;
+        let mut auth = made.writes;
+        auth.extend(opened.writes);
+        auth.push(e2ee::attach_passkey(&ctx, id, created.proved.credential(), envelope));
+        auth.push(e2ee::attach_recovery(&ctx, id, recovery));
+        let profile = Profile {
+            user: from_user(id),
+            display_name: created.display_name,
             fpr: keys.fingerprint(),
-            created: self.clock.now(),
-            disabled: false,
-            admin,
+            admin: created.invite.as_ref().is_some_and(Self::makes_admin),
         };
-        let passkey = self.passkey_record(user, reg, credential);
         self.store.put_keys(keys).await?;
-        let audit = [self.account_event(&Actor::user(user, ip), AuditAction::Signup)];
-        let new = NewUser { user: &record, passkey: &passkey, recovery, invite: &invite, audit: &audit };
-        self.store.create_user(new).await?;
-        self.open_session(record, &passkey, proof.jkt, &[]).await
+        self.store.commit(Batch { new_profile: Some(&profile), ..Batch::auth(auth) }).await?;
+        let handle = created.user.identifier.unwrap_or_default();
+        let user = UserRecord { id: from_user(id), handle, profile, disabled: false };
+        let credential_id = created.proved.credential().to_vec();
+        Ok(SessionGrant { opened: opened.out, user, credential_id, envelope: *envelope })
     }
 
-    async fn check_assertion(
-        &self,
-        challenge: &[u8; 32],
-        assertion: &AssertionData<'_>,
-    ) -> Result<(PasskeyRecord, u32), AppError> {
-        let passkey = self.store.passkey(assertion.credential_id).await?.ok_or(AppError::Forbidden)?;
-        if assertion.user_handle != passkey.user.as_bytes() {
-            return Err(AppError::Forbidden);
-        }
-        let (origins, rp_id) = self.rp();
-        let rp = RelyingParty { id: rp_id, origins: &origins, require_user_verification: true };
-        let input = AssertionInput {
-            client_data_json: assertion.client_data_json,
-            authenticator_data: assertion.authenticator_data,
-            signature: assertion.signature,
-        };
-        let count = verify_assertion(&rp, challenge, &passkey.public_key, passkey.sign_count, input)
-            .map_err(|_| AppError::Forbidden)?;
-        Ok((passkey, count))
-    }
-
-    pub fn login_start(&self) -> Result<Ceremony, AppError> {
-        self.start_ceremony(CeremonyKind::Login)
+    pub fn login_start(&self) -> Result<RequestOptions, AppError> {
+        Ok(passkey::login_start(&self.ctx(None), &mut self.dice())?)
     }
 
     pub async fn login_finish(
         &self,
         ceremony: &str,
-        assertion: &AssertionData<'_>,
-        proof: &DpopProof,
+        assertion: &Assertion,
+        proof: &Proof,
         ip: Option<IpAddr>,
     ) -> Result<SessionGrant, AppError> {
-        let state = self.finish_ceremony(ceremony)?;
-        if state.kind != CeremonyKind::Login {
-            return Err(AppError::Invalid(secrets_core::Error::Integrity));
-        }
-        let (passkey, count) = self.check_assertion(&state.challenge, assertion).await?;
-        let user = self.store.user(&passkey.user).await?.filter(|u| !u.disabled).ok_or(AppError::Forbidden)?;
-        self.store.set_sign_count(&passkey.credential_id, count).await?;
-        let audit = [self.account_event(&Actor::user(user.id, ip), AuditAction::Login)];
-        self.open_session(user, &passkey, proof.jkt, &audit).await
+        let ip = ip.map(|i| i.to_string());
+        let ctx = self.ctx(ip.as_deref());
+        let proved = passkey::login_finish(&ctx, &self.store, &mut self.dice(), ceremony, assertion).await?;
+        let opened = session::open(&ctx, &self.store, &mut self.dice(), &proved.out, browser(proof)).await?;
+        let (id, credential_id) = (proved.out.user(), proved.out.credential().to_vec());
+        let envelope = e2ee::envelope(&self.store, id, &e2ee::passkey_kid(&credential_id)).await?;
+        let account = self.account(&from_user(id)).await?.ok_or(AppError::Forbidden)?;
+        let user = self.record(account).await?;
+        let opened = self.settle(opened.and(proved.writes)).await?;
+        Ok(SessionGrant { opened, user, credential_id, envelope })
     }
 
-    pub async fn renew_session(&self, token: &str, proof: &DpopProof) -> Result<String, AppError> {
-        let record = self.store.access_token(&token_hash(token)).await?.ok_or(AppError::Forbidden)?;
-        let id = record.session.ok_or(AppError::Forbidden)?;
-        let session = self.store.session(&id).await?.ok_or(AppError::Forbidden)?;
-        let now = self.clock.now().0;
-        let alive = now < session.renewed.0 + SESSION_IDLE_SECS && now < session.created.0 + SESSION_MAX_SECS;
-        if !alive || session.jkt != proof.jkt {
-            return Err(AppError::Forbidden);
-        }
-        self.store.renew_session(&id, self.clock.now()).await?;
-        self.session_token(&session).await
+    pub fn step_up_start(&self, caller: &Caller, action: &str) -> Result<RequestOptions, AppError> {
+        let ip = caller.address();
+        Ok(passkey::step_up_start(&self.ctx_of(caller, ip.as_deref()), &mut self.dice(), &caller.who, action)?)
+    }
+
+    pub async fn step_up_finish(
+        &self,
+        caller: &Caller,
+        action: &str,
+        ceremony: &str,
+        assertion: &Assertion,
+    ) -> Result<(), AppError> {
+        let ip = caller.address();
+        let (ctx, who) = (self.ctx_of(caller, ip.as_deref()), &caller.who);
+        let mut dice = self.dice();
+        let proved = passkey::step_up_finish(&ctx, &self.store, &mut dice, who, action, ceremony, assertion).await?;
+        let up = session::step_up(&ctx, &self.store, &mut dice, who, &proved.out).await?;
+        self.settle(up.and(proved.writes)).await.map(|_| ())
+    }
+
+    pub async fn renew_session(&self, token: &str, proof: &Proof) -> Result<Opened, AppError> {
+        let next = session::renew(&self.ctx(None), &self.store, &mut self.dice(), token, proof).await?;
+        self.settle(next).await
     }
 
     pub async fn logout(&self, caller: &Caller) -> Result<(), AppError> {
-        let id = caller.session.ok_or(AppError::Forbidden)?;
-        Ok(self.store.delete_session(&id).await?)
+        let ip = caller.address();
+        let id = caller.who.session().ok_or(AppError::Forbidden)?;
+        let done = session::logout(&self.ctx_of(caller, ip.as_deref()), &self.store, &mut self.dice(), &caller.who, id)
+            .await?;
+        self.settle(done).await
     }
 
     pub async fn recovery_start(&self, handle: &str) -> Result<RecoveryOptions, AppError> {
-        let user = self.store.user_by_handle(handle).await?.filter(|u| !u.disabled).ok_or(AppError::NotFound)?;
-        let envelope = self.store.recovery_envelope(&user.id).await?.ok_or(AppError::NotFound)?;
-        Ok(RecoveryOptions {
-            registration: RegistrationOptions {
-                ceremony: self.start_ceremony(CeremonyKind::Recovery { user: user.id })?,
-                user_id: user.id,
-                user_name: user.handle,
-                display_name: user.display_name,
-                rp_id: self.settings.rp_id.to_string(),
-            },
-            envelope,
-        })
+        let user = self.find(handle).await?;
+        let id = user_id(&user.id);
+        let envelope = e2ee::envelope(&self.store, id, e2ee::RECOVERY_KID).await?;
+        let started = ceremony::start(&self.ctx(None), &mut self.dice(), "identity_recovery", id)?;
+        let names = Names { user_name: &user.handle, display_name: &user.profile.display_name };
+        let registration = passkey::creation_options(&self.ctx(None), started, id, names, &[]);
+        Ok(RecoveryOptions { registration, envelope })
     }
 
     pub async fn recovery_finish(
         &self,
         ceremony: &str,
         signature: &[u8; 64],
-        credential: &NewCredential<'_>,
-        proof: &DpopProof,
+        credential: &NewCredential,
+        envelope: &Envelope,
+        proof: &Proof,
         ip: Option<IpAddr>,
     ) -> Result<SessionGrant, AppError> {
-        let state = self.finish_ceremony(ceremony)?;
-        let CeremonyKind::Recovery { user } = state.kind else {
-            return Err(AppError::Invalid(secrets_core::Error::Integrity));
-        };
-        let record = self.store.user(&user).await?.filter(|u| !u.disabled).ok_or(AppError::Forbidden)?;
-        let keys = self.store.keys(&[record.fpr]).await?.into_iter().next().ok_or(AppError::Forbidden)?;
-        let challenge = b64_encode(&state.challenge);
-        keys.sig.verify(
-            Purpose::RecoveryProof,
-            &RecoveryProofBody { challenge: &challenge, user_id: user },
-            &Signature(*signature),
-        )?;
-        let reg = self.check_credential(&state.challenge, credential)?;
-        let passkey = self.passkey_record(user, reg, credential);
-        let audit = [self.account_event(&Actor::user(user, ip), AuditAction::Recovery)];
-        self.store.add_passkey(&passkey, &audit).await?;
-        self.open_session(record, &passkey, proof.jkt, &[]).await
+        let ip = ip.map(|i| i.to_string());
+        let ctx = self.ctx(ip.as_deref());
+        let state = ceremony::finish::<auth_chad_core::UserId>(&ctx, "identity_recovery", ceremony)?;
+        let id = state.data;
+        let account = self.account(&from_user(id)).await?.ok_or(AppError::Forbidden)?;
+        let user = self.record(account).await?;
+        let keys = self.identity(&user).await?;
+        check_identity(&keys, Purpose::RecoveryProof, &state.challenge, user.id, *signature)?;
+        let mut dice = self.dice();
+        let done = auth_chad_recovery::complete(&ctx, &self.store, &mut dice, id, &state.challenge, credential).await?;
+        let opened = session::open(&ctx, &self.store, &mut dice, &done.out, browser(proof)).await?;
+        let mut auth = done.writes;
+        auth.extend(opened.writes);
+        auth.extend([state.used, e2ee::attach_passkey(&ctx, id, done.out.credential(), envelope)]);
+        self.store.commit(Batch::auth(auth)).await?;
+        let credential_id = done.out.credential().to_vec();
+        Ok(SessionGrant { opened: opened.out, user, credential_id, envelope: *envelope })
     }
 
     pub async fn user_by_handle(&self, handle: &str) -> Result<(UserRecord, PublicKeys), AppError> {
-        let user = self.store.user_by_handle(handle).await?.filter(|u| !u.disabled).ok_or(AppError::NotFound)?;
-        let keys = self.store.keys(&[user.fpr]).await?.into_iter().next().ok_or(AppError::NotFound)?;
+        let user = self.find(handle).await?;
+        let keys = self.identity(&user).await?;
         Ok((user, keys))
     }
 
-    pub(crate) fn caller_user(caller: &Caller) -> Result<Id<User>, AppError> {
-        match caller.principal {
-            Principal::User(u) => Ok(u),
-            Principal::Device(_) => Err(AppError::Forbidden),
-        }
-    }
-
     pub async fn project_people(&self, caller: &Caller, project: &Id<Project>) -> Result<Vec<UserRecord>, AppError> {
-        Self::caller_user(caller)?;
-        let loaded = self.load(project, &caller.principal).await?;
+        caller.user()?;
+        let loaded = self.load(project, &caller.principal()).await?;
         let mut out = Vec::new();
         for id in policy::people(&loaded.entries) {
-            out.extend(self.store.user(&id).await?);
+            if let Some(account) = self.account(&id).await? {
+                out.push(self.record(account).await?);
+            }
         }
         Ok(out)
     }
 
     pub async fn me(&self, caller: &Caller) -> Result<UserRecord, AppError> {
-        self.store.user(&Self::caller_user(caller)?).await?.ok_or(AppError::NotFound)
+        let account = self.account(&caller.user()?).await?.ok_or(AppError::NotFound)?;
+        self.record(account).await
     }
 
-    pub async fn passkeys(&self, caller: &Caller) -> Result<Vec<PasskeyRecord>, AppError> {
-        Ok(self.store.passkeys(&Self::caller_user(caller)?).await?)
+    pub async fn passkeys(&self, caller: &Caller) -> Result<Vec<Passkey>, AppError> {
+        let list = passkey::list(&self.store, user_id(&caller.user()?)).await?;
+        Ok(list.into_iter().map(|p| p.row).collect())
     }
 
-    pub async fn add_passkey_start(&self, caller: &Caller) -> Result<RegistrationOptions, AppError> {
+    pub async fn add_passkey_start(&self, caller: &Caller) -> Result<CreationOptions, AppError> {
+        let ip = caller.address();
+        let fresh = self.fresh(caller)?;
         let user = self.me(caller).await?;
-        Ok(RegistrationOptions {
-            ceremony: self.start_ceremony(CeremonyKind::AddPasskey { user: user.id })?,
-            user_id: user.id,
-            user_name: user.handle,
-            display_name: user.display_name,
-            rp_id: self.settings.rp_id.to_string(),
-        })
+        let names = Names { user_name: &user.handle, display_name: &user.profile.display_name };
+        Ok(passkey::add_start(&self.ctx_of(caller, ip.as_deref()), &self.store, &mut self.dice(), fresh, names).await?)
     }
 
     pub async fn add_passkey_finish(
         &self,
         caller: &Caller,
         ceremony: &str,
-        credential: &NewCredential<'_>,
+        credential: &NewCredential,
+        envelope: &Envelope,
     ) -> Result<(), AppError> {
-        let user = Self::caller_user(caller)?;
-        let state = self.finish_ceremony(ceremony)?;
-        if state.kind != (CeremonyKind::AddPasskey { user }) {
-            return Err(AppError::Invalid(secrets_core::Error::Integrity));
+        let ip = caller.address();
+        let (ctx, fresh) = (self.ctx_of(caller, ip.as_deref()), self.fresh(caller)?);
+        let mut dice = self.dice();
+        let done = passkey::add_finish(&ctx, &self.store, &mut dice, fresh, ceremony, credential).await?;
+        self.settle(done.and([e2ee::attach_passkey(&ctx, fresh.user(), &credential.id, envelope)])).await
+    }
+
+    pub async fn remove_passkey(&self, caller: &Caller, credential: &[u8]) -> Result<(), AppError> {
+        let ip = caller.address();
+        let fresh = self.fresh(caller)?;
+        let done =
+            passkey::remove(&self.ctx_of(caller, ip.as_deref()), &self.store, &mut self.dice(), fresh, credential)
+                .await?;
+        let envelope = e2ee::detach(&self.store, fresh.user(), credential).await?;
+        self.settle(done.and([envelope])).await
+    }
+
+    pub async fn set_recovery(&self, caller: &Caller, envelope: &Envelope) -> Result<(), AppError> {
+        let ip = caller.address();
+        let (ctx, fresh) = (self.ctx_of(caller, ip.as_deref()), self.fresh(caller)?);
+        let id = fresh.user();
+        let account = self.store.get::<Account>(&[id.store()]).await?.ok_or(AppError::Forbidden)?;
+        if account.row.hold_until.is_some_and(|until| ctx.now < until) {
+            return Err(AppError::Auth(Code::OnHold));
         }
-        let reg = self.check_credential(&state.challenge, credential)?;
-        let audit = [self.account_event(&caller.into(), AuditAction::PasskeyAdd)];
-        Ok(self.store.add_passkey(&self.passkey_record(user, reg, credential), &audit).await?)
+        let change = e2ee::replace_recovery(&ctx, &self.store, id, envelope).await?;
+        let event = ctx.event(&mut self.dice(), Some(id), "recovery_key_set");
+        let writes = vec![account.require(), change, Write::insert(event)];
+        Ok(self.store.commit(Batch::auth(writes)).await?)
     }
 
-    pub async fn remove_passkey(&self, caller: &Caller, credential_id: &[u8]) -> Result<(), AppError> {
-        let audit = [self.account_event(&caller.into(), AuditAction::PasskeyRemove)];
-        Ok(self.store.remove_passkey(&Self::caller_user(caller)?, credential_id, &audit).await?)
+    /// Account events, newest first, after the one with this ID.
+    pub async fn account_events(&self, caller: &Caller, before: Option<[u8; 16]>) -> Result<Vec<Event>, AppError> {
+        let query = Query {
+            table: Event::TABLE,
+            column: "user",
+            value: user_id(&caller.user()?).store(),
+            descending: true,
+            after: before.map(Field::store),
+            limit: EVENTS_PAGE,
+        };
+        Ok(self.store.find::<Event>(query).await?.into_iter().map(|e| e.row).collect())
     }
 
-    pub fn replace_identity_start(&self, caller: &Caller) -> Result<Ceremony, AppError> {
-        caller.session.ok_or(AppError::Forbidden)?;
-        self.start_ceremony(CeremonyKind::ReplaceIdentity { user: Self::caller_user(caller)? })
+    pub fn replace_identity_start(&self, caller: &Caller) -> Result<RequestOptions, AppError> {
+        caller.who.session().ok_or(AppError::Forbidden)?;
+        self.step_up_start(caller, REPLACE_IDENTITY)
+    }
+
+    /// Writes that leave one session, one passkey and no device.
+    async fn only_this(
+        &self,
+        user: auth_chad_core::UserId,
+        keep: SessionId,
+        credential: &[u8],
+    ) -> Result<Writes, AppError> {
+        let mut writes = Vec::new();
+        for s in self.store.find_by::<Session>("user", user.store()).await? {
+            if s.row.id != keep {
+                writes.push(Write::delete_where::<Token>("session", s.row.id.store()));
+                writes.push(s.delete());
+            }
+        }
+        for p in passkey::list(&self.store, user).await? {
+            if p.row.id != credential {
+                writes.push(p.delete());
+            }
+        }
+        for d in self.store.find_by::<Device>("user", user.store()).await? {
+            let mine = d.row.kind == auth_chad_core::rows::DeviceKind::User;
+            if mine && !d.row.revoked {
+                writes.push(Write::delete_where::<Token>("device", d.row.id.store()));
+                writes.push(d.replace(Device { revoked: true, ..d.row.clone() }));
+            }
+        }
+        Ok(writes)
     }
 
     pub async fn replace_identity(
         &self,
         caller: &Caller,
         ceremony: &str,
-        assertion: &AssertionData<'_>,
+        assertion: &Assertion,
         new: NewIdentity<'_>,
     ) -> Result<(), AppError> {
-        let user = Self::caller_user(caller)?;
-        let session = caller.session.ok_or(AppError::Forbidden)?;
-        let state = self.finish_ceremony(ceremony)?;
-        if state.kind != (CeremonyKind::ReplaceIdentity { user }) {
-            return Err(AppError::Invalid(secrets_core::Error::Integrity));
-        }
-        let (passkey, sign_count) = self.check_assertion(&state.challenge, assertion).await?;
-        if passkey.user != user {
-            return Err(AppError::Forbidden);
-        }
-        let record = self.store.user(&user).await?.ok_or(AppError::Forbidden)?;
+        let ip = caller.address();
+        let user = caller.user()?;
+        let keep = caller.who.session().ok_or(AppError::Forbidden)?;
+        let (ctx, who) = (self.ctx_of(caller, ip.as_deref()), &caller.who);
+        let mut dice = self.dice();
+        let challenge = passkey::step_up_challenge(&ctx, ceremony)?;
+        let proved =
+            passkey::step_up_finish(&ctx, &self.store, &mut dice, who, REPLACE_IDENTITY, ceremony, assertion).await?;
+        let record = self.me(caller).await?;
         let fpr = new.keys.fingerprint();
-        if record.fpr == fpr {
+        if record.profile.fpr == fpr {
             return Err(AppError::Invalid(secrets_core::Error::InvalidKey));
         }
-        let challenge = b64_encode(&state.challenge);
-        let proof = RecoveryProofBody { challenge: &challenge, user_id: user };
-        new.keys.sig.verify(Purpose::IdentityProof, &proof, &Signature(new.signature))?;
-        let mut expected = self.store.projects_for(&caller.principal).await?;
+        check_identity(&new.keys, Purpose::IdentityProof, &challenge, user, new.signature)?;
+        let principal = Principal::User(user);
+        let mut expected = self.store.projects_for(&principal).await?;
         let mut given: Vec<Id<Project>> = new.projects.iter().map(|p| p.project).collect();
         expected.sort_unstable();
         given.sort_unstable();
@@ -517,30 +481,24 @@ impl<P: Ports> App<P> {
             if !rekeys || !rest {
                 return Err(AppError::Invalid(secrets_core::Error::Integrity));
             }
-            let stored = self.store.wraps(&p.project, &caller.principal, None).await?;
+            let stored = self.store.wraps(&p.project, &principal, None).await?;
             let slots: Vec<_> = stored.iter().map(|w| (w.env, w.epoch)).collect();
             let change = Change { project: &p.project, entries: &p.entries, wraps: &p.wraps, records: &p.records };
             prepared.push((self.prepare(&caller.into(), None, change, &slots).await?, change));
         }
-        let commits: Vec<Commit<'_>> = prepared
-            .iter()
-            .map(|(p, change)| Commit { rewrapped: Some(caller.principal), ..p.commit(*change) })
-            .collect();
-        let replacement = IdentityReplacement {
-            user: &user,
-            fpr: &fpr,
-            credential_id: assertion.credential_id,
-            sign_count,
-            envelope: &new.envelope,
-            recovery: &new.recovery,
-            keep_session: &session,
-            audit: &[self.account_event(&caller.into(), AuditAction::IdentityReplace)],
-        };
-        Ok(self.store.replace_identity(&commits, replacement).await?)
+        let commits: Vec<Commit<'_>> =
+            prepared.iter().map(|(p, change)| Commit { rewrapped: Some(principal), ..p.commit(*change) }).collect();
+        let (id, credential) = (user_id(&user), proved.out.credential());
+        let mut auth = proved.writes.clone();
+        auth.extend(self.only_this(id, keep, credential).await?);
+        auth.extend(e2ee::replace_identity(&ctx, id, credential, &new.envelope, &new.recovery));
+        let after = self.ctx_of(caller, ip.as_deref());
+        auth.push(Write::insert(after.event(&mut dice, Some(id), "identity_replace")));
+        let batch = Batch { projects: &commits, new_fingerprint: Some((&user, &fpr)), ..Batch::auth(auth) };
+        Ok(self.store.commit(batch).await?)
     }
 
-    pub async fn set_recovery(&self, caller: &Caller, envelope: &IdentityEnvelope) -> Result<(), AppError> {
-        let audit = [self.account_event(&caller.into(), AuditAction::RecoveryKeySet)];
-        Ok(self.store.set_recovery_envelope(&Self::caller_user(caller)?, envelope, &audit).await?)
+    pub(crate) async fn device_row(&self, id: &Id<secrets_core::id::Device>) -> Result<Option<Device>, AppError> {
+        Ok(self.store.get::<Device>(&[device_id(id).store()]).await?.map(|d| d.row))
     }
 }

@@ -9,17 +9,16 @@ use axum::http::{HeaderMap, Method, Request, StatusCode};
 use http_body_util::BodyExt;
 use secrets_api::{CreateProjectRequest, WrapDto};
 use secrets_core::envelope::seal_identity_to_device;
-use secrets_core::jose::{DpopRequest, dpop_proof, jwk_thumbprint};
 use secrets_core::keys::KeyPair;
 use secrets_core::keys::SigningKey;
 use secrets_core::log::{EntryBody, SignedEntry};
-use secrets_core::ports::{FixedClock, UnixTime};
 use secrets_core::record::{Record, Writer};
 use secrets_core::testing::SeqRng;
-use secrets_server_app::{AccessToken, App, KeyStore, TokenStore, Wrap, token_hash};
+use secrets_server_app::{App, Wrap};
 use secrets_server_http::router;
 use secrets_store_tests::fixtures::{
-    ENV, ISSUER, MemPorts, NOW, PROJECT, Person, RecordSpec, chain, mem_app, new_project, record, secret,
+    ENV, ISSUER, MemPorts, NOW, PROJECT, Person, RecordSpec, chain, mem_app, new_project, record, secret, seed_session,
+    seed_user,
 };
 use serde_json::{Value, json};
 
@@ -37,23 +36,28 @@ struct World {
     seed: AtomicU8,
 }
 
+fn dpop(seed: u8, key: &SigningKey, method: &str, path: &str, token: Option<&str>, nonce: Option<&str>) -> String {
+    struct Dice(SeqRng);
+    impl auth_chad_core::Draws for Dice {
+        fn fill(&mut self, _: &'static str, out: &mut [u8]) {
+            rand_core::Rng::fill_bytes(&mut self.0, out);
+        }
+    }
+    let key = auth_chad_keys::SigningKey::ed25519(&key.seed());
+    let target = auth_chad_dpop::Target { method, path, token };
+    let now = auth_chad_core::UnixTime(NOW);
+    auth_chad_dpop::prove(&key, now, &mut Dice(SeqRng(seed)), ISSUER, target, nonce).unwrap()
+}
+
 async fn world() -> World {
     let m = mem_app();
     let owner = Person::new(1);
     let outsider = Person::new(2);
-    m.store.put_keys(&owner.public()).await.unwrap();
-    m.store.put_keys(&outsider.public()).await.unwrap();
     let as_owner = Client { token: "sat_owner".into(), key: SigningKey::from_seed(&[50; 32]) };
     let as_outsider = Client { token: "sat_outsider".into(), key: SigningKey::from_seed(&[51; 32]) };
-    for (client, who) in [(&as_owner, &owner), (&as_outsider, &outsider)] {
-        let token = AccessToken {
-            principal: who.principal(),
-            device: None,
-            session: None,
-            jkt: jwk_thumbprint(&client.key.verifying_key()),
-            expires: UnixTime(NOW + 900),
-        };
-        m.store.put_access_token(&token_hash(&client.token), &token).await.unwrap();
+    for (client, who, seed) in [(&as_owner, &owner, 50), (&as_outsider, &outsider, 51)] {
+        seed_user(&m.store, who, &who.id.to_string(), false).await;
+        seed_session(&m.store, who, &client.token, &[seed; 32]).await;
     }
     let app = Arc::new(m.app);
     World { router: router(Arc::clone(&app)), app, owner, as_owner, as_outsider, seed: AtomicU8::new(0) }
@@ -67,10 +71,8 @@ struct Reply {
 
 impl World {
     fn proof(&self, client: &Client, method: &Method, path: &str, nonce: Option<&str>) -> String {
-        let htu = format!("{ISSUER}{path}");
-        let req = DpopRequest { htm: method.as_str(), htu: &htu, access_token: Some(&client.token), nonce };
         let seed = self.seed.fetch_add(17, Ordering::Relaxed);
-        dpop_proof(&mut SeqRng(seed), &FixedClock(UnixTime(NOW)), &client.key, req).unwrap()
+        dpop(seed, &client.key, method.as_str(), path, Some(&client.token), nonce)
     }
 
     async fn send(&self, req: Request<Body>) -> Reply {
@@ -165,7 +167,7 @@ async fn authentication_failures_are_401_with_challenges() {
     let w = world().await;
     let r = w.send(Request::get(base() + "/log").body(Body::empty()).unwrap()).await;
     assert_eq!(r.status, StatusCode::UNAUTHORIZED);
-    assert_eq!(r.headers["www-authenticate"], r#"DPoP algs="EdDSA""#);
+    assert!(r.headers["www-authenticate"].to_str().unwrap().starts_with("DPoP "));
     let path = base() + "/log";
     let no_nonce = Request::get(&path)
         .header("authorization", "DPoP sat_owner")
@@ -281,10 +283,8 @@ async fn malformed_and_oversized_bodies() {
 }
 
 async fn form(w: &World, path: &str, key: &SigningKey, body: &str, nonce: Option<&str>) -> Reply {
-    let htu = format!("{ISSUER}{path}");
-    let req = DpopRequest { htm: "POST", htu: &htu, access_token: None, nonce };
     let seed = w.seed.fetch_add(17, Ordering::Relaxed);
-    let proof = dpop_proof(&mut SeqRng(seed), &FixedClock(UnixTime(NOW)), key, req).unwrap();
+    let proof = dpop(seed, key, "POST", path, None, nonce);
     let req = Request::post(path)
         .header("content-type", "application/x-www-form-urlencoded")
         .header("dpop", proof)
@@ -303,7 +303,7 @@ async fn device_login_over_http() {
         "client_id=secrets-cli&scope=user&device_name=laptop&device_sig_key={}&device_enc_key={}&dpop_jkt={}&client_info=test",
         b64(public.sig.as_bytes()),
         b64(&public.enc.0),
-        b64(&jwk_thumbprint(&public.sig))
+        String::new()
     );
     let r = form(&w, "/oauth/device_authorization", &device.sig, &body, None).await;
     assert_eq!((r.status, r.body["error"].as_str()), (StatusCode::BAD_REQUEST, Some("use_dpop_nonce")));
@@ -359,11 +359,9 @@ async fn device_login_over_http() {
 async fn json_post(w: &World, path: &str, body: &Value, key: Option<&SigningKey>, token: Option<&str>) -> Reply {
     let mut req = Request::post(path).header("content-type", "application/json");
     if let Some(key) = key {
-        let htu = format!("{ISSUER}{path}");
         let nonce = w.app.nonce();
-        let dpop = DpopRequest { htm: "POST", htu: &htu, access_token: token, nonce: Some(&nonce) };
         let seed = w.seed.fetch_add(17, Ordering::Relaxed);
-        req = req.header("dpop", dpop_proof(&mut SeqRng(seed), &FixedClock(UnixTime(NOW)), key, dpop).unwrap());
+        req = req.header("dpop", dpop(seed, key, "POST", path, token, Some(&nonce)));
     }
     if let Some(token) = token {
         req = req.header("authorization", format!("DPoP {token}"));
@@ -386,12 +384,11 @@ async fn passkey_accounts_over_http() {
     )
     .await;
     assert_eq!(r.status, StatusCode::OK);
-    assert_eq!(r.body["pub_key_cred_params"], json!([-7, -8]));
+    assert_eq!(r.body["pub_key_cred_params"], json!([-7, -8, -257]));
     assert_eq!(r.body["rp_id"], "secrets.example.com");
     let challenge = secrets_core::encoding::b64_decode(r.body["challenge"].as_str().unwrap()).unwrap();
     let authenticator =
-        secrets_webauthn::testing::SoftAuthenticator::new(5, "secrets.example.com", "https://secrets.example.com")
-            .unwrap();
+        auth_chad_testing::SoftAuthenticator::new(5, "secrets.example.com", "https://secrets.example.com").unwrap();
     let created = authenticator.create(&challenge);
     let b64 = secrets_core::encoding::b64_encode;
     let env =

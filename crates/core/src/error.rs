@@ -26,28 +26,8 @@ pub enum Error {
     ValueTooLong,
     #[error("integrity check failed")]
     Integrity,
-    #[error("checksum mismatch")]
-    Checksum,
     #[error("invalid project log: {0}")]
     Log(#[from] LogError),
-    #[error("invalid token: {0}")]
-    Jwt(#[from] JwtError),
-}
-
-#[derive(Clone, Copy, PartialEq, Eq, Debug, thiserror::Error)]
-pub enum JwtError {
-    #[error("malformed")]
-    Malformed,
-    #[error("unsupported header")]
-    UnsupportedHeader,
-    #[error("claim mismatch")]
-    Claims,
-    #[error("outside the allowed time")]
-    Time,
-    #[error("access token hash mismatch")]
-    AccessTokenHash,
-    #[error("missing or stale nonce")]
-    Nonce,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug, thiserror::Error)]

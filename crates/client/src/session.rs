@@ -1,12 +1,11 @@
 use secrets_api::{
-    AppendLogRequest, ApproveRequest, AuditResponse, DeviceAuthorizationResponse, DeviceDto, DeviceRequestView,
-    DevicesResponse, EnvRefDto, MeKeysResponse, PeopleResponse, ProjectsResponse, RotationsResponse, TokenResponse,
-    UserDto, UserKeysResponse, WriteRecordsRequest,
+    AccountEventsResponse, AppendLogRequest, ApproveRequest, AuditResponse, DeviceAuthorizationResponse, DeviceDto,
+    DeviceRequestView, DevicesResponse, EnvRefDto, MeKeysResponse, PeopleResponse, ProjectsResponse, RotationsResponse,
+    TokenResponse, UserDto, UserKeysResponse, WriteRecordsRequest,
 };
 use secrets_core::encoding::{b64_decode, b64_encode};
 use secrets_core::envelope::{open_identity_on_device, seal_identity_to_device};
 use secrets_core::id::{Device, Env, Id, Project as ProjectKind};
-use secrets_core::jose::jwk_thumbprint;
 use secrets_core::keys::{EncryptionSecret, KeyPair, PublicKeys, SigningKey};
 use secrets_core::ports::Clock;
 use serde::{Deserialize, Serialize};
@@ -115,14 +114,12 @@ impl<H: Http, C: Clock, E: Entropy> Api<H, C, E> {
         let public = keys.public();
         let mut api = Self::new(http, clock, entropy, issuer, SigningKey::from_seed(&keys.sig.seed()));
         let (sig, enc) = (b64_encode(public.sig.as_bytes()), b64_encode(&public.enc.0));
-        let jkt = b64_encode(&jwk_thumbprint(&public.sig));
         let form = [
             ("client_id", CLIENT_ID),
             ("scope", params.scope),
             ("device_name", params.name),
             ("device_sig_key", &sig),
             ("device_enc_key", &enc),
-            ("dpop_jkt", &jkt),
             ("client_info", params.client_info),
         ];
         let authorization = api.oauth("/oauth/device_authorization", &form).await?;
@@ -187,8 +184,8 @@ impl<H: Http, C: Clock, E: Entropy> Api<H, C, E> {
         Ok(list.rotation_required.into_iter().filter(|e| e.project_id == *project).map(|e| e.env_id).collect())
     }
 
-    pub async fn account_audit(&mut self, cursor: Option<u64>) -> Result<AuditResponse, Error> {
-        let query = cursor.map_or_else(String::new, |c| format!("cursor={c}"));
+    pub async fn account_events(&mut self, before: Option<&str>) -> Result<AccountEventsResponse, Error> {
+        let query = before.map_or_else(String::new, |c| format!("before={c}"));
         self.fetch(Call { query: &query, ..Call::get("/v1/me/audit") }).await
     }
 

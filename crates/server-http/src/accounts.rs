@@ -1,22 +1,24 @@
 use std::sync::Arc;
 
+use auth_chad_core::encoding::{b64, unb64, unb64_array};
+use auth_chad_core::rows::Event;
+use auth_chad_core::{Code, DeviceId};
+use auth_chad_dpop::Proof;
+use auth_chad_passkey::{ALGORITHMS, Assertion, CreationOptions, NewCredential, RequestOptions};
 use axum::Json;
-use axum::extract::{Path, State};
+use axum::extract::{Path, RawQuery, State};
 use axum::http::header::AUTHORIZATION;
 use axum::http::{HeaderMap, StatusCode};
 use secrets_api::{
-    AddPasskeyRequest, CeremonyDto, CredentialDto, InviteDto, InvitesResponse, LoginFinishRequest, MeResponse,
-    NewInviteResponse, PasskeyDto, PasskeysResponse, PeopleResponse, PublicKeysDto, RecoveryEnvelopeRequest,
-    RecoveryFinishRequest, RecoveryStartRequest, RecoveryStartResponse, RegistrationOptionsDto, RenewResponse,
-    ReplaceIdentityRequest, SessionResponse, SignupFinishRequest, SignupStartRequest, UserDto, UserKeysResponse,
+    AccountEventDto, AccountEventsResponse, AddPasskeyRequest, CeremonyDto, CredentialDto, InviteDto, InvitesResponse,
+    LoginFinishRequest, MeResponse, NewInviteResponse, PasskeyDto, PasskeysResponse, PeopleResponse, PublicKeysDto,
+    RecoveryEnvelopeRequest, RecoveryFinishRequest, RecoveryStartRequest, RecoveryStartResponse,
+    RegistrationOptionsDto, RenewResponse, ReplaceIdentityRequest, SessionResponse, SignupFinishRequest,
+    SignupStartRequest, StepUpFinishRequest, StepUpStartRequest, UserDto, UserKeysResponse,
 };
-use secrets_core::encoding::{b64_decode, b64_decode_array};
-use secrets_core::jose::DpopProof;
+use secrets_core::id::Id;
 use secrets_core::keys::PublicKeys;
-use secrets_server_app::{
-    App, AppError, AssertionData, AuthError, NewCredential, NewIdentity, Ports, ProjectRekey, RegistrationOptions,
-    SESSION_TOKEN_TTL_SECS, SessionGrant, UserRecord,
-};
+use secrets_server_app::{App, AppError, NewAccount, NewIdentity, Ports, ProjectRekey, SessionGrant, UserRecord};
 
 use crate::Fail;
 use crate::error::ApiError;
@@ -26,18 +28,17 @@ use crate::routes::{id, to_wrap};
 type St<P> = State<Arc<App<P>>>;
 type Result<T> = core::result::Result<T, ApiError>;
 
-const ALGORITHMS: [i64; 2] = [-7, -8];
-
-fn proof<P: Ports>(s: &App<P>, headers: &HeaderMap, path: &str, token: Option<&str>) -> Result<DpopProof> {
-    let header = dpop_header(headers).map_err(|e| s.fail(e))?.ok_or_else(|| s.fail(AuthError::Missing))?;
+fn proof<P: Ports>(s: &App<P>, headers: &HeaderMap, path: &str, token: Option<&str>) -> Result<Proof> {
+    let header = dpop_header(headers).map_err(|e| s.fail(e))?;
+    let header = header.ok_or_else(|| s.fail(AppError::Auth(Code::DpopProof)))?;
     s.verify_proof("POST", path, token, header).map_err(|e| s.fail(e))
 }
 
-fn options(o: RegistrationOptions) -> RegistrationOptionsDto {
+fn options(o: CreationOptions) -> RegistrationOptionsDto {
     RegistrationOptionsDto {
-        ceremony: o.ceremony.token,
-        challenge: o.ceremony.challenge,
-        user_id: o.user_id,
+        ceremony: o.ceremony,
+        challenge: o.challenge,
+        user_id: Id::from_bytes(o.user_id.0),
         user_name: o.user_name,
         display_name: o.display_name,
         rp_id: o.rp_id,
@@ -45,37 +46,36 @@ fn options(o: RegistrationOptions) -> RegistrationOptionsDto {
     }
 }
 
+fn ceremony(o: RequestOptions) -> Json<CeremonyDto> {
+    Json(CeremonyDto { ceremony: o.ceremony, challenge: o.challenge })
+}
+
 fn user(u: UserRecord) -> UserDto {
-    UserDto { user_id: u.id, handle: u.handle, display_name: u.display_name }
+    UserDto { user_id: u.id, handle: u.handle, display_name: u.profile.display_name }
 }
 
 fn session(g: SessionGrant) -> Json<SessionResponse> {
     Json(SessionResponse {
-        access_token: g.access_token,
+        access_token: g.opened.token,
         token_type: "DPoP".into(),
-        expires_in: g.expires_in,
+        expires_in: g.opened.expires_in,
         user: user(g.user),
         credential_id: g.credential_id,
         envelope: g.envelope,
     })
 }
 
-fn credential(c: &CredentialDto) -> NewCredential<'_> {
-    NewCredential {
-        credential_id: &c.id,
-        client_data_json: &c.client_data_json,
-        attestation_object: &c.attestation_object,
-        envelope: c.envelope,
-    }
+fn credential(c: CredentialDto) -> NewCredential {
+    NewCredential { id: c.id, client_data_json: c.client_data_json, attestation_object: c.attestation_object }
 }
 
-fn assertion(r: &LoginFinishRequest) -> AssertionData<'_> {
-    AssertionData {
-        credential_id: &r.credential_id,
-        user_handle: &r.user_handle,
-        client_data_json: &r.client_data_json,
-        authenticator_data: &r.authenticator_data,
-        signature: &r.signature,
+fn assertion(r: LoginFinishRequest) -> Assertion {
+    Assertion {
+        id: r.credential_id,
+        user_handle: r.user_handle,
+        client_data_json: r.client_data_json,
+        authenticator_data: r.authenticator_data,
+        signature: r.signature,
     }
 }
 
@@ -100,16 +100,16 @@ pub async fn signup_finish<P: Ports>(
 ) -> Result<Json<SessionResponse>> {
     let checked = proof(&s, &headers, "/v1/signup/finish", None)?;
     let keys = PublicKeys::try_from(&req.identity).map_err(|e| s.fail(AppError::Invalid(e)))?;
-    let grant = s
-        .signup_finish(&req.ceremony, &credential(&req.credential), &keys, &req.recovery_envelope, &checked, ip)
-        .await
-        .map_err(|e| s.fail(e))?;
+    let envelope = req.credential.envelope;
+    let credential = credential(req.credential);
+    let new =
+        NewAccount { credential: &credential, envelope: &envelope, keys: &keys, recovery: &req.recovery_envelope };
+    let grant = s.signup_finish(&req.ceremony, new, &checked, ip).await.map_err(|e| s.fail(e))?;
     Ok(session(grant))
 }
 
 pub async fn login_start<P: Ports>(State(s): St<P>) -> Result<Json<CeremonyDto>> {
-    let c = s.login_start().map_err(|e| s.fail(e))?;
-    Ok(Json(CeremonyDto { ceremony: c.token, challenge: c.challenge }))
+    s.login_start().map(ceremony).map_err(|e| s.fail(e))
 }
 
 pub async fn login_finish<P: Ports>(
@@ -119,7 +119,8 @@ pub async fn login_finish<P: Ports>(
     Body(req): Body<LoginFinishRequest>,
 ) -> Result<Json<SessionResponse>> {
     let checked = proof(&s, &headers, "/v1/login/finish", None)?;
-    s.login_finish(&req.ceremony, &assertion(&req), &checked, ip).await.map(session).map_err(|e| s.fail(e))
+    let ceremony = req.ceremony.clone();
+    s.login_finish(&ceremony, &assertion(req), &checked, ip).await.map(session).map_err(|e| s.fail(e))
 }
 
 pub async fn recovery_start<P: Ports>(
@@ -137,7 +138,8 @@ pub async fn recovery_finish<P: Ports>(
     Body(req): Body<RecoveryFinishRequest>,
 ) -> Result<Json<SessionResponse>> {
     let checked = proof(&s, &headers, "/v1/recovery/finish", None)?;
-    s.recovery_finish(&req.ceremony, &req.signature, &credential(&req.credential), &checked, ip)
+    let envelope = req.credential.envelope;
+    s.recovery_finish(&req.ceremony, &req.signature, &credential(req.credential), &envelope, &checked, ip)
         .await
         .map(session)
         .map_err(|e| s.fail(e))
@@ -148,10 +150,10 @@ pub async fn renew<P: Ports>(State(s): St<P>, headers: HeaderMap) -> Result<Json
         .get(AUTHORIZATION)
         .and_then(|v| v.to_str().ok())
         .and_then(|v| v.strip_prefix("DPoP "))
-        .ok_or_else(|| s.fail(AuthError::Missing))?;
+        .ok_or_else(|| s.fail(AppError::Auth(Code::Unauthenticated)))?;
     let checked = proof(&s, &headers, "/v1/session/renew", Some(token))?;
-    let access_token = s.renew_session(token, &checked).await.map_err(|e| s.fail(e))?;
-    Ok(Json(RenewResponse { access_token, expires_in: SESSION_TOKEN_TTL_SECS }))
+    let next = s.renew_session(token, &checked).await.map_err(|e| s.fail(e))?;
+    Ok(Json(RenewResponse { access_token: next.token, expires_in: next.expires_in }))
 }
 
 pub async fn logout<P: Ports>(State(s): St<P>, Authed(caller): Authed) -> Result<StatusCode> {
@@ -171,7 +173,7 @@ pub async fn project_people<P: Ports>(
 
 pub async fn me<P: Ports>(State(s): St<P>, Authed(caller): Authed) -> Result<Json<MeResponse>> {
     let me = s.me(&caller).await.map_err(|e| s.fail(e))?;
-    let admin = me.admin;
+    let admin = me.profile.admin;
     Ok(Json(MeResponse { user: user(me), admin }))
 }
 
@@ -185,7 +187,10 @@ pub async fn create_invite<P: Ports>(
 
 pub async fn invites<P: Ports>(State(s): St<P>, Authed(caller): Authed) -> Result<Json<InvitesResponse>> {
     let list = s.invites(&caller).await.map_err(|e| s.fail(e))?;
-    let invites = list.into_iter().map(|i| InviteDto { id: i.hash, admin: i.admin, expires: i.expires.0 }).collect();
+    let invites = list
+        .into_iter()
+        .map(|i| InviteDto { id: i.hash, admin: App::<P>::makes_admin(&i), expires: i.expires.0 })
+        .collect();
     Ok(Json(InvitesResponse { invites }))
 }
 
@@ -194,15 +199,14 @@ pub async fn cancel_invite<P: Ports>(
     Authed(caller): Authed,
     Path(id): Path<String>,
 ) -> Result<StatusCode> {
-    let hash = b64_decode_array(&id).map_err(|_| s.fail(AppError::NotFound))?;
+    let hash = unb64_array(&id).map_err(|_| s.fail(AppError::NotFound))?;
     s.cancel_invite(&caller, &hash).await.map_err(|e| s.fail(e))?;
     Ok(StatusCode::NO_CONTENT)
 }
 
 pub async fn passkeys<P: Ports>(State(s): St<P>, Authed(caller): Authed) -> Result<Json<PasskeysResponse>> {
     let list = s.passkeys(&caller).await.map_err(|e| s.fail(e))?;
-    let passkeys =
-        list.into_iter().map(|p| PasskeyDto { credential_id: p.credential_id, created: p.created.0 }).collect();
+    let passkeys = list.into_iter().map(|p| PasskeyDto { credential_id: p.id, created: p.created.0 }).collect();
     Ok(Json(PasskeysResponse { passkeys }))
 }
 
@@ -218,7 +222,9 @@ pub async fn add_passkey<P: Ports>(
     Authed(caller): Authed,
     Body(req): Body<AddPasskeyRequest>,
 ) -> Result<StatusCode> {
-    s.add_passkey_finish(&caller, &req.ceremony, &credential(&req.credential)).await.map_err(|e| s.fail(e))?;
+    let envelope = req.credential.envelope;
+    let new = credential(req.credential);
+    s.add_passkey_finish(&caller, &req.ceremony, &new, &envelope).await.map_err(|e| s.fail(e))?;
     Ok(StatusCode::NO_CONTENT)
 }
 
@@ -227,14 +233,13 @@ pub async fn remove_passkey<P: Ports>(
     Authed(caller): Authed,
     Path(id): Path<String>,
 ) -> Result<StatusCode> {
-    let id = b64_decode(&id).map_err(|_| s.fail(AppError::NotFound))?;
+    let id = unb64(&id).map_err(|_| s.fail(AppError::NotFound))?;
     s.remove_passkey(&caller, &id).await.map_err(|e| s.fail(e))?;
     Ok(StatusCode::NO_CONTENT)
 }
 
 pub async fn replace_identity_start<P: Ports>(State(s): St<P>, Authed(caller): Authed) -> Result<Json<CeremonyDto>> {
-    let c = s.replace_identity_start(&caller).map_err(|e| s.fail(e))?;
-    Ok(Json(CeremonyDto { ceremony: c.token, challenge: c.challenge }))
+    s.replace_identity_start(&caller).map(ceremony).map_err(|e| s.fail(e))
 }
 
 pub async fn replace_identity<P: Ports>(
@@ -260,9 +265,8 @@ pub async fn replace_identity<P: Ports>(
         recovery: req.recovery_envelope,
         projects: &projects,
     };
-    s.replace_identity(&caller, &req.assertion.ceremony, &assertion(&req.assertion), new)
-        .await
-        .map_err(|e| s.fail(e))?;
+    let ceremony = req.assertion.ceremony.clone();
+    s.replace_identity(&caller, &ceremony, &assertion(req.assertion), new).await.map_err(|e| s.fail(e))?;
     Ok(StatusCode::NO_CONTENT)
 }
 
@@ -286,4 +290,50 @@ pub async fn user_by_handle<P: Ports>(
         user: user(u),
         keys: PublicKeysDto::from(&keys),
     }))
+}
+
+pub async fn step_up_start<P: Ports>(
+    State(s): St<P>,
+    Authed(caller): Authed,
+    Body(req): Body<StepUpStartRequest>,
+) -> Result<Json<CeremonyDto>> {
+    s.step_up_start(&caller, &req.action).map(ceremony).map_err(|e| s.fail(e))
+}
+
+pub async fn step_up_finish<P: Ports>(
+    State(s): St<P>,
+    Authed(caller): Authed,
+    Body(req): Body<StepUpFinishRequest>,
+) -> Result<StatusCode> {
+    let ceremony = req.assertion.ceremony.clone();
+    let answer = assertion(req.assertion);
+    s.step_up_finish(&caller, &req.action, &ceremony, &answer).await.map_err(|e| s.fail(e))?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+fn event(e: Event) -> AccountEventDto {
+    let device = |d: DeviceId| Id::from_bytes(d.0);
+    AccountEventDto {
+        id: b64(&e.id),
+        time: e.time.0,
+        target_device_id: e.target.as_deref().and_then(DeviceId::parse).map(device),
+        device_id: e.device.map(device),
+        action: e.action,
+        ip: e.ip,
+    }
+}
+
+pub async fn events<P: Ports>(
+    State(s): St<P>,
+    Authed(caller): Authed,
+    RawQuery(q): RawQuery,
+) -> Result<Json<AccountEventsResponse>> {
+    let before = match q.as_deref().and_then(|q| q.strip_prefix("before=")) {
+        Some(text) => Some(unb64_array(text).map_err(|_| s.fail(AppError::NotFound))?),
+        None => None,
+    };
+    let rows = s.account_events(&caller, before).await.map_err(|e| s.fail(e))?;
+    let events: Vec<AccountEventDto> = rows.into_iter().map(event).collect();
+    let next = events.last().filter(|_| events.len() == 100).map(|e| e.id.clone());
+    Ok(Json(AccountEventsResponse { events, next }))
 }

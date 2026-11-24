@@ -1,64 +1,29 @@
 use std::net::IpAddr;
 
-use secrets_core::encoding::{b64_decode_array, b64_encode};
+use auth_chad_core::encoding::unb64_array;
+use auth_chad_core::rows::{Device as Row, DeviceKind};
+use auth_chad_core::{Code, DeviceId};
+use auth_chad_device::{self as device, Issued, Poll, Request, Requested, Waiting};
+use auth_chad_dpop::Proof;
+use auth_chad_keys::PublicKey;
+use secrets_core::encoding::b64_encode;
+use secrets_core::fingerprint::Fingerprint;
 use secrets_core::id::{Device, Env, Id, Project, User};
-use secrets_core::jose::{DpopProof, assertion_issuer, jwk_thumbprint, verify_assertion};
 use secrets_core::keys::{EncryptionPublic, PublicKeys, VerifyingKey};
 use secrets_core::log::{Access, EntryBody, Head, Role, SignedEntry};
-use secrets_core::ports::{Clock, UnixTime};
+use secrets_core::ports::UnixTime;
 use secrets_core::wrap::Sealed;
+use serde::{Deserialize, Serialize};
 
 use crate::app::App;
-use crate::audit::{Actor, AuditAction, AuditEvent};
-use crate::auth::{Caller, token_hash};
+use crate::auth::{Caller, device_id, from_device, from_user, user_id};
 use crate::error::AppError;
 use crate::ports::{
-    AccessToken, Code, Conflict, DeviceOwner, DeviceRecord, DeviceRequest, DeviceStore, EnvAccess, KeyStore,
-    MachineApproval, Ports, Principal, ReplayGuard, RequestStatus, Scope, StoreError, TokenStore, Wrap,
+    Batch, DeviceOwner, DeviceRecord, EnvAccess, KeyStore, Ports, Principal, ProfileStore, ProjectStore, Scope, Wrap,
 };
 
 pub const CLIENT_ID: &str = "secrets-cli";
-pub const DEVICE_CODE_TTL_SECS: u64 = 600;
-pub const POLL_INTERVAL_SECS: u64 = 5;
-pub const ACCESS_TOKEN_TTL_SECS: u64 = 900;
 pub const MAX_SCOPE_ENVS: usize = 20;
-const USER_CODE_ALPHABET: &[u8; 20] = b"BCDFGHJKLMNPQRSTVWXZ";
-const USER_CODE_LEN: usize = 8;
-const CREATE_ATTEMPTS: usize = 3;
-
-#[derive(Clone, Copy, PartialEq, Eq, Debug, thiserror::Error)]
-pub enum OAuthError {
-    #[error("invalid_request")]
-    InvalidRequest,
-    #[error("invalid_client")]
-    InvalidClient,
-    #[error("invalid_grant")]
-    InvalidGrant,
-    #[error("invalid_scope")]
-    InvalidScope,
-    #[error("unsupported_grant_type")]
-    UnsupportedGrantType,
-    #[error("authorization_pending")]
-    AuthorizationPending,
-    #[error("slow_down")]
-    SlowDown,
-    #[error("access_denied")]
-    AccessDenied,
-    #[error("expired_token")]
-    ExpiredToken,
-    #[error("invalid_dpop_proof")]
-    InvalidDpopProof,
-    #[error("use_dpop_nonce")]
-    UseDpopNonce,
-    #[error("server_error")]
-    ServerError,
-}
-
-impl From<StoreError> for OAuthError {
-    fn from(_: StoreError) -> Self {
-        Self::ServerError
-    }
-}
 
 #[derive(Clone, Copy, Debug)]
 pub struct AuthorizationRequest<'a> {
@@ -67,16 +32,7 @@ pub struct AuthorizationRequest<'a> {
     pub device_name: &'a str,
     pub device_sig_key: &'a str,
     pub device_enc_key: &'a str,
-    pub dpop_jkt: &'a str,
     pub client_info: &'a str,
-}
-
-#[derive(Clone, PartialEq, Eq, Debug)]
-pub struct DeviceAuthorization {
-    pub device_code: String,
-    pub user_code: String,
-    pub expires_in: u64,
-    pub interval: u64,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -85,19 +41,24 @@ pub enum Grant<'a> {
     JwtBearer { assertion: &'a str },
 }
 
-#[derive(Clone, PartialEq, Eq, Debug)]
-pub struct IssuedToken {
-    pub access_token: String,
-    pub expires_in: u64,
-    pub scope: &'static str,
-    pub device_id: Id<Device>,
-    pub user_id: Option<Id<User>>,
+/// What this application keeps with a device.
+#[derive(Serialize, Deserialize)]
+struct Data {
+    enc_key: String,
+    client_info: String,
 }
 
-#[derive(Clone, PartialEq, Eq, Debug)]
+#[derive(Debug)]
 pub struct PendingDevice {
-    pub request: DeviceRequest,
+    pub device_id: Id<Device>,
+    pub name: String,
+    pub scope: Scope,
+    pub fpr: Fingerprint,
+    pub client_info: String,
+    pub created: u64,
+    pub expires: u64,
     pub keys: PublicKeys,
+    waiting: Waiting,
 }
 
 #[derive(Clone, PartialEq, Eq, Debug)]
@@ -106,69 +67,70 @@ pub struct MeKeys {
     pub envelope: Option<Sealed<64>>,
 }
 
-pub fn parse_scope(scope: &str) -> Result<Scope, OAuthError> {
+pub fn parse_scope(scope: &str) -> Option<Scope> {
     if scope == "user" {
-        return Ok(Scope::User);
+        return Some(Scope::User);
     }
     let mut project: Option<Id<Project>> = None;
     let mut envs: Vec<EnvAccess> = Vec::new();
     for item in scope.split(' ').filter(|s| !s.is_empty()) {
-        let rest = item.strip_prefix("env:").ok_or(OAuthError::InvalidScope)?;
-        let (path, access) = rest.rsplit_once(':').ok_or(OAuthError::InvalidScope)?;
+        let (path, access) = item.strip_prefix("env:")?.rsplit_once(':')?;
         let access = match access {
             "read" => Access::Read,
             "read-write" => Access::ReadWrite,
-            _ => return Err(OAuthError::InvalidScope),
+            _ => return None,
         };
-        let (p, e) = path.split_once('/').ok_or(OAuthError::InvalidScope)?;
-        let p: Id<Project> = Id::parse(p).map_err(|_| OAuthError::InvalidScope)?;
-        let env: Id<Env> = Id::parse(e).map_err(|_| OAuthError::InvalidScope)?;
+        let (p, e) = path.split_once('/')?;
+        let p: Id<Project> = Id::parse(p).ok()?;
+        let env: Id<Env> = Id::parse(e).ok()?;
         if project.is_some_and(|x| x != p) || envs.iter().any(|x| x.env == env) {
-            return Err(OAuthError::InvalidScope);
+            return None;
         }
         project = Some(p);
         envs.push(EnvAccess { env, access });
     }
-    match project {
-        Some(project) if envs.len() <= MAX_SCOPE_ENVS => Ok(Scope::Machine { project, envs }),
-        _ => Err(OAuthError::InvalidScope),
-    }
+    let project = project.filter(|_| envs.len() <= MAX_SCOPE_ENVS)?;
+    Some(Scope::Machine { project, envs })
 }
 
-pub fn normalize_user_code(input: &str) -> Option<[u8; USER_CODE_LEN]> {
-    let mut out = [0u8; USER_CODE_LEN];
-    let mut n = 0;
-    for c in input.bytes().filter(|c| *c != b'-' && !c.is_ascii_whitespace()) {
-        let c = c.to_ascii_uppercase();
-        if !USER_CODE_ALPHABET.contains(&c) {
-            return None;
-        }
-        *out.get_mut(n)? = c;
-        n += 1;
-    }
-    (n == USER_CODE_LEN).then_some(out)
-}
-
-fn label_ok(text: &str, max: usize) -> bool {
-    !text.is_empty() && text.chars().count() <= max && !text.chars().any(char::is_control)
-}
-
-fn decode_keys(sig: &str, enc: &str) -> Result<PublicKeys, OAuthError> {
-    let sig = b64_decode_array::<32>(sig).map_err(|_| OAuthError::InvalidRequest)?;
-    let enc = b64_decode_array::<32>(enc).map_err(|_| OAuthError::InvalidRequest)?;
-    Ok(PublicKeys {
-        sig: VerifyingKey::from_bytes(&sig).map_err(|_| OAuthError::InvalidRequest)?,
-        enc: EncryptionPublic(enc),
+/// The signing key of a device is the key of its `DPoP` proofs.
+fn device_keys(key: &PublicKey, data: &str) -> Option<PublicKeys> {
+    let data: Data = serde_json::from_str(data).ok()?;
+    let jwk = key.jwk();
+    let sig = jwk.x.filter(|_| jwk.kty == "OKP")?;
+    Some(PublicKeys {
+        sig: VerifyingKey::from_bytes(&unb64_array(&sig).ok()?).ok()?,
+        enc: EncryptionPublic(unb64_array(&data.enc_key).ok()?),
     })
 }
 
-fn expected_grants(request: &DeviceRequest) -> Option<(Id<Project>, Vec<EntryBody>)> {
-    let Scope::Machine { project, envs } = &request.scope else { return None };
+fn row_keys(row: &Row) -> Option<PublicKeys> {
+    device_keys(&auth_chad_keys::from_canonical(&row.public_key).ok()?, &row.data)
+}
+
+fn record(row: Row) -> Result<DeviceRecord, AppError> {
+    let keys = row_keys(&row).ok_or(AppError::Backend)?;
+    let user = from_user(row.user);
+    Ok(DeviceRecord {
+        id: from_device(row.id),
+        owner: match row.kind {
+            DeviceKind::User => DeviceOwner::User(user),
+            DeviceKind::Machine => DeviceOwner::Machine(user),
+        },
+        name: row.name,
+        fpr: keys.fingerprint(),
+        created: UnixTime(row.created.0),
+        revoked: row.revoked,
+    })
+}
+
+fn expected_grants(pending: &PendingDevice) -> Option<(Id<Project>, Vec<EntryBody>)> {
+    let Scope::Machine { project, envs } = &pending.scope else { return None };
     let bodies = envs
         .iter()
         .map(|e| EntryBody::DeviceGrant {
-            device_id: request.device_id,
-            device_fpr: request.fpr,
+            device_id: pending.device_id,
+            device_fpr: pending.fpr,
             env_id: e.env,
             access: e.access,
         })
@@ -177,283 +139,160 @@ fn expected_grants(request: &DeviceRequest) -> Option<(Id<Project>, Vec<EntryBod
 }
 
 impl<P: Ports> App<P> {
-    fn user_code(&self) -> [u8; USER_CODE_LEN] {
-        let mut out = [0u8; USER_CODE_LEN];
-        let mut filled = 0;
-        while filled < USER_CODE_LEN {
-            for b in self.random_bytes::<16>() {
-                if usize::from(b) < 240 && filled < USER_CODE_LEN {
-                    if let (Some(slot), Some(c)) = (out.get_mut(filled), USER_CODE_ALPHABET.get(usize::from(b) % 20)) {
-                        *slot = *c;
-                    }
-                    filled += 1;
-                }
-            }
-        }
-        out
-    }
-
-    fn token_url(&self) -> String {
-        format!("{}/oauth/token", self.settings.issuer)
-    }
-
-    pub async fn authorize_device(
-        &self,
-        req: AuthorizationRequest<'_>,
-        proof: &DpopProof,
-    ) -> Result<DeviceAuthorization, OAuthError> {
+    pub async fn authorize_device(&self, req: AuthorizationRequest<'_>, proof: &Proof) -> Result<Requested, AppError> {
+        let refuse = |code| Err(AppError::Auth(code));
         if req.client_id != CLIENT_ID {
-            return Err(OAuthError::InvalidClient);
+            return refuse(Code::InvalidClient);
         }
-        if !label_ok(req.device_name, 64)
-            || req.client_info.len() > 128
-            || req.client_info.chars().any(char::is_control)
-        {
-            return Err(OAuthError::InvalidRequest);
+        if req.client_info.len() > 128 || req.client_info.chars().any(char::is_control) {
+            return refuse(Code::InvalidRequest);
         }
-        let scope = parse_scope(req.scope)?;
-        let keys = decode_keys(req.device_sig_key, req.device_enc_key)?;
-        let jkt = jwk_thumbprint(&keys.sig);
-        if b64_decode_array::<32>(req.dpop_jkt).ok() != Some(jkt) || proof.jkt != jkt {
-            return Err(OAuthError::InvalidDpopProof);
+        if parse_scope(req.scope).is_none() {
+            return refuse(Code::InvalidScope);
         }
+        let data = Data { enc_key: req.device_enc_key.into(), client_info: req.client_info.into() };
+        let data = serde_json::to_string(&data).map_err(|_| AppError::Backend)?;
+        let keys = device_keys(&proof.key, &data).ok_or(AppError::Auth(Code::InvalidRequest))?;
+        if b64_encode(keys.sig.as_bytes()) != req.device_sig_key {
+            return refuse(Code::DpopProof);
+        }
+        let ask = Request { name: req.device_name, scope: req.scope, data: &data };
+        let made = device::request(&self.ctx(None), &mut self.dice(), proof, ask)?;
         self.store.put_keys(&keys).await?;
-        let now = self.clock.now().0;
-        let request = DeviceRequest {
-            device_id: Id::from_bytes(self.random_bytes()),
-            scope,
-            name: req.device_name.into(),
-            fpr: keys.fingerprint(),
-            client_info: req.client_info.into(),
-            created: now,
-            expires: now + DEVICE_CODE_TTL_SECS,
-        };
-        for _ in 0..CREATE_ATTEMPTS {
-            let device_code = b64_encode(&self.random_bytes::<32>());
-            let user_code = self.user_code();
-            match self.store.create_device_request(&token_hash(&device_code), &code_hash(&user_code), &request).await {
-                Ok(()) => {
-                    let text = core::str::from_utf8(&user_code).map_err(|_| OAuthError::ServerError)?;
-                    let user_code =
-                        format!("{}-{}", text.get(..4).unwrap_or_default(), text.get(4..).unwrap_or_default());
-                    return Ok(DeviceAuthorization {
-                        device_code,
-                        user_code,
-                        expires_in: DEVICE_CODE_TTL_SECS,
-                        interval: POLL_INTERVAL_SECS,
-                    });
-                }
-                Err(StoreError::Conflict(Conflict::Duplicate)) => {}
-                Err(e) => return Err(e.into()),
-            }
-        }
-        Err(OAuthError::ServerError)
+        self.store.commit(Batch::auth(made.writes)).await?;
+        Ok(made.out)
     }
 
-    async fn pending(&self, user_code: &str) -> Result<(DeviceRequest, [u8; 32]), AppError> {
-        let code = normalize_user_code(user_code).ok_or(AppError::NotFound)?;
-        let hash = code_hash(&code);
-        let stored = self.store.device_request(Code::User(&hash)).await?.ok_or(AppError::NotFound)?;
-        if stored.status != RequestStatus::Pending || stored.request.expires <= self.clock.now().0 {
-            return Err(AppError::NotFound);
-        }
-        Ok((stored.request, hash))
+    async fn pending(&self, code: &str) -> Result<PendingDevice, AppError> {
+        let waiting = device::find(&self.ctx(None), &self.store, code).await?;
+        let r = waiting.request().clone();
+        let key = auth_chad_keys::from_canonical(&r.public_key).map_err(|_| AppError::Backend)?;
+        let keys = device_keys(&key, &r.data).ok_or(AppError::Backend)?;
+        let data: Data = serde_json::from_str(&r.data).map_err(|_| AppError::Backend)?;
+        Ok(PendingDevice {
+            device_id: from_device(r.device),
+            name: r.name,
+            scope: parse_scope(&r.scope).ok_or(AppError::Backend)?,
+            fpr: keys.fingerprint(),
+            client_info: data.client_info,
+            created: r.created.0,
+            expires: r.expires.0,
+            keys,
+            waiting,
+        })
     }
 
     pub(crate) async fn require_owner(&self, caller: &Caller, project: &Id<Project>) -> Result<(), AppError> {
-        let loaded = self.load(project, &caller.principal).await?;
-        let Principal::User(u) = caller.principal else { return Err(AppError::Forbidden) };
+        let loaded = self.load(project, &caller.principal()).await?;
+        let Principal::User(u) = caller.principal() else { return Err(AppError::Forbidden) };
         match loaded.state.member(&u) {
             Some(m) if m.role == Role::Owner => Ok(()),
             _ => Err(AppError::Forbidden),
         }
     }
 
-    pub async fn pending_device(&self, caller: &Caller, user_code: &str) -> Result<PendingDevice, AppError> {
-        let Principal::User(_) = caller.principal else { return Err(AppError::Forbidden) };
-        let (request, _) = self.pending(user_code).await?;
-        if let Scope::Machine { project, .. } = &request.scope {
+    pub async fn pending_device(&self, caller: &Caller, code: &str) -> Result<PendingDevice, AppError> {
+        caller.user()?;
+        let pending = self.pending(code).await?;
+        if let Scope::Machine { project, .. } = &pending.scope {
             self.require_owner(caller, project).await?;
         }
-        let keys = self.store.keys(&[request.fpr]).await?.into_iter().next().ok_or(AppError::NotFound)?;
-        Ok(PendingDevice { request, keys })
+        Ok(pending)
     }
 
-    pub async fn deny_device(&self, caller: &Caller, user_code: &str) -> Result<(), AppError> {
-        let pending = self.pending_device(caller, user_code).await?;
-        let code = normalize_user_code(user_code).ok_or(AppError::NotFound)?;
-        let audit = [self.device_event(&caller.into(), AuditAction::DeviceDeny, pending.request.device_id)];
-        Ok(self.store.deny_device_request(&code_hash(&code), &audit).await?)
+    pub async fn deny_device(&self, caller: &Caller, code: &str) -> Result<(), AppError> {
+        let ip = caller.address();
+        let pending = self.pending_device(caller, code).await?;
+        let user = user_id(&caller.user()?);
+        let done = device::deny(&self.ctx_of(caller, ip.as_deref()), &mut self.dice(), user, &pending.waiting);
+        Ok(self.store.commit(Batch::auth(done.writes)).await?)
     }
 
     pub async fn approve_user_device(
         &self,
         caller: &Caller,
-        user_code: &str,
+        code: &str,
         envelope: &Sealed<64>,
     ) -> Result<(), AppError> {
-        let Principal::User(user) = caller.principal else { return Err(AppError::Forbidden) };
-        let (request, hash) = self.pending(user_code).await?;
-        if request.scope != Scope::User {
+        let ip = caller.address();
+        let fresh = self.fresh(caller)?;
+        let pending = self.pending(code).await?;
+        if pending.scope != Scope::User {
             return Err(AppError::Forbidden);
         }
-        let device = DeviceRecord {
-            id: request.device_id,
-            owner: DeviceOwner::User(user),
-            name: request.name,
-            fpr: request.fpr,
-            created: self.clock.now(),
-            revoked: false,
-        };
-        let audit = [self.device_event(&caller.into(), AuditAction::DeviceApprove, device.id)];
-        Ok(self.store.approve_user_device(&hash, &device, envelope, &audit).await?)
+        let (ctx, mut dice) = (self.ctx_of(caller, ip.as_deref()), self.dice());
+        let kind = DeviceKind::User;
+        let done = device::approve(&ctx, &self.store, &mut dice, fresh, &pending.waiting, kind).await?;
+        let user = caller.user()?;
+        let envelope = Some((&pending.device_id, &user, envelope));
+        Ok(self.store.commit(Batch { device_envelope: envelope, ..Batch::auth(done.writes) }).await?)
     }
 
     pub async fn approve_machine_device(
         &self,
         caller: &Caller,
-        user_code: &str,
+        code: &str,
         entries: &[SignedEntry],
         wraps: &[Wrap],
     ) -> Result<Head, AppError> {
-        let Principal::User(user) = caller.principal else { return Err(AppError::Forbidden) };
-        let (request, hash) = self.pending(user_code).await?;
-        let (project, bodies) = expected_grants(&request).ok_or(AppError::Forbidden)?;
+        let ip = caller.address();
+        let fresh = self.fresh(caller)?;
+        let pending = self.pending(code).await?;
+        let (project, bodies) = expected_grants(&pending).ok_or(AppError::Forbidden)?;
         if entries.len() != bodies.len() || entries.iter().zip(&bodies).any(|(e, b)| e.entry.body != *b) {
             return Err(AppError::Invalid(secrets_core::Error::Integrity));
         }
-        let device = DeviceRecord {
-            id: request.device_id,
-            owner: DeviceOwner::Machine(user),
-            name: request.name,
-            fpr: request.fpr,
-            created: self.clock.now(),
-            revoked: false,
-        };
-        let approval = MachineApproval { user_code: &hash, device: &device };
-        self.append(caller.into(), &project, None, entries, wraps, &[], Some(approval)).await
+        let (ctx, mut dice) = (self.ctx_of(caller, ip.as_deref()), self.dice());
+        let kind = DeviceKind::Machine;
+        let done = device::approve(&ctx, &self.store, &mut dice, fresh, &pending.waiting, kind).await?;
+        self.append(caller.into(), &project, None, entries, wraps, &[], done.writes).await
     }
 
-    async fn issue(&self, device: &DeviceRecord, jkt: [u8; 32]) -> Result<IssuedToken, OAuthError> {
-        let (principal, user_id, scope) = match device.owner {
-            DeviceOwner::User(u) => (Principal::User(u), Some(u), "user"),
-            DeviceOwner::Machine(_) => (Principal::Device(device.id), None, "machine"),
-        };
-        let expires = UnixTime(self.clock.now().0 + ACCESS_TOKEN_TTL_SECS);
-        let record = AccessToken { principal, device: Some(device.id), session: None, jkt, expires };
-        for _ in 0..CREATE_ATTEMPTS {
-            let access_token = format!("sat_{}", b64_encode(&self.random_bytes::<32>()));
-            match self.store.put_access_token(&token_hash(&access_token), &record).await {
-                Ok(()) => {
-                    return Ok(IssuedToken {
-                        access_token,
-                        expires_in: ACCESS_TOKEN_TTL_SECS,
-                        scope,
-                        device_id: device.id,
-                        user_id,
-                    });
-                }
-                Err(StoreError::Conflict(Conflict::Duplicate)) => {}
-                Err(e) => return Err(e.into()),
-            }
-        }
-        Err(OAuthError::ServerError)
-    }
-
-    async fn device_keys(&self, device: &DeviceRecord) -> Result<PublicKeys, OAuthError> {
-        self.store.keys(&[device.fpr]).await?.into_iter().next().ok_or(OAuthError::ServerError)
-    }
-
-    fn device_event(&self, actor: &Actor, action: AuditAction, target: Id<Device>) -> AuditEvent {
-        AuditEvent { target: Some(target), ..self.account_event(actor, action) }
-    }
-
-    pub async fn token(
-        &self,
-        grant: Grant<'_>,
-        proof: &DpopProof,
-        ip: Option<IpAddr>,
-    ) -> Result<IssuedToken, OAuthError> {
+    /// The token endpoint.
+    pub async fn token(&self, grant: Grant<'_>, proof: &Proof, ip: Option<IpAddr>) -> Result<Issued, AppError> {
+        let ip = ip.map(|i| i.to_string());
+        let (ctx, mut dice) = (self.ctx(ip.as_deref()), self.dice());
         match grant {
             Grant::DeviceCode { device_code, client_id } => {
-                self.device_code_grant(device_code, client_id, proof, ip).await
-            }
-            Grant::JwtBearer { assertion } => self.jwt_bearer_grant(assertion, proof).await,
-        }
-    }
-
-    async fn device_code_grant(
-        &self,
-        code: &str,
-        client_id: &str,
-        proof: &DpopProof,
-        ip: Option<IpAddr>,
-    ) -> Result<IssuedToken, OAuthError> {
-        if client_id != CLIENT_ID {
-            return Err(OAuthError::InvalidClient);
-        }
-        let hash = token_hash(code);
-        let stored = self.store.device_request(Code::Device(&hash)).await?.ok_or(OAuthError::InvalidGrant)?;
-        let keys = self.store.keys(&[stored.request.fpr]).await?.into_iter().next().ok_or(OAuthError::ServerError)?;
-        if jwk_thumbprint(&keys.sig) != proof.jkt {
-            return Err(OAuthError::InvalidDpopProof);
-        }
-        let now = self.clock.now();
-        match stored.status {
-            RequestStatus::Redeemed => Err(OAuthError::InvalidGrant),
-            _ if stored.request.expires <= now.0 => Err(OAuthError::ExpiredToken),
-            RequestStatus::Denied => Err(OAuthError::AccessDenied),
-            RequestStatus::Pending => {
-                self.store.record_poll(&hash, now).await?;
-                let too_fast = stored.last_poll.is_some_and(|t| now.0 < t.0 + POLL_INTERVAL_SECS);
-                Err(if too_fast { OAuthError::SlowDown } else { OAuthError::AuthorizationPending })
-            }
-            RequestStatus::Approved(_) => {
-                let device = self.store.device(&stored.request.device_id).await?.ok_or(OAuthError::ServerError)?;
-                let login = match device.owner {
-                    DeviceOwner::User(user) => {
-                        let actor = Actor { device: Some(device.id), ..Actor::user(user, ip) };
-                        Some(self.account_event(&actor, AuditAction::DeviceLogin))
-                    }
-                    DeviceOwner::Machine(_) => None,
-                };
-                if !self.store.redeem_device_request(&hash, login.as_slice()).await? {
-                    return Err(OAuthError::InvalidGrant);
+                if client_id != CLIENT_ID {
+                    return Err(AppError::Auth(Code::InvalidClient));
                 }
-                self.issue(&device, proof.jkt).await
+                let done = device::poll(&ctx, &self.store, &mut dice, device_code, proof).await?;
+                self.store.commit(Batch::auth(done.writes)).await?;
+                match done.out {
+                    Poll::Issued(issued) => Ok(issued),
+                    Poll::Pending => Err(AppError::Auth(Code::Pending)),
+                    Poll::SlowDown => Err(AppError::Auth(Code::SlowDown)),
+                    Poll::Denied => Err(AppError::Auth(Code::AccessDenied)),
+                }
+            }
+            Grant::JwtBearer { assertion } => {
+                let url = format!("{}/oauth/token", self.settings.issuer);
+                let done =
+                    device::assertion_grant(&ctx, &self.store, &mut dice, &self.replay, assertion, proof, &url).await?;
+                self.store.commit(Batch::auth(done.writes)).await?;
+                Ok(done.out)
             }
         }
-    }
-
-    async fn jwt_bearer_grant(&self, assertion: &str, proof: &DpopProof) -> Result<IssuedToken, OAuthError> {
-        let device_id = assertion_issuer(assertion).map_err(|_| OAuthError::InvalidGrant)?;
-        let device = self.store.device(&device_id).await?.filter(|d| !d.revoked).ok_or(OAuthError::InvalidGrant)?;
-        let keys = self.device_keys(&device).await?;
-        let checked = verify_assertion(&self.clock, assertion, &keys.sig, &device_id, &self.token_url())
-            .map_err(|_| OAuthError::InvalidGrant)?;
-        let jti = format!("assertion:{}", checked.jti);
-        if !self.replay.first_use(&jti, self.clock.now(), checked.exp) {
-            return Err(OAuthError::InvalidGrant);
-        }
-        if jwk_thumbprint(&keys.sig) != proof.jkt {
-            return Err(OAuthError::InvalidDpopProof);
-        }
-        self.issue(&device, proof.jkt).await
     }
 
     pub async fn me_keys(&self, caller: &Caller) -> Result<MeKeys, AppError> {
-        let id = caller.device.ok_or(AppError::NotFound)?;
-        let device = self.store.device(&id).await?.filter(|d| !d.revoked).ok_or(AppError::NotFound)?;
+        let id = caller.device().ok_or(AppError::NotFound)?;
+        let row = self.device_row(&id).await?.filter(|d| !d.revoked).ok_or(AppError::NotFound)?;
+        let device = record(row)?;
         let envelope = match device.owner {
-            DeviceOwner::User(_) => self.store.identity_envelope(&id).await?,
+            DeviceOwner::User(_) => self.store.device_envelope(&id).await?,
             DeviceOwner::Machine(_) => None,
         };
         Ok(MeKeys { device, envelope })
     }
 
     pub async fn my_devices(&self, caller: &Caller) -> Result<Vec<DeviceRecord>, AppError> {
-        let Principal::User(user) = caller.principal else { return Err(AppError::Forbidden) };
-        Ok(self.store.user_devices(&user).await?)
+        let rows = device::list(&self.store, user_id(&caller.user()?)).await?;
+        let mut list: Vec<DeviceRecord> =
+            rows.into_iter().filter(|d| d.kind == DeviceKind::User).map(record).collect::<Result<_, _>>()?;
+        list.sort_unstable_by_key(|d| (d.created, d.id));
+        Ok(list)
     }
 
     pub async fn revoke_my_device(
@@ -461,33 +300,33 @@ impl<P: Ports> App<P> {
         caller: &Caller,
         id: &Id<Device>,
     ) -> Result<Vec<(Id<Project>, Id<Env>)>, AppError> {
-        let Principal::User(user) = caller.principal else { return Err(AppError::Forbidden) };
-        let device = self.store.device(id).await?.ok_or(AppError::NotFound)?;
-        if device.owner != DeviceOwner::User(user) || device.revoked {
+        let ip = caller.address();
+        let user: Id<User> = caller.user()?;
+        let row = self.device_row(id).await?.ok_or(AppError::NotFound)?;
+        if row.kind != DeviceKind::User || row.user != user_id(&user) {
             return Err(AppError::NotFound);
         }
         let mut flags = Vec::new();
-        for project in self.store.projects_for(&caller.principal).await? {
-            let loaded = self.load(&project, &caller.principal).await?;
+        for project in self.store.projects_for(&Principal::User(user)).await? {
+            let loaded = self.load(&project, &Principal::User(user)).await?;
             flags.extend(crate::policy::wrap_slots(&loaded.state).map(|(env, _)| (project, env)));
         }
-        let audit = [self.device_event(&caller.into(), AuditAction::DeviceRevoke, *id)];
-        self.store.revoke_device(id, &flags, &audit).await?;
+        let (ctx, mut dice) = (self.ctx_of(caller, ip.as_deref()), self.dice());
+        let target: DeviceId = device_id(id);
+        let done = device::revoke(&ctx, &self.store, &mut dice, user_id(&user), target).await?;
+        let batch = Batch { rotation_flags: &flags, drop_device_envelope: Some(id), ..Batch::auth(done.writes) };
+        self.store.commit(batch).await?;
         Ok(flags)
     }
 
     pub async fn pending_rotations(&self, caller: &Caller, project: &Id<Project>) -> Result<Vec<Id<Env>>, AppError> {
-        self.load(project, &caller.principal).await?;
+        self.load(project, &caller.principal()).await?;
         Ok(self.store.rotation_required(project).await?)
     }
 
     pub async fn projects(&self, caller: &Caller) -> Result<Vec<Id<Project>>, AppError> {
-        Ok(self.store.projects_for(&caller.principal).await?)
+        Ok(self.store.projects_for(&caller.principal()).await?)
     }
-}
-
-pub fn code_hash(user_code: &[u8; USER_CODE_LEN]) -> [u8; 32] {
-    token_hash(core::str::from_utf8(user_code).unwrap_or_default())
 }
 
 #[cfg(test)]
@@ -497,7 +336,7 @@ mod tests {
 
     #[test]
     fn scopes() {
-        assert_eq!(parse_scope("user"), Ok(Scope::User));
+        assert_eq!(parse_scope("user"), Some(Scope::User));
         let p = "prj_00000000000000000000000001";
         let (e1, e2) = ("env_00000000000000000000000002", "env_00000000000000000000000003");
         let s = parse_scope(&format!("env:{p}/{e1}:read env:{p}/{e2}:read-write")).unwrap();
@@ -512,18 +351,9 @@ mod tests {
             format!("env:{p}:read"),
             format!("user env:{p}/{e1}:read"),
         ] {
-            assert_eq!(parse_scope(&bad), Err(OAuthError::InvalidScope), "{bad}");
+            assert_eq!(parse_scope(&bad), None, "{bad}");
         }
         let many: Vec<String> = (0..21).map(|i| format!("env:{p}/env_000000000000000000000000{i:02}:read")).collect();
-        assert_eq!(parse_scope(&many.join(" ")), Err(OAuthError::InvalidScope));
-    }
-
-    #[test]
-    fn user_codes() {
-        assert_eq!(normalize_user_code("wdjb-mjht"), Some(*b"WDJBMJHT"));
-        assert_eq!(normalize_user_code(" WDJB MJHT "), Some(*b"WDJBMJHT"));
-        assert_eq!(normalize_user_code("WDJB-MJH"), None);
-        assert_eq!(normalize_user_code("WDJB-MJHTX"), None);
-        assert_eq!(normalize_user_code("WDJB-MJHA"), None);
+        assert_eq!(parse_scope(&many.join(" ")), None);
     }
 }

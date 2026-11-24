@@ -3,12 +3,13 @@ use std::future::ready;
 use std::net::IpAddr;
 use std::sync::Arc;
 
+use auth_chad_core::Code;
 use axum::Json;
 use axum::extract::{FromRequest, FromRequestParts, Request};
 use axum::http::StatusCode;
 use axum::http::header::AUTHORIZATION;
 use axum::http::request::Parts;
-use secrets_server_app::{App, AuthError, AuthRequest, Caller, Ports};
+use secrets_server_app::{App, AppError, AuthRequest, Caller, Ports};
 use serde::de::DeserializeOwned;
 
 use crate::Fail;
@@ -26,7 +27,7 @@ impl<P: Ports> FromRequestParts<Arc<App<P>>> for Authed {
         let req = AuthRequest { method: parts.method.as_str(), path: parts.uri.path(), authorization, dpop, ip };
         let caller = s.authenticate(req).await.map_err(|e| s.fail(e))?;
         if let Some(slot) = parts.extensions.get::<crate::ops::ActorSlot>() {
-            let actor = match caller.principal {
+            let actor = match caller.principal() {
                 secrets_server_app::Principal::User(u) => u.encode().as_str().to_owned(),
                 secrets_server_app::Principal::Device(d) => d.encode().as_str().to_owned(),
             };
@@ -67,11 +68,11 @@ impl<P: Ports, T: DeserializeOwned> FromRequest<Arc<App<P>>> for Body<T> {
     }
 }
 
-pub fn dpop_header(parts: &axum::http::HeaderMap) -> Result<Option<&str>, AuthError> {
+pub fn dpop_header(parts: &axum::http::HeaderMap) -> Result<Option<&str>, AppError> {
     let mut proofs = parts.get_all("dpop").iter();
     match (proofs.next(), proofs.next()) {
         (Some(v), None) => Ok(v.to_str().ok()),
         (None, _) => Ok(None),
-        (Some(_), Some(_)) => Err(AuthError::InvalidProof),
+        (Some(_), Some(_)) => Err(AppError::Auth(Code::DpopProof)),
     }
 }

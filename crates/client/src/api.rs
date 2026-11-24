@@ -1,6 +1,7 @@
+use auth_chad_core::DeviceId;
+use auth_chad_dpop::{Target, assertion, prove};
 use secrets_api::{Discovery, OAuthErrorResponse, PROTOCOL_VERSION, Problem, RenewResponse, TokenResponse};
 use secrets_core::id::{Device, Id};
-use secrets_core::jose::{DpopRequest, bearer_assertion, dpop_proof};
 use secrets_core::keys::SigningKey;
 use secrets_core::ports::{Clock, UnixTime};
 use serde::Serialize;
@@ -158,6 +159,14 @@ impl<H: Http, C: Clock, E: Entropy> Api<H, C, E> {
         self.token = Some(Token { value: Zeroizing::new(value), expires });
     }
 
+    fn signer(&self) -> auth_chad_keys::SigningKey {
+        auth_chad_keys::SigningKey::ed25519(&self.key.seed())
+    }
+
+    fn now(&self) -> auth_chad_core::UnixTime {
+        auth_chad_core::UnixTime(self.clock.now().0)
+    }
+
     async fn attempt(
         &mut self,
         call: Call<'_>,
@@ -168,8 +177,10 @@ impl<H: Http, C: Clock, E: Entropy> Api<H, C, E> {
         let mut last = None;
         for _ in 0..2 {
             let url = format!("{}{}", self.issuer, call.path);
-            let req = DpopRequest { htm: call.method, htu: &url, access_token: token, nonce: self.nonce.as_deref() };
-            let proof = dpop_proof(&mut EntropyRng(&self.entropy), &self.clock, &self.key, req)?;
+            let target = Target { method: call.method, path: call.path, token };
+            let mut dice = EntropyRng(&self.entropy);
+            let proof = prove(&self.signer(), self.now(), &mut dice, &self.issuer, target, self.nonce.as_deref())
+                .map_err(|_| Error::Response)?;
             let mut headers = vec![("dpop", proof)];
             if let Some(t) = token {
                 headers.push(("authorization", format!("DPoP {t}")));
@@ -239,7 +250,10 @@ impl<H: Http, C: Clock, E: Entropy> Api<H, C, E> {
         }
         let device = self.device.ok_or(Error::OAuth("not_logged_in".into()))?;
         let url = format!("{}/oauth/token", self.issuer);
-        let assertion = bearer_assertion(&mut EntropyRng(&self.entropy), &self.clock, &self.key, &device, &url)?;
+        let subject = DeviceId(*device.as_bytes()).to_string();
+        let mut dice = EntropyRng(&self.entropy);
+        let assertion =
+            assertion(&self.signer(), self.now(), &mut dice, &subject, &url).map_err(|_| Error::Response)?;
         let token: TokenResponse =
             self.oauth("/oauth/token", &[("grant_type", JWT_BEARER), ("assertion", &assertion)]).await?;
         if token.device_id != device {
@@ -261,6 +275,9 @@ impl<H: Http, C: Clock, E: Entropy> Api<H, C, E> {
         let content_type = json.then_some("application/json");
         let token = self.current_token().await?;
         let mut res = self.attempt(call, Some(&token), content_type, body).await?;
+        if res.status == 401 && problem_code(&res).as_deref() == Some("step_up_required") {
+            return Err(Error::StepUp);
+        }
         if res.status == 401 {
             self.renew().await?;
             let token = self.current_token().await?;
@@ -282,6 +299,12 @@ impl<H: Http, C: Clock, E: Entropy> Api<H, C, E> {
 
     pub async fn discard(&mut self, call: Call<'_>) -> Result<(), Error> {
         self.authorized(call, &[], false).await.map(|_| ())
+    }
+
+    pub async fn answer<B: Serialize, T: DeserializeOwned>(&mut self, call: Call<'_>, body: &B) -> Result<T, Error> {
+        let body = serde_json::to_vec(body).map_err(|_| Error::Response)?;
+        let res = self.authorized(call, &body, true).await?;
+        serde_json::from_slice(&res.body).map_err(|_| Error::Response)
     }
 
     pub async fn submit<B: Serialize>(&mut self, call: Call<'_>, body: &B) -> Result<(), Error> {

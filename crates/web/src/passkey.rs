@@ -1,6 +1,6 @@
 use secrets_api::RegistrationOptionsDto;
 use secrets_client::Error;
-use secrets_client::accounts::{CreatedPasskey, PRF_INPUT, SignedPasskey};
+use secrets_client::accounts::{CreatedPasskey, SignedPasskey, prf_input};
 use wasm_bindgen::JsValue;
 use zeroize::Zeroizing;
 
@@ -25,7 +25,7 @@ fn explain(error: &JsValue) -> Error {
 }
 
 fn prf_extension() -> JsValue {
-    object(&[("prf", object(&[("eval", object(&[("first", buffer(PRF_INPUT))]))]))])
+    object(&[("prf", object(&[("eval", object(&[("first", buffer(&prf_input()))]))]))])
 }
 
 fn prf_output(credential: &JsValue) -> Option<Prf> {

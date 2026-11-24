@@ -28,6 +28,7 @@ ureq.workspace = true
 zeroize.workspace = true
 
 [dev-dependencies]
+auth-chad-testing.workspace = true
 proptest.workspace = true
 secrets-core = { workspace = true, features = ["testing"] }
 secrets-server-app.workspace = true

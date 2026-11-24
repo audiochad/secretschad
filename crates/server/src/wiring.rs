@@ -1,8 +1,9 @@
 use std::future::Future;
 use std::sync::Arc;
 
+use auth_chad_core::MemoryReplay;
 use secrets_core::ports::{Clock, UnixTime};
-use secrets_server_app::{App, MemoryAuditBuffer, MemoryReplayGuard, Ports, Random, Settings, Store};
+use secrets_server_app::{App, MemoryAuditBuffer, Ports, ProfileStore, Random, Settings, SettingsError, Store};
 use secrets_server_http::{HttpOptions, LogField, LogFormat, LogSink, RateLimits, RequestLogConfig, router_with};
 use tokio::net::TcpListener;
 
@@ -64,6 +65,8 @@ impl Random for OsRandom {
 pub enum StartError {
     #[error("{0}")]
     Config(#[from] ConfigError),
+    #[error("{0}")]
+    Settings(#[from] SettingsError),
     #[error("cannot read {0}")]
     Read(String),
     #[cfg(feature = "postgres")]
@@ -83,7 +86,7 @@ pub struct Wired<S>(std::marker::PhantomData<S>);
 
 impl<S: Store + Clone + 'static> Ports for Wired<S> {
     type Store = S;
-    type Replay = MemoryReplayGuard;
+    type Replay = MemoryReplay;
     type Clock = SystemClock;
     type Random = OsRandom;
     type Audit = MemoryAuditBuffer;
@@ -100,7 +103,7 @@ fn app<S: Store + Clone + 'static>(store: S, config: &Config) -> Result<Arc<App<
         server_version: env!("CARGO_PKG_VERSION"),
     };
     let audit = MemoryAuditBuffer::default();
-    Ok(Arc::new(App::new(settings, store, MemoryReplayGuard::default(), SystemClock, OsRandom, audit)))
+    Ok(Arc::new(App::new(settings, store, MemoryReplay::default(), SystemClock, OsRandom, audit)?))
 }
 
 async fn keep_audit<P: Ports>(app: Arc<App<P>>, keep: Audit, mut stopped: tokio::sync::oneshot::Receiver<()>) {
@@ -115,6 +118,7 @@ async fn keep_audit<P: Ports>(app: Arc<App<P>>, keep: Audit, mut stopped: tokio:
         app.flush_audit().await.ok();
         if last_prune.is_none_or(|t: tokio::time::Instant| t.elapsed() >= AUDIT_PRUNE) {
             app.prune_audit(keep.days, keep.ip_days).await.ok();
+            app.store().prune_expired(app.clock().now()).await.ok();
             last_prune = Some(tokio::time::Instant::now());
         }
     }
@@ -232,7 +236,7 @@ pub async fn shutdown_signal() {
 #[allow(clippy::unwrap_used)]
 mod tests {
     use secrets_core::id::Id;
-    use secrets_server_app::{AuditAction, AuditBuffer, AuditEvent, AuditScope, AuditStore};
+    use secrets_server_app::{AuditAction, AuditBuffer, AuditEvent, AuditStore};
     use secrets_store_sqlite::SqliteStore;
 
     use super::*;
@@ -257,7 +261,6 @@ mod tests {
             env: None,
             secret: None,
             number: None,
-            target: None,
         };
         let now = SystemClock.now().0;
         let last_week = event(now - 7 * 86_400, Some([203, 0, 113, 7]));
@@ -265,14 +268,14 @@ mod tests {
         store.append_audit(&[event(now - 400 * 86_400, None), last_month, last_week]).await.unwrap();
         let (stop, stopped) = tokio::sync::oneshot::channel();
         let task = tokio::spawn(keep_audit(Arc::clone(&app), config.audit, stopped));
-        while store.audit(AuditScope::Project(project), None, 10).await.unwrap().len() != 2 {
+        while store.audit(&project, None, 10).await.unwrap().len() != 2 {
             tokio::task::yield_now().await;
         }
         app.audit_buffer().push(event(now, None)).unwrap();
         drop(stop);
         task.await.unwrap();
         let rows: Vec<AuditEvent> =
-            store.audit(AuditScope::Project(project), None, 10).await.unwrap().into_iter().map(|(_, e)| e).collect();
+            store.audit(&project, None, 10).await.unwrap().into_iter().map(|(_, e)| e).collect();
         assert_eq!(rows, vec![event(now, None), last_week, AuditEvent { ip: None, ..last_month }]);
         std::fs::remove_dir_all(&dir).unwrap();
     }

@@ -50,3 +50,9 @@ impl<E: Entropy> rand_core::TryRng for EntropyRng<'_, E> {
 }
 
 impl<E: Entropy> rand_core::TryCryptoRng for EntropyRng<'_, E> {}
+
+impl<E: Entropy> auth_chad_core::Draws for EntropyRng<'_, E> {
+    fn fill(&mut self, _: &'static str, out: &mut [u8]) {
+        self.0.fill(out);
+    }
+}

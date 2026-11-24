@@ -11,6 +11,10 @@ publish.workspace = true
 wasm = true
 
 [dependencies]
+auth-chad-core.workspace = true
+auth-chad-dpop.workspace = true
+auth-chad-e2ee.workspace = true
+auth-chad-keys.workspace = true
 secrets-api.workspace = true
 secrets-core.workspace = true
 rand_core.workspace = true
@@ -20,9 +24,9 @@ thiserror = { workspace = true, features = ["std"] }
 zeroize.workspace = true
 
 [dev-dependencies]
+auth-chad-testing.workspace = true
 secrets-core = { workspace = true, features = ["testing"] }
 secrets-server-app.workspace = true
-secrets-webauthn = { workspace = true, features = ["testing"] }
 secrets-server-http.workspace = true
 secrets-store-tests.workspace = true
 axum.workspace = true

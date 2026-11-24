@@ -10,6 +10,8 @@ pub enum Error {
     Status { status: u16, code: String },
     #[error("your session ended: log in again")]
     LoggedOut,
+    #[error("use your passkey again, then repeat this")]
+    StepUp,
     #[error("login failed: {0}")]
     OAuth(String),
     #[error("not found: {0}")]

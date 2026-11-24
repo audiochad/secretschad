@@ -16,6 +16,7 @@ sqlite = ["dep:secrets-store-sqlite"]
 postgres = ["dep:secrets-store-postgres"]
 
 [dependencies]
+auth-chad-core = { workspace = true, features = ["std"] }
 secrets-core.workspace = true
 secrets-server-app.workspace = true
 secrets-server-http.workspace = true

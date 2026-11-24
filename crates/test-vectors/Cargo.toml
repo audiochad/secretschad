@@ -11,6 +11,9 @@ publish.workspace = true
 inputs = ["docs/test-vectors"]
 
 [dependencies]
+auth-chad-core.workspace = true
+auth-chad-e2ee.workspace = true
+rand_core.workspace = true
 secrets-core = { workspace = true, features = ["testing"] }
 serde_json = { workspace = true, features = ["std"] }
 

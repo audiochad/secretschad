@@ -1,88 +1,14 @@
 use rand_core::CryptoRng;
-use zeroize::{Zeroize, ZeroizeOnDrop, Zeroizing};
+use zeroize::{Zeroize, ZeroizeOnDrop};
 
 use crate::Error;
-use crate::aead::{NONCE_LEN, TAG_LEN, hkdf_sha256, open_in_place, seal_in_place};
+use crate::aead::hkdf_sha256;
 use crate::encoding::aad;
 use crate::id::{Device, Env, Id, IdKind, Project, User};
 use crate::keys::{EncryptionPublic, EncryptionSecret, KeyPair, SECRET_LEN};
 use crate::wrap::{self, Sealed};
 
-pub const UNLOCK_SECRET_LEN: usize = 32;
-pub const SALT_LEN: usize = 32;
 pub const COMMITMENT_LEN: usize = 32;
-
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub enum UnlockMethod {
-    Prf,
-    Recovery,
-}
-
-impl UnlockMethod {
-    pub const fn as_str(self) -> &'static str {
-        match self {
-            Self::Prf => "prf",
-            Self::Recovery => "recovery",
-        }
-    }
-}
-
-#[derive(Clone, Copy, PartialEq, Eq, Debug, serde::Serialize, serde::Deserialize)]
-pub struct IdentityEnvelope {
-    #[serde(with = "crate::serde_b64::array")]
-    pub salt: [u8; SALT_LEN],
-    #[serde(with = "crate::serde_b64::array")]
-    pub nonce: [u8; NONCE_LEN],
-    #[serde(with = "crate::serde_b64::array")]
-    pub ciphertext: [u8; SECRET_LEN],
-    #[serde(with = "crate::serde_b64::array")]
-    pub tag: [u8; TAG_LEN],
-}
-
-fn envelope_context(
-    unlock_secret: &[u8; UNLOCK_SECRET_LEN],
-    salt: &[u8; SALT_LEN],
-    user: &Id<User>,
-    kid: &str,
-    method: UnlockMethod,
-) -> Result<(Zeroizing<[u8; 32]>, alloc::vec::Vec<u8>), Error> {
-    let user = user.encode();
-    let info = aad(b"secrets/v1/identity-wrap", &[user.as_str().as_bytes()])?;
-    let key = hkdf_sha256(unlock_secret, Some(salt), &info)?;
-    let ad = aad(b"secrets/v1/identity", &[user.as_str().as_bytes(), kid.as_bytes(), method.as_str().as_bytes()])?;
-    Ok((key, ad))
-}
-
-pub fn seal_identity<R: CryptoRng + ?Sized>(
-    rng: &mut R,
-    unlock_secret: &[u8; UNLOCK_SECRET_LEN],
-    user: &Id<User>,
-    kid: &str,
-    method: UnlockMethod,
-    keys: &KeyPair,
-) -> Result<IdentityEnvelope, Error> {
-    let mut salt = [0u8; SALT_LEN];
-    let mut nonce = [0u8; NONCE_LEN];
-    rng.fill_bytes(&mut salt);
-    rng.fill_bytes(&mut nonce);
-    let (key, ad) = envelope_context(unlock_secret, &salt, user, kid, method)?;
-    let mut ciphertext = *keys.secret_bytes();
-    let tag = seal_in_place(&key, &nonce, &ad, &mut ciphertext)?;
-    Ok(IdentityEnvelope { salt, nonce, ciphertext, tag })
-}
-
-pub fn open_identity(
-    unlock_secret: &[u8; UNLOCK_SECRET_LEN],
-    user: &Id<User>,
-    kid: &str,
-    method: UnlockMethod,
-    envelope: &IdentityEnvelope,
-) -> Result<KeyPair, Error> {
-    let (key, ad) = envelope_context(unlock_secret, &envelope.salt, user, kid, method)?;
-    let mut buf = Zeroizing::new(envelope.ciphertext);
-    open_in_place(&key, &envelope.nonce, &ad, buf.as_mut(), &envelope.tag)?;
-    Ok(KeyPair::from_secret_bytes(&buf))
-}
 
 fn identity_to_device_info(user: &Id<User>, device: &Id<Device>) -> Result<alloc::vec::Vec<u8>, Error> {
     aad(b"secrets/v1/identity-to-device", &[user.encode().as_str().as_bytes(), device.encode().as_str().as_bytes()])
@@ -188,29 +114,6 @@ mod tests {
 
     fn user() -> Id<User> {
         Id::from_bytes([1; 16])
-    }
-
-    #[test]
-    fn identity_envelope_round_trip() {
-        let keys = KeyPair::generate(&mut SeqRng(3));
-        let env = seal_identity(&mut SeqRng(50), &[9; 32], &user(), "cred-1", UnlockMethod::Prf, &keys).unwrap();
-        let opened = open_identity(&[9; 32], &user(), "cred-1", UnlockMethod::Prf, &env).unwrap();
-        assert_eq!(opened.public(), keys.public());
-    }
-
-    #[test]
-    fn identity_envelope_is_bound_to_its_context() {
-        let keys = KeyPair::generate(&mut SeqRng(3));
-        let env = seal_identity(&mut SeqRng(50), &[9; 32], &user(), "cred-1", UnlockMethod::Prf, &keys).unwrap();
-        let fail =
-            |secret: &[u8; 32], u: &Id<User>, kid: &str, m: UnlockMethod| open_identity(secret, u, kid, m, &env).err();
-        assert_eq!(fail(&[8; 32], &user(), "cred-1", UnlockMethod::Prf), Some(Error::Decrypt));
-        assert_eq!(fail(&[9; 32], &Id::from_bytes([2; 16]), "cred-1", UnlockMethod::Prf), Some(Error::Decrypt));
-        assert_eq!(fail(&[9; 32], &user(), "cred-2", UnlockMethod::Prf), Some(Error::Decrypt));
-        assert_eq!(fail(&[9; 32], &user(), "cred-1", UnlockMethod::Recovery), Some(Error::Decrypt));
-        let mut salted = env;
-        salted.salt[0] ^= 1;
-        assert!(open_identity(&[9; 32], &user(), "cred-1", UnlockMethod::Prf, &salted).is_err());
     }
 
     #[test]

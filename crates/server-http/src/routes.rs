@@ -124,7 +124,7 @@ pub async fn log<P: Ports>(
         Some(v) => v.parse().map_err(|_| s.fail(Failure::BadRequest))?,
         None => 0,
     };
-    let entries = s.log(&caller.principal, &project, after).await.map_err(|e| s.fail(e))?;
+    let entries = s.log(&caller.principal(), &project, after).await.map_err(|e| s.fail(e))?;
     Ok(Json(LogResponse { entries: Cow::Owned(entries) }))
 }
 
@@ -149,7 +149,7 @@ pub async fn project_keys<P: Ports>(
     Path(p): Path<String>,
 ) -> Result<Json<KeysResponse<'static>>> {
     let project: Id<Project> = id(&s, &p)?;
-    let keys = s.project_keys(&caller.principal, &project).await.map_err(|e| s.fail(e))?;
+    let keys = s.project_keys(&caller.principal(), &project).await.map_err(|e| s.fail(e))?;
     Ok(Json(KeysResponse { keys: Cow::Owned(keys.iter().map(PublicKeysDto::from).collect()) }))
 }
 
@@ -161,7 +161,7 @@ pub async fn wraps<P: Ports>(
 ) -> Result<Json<WrapsResponse<'static>>> {
     let project: Id<Project> = id(&s, &p)?;
     let env: Option<Id<Env>> = query(q.as_deref(), "env").map(|e| id(&s, e)).transpose()?;
-    let list = s.wraps(&caller.principal, &project, env.as_ref()).await.map_err(|e| s.fail(e))?;
+    let list = s.wraps(&caller.principal(), &project, env.as_ref()).await.map_err(|e| s.fail(e))?;
     Ok(Json(WrapsResponse { wraps: Cow::Owned(list.iter().map(to_dto).collect()) }))
 }
 
@@ -245,7 +245,6 @@ fn audit_response(page: Vec<(u64, AuditEvent)>) -> Json<AuditResponse> {
             env_id: e.env,
             secret_id: e.secret,
             number: e.number,
-            target_device_id: e.target,
         })
         .collect();
     Json(AuditResponse { events, next })
@@ -260,13 +259,4 @@ pub async fn audit<P: Ports>(
     let project: Id<Project> = id(&s, &p)?;
     let before = cursor(&s, q.as_deref())?;
     s.audit_page(&caller, &project, before).await.map(audit_response).map_err(|e| s.fail(e))
-}
-
-pub async fn account_audit<P: Ports>(
-    State(s): St<P>,
-    Authed(caller): Authed,
-    RawQuery(q): RawQuery,
-) -> Result<Json<AuditResponse>> {
-    let before = cursor(&s, q.as_deref())?;
-    s.account_audit_page(&caller, before).await.map(audit_response).map_err(|e| s.fail(e))
 }

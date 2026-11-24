@@ -4,18 +4,19 @@ use std::path::Path;
 use std::time::Duration;
 
 use secrets_api::{AuditEventDto, EnvRefDto};
-use secrets_client::plan::{self, Owner, Trigger};
+use secrets_client::plan::Trigger;
 use secrets_client::{Api, DeviceCredential, DeviceParams, Identity, Pins, Poll, Secret, Session, Workspace};
 use secrets_core::fingerprint::Fingerprint;
 use secrets_core::id::{Device, Env, Id, Project as ProjectKind};
-use secrets_core::log::{Access, EnvStatus, Role};
+use secrets_core::log::{EnvStatus, Role};
 use secrets_core::ports::{Clock, UnixTime};
 use secrets_core::record::{Writer, validate_name};
 use secrets_core::time::rfc3339;
 use zeroize::Zeroizing;
 
 use crate::adapters::{Net, OsEntropy, SystemClock};
-use crate::args::{AccessArg, Cli, Command, DeviceCommand, EnvCommand, ProjectCommand, RoleArg, Select};
+use crate::agent;
+use crate::args::{AccessArg, Cli, Command, DeviceCommand, EnvCommand, Kind, ProjectCommand, RoleArg, Select};
 use crate::dotenv;
 use crate::error::Failure;
 use crate::export::{self, Format};
@@ -95,6 +96,11 @@ impl<F: Fn(&str) -> Option<String>> Ctx<'_, F> {
         let session = api.open_session(&credential).await?;
         let pins = self.store.pins(&credential.issuer)?;
         Ok(Client { api, session, pins, store: &self.store })
+    }
+
+    /// A coding agent reads what this command prints.
+    fn agent(&self) -> bool {
+        agent::detect(self.env)
     }
 
     fn confirm(&self, question: &str) -> Result<()> {
@@ -308,6 +314,9 @@ async fn enroll<F: Fn(&str) -> Option<String>>(
         let env = Id::<Env>::parse(e).map_err(|_| need("environment"))?;
         scope.push(format!("env:{project}/{env}:{access}"));
     }
+    if out.is_none() && ctx.agent() {
+        return Err(agent::refuse("printing a device credential", "Use --out FILE."));
+    }
     if out.is_none() && std::io::stdout().is_terminal() && !ctx.cli.yes {
         return Err(Failure::new(2, "this prints a credential: use --out FILE, a pipe, or --yes"));
     }
@@ -323,39 +332,130 @@ async fn enroll<F: Fn(&str) -> Option<String>>(
     Ok(())
 }
 
+async fn web_app<F: Fn(&str) -> Option<String>>(ctx: &Ctx<'_, F>) -> Result<String> {
+    let host = match ctx.host() {
+        Ok(host) => host,
+        Err(e) => ctx.credential().map(|c| c.issuer).map_err(|_| e)?,
+    };
+    Ok(secrets_client::api::discover(&Net::new(), &host).await?.web_app.into_owned())
+}
+
+/// A device has no passkey, so it cannot approve another one. A person does it in the browser.
 async fn approve<F: Fn(&str) -> Option<String>>(ctx: &Ctx<'_, F>, code: &str) -> Result<()> {
-    let mut c = ctx.connect().await?;
-    let (view, keys) = c.api.device_request(code).await?;
-    let shown: String = view.device_name.chars().filter(|ch| !ch.is_control()).collect();
-    say(&format!("Device: {shown}\nFingerprint: {}", view.fingerprint));
-    match &view.scope {
-        secrets_api::ScopeDto::User => {
-            say("It asks for YOUR FULL ACCOUNT: every project you can read.");
-            ctx.confirm("Approve only if you started this, and the fingerprints match. Approve?")?;
-            c.api.approve_user_device(code, &c.session.identity, &view, &keys).await?;
-        }
-        secrets_api::ScopeDto::Machine { project_id, envs } => {
-            let open = c.load(project_id).await?;
-            let mut list = Vec::new();
-            for e in envs {
-                let name = open.project.state.env(&e.env_id).map(|x| x.name.as_str());
-                let name = name.ok_or_else(|| Failure::new(5, "it asks for an environment that does not exist"))?;
-                let access = if e.access == Access::Read { "read" } else { "read and write" };
-                say(&format!("It asks for: {} / {name} ({access})", open.project.state.name()));
-                list.push((e.env_id, e.access));
+    let code: String = code.chars().filter(|c| c.is_ascii_alphanumeric() || *c == '-').collect();
+    let web = web_app(ctx).await?;
+    say("Approve devices in the browser, with your passkey. Compare the fingerprint there.");
+    print(&format!("{web}/device?user_code={code}\n"))
+}
+
+fn random_value(kind: Kind, length: u16) -> Result<Zeroizing<String>> {
+    let alphabet: &[u8] = match kind {
+        Kind::Alnum => b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789",
+        Kind::Hex => b"0123456789abcdef",
+        Kind::Base64url => b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_",
+    };
+    let limit = 256 - 256 % alphabet.len();
+    let mut out = Zeroizing::new(String::with_capacity(length.into()));
+    while out.len() < usize::from(length) {
+        let mut bytes = Zeroizing::new([0u8; 64]);
+        getrandom::fill(bytes.as_mut()).map_err(|_| Failure::new(1, "no randomness"))?;
+        for b in bytes.iter().map(|b| usize::from(*b)).filter(|b| *b < limit) {
+            if out.len() < usize::from(length) {
+                out.extend(alphabet.get(b % alphabet.len()).map(|c| char::from(*c)));
             }
-            ctx.confirm("Approve only if the fingerprints match. Approve?")?;
-            let owner = Owner::of(&c.session.identity)?;
-            let req =
-                plan::grant_device(&mut c.api.rng(), &SystemClock, owner, open.parts(), &view.device_id, &keys, &list)?;
-            c.api.approve_machine_device(code, req).await?;
         }
     }
-    say("Approved.");
+    Ok(out)
+}
+
+async fn generate<F: Fn(&str) -> Option<String>>(
+    ctx: &Ctx<'_, F>,
+    name: &str,
+    kind: Kind,
+    length: u16,
+    overwrite: bool,
+) -> Result<()> {
+    validate_name(name).map_err(|_| Failure::new(2, "not a valid name"))?;
+    let mut c = ctx.connect().await?;
+    let open = c.open(&ctx.project_name()?).await?;
+    let env = find_env(&open, &ctx.env_name()?)?;
+    let list = c.secrets(&open, &env).await?;
+    if !overwrite && list.iter().any(|s| s.name.as_str() == name && s.value.is_some()) {
+        return Err(Failure::new(2, format!("{name} exists: use --overwrite to replace it")));
+    }
+    let value = random_value(kind, length)?;
+    c.write(&open, &env, &list, &[(name, Some(&value))]).await?;
+    say(&format!("Stored a random {name}."));
     Ok(())
 }
 
+fn missing_names<'a>(list: &[Secret], names: &'a [String]) -> Vec<&'a str> {
+    let there = |n: &str| list.iter().any(|s| s.name.as_str() == n && s.value.is_some());
+    names.iter().map(String::as_str).filter(|n| !there(n)).collect()
+}
+
+async fn check<F: Fn(&str) -> Option<String>>(ctx: &Ctx<'_, F>, names: &[String]) -> Result<u8> {
+    let names = if names.is_empty() { &ctx.file.required[..] } else { names };
+    if names.is_empty() {
+        return Err(Failure::new(2, format!("no names: give some, or add required = [...] to {PROJECT_FILE}")));
+    }
+    let mut c = ctx.connect().await?;
+    let open = c.open(&ctx.project_name()?).await?;
+    let env = find_env(&open, &ctx.env_name()?)?;
+    let list = c.secrets(&open, &env).await?;
+    let missing = missing_names(&list, names);
+    if ctx.cli.json {
+        let body = serde_json::json!({ "ok": missing.is_empty(), "missing": missing });
+        print(&format!("{body}\n"))?;
+    } else {
+        for n in names {
+            print(&format!("{}\t{n}\n", if missing.contains(&n.as_str()) { "missing" } else { "ok" }))?;
+        }
+    }
+    Ok(u8::from(!missing.is_empty()))
+}
+
+async fn request<F: Fn(&str) -> Option<String>>(
+    ctx: &Ctx<'_, F>,
+    names: &[String],
+    no_wait: bool,
+    timeout: u64,
+) -> Result<()> {
+    for n in names {
+        validate_name(n).map_err(|_| Failure::new(2, format!("{n} is not a valid name")))?;
+    }
+    let mut c = ctx.connect().await?;
+    let open = c.open(&ctx.project_name()?).await?;
+    let env = find_env(&open, &ctx.env_name()?)?;
+    let list = c.secrets(&open, &env).await?;
+    let missing = missing_names(&list, names);
+    if missing.is_empty() {
+        say("All of them are set.");
+        return Ok(());
+    }
+    let (web, project) = (web_app(ctx).await?, *open.project.state.project());
+    say("A person opens this link, logs in and enters the values:");
+    print(&format!("{web}/#/p/{project}/secrets?env={env}&add={}\n", missing.join(",")))?;
+    if no_wait {
+        return Ok(());
+    }
+    say(&format!("Waiting for {}...", missing.join(", ")));
+    let start = std::time::Instant::now();
+    while start.elapsed() < Duration::from_secs(timeout) {
+        std::thread::sleep(Duration::from_secs(5));
+        let list = c.secrets(&open, &env).await?;
+        if missing_names(&list, names).is_empty() {
+            say("All of them are set.");
+            return Ok(());
+        }
+    }
+    Err(Failure::new(1, "nobody entered the values in time: run this again"))
+}
+
 async fn share<F: Fn(&str) -> Option<String>>(ctx: &Ctx<'_, F>, handle: &str, role: RoleArg) -> Result<()> {
+    if ctx.agent() {
+        return Err(Failure::new(2, "a person must compare the fingerprint: ask them to share in the web app"));
+    }
     let handle = handle.trim_start_matches('@');
     let mut c = ctx.connect().await?;
     let open = c.open(&ctx.project_name()?).await?;
@@ -380,14 +480,11 @@ fn clean(text: &str) -> String {
     text.chars().filter(|c| !c.is_control()).collect()
 }
 
-async fn events(c: &mut Client<'_>, project: Option<&Id<ProjectKind>>, limit: usize) -> Result<Vec<AuditEventDto>> {
+async fn events(c: &mut Client<'_>, project: &Id<ProjectKind>, limit: usize) -> Result<Vec<AuditEventDto>> {
     let mut events = Vec::new();
     let mut cursor = None;
     while events.len() < limit {
-        let page = match project {
-            Some(project) => c.api.audit(project, cursor).await?,
-            None => c.api.account_audit(cursor).await?,
-        };
+        let page = c.api.audit(project, cursor).await?;
         events.extend(page.events);
         match page.next {
             Some(next) if cursor.is_none_or(|last| next < last) => cursor = Some(next),
@@ -400,7 +497,18 @@ async fn events(c: &mut Client<'_>, project: Option<&Id<ProjectKind>>, limit: us
 
 async fn activity<F: Fn(&str) -> Option<String>>(ctx: &Ctx<'_, F>, limit: usize) -> Result<()> {
     let mut c = ctx.connect().await?;
-    for e in events(&mut c, None, limit).await? {
+    let mut events = Vec::new();
+    let mut next: Option<String> = None;
+    while events.len() < limit {
+        let page = c.api.account_events(next.as_deref()).await?;
+        events.extend(page.events);
+        if page.next.is_none() || page.next == next {
+            break;
+        }
+        next = page.next;
+    }
+    events.truncate(limit);
+    for e in events {
         let device = e.device_id.map_or_else(|| "browser".into(), |d| d.to_string());
         let ip = e.ip.as_deref().map_or_else(|| "-".into(), clean);
         let target = e.target_device_id.map_or_else(|| "-".into(), |d| d.to_string());
@@ -411,7 +519,7 @@ async fn activity<F: Fn(&str) -> Option<String>>(ctx: &Ctx<'_, F>, limit: usize)
 }
 
 async fn audit(c: &mut Client<'_>, open: &Open, limit: usize) -> Result<()> {
-    let events = events(c, Some(open.project.state.project()), limit).await?;
+    let events = events(c, open.project.state.project(), limit).await?;
     let mut names = HashMap::new();
     let envs: BTreeSet<Id<Env>> = events.iter().filter(|e| e.secret_id.is_some()).filter_map(|e| e.env_id).collect();
     for env in envs {
@@ -445,7 +553,7 @@ async fn audit(c: &mut Client<'_>, open: &Open, limit: usize) -> Result<()> {
     Ok(())
 }
 
-fn exec(command: &[String], pairs: &[(String, &str)], no_override: bool) -> Result<u8> {
+fn exec(command: &[String], pairs: &[(String, &str)], no_override: bool, mask: bool) -> Result<u8> {
     let (program, rest) = command.split_first().ok_or_else(|| Failure::new(2, "no command"))?;
     let mut cmd = std::process::Command::new(program);
     cmd.args(rest).env_remove("SECRETS_DEVICE");
@@ -455,6 +563,9 @@ fn exec(command: &[String], pairs: &[(String, &str)], no_override: bool) -> Resu
         }
     }
     let failed = |_| Failure::new(1, format!("cannot run {program}"));
+    if mask {
+        return agent::run_masked(cmd, pairs).map_err(failed);
+    }
     #[cfg(unix)]
     {
         use std::os::unix::process::CommandExt;
@@ -516,8 +627,12 @@ async fn init<F: Fn(&str) -> Option<String>>(ctx: &Ctx<'_, F>) -> Result<()> {
     let mut c = ctx.connect().await?;
     let open = c.open(&ctx.project_name()?).await?;
     let env = find_env(&open, &ctx.env_name()?)?;
-    let file =
-        ProjectFile { host: ctx.host()?, project: open.project.state.project().to_string(), env: env.to_string() };
+    let file = ProjectFile {
+        host: ctx.host()?,
+        project: open.project.state.project().to_string(),
+        env: env.to_string(),
+        required: ctx.file.required.clone(),
+    };
     let path = Path::new(PROJECT_FILE);
     if path.exists() {
         ctx.confirm(&format!("Replace {PROJECT_FILE}?"))?;
@@ -536,11 +651,22 @@ async fn secret_command<F: Fn(&str) -> Option<String>>(ctx: &Ctx<'_, F>) -> Resu
     match &ctx.cli.command {
         Command::Ls => {
             let mut out = String::new();
-            for s in list.iter().filter(|s| s.value.is_some()) {
+            let live = || list.iter().filter(|s| s.value.is_some());
+            if ctx.cli.json {
+                let row = |s: &Secret| serde_json::json!({ "name": s.name.as_str(), "version": s.record.body.version, "changed": s.record.body.created_at });
+                return print(&format!("{}\n", live().map(row).collect::<serde_json::Value>())).map(|()| 0);
+            }
+            for s in live() {
                 use std::fmt::Write as _;
                 writeln!(out, "{}\tv{}\t{}", s.name.as_str(), s.record.body.version, s.record.body.created_at).ok();
             }
             print(&out)?;
+        }
+        Command::Get { .. } if ctx.agent() => {
+            return Err(agent::refuse("get", "Use `secrets-chad run -- COMMAND`."));
+        }
+        Command::Export { out: None, .. } if ctx.agent() => {
+            return Err(agent::refuse("export to the terminal", "Use `secrets-chad run -- COMMAND`."));
         }
         Command::Get { name } => {
             let value = find(name).and_then(|s| s.value.as_ref()).ok_or_else(|| missing(name))?;
@@ -573,8 +699,8 @@ async fn secret_command<F: Fn(&str) -> Option<String>>(ctx: &Ctx<'_, F>) -> Resu
                 None => print(&text)?,
             }
         }
-        Command::Run { select, no_override, command } => {
-            return exec(command, &selected(&list, select)?, *no_override);
+        Command::Run { select, no_override, mask, command } => {
+            return exec(command, &selected(&list, select)?, *no_override, *mask || ctx.agent());
         }
         _ => return Err(Failure::new(2, "not a secret command")),
     }
@@ -614,7 +740,12 @@ async fn owner_command<F: Fn(&str) -> Option<String>>(ctx: &Ctx<'_, F>) -> Resul
         }
         Command::Env(EnvCommand::Ls) => {
             let pending = c.api.pending_rotations(open.project.state.project()).await?;
-            for e in open.project.state.envs().iter().filter(|e| e.status != EnvStatus::Deleted) {
+            let envs = || open.project.state.envs().iter().filter(|e| e.status != EnvStatus::Deleted);
+            if ctx.cli.json {
+                let row = |e: &secrets_core::log::Environment| serde_json::json!({ "name": e.name, "id": e.id });
+                return print(&format!("{}\n", envs().map(row).collect::<serde_json::Value>()));
+            }
+            for e in envs() {
                 let due = e.status == EnvStatus::RotationRequired || pending.contains(&e.id);
                 let note = if due { "\trotation required" } else { "" };
                 print(&format!("{}\t{}{note}\n", e.name, e.id))?;
@@ -727,13 +858,28 @@ pub async fn run<F: Fn(&str) -> Option<String>>(cli: Cli, env: &F) -> Result<u8>
         }
         Command::Project(ProjectCommand::Ls) => {
             let mut c = ctx.connect().await?;
+            let mut rows = Vec::new();
             for id in c.api.project_ids().await? {
                 let open = c.load(&id).await?;
-                print(&format!("{}\t{id}\n", open.project.state.name()))?;
+                rows.push((open.project.state.name().to_owned(), id));
+            }
+            if cli.json {
+                let row = |(name, id): &(String, Id<ProjectKind>)| serde_json::json!({ "name": name, "id": id });
+                print(&format!("{}\n", rows.iter().map(row).collect::<serde_json::Value>()))?;
+            } else {
+                for (name, id) in rows {
+                    print(&format!("{name}\t{id}\n"))?;
+                }
             }
         }
         Command::Share { handle, role } => share(&ctx, handle, *role).await?,
         Command::Approve { user_code } => approve(&ctx, user_code).await?,
+        Command::Agent => print(include_str!("../../../skills/secrets-chad/SKILL.md"))?,
+        Command::Generate { name, length, kind, overwrite } => {
+            generate(&ctx, name, *kind, *length, *overwrite).await?;
+        }
+        Command::Request { names, no_wait, timeout } => request(&ctx, names, *no_wait, *timeout).await?,
+        Command::Check { names } => return check(&ctx, names).await,
         Command::Device(DeviceCommand::Ls) => {
             let mut c = ctx.connect().await?;
             let here = c.session.device;

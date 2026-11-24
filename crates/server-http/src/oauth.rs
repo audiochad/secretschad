@@ -1,5 +1,7 @@
 use std::sync::Arc;
 
+use auth_chad_core::Code;
+use auth_chad_dpop::Proof;
 use axum::Json;
 use axum::extract::rejection::FormRejection;
 use axum::extract::{Form, Path, State};
@@ -9,8 +11,8 @@ use secrets_api::{
     ApproveRequest, DeviceAuthorizationResponse, DeviceDto, DeviceRequestView, DevicesResponse, EnvAccessDto,
     EnvRefDto, MeKeysResponse, OAuthErrorResponse, PublicKeysDto, RotationsResponse, ScopeDto, TokenResponse,
 };
-use secrets_core::jose::DpopProof;
-use secrets_server_app::{App, AuthError, AuthorizationRequest, DeviceOwner, Grant, OAuthError, Ports, Scope, Wrap};
+use secrets_core::id::Id;
+use secrets_server_app::{App, AppError, AuthorizationRequest, Conflict, DeviceOwner, Grant, Ports, Scope, Wrap};
 use serde::Deserialize;
 
 use crate::Fail;
@@ -23,33 +25,35 @@ type St<P> = State<Arc<App<P>>>;
 const DEVICE_CODE_GRANT: &str = "urn:ietf:params:oauth:grant-type:device_code";
 const JWT_BEARER_GRANT: &str = "urn:ietf:params:oauth:grant-type:jwt-bearer";
 
-pub struct OAuthFailure(OAuthError);
+pub struct OAuthFailure(AppError);
 
 impl IntoResponse for OAuthFailure {
     fn into_response(self) -> Response {
-        let status = match self.0 {
-            OAuthError::InvalidClient => StatusCode::UNAUTHORIZED,
-            OAuthError::ServerError => StatusCode::SERVICE_UNAVAILABLE,
-            _ => StatusCode::BAD_REQUEST,
+        let (status, error) = match self.0 {
+            AppError::Auth(Code::InvalidClient) => (StatusCode::UNAUTHORIZED, Code::InvalidClient.as_str()),
+            AppError::Auth(code) => (StatusCode::BAD_REQUEST, code.as_str()),
+            AppError::Backend => (StatusCode::SERVICE_UNAVAILABLE, "server_error"),
+            AppError::Conflict(Conflict::State | Conflict::Duplicate) | AppError::NotFound | AppError::Forbidden => {
+                (StatusCode::BAD_REQUEST, "invalid_grant")
+            }
+            _ => (StatusCode::BAD_REQUEST, "invalid_request"),
         };
-        (status, Json(OAuthErrorResponse { error: self.0.to_string() })).into_response()
+        (status, Json(OAuthErrorResponse { error: error.into() })).into_response()
     }
 }
 
-impl From<OAuthError> for OAuthFailure {
-    fn from(e: OAuthError) -> Self {
+impl From<AppError> for OAuthFailure {
+    fn from(e: AppError) -> Self {
         Self(e)
     }
 }
 
-fn proof<P: Ports>(s: &App<P>, headers: &HeaderMap, path: &str) -> Result<DpopProof, OAuthFailure> {
-    let header = dpop_header(headers).map_err(|_| OAuthError::InvalidDpopProof)?.ok_or(OAuthError::InvalidDpopProof)?;
-    s.verify_proof("POST", path, None, header).map_err(|e| {
-        OAuthFailure(match e {
-            AuthError::UseNonce => OAuthError::UseDpopNonce,
-            _ => OAuthError::InvalidDpopProof,
-        })
-    })
+const INVALID: OAuthFailure = OAuthFailure(AppError::Auth(Code::InvalidRequest));
+
+fn proof<P: Ports>(s: &App<P>, headers: &HeaderMap, path: &str) -> Result<Proof, OAuthFailure> {
+    let missing = AppError::Auth(Code::DpopProof);
+    let header = dpop_header(headers)?.ok_or(missing)?;
+    Ok(s.verify_proof("POST", path, None, header)?)
 }
 
 #[derive(Deserialize)]
@@ -59,7 +63,9 @@ pub struct AuthorizationForm {
     device_name: String,
     device_sig_key: String,
     device_enc_key: String,
-    dpop_jkt: String,
+    /// Older clients send it. The proof has the key.
+    #[serde(default, rename = "dpop_jkt")]
+    _dpop_jkt: String,
     #[serde(default)]
     client_info: String,
 }
@@ -69,7 +75,7 @@ pub async fn device_authorization<P: Ports>(
     headers: HeaderMap,
     form: Result<Form<AuthorizationForm>, FormRejection>,
 ) -> Result<Json<DeviceAuthorizationResponse>, OAuthFailure> {
-    let Form(f) = form.map_err(|_| OAuthError::InvalidRequest)?;
+    let Form(f) = form.map_err(|_| INVALID)?;
     let checked = proof(&s, &headers, "/oauth/device_authorization")?;
     let req = AuthorizationRequest {
         client_id: &f.client_id,
@@ -77,7 +83,6 @@ pub async fn device_authorization<P: Ports>(
         device_name: &f.device_name,
         device_sig_key: &f.device_sig_key,
         device_enc_key: &f.device_enc_key,
-        dpop_jkt: &f.dpop_jkt,
         client_info: &f.client_info,
     };
     let auth = s.authorize_device(req, &checked).await?;
@@ -106,14 +111,14 @@ pub async fn token<P: Ports>(
     headers: HeaderMap,
     form: Result<Form<TokenForm>, FormRejection>,
 ) -> Result<Json<TokenResponse>, OAuthFailure> {
-    let Form(f) = form.map_err(|_| OAuthError::InvalidRequest)?;
+    let Form(f) = form.map_err(|_| INVALID)?;
     let grant = match f.grant_type.as_str() {
         DEVICE_CODE_GRANT => Grant::DeviceCode {
-            device_code: f.device_code.as_deref().ok_or(OAuthError::InvalidRequest)?,
-            client_id: f.client_id.as_deref().ok_or(OAuthError::InvalidRequest)?,
+            device_code: f.device_code.as_deref().ok_or(INVALID)?,
+            client_id: f.client_id.as_deref().ok_or(INVALID)?,
         },
-        JWT_BEARER_GRANT => Grant::JwtBearer { assertion: f.assertion.as_deref().ok_or(OAuthError::InvalidRequest)? },
-        _ => return Err(OAuthError::UnsupportedGrantType.into()),
+        JWT_BEARER_GRANT => Grant::JwtBearer { assertion: f.assertion.as_deref().ok_or(INVALID)? },
+        _ => return Err(AppError::Auth(Code::UnsupportedGrant).into()),
     };
     let checked = proof(&s, &headers, "/oauth/token")?;
     let issued = s.token(grant, &checked, ip).await?;
@@ -121,9 +126,9 @@ pub async fn token<P: Ports>(
         access_token: issued.access_token,
         token_type: "DPoP".into(),
         expires_in: issued.expires_in,
-        scope: issued.scope.into(),
-        device_id: issued.device_id,
-        user_id: issued.user_id,
+        scope: if issued.user.is_some() { "user" } else { "machine" }.into(),
+        device_id: Id::from_bytes(issued.device.0),
+        user_id: issued.user.map(|u| Id::from_bytes(u.0)),
     }))
 }
 
@@ -133,7 +138,7 @@ pub async fn device_request<P: Ports>(
     Path(code): Path<String>,
 ) -> Result<Json<DeviceRequestView>, ApiError> {
     let pending = s.pending_device(&caller, &code).await.map_err(|e| s.fail(e))?;
-    let r = pending.request;
+    let r = pending;
     let scope = match r.scope {
         Scope::User => ScopeDto::User,
         Scope::Machine { project, envs } => ScopeDto::Machine {
@@ -146,7 +151,7 @@ pub async fn device_request<P: Ports>(
         device_name: r.name,
         scope,
         fingerprint: r.fpr.display().as_str().into(),
-        keys: PublicKeysDto::from(&pending.keys),
+        keys: PublicKeysDto::from(&r.keys),
         client_info: r.client_info,
         created: r.created,
         expires: r.expires,

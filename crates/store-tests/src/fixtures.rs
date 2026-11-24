@@ -6,10 +6,16 @@ use secrets_core::ports::{FixedClock, UnixTime};
 use secrets_core::record::{EnvSubkeys, Record, RecordContext, Writer, seal_record};
 pub use secrets_core::testing::SeqRng;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU8, Ordering};
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use secrets_core::testing::ManualClock;
-use secrets_server_app::{App, MemoryAuditBuffer, MemoryReplayGuard, Ports, Principal, Random, Settings, Wrap};
+use secrets_server_app::{
+    App, Batch, Caller, KeyStore, MemoryAuditBuffer, Ports, Principal, Profile, ProjectStore, Random, Settings, Wrap,
+};
+
+use auth_chad_core::proof::Claims;
+use auth_chad_core::{Authenticated, Binding, DeviceId, Level, SessionId, Subject, Tenant, UserId, Write, rows};
+use auth_chad_testing::MemReplay;
 
 use crate::MemStore;
 
@@ -150,21 +156,23 @@ pub const WEB_APP: &str = "https://secrets.example.com";
 pub const NOW: u64 = 1_795_464_840;
 
 #[derive(Default)]
-pub struct SeqRandom(AtomicU8);
+pub struct SeqRandom(AtomicU64);
 
 impl Random for SeqRandom {
     fn fill(&self, buf: &mut [u8]) {
-        let start = self.0.fetch_add(1, Ordering::Relaxed);
-        let mut rng = SeqRng(start.wrapping_mul(97));
-        rand_core::Rng::fill_bytes(&mut rng, buf);
+        let n = self.0.fetch_add(1, Ordering::Relaxed) + 1;
+        for (i, chunk) in buf.chunks_mut(8).enumerate() {
+            let mixed = (n ^ (i as u64) << 48).wrapping_mul(0x9e37_79b9_7f4a_7c15);
+            chunk.copy_from_slice(&mixed.to_be_bytes()[..chunk.len()]);
+        }
     }
 }
 
 pub struct MemPorts;
 
 impl Ports for MemPorts {
-    type Store = Arc<MemStore>;
-    type Replay = MemoryReplayGuard;
+    type Store = MemStore;
+    type Replay = MemReplay;
     type Clock = Arc<ManualClock>;
     type Random = SeqRandom;
     type Audit = MemoryAuditBuffer;
@@ -172,12 +180,12 @@ impl Ports for MemPorts {
 
 pub struct MemApp {
     pub app: App<MemPorts>,
-    pub store: Arc<MemStore>,
+    pub store: MemStore,
     pub clock: Arc<ManualClock>,
 }
 
 pub fn mem_app() -> MemApp {
-    let store = Arc::new(MemStore::default());
+    let store = MemStore::default();
     let clock = Arc::new(ManualClock::new(NOW));
     let settings = Settings {
         issuer: ISSUER.into(),
@@ -188,11 +196,114 @@ pub fn mem_app() -> MemApp {
     };
     let app = App::new(
         settings,
-        Arc::clone(&store),
-        MemoryReplayGuard::default(),
+        store.clone(),
+        MemReplay::default(),
         Arc::clone(&clock),
         SeqRandom::default(),
         MemoryAuditBuffer::default(),
-    );
+    )
+    .unwrap();
     MemApp { app, store, clock }
+}
+
+/// A caller that was authenticated, with a passkey used now.
+pub fn caller(principal: Principal) -> Caller {
+    caller_at(principal, Some(NOW))
+}
+
+pub fn caller_at(principal: Principal, proved_at: Option<u64>) -> Caller {
+    let (subject, device) = match principal {
+        Principal::User(u) => (Subject::User(UserId(*u.as_bytes())), None),
+        Principal::Device(d) => (Subject::Machine(DeviceId(*d.as_bytes())), Some(DeviceId(*d.as_bytes()))),
+    };
+    let who = Authenticated::assert(Claims {
+        subject,
+        tenant: Tenant::ROOT,
+        level: Level::FirstParty,
+        binding: Binding::Key([0; 32]),
+        session: None,
+        device,
+        proved_at: proved_at.map(auth_chad_core::UnixTime),
+        scopes: vec![],
+    });
+    Caller { who, ip: None }
+}
+
+/// A user with an account and a profile. A second call changes nothing.
+pub async fn seed_user(store: &MemStore, person: &Person, handle: &str, admin: bool) {
+    store.put_keys(&person.public()).await.unwrap();
+    let account = rows::User {
+        id: UserId(*person.id.as_bytes()),
+        identifier: Some(handle.into()),
+        created: auth_chad_core::UnixTime(1),
+        disabled: false,
+        hold_until: None,
+        recovered_at: None,
+    };
+    let profile = Profile { user: person.id, display_name: handle.into(), fpr: person.public().fingerprint(), admin };
+    let batch = Batch { new_profile: Some(&profile), ..Batch::auth(vec![Write::insert(account)]) };
+    store.commit(batch).await.ok();
+}
+
+/// A browser session that does not end, with a passkey used at `NOW`.
+pub async fn seed_session(store: &MemStore, person: &Person, token: &str, seed: &[u8; 32]) {
+    let later = auth_chad_core::UnixTime(NOW + 100_000_000);
+    let jkt = auth_chad_keys::SigningKey::ed25519(seed).public().thumbprint();
+    let hash = auth_chad_core::token_hash(token);
+    let mut id = [0; 16];
+    id.copy_from_slice(&hash[..16]);
+    let session = rows::Session {
+        id: SessionId(id),
+        user: UserId(*person.id.as_bytes()),
+        tenant: Tenant::ROOT,
+        kind: rows::SessionKind::Browser,
+        jkt: Some(jkt),
+        credential: vec![],
+        created: later,
+        renewed: later,
+        proved_at: auth_chad_core::UnixTime(NOW),
+    };
+    let row = rows::Token {
+        hash,
+        kind: rows::TokenKind::Access,
+        tenant: Tenant::ROOT,
+        user: Some(session.user),
+        device: None,
+        session: Some(session.id),
+        grant: None,
+        jkt: Some(jkt),
+        used: false,
+        expires: later,
+    };
+    store.commit(Batch::auth(vec![Write::insert(session), Write::insert(row)])).await.ok();
+}
+
+/// An approved device of a user, with the identity key sealed to it.
+pub async fn seed_device(store: &MemStore, person: &Person, id: &Id<Device>, keys: &KeyPair) {
+    store.put_keys(&keys.public()).await.unwrap();
+    let key = auth_chad_keys::SigningKey::ed25519(&keys.sig.seed()).public();
+    let enc = secrets_core::encoding::b64_encode(&keys.public().enc.0);
+    let device = rows::Device {
+        id: DeviceId(*id.as_bytes()),
+        tenant: Tenant::ROOT,
+        kind: rows::DeviceKind::User,
+        user: UserId(*person.id.as_bytes()),
+        name: "laptop".into(),
+        public_key: auth_chad_keys::canonical(&key),
+        jkt: key.thumbprint(),
+        scope: "user".into(),
+        data: format!(r#"{{"enc_key":"{enc}","client_info":""}}"#),
+        created: auth_chad_core::UnixTime(1),
+        revoked: false,
+    };
+    let sealed = secrets_core::envelope::seal_identity_to_device(
+        &mut SeqRng(9),
+        &keys.public().enc,
+        &person.id,
+        id,
+        &person.keys,
+    )
+    .unwrap();
+    let batch = Batch { device_envelope: Some((id, &person.id, &sealed)), ..Batch::auth(vec![Write::insert(device)]) };
+    store.commit(batch).await.unwrap();
 }

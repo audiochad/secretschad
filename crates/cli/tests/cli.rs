@@ -5,21 +5,17 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
 use std::sync::Arc;
 
+use auth_chad_testing::MemReplay;
 use secrets_client::DeviceCredential;
-use secrets_core::envelope::seal_identity_to_device;
 use secrets_core::id::{Device, Id};
 use secrets_core::keys::KeyPair;
 use secrets_core::log::EntryBody;
 use secrets_core::ports::{Clock, UnixTime};
 use secrets_core::testing::SeqRng;
-use secrets_server_app::{
-    AccountStore, App, Commit, DeviceOwner, DeviceRecord, DeviceRequest, DeviceStore, InviteRecord, KeyStore,
-    MemoryAuditBuffer, MemoryReplayGuard, NewUser, PasskeyRecord, Ports, ProjectStore, Random, Scope, Settings,
-    UserRecord,
-};
+use secrets_server_app::{App, Batch, Commit, KeyStore, MemoryAuditBuffer, Ports, ProjectStore, Random, Settings};
 use secrets_server_http::{HttpOptions, NoLog, RateLimits, router_with};
 use secrets_store_tests::MemStore;
-use secrets_store_tests::fixtures::{Person, chain};
+use secrets_store_tests::fixtures::{Person, chain, seed_device, seed_user};
 
 struct Real;
 
@@ -38,8 +34,8 @@ impl Random for Real {
 struct TestPorts;
 
 impl Ports for TestPorts {
-    type Store = Arc<MemStore>;
-    type Replay = MemoryReplayGuard;
+    type Store = MemStore;
+    type Replay = MemReplay;
     type Clock = Real;
     type Random = Real;
     type Audit = MemoryAuditBuffer;
@@ -47,7 +43,7 @@ impl Ports for TestPorts {
 
 struct World {
     _rt: tokio::runtime::Runtime,
-    store: Arc<MemStore>,
+    store: MemStore,
     issuer: String,
     dir: PathBuf,
 }
@@ -60,7 +56,7 @@ impl Drop for World {
 
 fn world(name: &str) -> World {
     let rt = tokio::runtime::Builder::new_multi_thread().worker_threads(1).enable_all().build().unwrap();
-    let store = Arc::new(MemStore::default());
+    let store = MemStore::default();
     let listener = rt.block_on(tokio::net::TcpListener::bind("127.0.0.1:0")).unwrap();
     let issuer = format!("http://{}", listener.local_addr().unwrap());
     let settings = Settings {
@@ -70,14 +66,10 @@ fn world(name: &str) -> World {
         rp_id: "127.0.0.1".into(),
         server_version: "0",
     };
-    let app = Arc::new(App::<TestPorts>::new(
-        settings,
-        Arc::clone(&store),
-        MemoryReplayGuard::default(),
-        Real,
-        Real,
-        MemoryAuditBuffer::default(),
-    ));
+    let app = Arc::new(
+        App::<TestPorts>::new(settings, store.clone(), MemReplay::default(), Real, Real, MemoryAuditBuffer::default())
+            .unwrap(),
+    );
     let options = HttpOptions {
         rate_limits: RateLimits { auth_per_minute: 10_000, writes_per_minute: 10_000 },
         ..HttpOptions::default()
@@ -93,38 +85,7 @@ fn world(name: &str) -> World {
 impl World {
     fn device_for(&self, n: u8, handle: &str) -> String {
         let person = Person::new(n);
-        secrets_store_tests::block_on(async {
-            let s = &self.store;
-            s.put_keys(&person.public()).await.unwrap();
-            let env = secrets_core::envelope::IdentityEnvelope {
-                salt: [0; 32],
-                nonce: [0; 24],
-                ciphertext: [0; 64],
-                tag: [0; 16],
-            };
-            let user = UserRecord {
-                id: person.id,
-                handle: handle.into(),
-                display_name: handle.into(),
-                fpr: person.public().fingerprint(),
-                created: UnixTime(1),
-                disabled: false,
-                admin: false,
-            };
-            let passkey = PasskeyRecord {
-                credential_id: vec![n],
-                user: person.id,
-                public_key: vec![],
-                sign_count: 0,
-                envelope: env,
-                created: UnixTime(1),
-            };
-            let invite = InviteRecord { hash: [n; 32], admin: false, expires: UnixTime(u64::MAX / 4) };
-            s.create_invite(&invite, &[]).await.unwrap();
-            s.create_user(NewUser { user: &user, passkey: &passkey, recovery: &env, invite: &[n; 32], audit: &[] })
-                .await
-                .unwrap();
-        });
+        secrets_store_tests::block_on(seed_user(&self.store, &person, handle, false));
         self.second_device(n, n)
     }
 
@@ -132,36 +93,15 @@ impl World {
         let person = Person::new(user);
         let keys = KeyPair::generate(&mut SeqRng(n.wrapping_mul(31)));
         let id: Id<Device> = Id::from_bytes([n + 100; 16]);
-        secrets_store_tests::block_on(async {
-            let s = &self.store;
-            s.put_keys(&keys.public()).await.unwrap();
-            let fpr = keys.public().fingerprint();
-            let request = DeviceRequest {
-                device_id: id,
-                scope: Scope::User,
-                name: "laptop".into(),
-                fpr,
-                client_info: String::new(),
-                created: 1,
-                expires: u64::MAX / 4,
-            };
-            s.create_device_request(&[n; 32], &[n + 100; 32], &request).await.unwrap();
-            let device = DeviceRecord {
-                id,
-                owner: DeviceOwner::User(person.id),
-                name: "laptop".into(),
-                fpr,
-                created: UnixTime(1),
-                revoked: false,
-            };
-            let sealed =
-                seal_identity_to_device(&mut SeqRng(9), &keys.public().enc, &person.id, &id, &person.keys).unwrap();
-            s.approve_user_device(&[n + 100; 32], &device, &sealed, &[]).await.unwrap();
-        });
+        secrets_store_tests::block_on(seed_device(&self.store, &person, &id, &keys));
         DeviceCredential { issuer: self.issuer.clone(), device: id, keys }.encode().unwrap().to_string()
     }
 
     fn run(&self, device: &str, args: &[&str], stdin: &str) -> Output {
+        self.run_with(device, args, stdin, &[])
+    }
+
+    fn run_with(&self, device: &str, args: &[&str], stdin: &str, vars: &[(&str, &str)]) -> Output {
         let config = self.dir.join(format!(
             "config-{}",
             DeviceCredential::decode(device).map_or_else(|_| "none".into(), |d| d.device.to_string())
@@ -174,6 +114,7 @@ impl World {
             .env("XDG_CONFIG_HOME", config)
             .env("SECRETS_DEVICE", device)
             .env("SECRETS_HOST", &self.issuer)
+            .envs(vars.iter().copied())
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
@@ -334,7 +275,8 @@ fn a_replaced_identity_key_is_reported_once() {
         let body = EntryBody::MemberRekey { user_id: old.id, identity_fpr: new.fingerprint(), rotations: vec![] };
         let entries = chain(&old, &project, Some(head), vec![body]);
         w.store.put_keys(&new).await.unwrap();
-        w.store.commit(Commit { entries: &entries, ..Commit::new(&project, head.seq) }).await.unwrap();
+        let commit = Commit { entries: &entries, ..Commit::new(&project, head.seq) };
+        w.store.commit(Batch { projects: &[commit], ..Batch::default() }).await.unwrap();
     });
     let text = warned(&jane);
     assert!(text.contains("replaced their identity key"), "{text}");
@@ -413,4 +355,83 @@ fn walk(dir: &Path) -> Vec<PathBuf> {
         if p.is_dir() { out.extend(walk(&p)) } else { out.push(p) }
     }
     out
+}
+
+impl World {
+    fn agent(&self, device: &str, args: &[&str], stdin: &str) -> Output {
+        self.run_with(device, args, stdin, &[("CLAUDECODE", "1")])
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn an_agent_uses_secrets_without_seeing_them() {
+    let w = world("agent");
+    let jane = w.device_for(1, "jane");
+    w.ok(&jane, &["project", "create", "shop", "--env", "dev"], "");
+    w.ok(&jane, &["init", "-p", "shop", "-e", "dev"], "");
+    let text = |o: &Output| format!("{}{}", String::from_utf8_lossy(&o.stdout), String::from_utf8_lossy(&o.stderr));
+    let made = w.agent(&jane, &["generate", "TOKEN"], "");
+    assert!(made.status.success(), "{}", text(&made));
+    let value = w.ok(&jane, &["get", "TOKEN"], "");
+    assert_eq!(value.len(), 32);
+    assert!(!text(&made).contains(&value));
+    assert_eq!(w.agent(&jane, &["generate", "TOKEN"], "").status.code(), Some(2), "it exists");
+    assert!(
+        w.agent(&jane, &["generate", "TOKEN", "--overwrite", "--kind", "hex", "--length", "64"], "").status.success()
+    );
+    let next = w.ok(&jane, &["get", "TOKEN"], "");
+    assert!(next != value && next.len() == 64 && next.bytes().all(|b| b.is_ascii_hexdigit()));
+
+    for args in [&["get", "TOKEN"][..], &["export", "--format", "env"], &["export", "--format", "json"]] {
+        let out = w.agent(&jane, args, "");
+        assert_eq!(out.status.code(), Some(9), "{args:?}");
+        assert!(!text(&out).contains(&next));
+    }
+    let script = "echo out $TOKEN; echo err $TOKEN >&2; printf %s \"$TOKEN\" | base64 -w0; exit 7";
+    let ran = w.agent(&jane, &["run", "--", "sh", "-c", script], "");
+    assert_eq!(ran.status.code(), Some(7), "the exit code of the program");
+    let all = text(&ran);
+    assert!(!all.contains(&next), "{all}");
+    assert!(all.contains("out [TOKEN]") && all.contains("err [TOKEN]"), "{all}");
+    assert_eq!(w.ok(&jane, &["run", "--mask", "--", "sh", "-c", "echo $TOKEN"], "").trim(), "[TOKEN]");
+    assert_eq!(w.ok(&jane, &["run", "--", "sh", "-c", "echo $TOKEN"], "").trim(), next, "a person sees it");
+    let listed = w.agent(&jane, &["ls", "--json"], "");
+    let rows: serde_json::Value = serde_json::from_slice(&listed.stdout).unwrap();
+    assert_eq!((&rows[0]["name"], &rows[0]["version"]), (&"TOKEN".into(), &2.into()));
+    assert_eq!(w.agent(&jane, &["share", "@bob", "--role", "reader", "--yes"], "").status.code(), Some(2));
+    let guide = w.ok(&jane, &["agent"], "");
+    assert!(guide.contains("secrets-chad run --"));
+}
+
+#[cfg(unix)]
+#[test]
+fn check_and_request_name_what_is_missing() {
+    let w = world("check");
+    let jane = w.device_for(1, "jane");
+    w.ok(&jane, &["project", "create", "shop", "--env", "dev"], "");
+    w.ok(&jane, &["init", "-p", "shop", "-e", "dev"], "");
+    assert_eq!(w.code(&jane, &["check"], ""), 2, "no names");
+    let path = w.dir.join(".secrets.toml");
+    let file = std::fs::read_to_string(&path).unwrap();
+    std::fs::write(&path, format!("required = [\"A\", \"B\"]\n{file}")).unwrap();
+    w.ok(&jane, &["set", "A"], "1");
+    let out = w.run(&jane, &["check", "--json"], "");
+    assert_eq!(out.status.code(), Some(1));
+    let body: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(body, serde_json::json!({ "ok": false, "missing": ["B"] }));
+    let link = w.ok(&jane, &["request", "--no-wait", "A", "B"], "");
+    assert!(
+        link.starts_with(&w.issuer) && link.contains("/secrets?env=env_") && link.trim().ends_with("&add=B"),
+        "{link}"
+    );
+    assert_eq!(w.code(&jane, &["request", "--no-wait", "not a name"], ""), 2);
+    assert_eq!(w.code(&jane, &["request", "--timeout", "0", "B"], ""), 1, "nobody came");
+    w.ok(&jane, &["set", "B"], "2");
+    assert_eq!(w.ok(&jane, &["check"], ""), "ok\tA\nok\tB\n");
+    assert_eq!(w.ok(&jane, &["request", "B"], ""), "");
+    w.ok(&jane, &["init", "-p", "shop", "-e", "dev", "--yes"], "");
+    assert!(std::fs::read_to_string(&path).unwrap().contains("required"), "init keeps them");
+    let approve = w.ok(&jane, &["approve", "BCDF-GHJK"], "");
+    assert_eq!(approve.trim(), format!("{}/device?user_code=BCDF-GHJK", w.issuer));
 }

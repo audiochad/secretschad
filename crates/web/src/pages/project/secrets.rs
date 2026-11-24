@@ -182,6 +182,24 @@ pub fn Secrets(page: Page) -> impl IntoView {
         page.with(|d| d.envs().map(|e| (e.id, e.name.clone(), d.due(&e.id))).collect::<Vec<_>>()).unwrap_or_default()
     };
     let current = move || page.with(|d| d.env).flatten();
+    let asked = StoredValue::new(crate::route::requested(&crate::browser::hash()));
+    Effect::new(move |_| {
+        let Some((env, names)) = asked.get_value() else { return };
+        match current() {
+            Some(now) if now == env => {
+                let set = page.with(|d| rows(d).into_iter().map(|r| r.name).collect::<Vec<_>>()).unwrap_or_default();
+                let next = names.into_iter().find(|n| !set.contains(n));
+                if panel.editing.get_untracked().is_none()
+                    && let Some(name) = next
+                {
+                    panel.name.set(name);
+                    panel.editing.set(Some(true));
+                }
+            }
+            Some(_) => page.show(Some(env)),
+            None => {}
+        }
+    });
     view! {
         <div class="envs" id="envs">
             <For each=envs key=|e| e.clone() let:e>

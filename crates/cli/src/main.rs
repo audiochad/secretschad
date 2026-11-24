@@ -1,4 +1,5 @@
 mod adapters;
+mod agent;
 mod args;
 mod commands;
 mod dotenv;

@@ -1,5 +1,5 @@
 use leptos::prelude::*;
-use secrets_api::{AuditEventDto, DeviceDto, InviteDto, PasskeyDto};
+use secrets_api::{AccountEventDto, DeviceDto, InviteDto, PasskeyDto};
 use secrets_client::accounts::NewIdentity;
 use secrets_core::encoding::b64_encode;
 
@@ -54,7 +54,7 @@ fn Passkeys() -> impl IntoView {
     load();
     let add = move || ctx.run(async move |l: &mut Login| l.add_passkey(ctx).await, move |()| load());
     let remove = move |id: Vec<u8>| {
-        ctx.run(async move |l: &mut Login| l.api.remove_passkey(&id).await, move |()| load());
+        ctx.run(async move |l: &mut Login| l.remove_passkey(ctx, &id).await, move |()| load());
     };
     view! {
         <section class="card wide">
@@ -92,7 +92,7 @@ fn RecoveryCard() -> impl IntoView {
     let ctx = expect_context::<Ctx>();
     let recovery = RwSignal::new(None::<String>);
     let changed = RwSignal::new(false);
-    let pending = StoredValue::new_local(None::<secrets_core::recovery::RecoveryKey>);
+    let pending = StoredValue::new_local(None::<secrets_client::accounts::RecoveryKey>);
     let begin = move || {
         ctx.run(
             async |l: &mut Login| Ok(l.api.new_recovery_key()),
@@ -106,7 +106,7 @@ fn RecoveryCard() -> impl IntoView {
     let saved = move || {
         recovery.set(None);
         let Some(key) = pending.try_update_value(Option::take).flatten() else { return };
-        ctx.run(async move |l: &mut Login| l.api.set_recovery(&l.identity, &key).await, move |()| changed.set(true));
+        ctx.run(async move |l: &mut Login| l.set_recovery(ctx, &key).await, move |()| changed.set(true));
     };
     view! {
         <section class="card wide" id="recovery-card">
@@ -274,11 +274,13 @@ fn Invites() -> impl IntoView {
     }
 }
 
-fn describe(e: &AuditEventDto) -> String {
+fn describe(e: &AccountEventDto) -> String {
     let text = match e.action.as_str() {
         "signup" => "You created the account",
         "login" => "Login with a passkey",
-        "recovery" => "Login with the recovery key",
+        "recovered" => "Login with the recovery key",
+        "logout" => "Log out",
+        "step_up" => "Passkey used again",
         "recovery_key_set" => "New recovery key",
         "passkey_add" => "Passkey added",
         "passkey_remove" => "Passkey removed",
@@ -297,13 +299,14 @@ fn describe(e: &AuditEventDto) -> String {
 #[component]
 fn Activity() -> impl IntoView {
     let ctx = expect_context::<Ctx>();
-    let list = RwSignal::new(Vec::<AuditEventDto>::new());
-    let next = RwSignal::new(None::<u64>);
-    let load = move |cursor: Option<u64>| {
+    let list = RwSignal::new(Vec::<AccountEventDto>::new());
+    let next = RwSignal::new(None::<String>);
+    let load = move |cursor: Option<String>| {
+        let first = cursor.is_none();
         ctx.run(
-            async move |l: &mut Login| l.api.account_audit(cursor).await,
+            async move |l: &mut Login| l.api.account_events(cursor.as_deref()).await,
             move |page| {
-                if cursor.is_none() {
+                if first {
                     list.set(Vec::new());
                 }
                 list.update(|rows| rows.extend(page.events));

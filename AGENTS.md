@@ -8,8 +8,8 @@ Read `docs/spec.md` first. The spec is the contract; change it in the same PR as
 - `crates/api`: `secrets-api`, the JSON wire types shared by server, CLI and web.
 - `crates/client`: `secrets-client`, everything a client checks and plans (log, keys, records, pins, login), generic over
   `Http`, `Clock` and `Entropy`. Shared by the CLI and the web app. Its tests run the real router in memory.
-- `crates/webauthn`: minimal WebAuthn verifier (attestation `none`, ES256 and EdDSA), pure; tested against the W3C
-  test vectors. `testing` feature: a software authenticator for tests.
+- `auth-chad` (another repository, pinned by commit in `Cargo.toml`): accounts, passkeys, sessions, invites, devices, DPoP,
+  identity envelopes, and their tables. Change it there. This repository adds projects, records and the rules for them.
 - `crates/server-app`: the server's application layer. Use cases (`App`) and the ports they need (`Store`, …), generic
   over the ports. Pure policy functions in `policy`. No I/O.
 - `crates/store-tests`: the `Store` conformance suite (`conformance!` macro), the in-memory reference `MemStore`, and
@@ -22,7 +22,7 @@ Read `docs/spec.md` first. The spec is the contract; change it in the same PR as
 - `crates/server`: `secrets-server`, the composition root: config (file + `SECRETS_SERVER_*`), backend choice, real
   clock and randomness, listener, graceful shutdown. Cargo features `sqlite` and `postgres` (both on by default).
 - `crates/cli`: the `secrets-chad` CLI, on top of `secrets-client`. Its tests run the real binary against a local server.
-- `crates/web`: the web app (Leptos CSR). Visual design is not decided yet; do not add styles.
+- `crates/web`: the web app (Leptos CSR).
 - `crates/test-vectors`: generates and checks `docs/test-vectors/`.
 - `xtask`: `cargo xtask ci` runs the checks for changed crates and their dependents, as CI does.
 
@@ -63,3 +63,14 @@ cargo xtask ci          # fmt, then clippy (native + wasm), tests and doctests f
 cargo xtask ci --all    # every crate, plus cargo-deny
 cargo xtask check secrets-core   # one crate
 ```
+
+## Working on auth-chad at the same time
+
+```sh
+cargo --config patch.toml test    # patch.toml: [patch."https://github.com/audiochad/auth-chad"] with paths; do not commit it
+```
+
+## Transactions
+
+`ProjectStore::commit` takes a `Batch`: project commits, `auth-chad` writes, a profile, device envelopes, rotation flags. All
+or nothing. A flow of `auth-chad` returns writes; put them into the batch.

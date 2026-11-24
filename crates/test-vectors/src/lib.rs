@@ -1,13 +1,13 @@
+use auth_chad_core::Draws;
+use auth_chad_e2ee::{Context, Method, RecoveryKey, seal};
 use secrets_core::encoding::{aad, b64_encode};
-use secrets_core::envelope::{EnvKey, EnvKeyRef, UnlockMethod, seal_identity, seal_identity_to_device, wrap_env_key};
+use secrets_core::envelope::{EnvKey, EnvKeyRef, seal_identity_to_device, wrap_env_key};
 use secrets_core::fingerprint::Fingerprint;
 use secrets_core::id::{Device, Env, Id, Project, Secret, User};
-use secrets_core::jose::{DpopRequest, access_token_hash, bearer_assertion, dpop_proof, jwk_thumbprint};
 use secrets_core::keys::{KeyPair, PublicKeys, Purpose};
 use secrets_core::log::{Access, EntryBody, Head, RotateReason, Rotation, SignedEntry, project_id, replay, sign_entry};
 use secrets_core::ports::{FixedClock, UnixTime};
 use secrets_core::record::{EnvSubkeys, RecordContext, Writer, seal_record};
-use secrets_core::recovery::RecoveryKey;
 use secrets_core::testing::SeqRng;
 use secrets_core::{Error, LogError};
 use serde_json::{Value, json};
@@ -20,7 +20,6 @@ pub const FILES: &[(&str, Builder)] = &[
     ("envelopes.json", envelopes),
     ("records.json", records),
     ("log.json", log),
-    ("jose.json", jose),
 ];
 
 fn seq<const N: usize>(start: u8) -> [u8; N] {
@@ -100,6 +99,14 @@ pub fn signing() -> Value {
     })
 }
 
+struct Dice(SeqRng);
+
+impl Draws for Dice {
+    fn fill(&mut self, _: &'static str, out: &mut [u8]) {
+        rand_core::Rng::fill_bytes(&mut self.0, out);
+    }
+}
+
 pub fn envelopes() -> Value {
     let identity = KeyPair::from_secret_bytes(&seq::<64>(0x40));
     let device = KeyPair::from_secret_bytes(&seq::<64>(0x80));
@@ -109,10 +116,12 @@ pub fn envelopes() -> Value {
     let env: Id<Env> = Id::from_bytes(seq::<16>(4));
     let unlock = seq::<32>(0xa0);
     let secret = b64_encode(identity.secret_bytes().as_ref());
-    let envelopes: Vec<Value> = [(UnlockMethod::Prf, "cred-abc"), (UnlockMethod::Recovery, "recovery")]
+    let envelopes: Vec<Value> = [(Method::Prf, "cred-abc"), (Method::Recovery, "recovery")]
         .iter()
         .map(|(method, kid)| {
-            let e = seal_identity(&mut SeqRng(0x10), &unlock, &user, kid, *method, &identity);
+            let encoded = user.encode();
+            let context = Context { namespace: "secrets/v1", user: encoded.as_str(), kid, method: *method };
+            let e = seal(&mut Dice(SeqRng(0x10)), &unlock, context, &identity.secret_bytes());
             json!({
                 "user_id": user.encode().as_str(),
                 "kid": kid,
@@ -327,25 +336,6 @@ fn build_log() -> Option<Value> {
         },
         "invalid": invalid,
     }))
-}
-
-pub fn jose() -> Value {
-    let key = KeyPair::from_secret_bytes(&seq::<64>(0x40));
-    let clock = FixedClock(UnixTime(1_795_464_840));
-    let device: Id<Device> = Id::from_bytes(seq::<16>(6));
-    let token = "sat_AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8";
-    let htu = "https://secrets-api.example.com/v1/projects";
-    let token_url = "https://secrets-api.example.com/oauth/token";
-    let req = DpopRequest { htm: "GET", htu, access_token: Some(token), nonce: Some("n-1") };
-    let proof = dpop_proof(&mut SeqRng(0x10), &clock, &key.sig, req).unwrap_or_default();
-    let assertion = bearer_assertion(&mut SeqRng(0x20), &clock, &key.sig, &device, token_url).unwrap_or_default();
-    json!({
-        "sig_pub_b64": b64_encode(key.public().sig.as_bytes()),
-        "jwk_thumbprint_b64": b64_encode(&jwk_thumbprint(&key.public().sig)),
-        "now": 1_795_464_840,
-        "dpop": { "htm": "GET", "htu": htu, "access_token": token, "ath": access_token_hash(token), "nonce": "n-1", "proof": proof },
-        "assertion": { "device_id": device, "aud": token_url, "jwt": assertion },
-    })
 }
 
 fn sorted(value: &Value) -> Value {

@@ -23,9 +23,9 @@ use secrets_core::keys::SigningKey;
 use secrets_core::log::{Access, EntryBody, EnvStatus, Role};
 use secrets_core::ports::UnixTime;
 use secrets_core::testing::ManualClock;
-use secrets_server_app::{AccessToken, App, KeyStore, TokenStore, token_hash};
+use secrets_server_app::App;
 use secrets_server_http::{HttpOptions, NoLog, RateLimits, router_with};
-use secrets_store_tests::fixtures::{ISSUER, MemPorts, NOW, Person, mem_app};
+use secrets_store_tests::fixtures::{ISSUER, MemPorts, Person, mem_app, seed_session, seed_user};
 use serde_json::{Value, json};
 
 type Edit = Box<dyn Fn(&mut Value)>;
@@ -130,17 +130,11 @@ fn world_with(hide_ips: bool) -> World {
 impl World {
     async fn user(&self, p: &Person) -> User {
         let store = self.app.store();
-        store.put_keys(&p.public()).await.unwrap();
-        let key = SigningKey::from_seed(&[p.id.as_bytes()[0].wrapping_add(100); 32]);
+        let seed = [p.id.as_bytes()[0].wrapping_add(100); 32];
         let value = format!("sat_{}", p.id);
-        let token = AccessToken {
-            principal: p.principal(),
-            device: None,
-            session: None,
-            jkt: secrets_core::jose::jwk_thumbprint(&key.verifying_key()),
-            expires: UnixTime(NOW + 1_000_000),
-        };
-        store.put_access_token(&token_hash(&value), &token).await.ok();
+        seed_user(store, p, &p.id.to_string(), false).await;
+        seed_session(store, p, &value, &seed).await;
+        let key = SigningKey::from_seed(&seed);
         let mut api = Api::new(self.wire.clone(), Arc::clone(&self.clock), self.random.clone(), ISSUER.into(), key);
         api.set_token(value, 1_000_000);
         User { api, identity: identity(p), pins: Pins::default() }
@@ -307,8 +301,6 @@ fn devices_log_in_work_and_lose_access() {
         assert_eq!(session.identity.keys().public(), pa.public());
         let mut laptop = User { api: fresh, identity: session.identity, pins: Pins::default() };
         laptop.set(&id, &env, &[("B", Some("2"))]).await.unwrap();
-        w.clock.advance(901);
-        assert_eq!(laptop.pairs(&id, &env).await.unwrap(), vec![pair("A", "1"), pair("B", "2")]);
 
         let (mut api, pending) = w.device(&format!("env:{id}/{env}:read")).await;
         let code = pending.authorization.user_code.clone();
@@ -326,8 +318,12 @@ fn devices_log_in_work_and_lose_access() {
             &[(env, Access::Read)],
         )
         .unwrap();
-        laptop.api.approve_machine_device(&code, req).await.unwrap();
+        let refused = laptop.api.approve_machine_device(&code, req.clone()).await;
+        assert!(matches!(refused, Err(Error::StepUp)), "a device has no passkey");
+        a.api.approve_machine_device(&code, req).await.unwrap();
         let Ok(Poll::Done(device)) = api.poll_login(&pending).await else { unreachable!() };
+        w.clock.advance(901);
+        assert_eq!(laptop.pairs(&id, &env).await.unwrap(), vec![pair("A", "1"), pair("B", "2")], "a new token");
         let credential = api.credential(pending, device);
         let session = api.open_session(&credential).await.unwrap();
         let mut server = User { api, identity: session.identity, pins: Pins::default() };
@@ -490,8 +486,7 @@ fn signup_and_login_with_a_passkey() {
     run(async {
         let w = world();
         let passkey =
-            secrets_webauthn::testing::SoftAuthenticator::new(5, "secrets.example.com", "https://secrets.example.com")
-                .unwrap();
+            auth_chad_testing::SoftAuthenticator::new(5, "secrets.example.com", "https://secrets.example.com").unwrap();
         let api = |n: u8| {
             Api::new(
                 w.wire.clone(),
@@ -656,7 +651,7 @@ fn recovery_with_the_recovery_key() {
         let w = world();
         let (rp, web) = ("secrets.example.com", "https://secrets.example.com");
         let passkey = |n, challenge: &[u8]| {
-            let soft = secrets_webauthn::testing::SoftAuthenticator::new(n, rp, web).unwrap();
+            let soft = auth_chad_testing::SoftAuthenticator::new(n, rp, web).unwrap();
             let c = soft.create(challenge);
             CreatedPasskey {
                 id: soft.credential_id,
@@ -685,7 +680,7 @@ fn recovery_with_the_recovery_key() {
         let mut later = api(71);
         assert!(matches!(later.recovery_start("nobody").await, Err(Error::Status { status: 404, .. })));
         let start = later.recovery_start("jane").await.unwrap();
-        let other = secrets_core::recovery::RecoveryKey::from_bytes([1; 32]).display().as_str().to_owned();
+        let other = secrets_client::accounts::RecoveryKey::from_bytes([1; 32]).display().as_str().to_owned();
         assert!(matches!(Recovery::open(&start, &other), Err(Error::Invalid(_))));
         assert!(matches!(Recovery::open(&start, "nonsense"), Err(Error::Invalid(_))));
         let recovery = Recovery::open(&start, &key.to_lowercase()).unwrap();
@@ -703,7 +698,7 @@ fn recovery_with_the_recovery_key() {
 
 struct Account {
     user: User,
-    soft: secrets_webauthn::testing::SoftAuthenticator,
+    soft: auth_chad_testing::SoftAuthenticator,
     recovery: String,
     prf: [u8; 32],
 }
@@ -711,7 +706,7 @@ struct Account {
 impl Account {
     async fn new(w: &World, n: u8, handle: &str) -> Self {
         use secrets_client::accounts::{CreatedPasskey, NewAccount, unlock};
-        let soft = secrets_webauthn::testing::SoftAuthenticator::new(n, "secrets.example.com", WEB).unwrap();
+        let soft = auth_chad_testing::SoftAuthenticator::new(n, "secrets.example.com", WEB).unwrap();
         let key = SigningKey::from_seed(&[n; 32]);
         let mut api = Api::new(w.wire.clone(), Arc::clone(&w.clock), w.random.clone(), ISSUER.into(), key);
         let invite = w.app.host_invite(false).await.unwrap();
@@ -837,6 +832,7 @@ fn replacing_the_identity_key_keeps_the_secrets_and_locks_out_the_old_key() {
 }
 
 #[test]
+#[allow(clippy::too_many_lines)]
 fn an_incomplete_identity_replacement_changes_nothing() {
     run(async {
         let w = world();
@@ -912,7 +908,7 @@ fn an_incomplete_identity_replacement_changes_nothing() {
         let wrong = u.api.replace_identity(&u.identity, &new, &login, passkey, &[73; 32], projects.clone()).await;
         assert!(matches!(wrong, Err(Error::Status { status: 400, .. })), "a login ceremony is not enough");
         let ceremony = jane.user.api.replace_identity_start().await.unwrap();
-        let stranger = secrets_webauthn::testing::SoftAuthenticator::new(99, "secrets.example.com", WEB).unwrap();
+        let stranger = auth_chad_testing::SoftAuthenticator::new(99, "secrets.example.com", WEB).unwrap();
         let signed = stranger.get(&ceremony.challenge, 0);
         let mut passkey = jane.sign(&ceremony.challenge);
         passkey.signature = signed.signature;
@@ -932,9 +928,13 @@ fn an_incomplete_identity_replacement_changes_nothing() {
         let wrong = u.api.replace_identity(&u.identity, &new, &ceremony, theirs, &[73; 32], vec![]).await;
         assert!(matches!(wrong, Err(Error::Status { status: 403, .. })), "another user's passkey");
 
-        let mut plain = w.user(&Person::new(2)).await;
-        let no_session = plain.api.replace_identity_start().await;
-        assert!(matches!(no_session, Err(Error::Status { status: 403, .. })));
+        let (mut device, pending) = w.device("user").await;
+        let code = pending.authorization.user_code.clone();
+        let (view, keys) = jane.user.api.device_request(&code).await.unwrap();
+        jane.user.api.approve_user_device(&code, &jane.user.identity, &view, &keys).await.unwrap();
+        assert!(matches!(device.poll_login(&pending).await, Ok(Poll::Done(_))));
+        let no_session = device.replace_identity_start().await;
+        assert!(matches!(no_session, Err(Error::Status { status: 403, .. })), "a device cannot");
         assert_eq!(jane.user.pairs(&shop, &env).await.unwrap(), vec![pair("A", "1")]);
         let back = jane.log_in(&w, 75).await.unwrap();
         assert_eq!(back.identity.keys().public(), person.keys.public());
@@ -1038,7 +1038,6 @@ fn reads_stop_when_they_cannot_be_recorded() {
             env: None,
             secret: None,
             number: None,
-            target: None,
         };
         w.app.store().audit_down.store(true, Ordering::Relaxed);
         a.pairs(&id, &env).await.unwrap();
@@ -1074,7 +1073,7 @@ fn the_account_log_shows_logins_devices_and_the_key_replacement() {
             jane.user.api.revoke_my_device(&view.device_id).await.unwrap();
             jane.replace(|_| ()).await.unwrap();
 
-            let page = jane.user.api.account_audit(None).await.unwrap();
+            let page = jane.user.api.account_events(None).await.unwrap();
             assert_eq!(page.next, None);
             let rows: Vec<_> = page
                 .events
@@ -1090,10 +1089,11 @@ fn the_account_log_shows_logins_devices_and_the_key_replacement() {
                 ("device_approve", ip("198.51.100.9"), None, first),
                 ("device_login", ip("192.0.2.1"), first, None),
                 ("device_revoke", ip("192.0.2.1"), None, first),
+                ("step_up", ip("192.0.2.1"), None, None),
                 ("identity_replace", ip("192.0.2.1"), None, None),
             ];
             assert_eq!(rows, want);
-            let theirs = bob.user.api.account_audit(None).await.unwrap().events;
+            let theirs = bob.user.api.account_events(None).await.unwrap().events;
             assert_eq!(theirs.iter().map(|e| e.action.as_str()).collect::<Vec<_>>(), ["signup"]);
         }
     });
@@ -1175,7 +1175,7 @@ fn passkeys_and_the_recovery_key_change() {
         let w = world();
         let mut jane = Account::new(&w, 70, "jane").await;
         let options = jane.user.api.add_passkey_start().await.unwrap();
-        let soft = secrets_webauthn::testing::SoftAuthenticator::new(75, "secrets.example.com", WEB).unwrap();
+        let soft = auth_chad_testing::SoftAuthenticator::new(75, "secrets.example.com", WEB).unwrap();
         let made = soft.create(&options.challenge);
         let passkey = CreatedPasskey {
             id: soft.credential_id.clone(),

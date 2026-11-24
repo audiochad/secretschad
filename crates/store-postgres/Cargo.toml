@@ -11,6 +11,8 @@ publish.workspace = true
 services = ["postgres"]
 
 [dependencies]
+auth-chad-core.workspace = true
+auth-chad-postgres.workspace = true
 secrets-core.workspace = true
 secrets-server-app.workspace = true
 serde.workspace = true

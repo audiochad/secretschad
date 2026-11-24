@@ -108,6 +108,169 @@ dependencies = [
 ]
 
 [[package]]
+name = "auth-chad-core"
+version = "0.0.0"
+source = "git+https://github.com/audiochad/auth-chad?rev=51c95480a1903e74a88454bce0755b56271cd441#51c95480a1903e74a88454bce0755b56271cd441"
+dependencies = [
+ "base64 0.23.1",
+ "hkdf",
+ "hmac",
+ "serde",
+ "serde_json",
+ "sha2 0.11.1",
+ "thiserror 2.0.21",
+ "zeroize",
+]
+
+[[package]]
+name = "auth-chad-device"
+version = "0.0.0"
+source = "git+https://github.com/audiochad/auth-chad?rev=51c95480a1903e74a88454bce0755b56271cd441#51c95480a1903e74a88454bce0755b56271cd441"
+dependencies = [
+ "auth-chad-core",
+ "auth-chad-dpop",
+ "auth-chad-keys",
+ "serde",
+]
+
+[[package]]
+name = "auth-chad-dpop"
+version = "0.0.0"
+source = "git+https://github.com/audiochad/auth-chad?rev=51c95480a1903e74a88454bce0755b56271cd441#51c95480a1903e74a88454bce0755b56271cd441"
+dependencies = [
+ "auth-chad-core",
+ "auth-chad-jose",
+ "auth-chad-keys",
+ "serde",
+]
+
+[[package]]
+name = "auth-chad-e2ee"
+version = "0.0.0"
+source = "git+https://github.com/audiochad/auth-chad?rev=51c95480a1903e74a88454bce0755b56271cd441#51c95480a1903e74a88454bce0755b56271cd441"
+dependencies = [
+ "auth-chad-core",
+ "chacha20poly1305",
+ "serde",
+ "sha2 0.11.1",
+ "thiserror 2.0.21",
+ "zeroize",
+]
+
+[[package]]
+name = "auth-chad-jose"
+version = "0.0.0"
+source = "git+https://github.com/audiochad/auth-chad?rev=51c95480a1903e74a88454bce0755b56271cd441#51c95480a1903e74a88454bce0755b56271cd441"
+dependencies = [
+ "auth-chad-core",
+ "auth-chad-keys",
+ "serde",
+ "serde_json",
+ "thiserror 2.0.21",
+]
+
+[[package]]
+name = "auth-chad-keys"
+version = "0.0.0"
+source = "git+https://github.com/audiochad/auth-chad?rev=51c95480a1903e74a88454bce0755b56271cd441#51c95480a1903e74a88454bce0755b56271cd441"
+dependencies = [
+ "auth-chad-core",
+ "ed25519-dalek",
+ "p256",
+ "rsa",
+ "serde",
+ "serde_json",
+ "sha2 0.11.1",
+ "thiserror 2.0.21",
+ "zeroize",
+]
+
+[[package]]
+name = "auth-chad-passkey"
+version = "0.0.0"
+source = "git+https://github.com/audiochad/auth-chad?rev=51c95480a1903e74a88454bce0755b56271cd441#51c95480a1903e74a88454bce0755b56271cd441"
+dependencies = [
+ "auth-chad-core",
+ "auth-chad-webauthn",
+ "serde",
+]
+
+[[package]]
+name = "auth-chad-postgres"
+version = "0.0.0"
+source = "git+https://github.com/audiochad/auth-chad?rev=51c95480a1903e74a88454bce0755b56271cd441#51c95480a1903e74a88454bce0755b56271cd441"
+dependencies = [
+ "auth-chad-core",
+ "thiserror 2.0.21",
+ "tokio",
+ "tokio-postgres",
+]
+
+[[package]]
+name = "auth-chad-recovery"
+version = "0.0.0"
+source = "git+https://github.com/audiochad/auth-chad?rev=51c95480a1903e74a88454bce0755b56271cd441#51c95480a1903e74a88454bce0755b56271cd441"
+dependencies = [
+ "auth-chad-core",
+ "auth-chad-keys",
+ "auth-chad-passkey",
+ "auth-chad-session",
+ "serde",
+]
+
+[[package]]
+name = "auth-chad-session"
+version = "0.0.0"
+source = "git+https://github.com/audiochad/auth-chad?rev=51c95480a1903e74a88454bce0755b56271cd441#51c95480a1903e74a88454bce0755b56271cd441"
+dependencies = [
+ "auth-chad-core",
+ "auth-chad-dpop",
+ "serde",
+]
+
+[[package]]
+name = "auth-chad-signup"
+version = "0.0.0"
+source = "git+https://github.com/audiochad/auth-chad?rev=51c95480a1903e74a88454bce0755b56271cd441#51c95480a1903e74a88454bce0755b56271cd441"
+dependencies = [
+ "auth-chad-core",
+ "auth-chad-passkey",
+ "serde",
+]
+
+[[package]]
+name = "auth-chad-sqlite"
+version = "0.0.0"
+source = "git+https://github.com/audiochad/auth-chad?rev=51c95480a1903e74a88454bce0755b56271cd441#51c95480a1903e74a88454bce0755b56271cd441"
+dependencies = [
+ "auth-chad-core",
+ "rusqlite",
+ "thiserror 2.0.21",
+ "tokio",
+]
+
+[[package]]
+name = "auth-chad-testing"
+version = "0.0.0"
+source = "git+https://github.com/audiochad/auth-chad?rev=51c95480a1903e74a88454bce0755b56271cd441#51c95480a1903e74a88454bce0755b56271cd441"
+dependencies = [
+ "auth-chad-core",
+ "auth-chad-webauthn",
+]
+
+[[package]]
+name = "auth-chad-webauthn"
+version = "0.0.0"
+source = "git+https://github.com/audiochad/auth-chad?rev=51c95480a1903e74a88454bce0755b56271cd441#51c95480a1903e74a88454bce0755b56271cd441"
+dependencies = [
+ "auth-chad-core",
+ "auth-chad-keys",
+ "serde",
+ "serde_json",
+ "thiserror 2.0.21",
+]
+
+[[package]]
 name = "autocfg"
 version = "1.5.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -215,6 +378,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "d2f6c7dbe95a6ed67ad9f18e57daf93a2f034c524b99fd2b76d18fdfeb6660aa"
 dependencies = [
  "hybrid-array",
+ "zeroize",
 ]
 
 [[package]]
@@ -281,33 +445,6 @@ dependencies = [
  "cipher",
  "poly1305",
  "zeroize",
-]
-
-[[package]]
-name = "ciborium"
-version = "0.2.2"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "42e69ffd6f0917f5c029256a24d0161db17cea3997d185db0d35926308770f0e"
-dependencies = [
- "ciborium-io",
- "ciborium-ll",
- "serde",
-]
-
-[[package]]
-name = "ciborium-io"
-version = "0.2.2"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "05afea1e0a06c9be33d539b876f1ce3692f4afea2cb41f740e7743225ed1c757"
-
-[[package]]
-name = "ciborium-ll"
-version = "0.2.2"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "57663b653d948a338bfb3eeba9bb2fd5fcfaecb9e199e87e1eda4d9e8b240fd9"
-dependencies = [
- "ciborium-io",
- "half",
 ]
 
 [[package]]
@@ -498,12 +635,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "crunchy"
-version = "0.2.4"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "460fbee9c2c2f33933d720630a6a0bac33ba7053db5344fac858d4b8952d77d5"
-
-[[package]]
 name = "crypto-bigint"
 version = "0.7.11"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -511,10 +642,10 @@ checksum = "914c195c4d7fbc5ed7f88d14cbf85914d5c664967658d43404b263913a477e82"
 dependencies = [
  "cpubits",
  "ctutils",
- "getrandom 0.4.3",
  "hybrid-array",
  "num-traits",
  "rand_core",
+ "serdect",
  "subtle",
  "zeroize",
 ]
@@ -535,8 +666,17 @@ version = "0.2.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "ce6e4c961d6cd6c9a86db418387425e8bdeaf05b3c8bc1411e6dca4c252f1453"
 dependencies = [
- "getrandom 0.4.3",
  "hybrid-array",
+ "rand_core",
+]
+
+[[package]]
+name = "crypto-primes"
+version = "0.7.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "3633a51a39c69ebbaa4feaa694bd83d241e4093901c84a0963b19d9bb3f0cf8f"
+dependencies = [
+ "crypto-bigint",
  "rand_core",
 ]
 
@@ -641,6 +781,7 @@ dependencies = [
  "const-oid 0.10.3",
  "crypto-common 0.2.2",
  "ctutils",
+ "zeroize",
 ]
 
 [[package]]
@@ -1009,17 +1150,6 @@ name = "guardian"
 version = "1.3.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "17e2ac29387b1aa07a1e448f7bb4f35b500787971e965b02842b900afa5c8f6f"
-
-[[package]]
-name = "half"
-version = "2.7.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "6ea2d84b969582b4b1864a92dc5d27cd2b77b622a8d79306834f1be5ba20d84b"
-dependencies = [
- "cfg-if",
- "crunchy",
- "zerocopy",
-]
 
 [[package]]
 name = "hashbrown"
@@ -1853,7 +1983,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "5c9f42978c78a00e3d68f69fc03e57a234debae69da4020a4fb588fcdcd07b06"
 dependencies = [
  "elliptic-curve",
- "once_cell",
  "primefield",
  "serdect",
  "wnaf",
@@ -2097,6 +2226,24 @@ dependencies = [
 ]
 
 [[package]]
+name = "rsa"
+version = "0.10.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "23e77fd77e0dea28b3011fd62d15445b7de7959333b0276d930e03be0f755699"
+dependencies = [
+ "const-oid 0.10.3",
+ "crypto-bigint",
+ "crypto-common 0.2.2",
+ "crypto-primes",
+ "digest 0.11.3",
+ "hmac",
+ "rand_core",
+ "sha2 0.11.1",
+ "signature",
+ "zeroize",
+]
+
+[[package]]
 name = "rsqlite-vfs"
 version = "0.2.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2239,6 +2386,7 @@ dependencies = [
 name = "secrets-api"
 version = "0.0.0"
 dependencies = [
+ "auth-chad-e2ee",
  "secrets-core",
  "serde",
  "serde_json",
@@ -2248,6 +2396,7 @@ dependencies = [
 name = "secrets-cli"
 version = "0.0.0"
 dependencies = [
+ "auth-chad-testing",
  "axum",
  "clap",
  "getrandom 0.4.3",
@@ -2271,6 +2420,11 @@ dependencies = [
 name = "secrets-client"
 version = "0.0.0"
 dependencies = [
+ "auth-chad-core",
+ "auth-chad-dpop",
+ "auth-chad-e2ee",
+ "auth-chad-keys",
+ "auth-chad-testing",
  "axum",
  "http-body-util",
  "rand_core",
@@ -2279,7 +2433,6 @@ dependencies = [
  "secrets-server-app",
  "secrets-server-http",
  "secrets-store-tests",
- "secrets-webauthn",
  "serde",
  "serde_json",
  "thiserror 2.0.21",
@@ -2312,6 +2465,7 @@ dependencies = [
 name = "secrets-server"
 version = "0.0.0"
 dependencies = [
+ "auth-chad-core",
  "axum",
  "getrandom 0.4.3",
  "secrets-core",
@@ -2329,28 +2483,39 @@ dependencies = [
 name = "secrets-server-app"
 version = "0.0.0"
 dependencies = [
- "hmac",
+ "auth-chad-core",
+ "auth-chad-device",
+ "auth-chad-dpop",
+ "auth-chad-e2ee",
+ "auth-chad-keys",
+ "auth-chad-passkey",
+ "auth-chad-recovery",
+ "auth-chad-session",
+ "auth-chad-signup",
+ "auth-chad-testing",
  "secrets-core",
  "secrets-store-tests",
- "secrets-webauthn",
  "serde",
  "serde_json",
- "sha2 0.11.1",
  "thiserror 2.0.21",
- "zeroize",
 ]
 
 [[package]]
 name = "secrets-server-http"
 version = "0.0.0"
 dependencies = [
+ "auth-chad-core",
+ "auth-chad-dpop",
+ "auth-chad-keys",
+ "auth-chad-passkey",
+ "auth-chad-testing",
  "axum",
  "http-body-util",
+ "rand_core",
  "secrets-api",
  "secrets-core",
  "secrets-server-app",
  "secrets-store-tests",
- "secrets-webauthn",
  "serde",
  "serde_json",
  "tokio",
@@ -2362,6 +2527,8 @@ dependencies = [
 name = "secrets-store-postgres"
 version = "0.0.0"
 dependencies = [
+ "auth-chad-core",
+ "auth-chad-postgres",
  "secrets-core",
  "secrets-server-app",
  "secrets-store-tests",
@@ -2376,6 +2543,8 @@ dependencies = [
 name = "secrets-store-sqlite"
 version = "0.0.0"
 dependencies = [
+ "auth-chad-core",
+ "auth-chad-sqlite",
  "rusqlite",
  "secrets-core",
  "secrets-server-app",
@@ -2389,7 +2558,9 @@ dependencies = [
 name = "secrets-store-tests"
 version = "0.0.0"
 dependencies = [
- "rand_core",
+ "auth-chad-core",
+ "auth-chad-keys",
+ "auth-chad-testing",
  "secrets-core",
  "secrets-server-app",
 ]
@@ -2398,6 +2569,9 @@ dependencies = [
 name = "secrets-test-vectors"
 version = "0.0.0"
 dependencies = [
+ "auth-chad-core",
+ "auth-chad-e2ee",
+ "rand_core",
  "secrets-core",
  "serde_json",
 ]
@@ -2420,21 +2594,6 @@ dependencies = [
  "wasm-bindgen-futures",
  "web-sys",
  "zeroize",
-]
-
-[[package]]
-name = "secrets-webauthn"
-version = "0.0.0"
-dependencies = [
- "ciborium",
- "ed25519-dalek",
- "p256",
- "proptest",
- "secrets-core",
- "serde",
- "serde_json",
- "sha2 0.11.1",
- "thiserror 2.0.21",
 ]
 
 [[package]]
@@ -3601,26 +3760,6 @@ dependencies = [
  "quote",
  "syn 3.0.10",
  "synstructure",
-]
-
-[[package]]
-name = "zerocopy"
-version = "0.8.64"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "ed43f3060383c64b000f3c630550aebdfa9d3b76d48de32390483dd2cc7e0865"
-dependencies = [
- "zerocopy-derive",
-]
-
-[[package]]
-name = "zerocopy-derive"
-version = "0.8.64"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "a5cbd820fe3e35fb38c83b6dc7e6b1618bc46e0cd10073ae94e8d52dc468d8b9"
-dependencies = [
- "proc-macro2",
- "quote",
- "syn 2.0.119",
 ]
 
 [[package]]

@@ -1,17 +1,17 @@
 use std::borrow::Cow;
 use std::sync::Arc;
 
+use auth_chad_core::Code;
 use axum::Json;
 use axum::http::{HeaderValue, StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use secrets_api::Problem;
 use secrets_core::id::{Id, Secret};
-use secrets_server_app::{AppError, AuthError, Conflict};
+use secrets_server_app::{AppError, Conflict};
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Failure {
     App(AppError),
-    Auth(AuthError),
     BadRequest,
     NotFound,
     PayloadTooLarge,
@@ -23,12 +23,6 @@ pub enum Failure {
 impl From<AppError> for Failure {
     fn from(e: AppError) -> Self {
         Self::App(e)
-    }
-}
-
-impl From<AuthError> for Failure {
-    fn from(e: AuthError) -> Self {
-        Self::Auth(e)
     }
 }
 
@@ -53,6 +47,31 @@ const fn shape(status: StatusCode, code: &'static str, title: &'static str) -> S
 
 const fn challenge(code: &'static str, title: &'static str, value: &'static str) -> Shape {
     Shape { challenge: Some(value), ..shape(StatusCode::UNAUTHORIZED, code, title) }
+}
+
+const fn auth(code: Code) -> Shape {
+    match code {
+        Code::Unauthenticated => {
+            challenge("invalid_token", "Log in", r#"DPoP error="invalid_token", algs="ES256 EdDSA""#)
+        }
+        Code::DpopProof => challenge(
+            "invalid_dpop_proof",
+            "Invalid DPoP proof",
+            r#"DPoP error="invalid_dpop_proof", algs="ES256 EdDSA""#,
+        ),
+        Code::DpopNonce => {
+            challenge("use_dpop_nonce", "DPoP nonce required", r#"DPoP error="use_dpop_nonce", algs="ES256 EdDSA""#)
+        }
+        Code::StepUp => {
+            challenge("step_up_required", "Use your passkey again", r#"DPoP error="insufficient_user_authentication""#)
+        }
+        Code::Passkey => shape(StatusCode::FORBIDDEN, "passkey_refused", "The passkey was refused"),
+        Code::Ceremony => shape(StatusCode::BAD_REQUEST, "ceremony_invalid", "Start again: this took too long"),
+        Code::LastPasskey => shape(StatusCode::CONFLICT, "last_passkey", "An account keeps one passkey"),
+        Code::OnHold => shape(StatusCode::FORBIDDEN, "on_hold", "Not possible for 72 hours after a recovery"),
+        Code::Expired => shape(StatusCode::BAD_REQUEST, "expired_token", "Expired"),
+        code => shape(StatusCode::BAD_REQUEST, code.as_str(), "Refused"),
+    }
 }
 
 fn describe(f: Failure) -> Shape {
@@ -94,21 +113,8 @@ fn describe(f: Failure) -> Shape {
             head: Some(head),
             ..shape(StatusCode::PRECONDITION_FAILED, "log_head_mismatch", "Log head mismatch")
         },
-        Failure::App(AppError::Backend) | Failure::Auth(AuthError::Backend) => {
-            shape(StatusCode::SERVICE_UNAVAILABLE, "unavailable", "Storage unavailable")
-        }
-        Failure::Auth(AuthError::Missing) => {
-            challenge("unauthorized", "Authentication required", r#"DPoP algs="EdDSA""#)
-        }
-        Failure::Auth(AuthError::InvalidToken) => {
-            challenge("invalid_token", "Invalid access token", r#"DPoP error="invalid_token", algs="EdDSA""#)
-        }
-        Failure::Auth(AuthError::InvalidProof) => {
-            challenge("invalid_dpop_proof", "Invalid DPoP proof", r#"DPoP error="invalid_dpop_proof", algs="EdDSA""#)
-        }
-        Failure::Auth(AuthError::UseNonce) => {
-            challenge("use_dpop_nonce", "DPoP nonce required", r#"DPoP error="use_dpop_nonce", algs="EdDSA""#)
-        }
+        Failure::App(AppError::Backend) => shape(StatusCode::SERVICE_UNAVAILABLE, "unavailable", "Storage unavailable"),
+        Failure::App(AppError::Auth(code)) => auth(code),
         Failure::BadRequest => shape(StatusCode::BAD_REQUEST, "invalid_request", "Malformed request"),
         Failure::PayloadTooLarge => shape(StatusCode::PAYLOAD_TOO_LARGE, "payload_too_large", "Request body too large"),
         Failure::UnsupportedMediaType => {

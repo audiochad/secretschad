@@ -1,5 +1,5 @@
 use secrets_api::{DeviceRequestView, ScopeDto, SessionResponse};
-use secrets_client::accounts::{NewAccount, NewIdentity, Recovery, unlock};
+use secrets_client::accounts::{NewAccount, NewIdentity, Recovery, RecoveryKey, unlock};
 use secrets_client::plan::{self, Owner};
 use secrets_client::{Api, Error, Http, Identity, Pins, Request, Workspace};
 use secrets_core::id::{Id, Project, User};
@@ -16,6 +16,8 @@ pub type WebApi = Api<Fetch, BrowserClock, BrowserEntropy>;
 
 const SESSION_MAX_SECS: u64 = 12 * 60 * 60;
 const RENEWABLE_SECS: u64 = 45 * 60;
+/// A little less than the server's 15 minutes.
+const FRESH_SECS: u64 = 14 * 60;
 
 #[derive(Deserialize)]
 struct Config {
@@ -30,6 +32,7 @@ pub struct Login {
     user: Id<User>,
     credential_id: Vec<u8>,
     started: u64,
+    proved: u64,
     saved: Option<UnixTime>,
     kept: Pins,
 }
@@ -64,6 +67,7 @@ impl Login {
             user,
             credential_id: session.credential_id.clone(),
             started: BrowserClock.now().0,
+            proved: BrowserClock.now().0,
             saved: None,
         }
     }
@@ -94,6 +98,7 @@ impl Login {
             token: token.to_owned(),
             expires: expires.0,
             started: self.started,
+            proved: self.proved,
             handle: self.handle.clone(),
             user: self.user,
             credential_id: self.credential_id.clone(),
@@ -125,6 +130,7 @@ impl Login {
             user: stored.user,
             credential_id: stored.credential_id.clone(),
             started: stored.started,
+            proved: stored.proved,
             saved: Some(UnixTime(stored.expires)),
         })
     }
@@ -133,7 +139,33 @@ impl Login {
         self.api.open(id, &self.identity, &mut self.pins).await
     }
 
+    /// The server wants a recent passkey for changes of the account.
+    async fn fresh(&mut self, ctx: Ctx, action: &str) -> Result<(), Error> {
+        let now = BrowserClock.now().0;
+        if now < self.proved + FRESH_SECS {
+            return Ok(());
+        }
+        let ceremony = self.api.step_up_start(action).await?;
+        ctx.tap("Confirm this with your passkey.").await?;
+        let (signed, _) = passkey::sign(&ceremony.challenge, Some(&self.credential_id)).await?;
+        self.api.step_up_finish(action, &ceremony.ceremony, signed).await?;
+        self.proved = now;
+        self.saved = None;
+        Ok(())
+    }
+
+    pub async fn remove_passkey(&mut self, ctx: Ctx, id: &[u8]) -> Result<(), Error> {
+        self.fresh(ctx, "remove passkey").await?;
+        self.api.remove_passkey(id).await
+    }
+
+    pub async fn set_recovery(&mut self, ctx: Ctx, key: &RecoveryKey) -> Result<(), Error> {
+        self.fresh(ctx, "recovery key").await?;
+        self.api.set_recovery(&self.identity, key).await
+    }
+
     pub async fn add_passkey(&mut self, ctx: Ctx) -> Result<(), Error> {
+        self.fresh(ctx, "add passkey").await?;
         let known: Vec<Vec<u8>> = self.api.passkeys().await?.into_iter().map(|p| p.credential_id).collect();
         let options = self.api.add_passkey_start().await?;
         ctx.tap("Create the new passkey.").await?;
@@ -154,7 +186,14 @@ impl Login {
         Ok(())
     }
 
-    pub async fn approve(&mut self, code: &str, view: &DeviceRequestView, keys: &PublicKeys) -> Result<(), Error> {
+    pub async fn approve(
+        &mut self,
+        ctx: Ctx,
+        code: &str,
+        view: &DeviceRequestView,
+        keys: &PublicKeys,
+    ) -> Result<(), Error> {
+        self.fresh(ctx, "approve device").await?;
         match &view.scope {
             ScopeDto::User => self.api.approve_user_device(code, &self.identity, view, keys).await,
             ScopeDto::Machine { project_id, envs } => {

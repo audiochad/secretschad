@@ -1,17 +1,17 @@
-use rand_core::CryptoRng;
+use auth_chad_core::Draws;
+pub use auth_chad_e2ee::RecoveryKey;
+use auth_chad_e2ee::{self as e2ee, Context, Envelope, Method, RECOVERY_KID};
 use secrets_api::{
     AddPasskeyRequest, CeremonyDto, CredentialDto, InviteDto, InvitesResponse, LoginFinishRequest, MeResponse,
     NewInviteResponse, PasskeyDto, PasskeysResponse, ProjectRekeyDto, PublicKeysDto, RecoveryEnvelopeRequest,
     RecoveryFinishRequest, RecoveryStartRequest, RecoveryStartResponse, RegistrationOptionsDto, ReplaceIdentityRequest,
-    SessionResponse, SignupFinishRequest, SignupStartRequest,
+    SessionResponse, SignupFinishRequest, SignupStartRequest, StepUpFinishRequest, StepUpStartRequest,
 };
 use secrets_core::encoding::b64_encode;
-use secrets_core::envelope::{UnlockMethod, open_identity, seal_identity};
 use secrets_core::fingerprint::Fingerprint;
 use secrets_core::id::{Id, User};
 use secrets_core::keys::{KeyPair, Purpose};
 use secrets_core::ports::Clock;
-use secrets_core::recovery::RecoveryKey;
 use serde::Serialize;
 use zeroize::Zeroizing;
 
@@ -19,8 +19,6 @@ use crate::api::{Api, Call};
 use crate::plan::{self, Opened, Owner};
 use crate::ports::{Entropy, Http};
 use crate::{Error, Identity, Pins};
-
-pub const RECOVERY_KID: &str = "recovery";
 
 pub struct CreatedPasskey {
     pub id: Vec<u8>,
@@ -50,14 +48,41 @@ impl SignedPasskey {
     }
 }
 
-fn credential<R: CryptoRng>(
-    rng: &mut R,
+const NAMESPACE: &str = "secrets/v1";
+
+fn seal_identity(
+    rng: &mut impl Draws,
+    unlock: &[u8; 32],
+    user: &Id<User>,
+    kid: &str,
+    method: Method,
+    keys: &KeyPair,
+) -> Result<Envelope, Error> {
+    let user = user.encode();
+    let context = Context { namespace: NAMESPACE, user: user.as_str(), kid, method };
+    e2ee::seal(rng, unlock, context, &keys.secret_bytes()).map_err(|_| Error::Core(secrets_core::Error::Crypto))
+}
+
+fn open_identity(
+    unlock: &[u8; 32],
+    user: &Id<User>,
+    kid: &str,
+    method: Method,
+    envelope: &Envelope,
+) -> Result<KeyPair, e2ee::OpenError> {
+    let user = user.encode();
+    let context = Context { namespace: NAMESPACE, user: user.as_str(), kid, method };
+    Ok(KeyPair::from_secret_bytes(&*e2ee::open(unlock, context, envelope)?))
+}
+
+fn credential(
+    rng: &mut impl Draws,
     user: &Id<User>,
     keys: &KeyPair,
     passkey: &CreatedPasskey,
 ) -> Result<CredentialDto, Error> {
     let kid = b64_encode(&passkey.id);
-    let envelope = seal_identity(rng, &passkey.prf, user, &kid, UnlockMethod::Prf, keys)?;
+    let envelope = seal_identity(rng, &passkey.prf, user, &kid, Method::Prf, keys)?;
     Ok(CredentialDto {
         id: passkey.id.clone(),
         client_data_json: passkey.client_data_json.clone(),
@@ -66,7 +91,10 @@ fn credential<R: CryptoRng>(
     })
 }
 
-pub const PRF_INPUT: &[u8] = b"secrets/v1/passkey-prf";
+/// The input of the passkey PRF.
+pub fn prf_input() -> Vec<u8> {
+    e2ee::prf_input(NAMESPACE)
+}
 
 pub struct NewAccount {
     pub keys: KeyPair,
@@ -86,7 +114,7 @@ impl NewAccount {
         let user = &options.user_id;
         let credential = credential(&mut rng, user, &keys, passkey)?;
         let recovery_envelope =
-            seal_identity(&mut rng, recovery.as_bytes(), user, RECOVERY_KID, UnlockMethod::Recovery, &keys)?;
+            seal_identity(&mut rng, recovery.as_bytes(), user, RECOVERY_KID, Method::Recovery, &keys)?;
         let request = SignupFinishRequest {
             ceremony: options.ceremony.clone(),
             credential,
@@ -111,7 +139,7 @@ impl Recovery {
     pub fn open(start: &RecoveryStartResponse, typed: &str) -> Result<Self, Error> {
         let key = RecoveryKey::parse(typed).map_err(|_| Error::Invalid("that is not a valid recovery key"))?;
         let user = &start.registration.user_id;
-        let keys = open_identity(key.as_bytes(), user, RECOVERY_KID, UnlockMethod::Recovery, &start.envelope)
+        let keys = open_identity(key.as_bytes(), user, RECOVERY_KID, Method::Recovery, &start.envelope)
             .map_err(|_| Error::Invalid("this recovery key does not belong to this account"))?;
         Ok(Self { keys })
     }
@@ -155,7 +183,7 @@ impl NewIdentity {
 pub fn unlock(session: &SessionResponse, prf: &[u8; 32]) -> Result<Identity, Error> {
     let user: Id<User> = session.user.user_id;
     let kid = b64_encode(&session.credential_id);
-    let keys = open_identity(prf, &user, &kid, UnlockMethod::Prf, &session.envelope)
+    let keys = open_identity(prf, &user, &kid, Method::Prf, &session.envelope)
         .map_err(|_| Error::Integrity("the identity key does not open with this passkey"))?;
     Ok(Identity::User { id: user, keys })
 }
@@ -205,6 +233,16 @@ impl<H: Http, C: Clock, E: Entropy> Api<H, C, E> {
         self.discard(Call::delete(&format!("/v1/invites/{}", b64_encode(id)))).await
     }
 
+    pub async fn step_up_start(&mut self, action: &str) -> Result<CeremonyDto, Error> {
+        let body = StepUpStartRequest { action: action.into() };
+        self.answer(Call::post("/v1/step-up/start"), &body).await
+    }
+
+    pub async fn step_up_finish(&mut self, action: &str, ceremony: &str, passkey: SignedPasskey) -> Result<(), Error> {
+        let body = StepUpFinishRequest { action: action.into(), assertion: passkey.into_request(ceremony) };
+        self.submit(Call::post("/v1/step-up/finish"), &body).await
+    }
+
     pub async fn passkeys(&mut self) -> Result<Vec<PasskeyDto>, Error> {
         let list: PasskeysResponse = self.fetch(Call::get("/v1/me/passkeys")).await?;
         Ok(list.passkeys)
@@ -235,14 +273,8 @@ impl<H: Http, C: Clock, E: Entropy> Api<H, C, E> {
 
     pub async fn set_recovery(&mut self, identity: &Identity, recovery: &RecoveryKey) -> Result<(), Error> {
         let owner = Owner::of(identity)?;
-        let envelope = seal_identity(
-            &mut self.rng(),
-            recovery.as_bytes(),
-            owner.id,
-            RECOVERY_KID,
-            UnlockMethod::Recovery,
-            owner.keys,
-        )?;
+        let envelope =
+            seal_identity(&mut self.rng(), recovery.as_bytes(), owner.id, RECOVERY_KID, Method::Recovery, owner.keys)?;
         self.submit(Call::put("/v1/me/recovery"), &RecoveryEnvelopeRequest { envelope }).await
     }
 
@@ -292,9 +324,9 @@ impl<H: Http, C: Clock, E: Entropy> Api<H, C, E> {
         let user = Owner::of(identity)?.id;
         let mut rng = self.rng();
         let kid = b64_encode(&passkey.id);
-        let envelope = seal_identity(&mut rng, prf, user, &kid, UnlockMethod::Prf, &new.keys)?;
+        let envelope = seal_identity(&mut rng, prf, user, &kid, Method::Prf, &new.keys)?;
         let recovery_envelope =
-            seal_identity(&mut rng, new.recovery.as_bytes(), user, RECOVERY_KID, UnlockMethod::Recovery, &new.keys)?;
+            seal_identity(&mut rng, new.recovery.as_bytes(), user, RECOVERY_KID, Method::Recovery, &new.keys)?;
         let challenge = b64_encode(&ceremony.challenge);
         let proof = RecoveryProof { challenge: &challenge, user_id: *user };
         let body = ReplaceIdentityRequest {

@@ -1,14 +1,18 @@
+use std::sync::atomic::{AtomicU64, Ordering};
+
+use auth_chad_core::config::ConfigError;
+use auth_chad_core::policy::Policy;
+use auth_chad_core::{Config, Keys, Limits, Writes};
 use secrets_core::id::{Env, Id, Project, Secret};
 use secrets_core::keys::PublicKeys;
 use secrets_core::log::{EntryBody, Head, ProjectState, SignedEntry, replay};
 use secrets_core::ports::Clock as _;
 use secrets_core::record::{HASH_LEN, Record};
-use zeroize::Zeroizing;
 
 use crate::audit::{Actor, AuditEvent};
 use crate::error::AppError;
 use crate::policy::{self, EnvRecords, StoredWraps};
-use crate::ports::{AccessChange, Commit, KeyStore, MachineApproval, Ports, Principal, ProjectStore, Random, Wrap};
+use crate::ports::{AccessChange, Batch, Commit, KeyStore, Ports, Principal, ProjectStore, Random, Wrap};
 
 #[derive(Clone, Debug)]
 pub struct Settings {
@@ -19,6 +23,20 @@ pub struct Settings {
     pub server_version: &'static str,
 }
 
+const NAMESPACE: &str = "secrets/v1";
+
+/// Shorter than the profile of `auth-chad` where this application wants it.
+pub const LIMITS: Limits =
+    Limits { browser_idle: 60 * 60, browser_absolute: 12 * 60 * 60, device_code: 10 * 60, ..Limits::PROFILE };
+
+#[derive(Clone, PartialEq, Eq, Debug, thiserror::Error)]
+pub enum SettingsError {
+    #[error("{0}")]
+    Config(#[from] ConfigError),
+    #[error("cannot derive keys")]
+    Keys,
+}
+
 pub struct App<P: Ports> {
     pub(crate) store: P::Store,
     pub(crate) replay: P::Replay,
@@ -26,7 +44,9 @@ pub struct App<P: Ports> {
     pub(crate) random: P::Random,
     pub(crate) audit: P::Audit,
     pub(crate) settings: Settings,
-    pub(crate) nonce_key: Zeroizing<[u8; 32]>,
+    pub(crate) config: Config,
+    pub(crate) keys: Keys,
+    ticks: AtomicU64,
 }
 
 #[derive(Clone, Copy)]
@@ -72,10 +92,20 @@ impl<P: Ports> App<P> {
         clock: P::Clock,
         random: P::Random,
         audit: P::Audit,
-    ) -> Self {
-        let mut nonce_key = Zeroizing::new([0u8; 32]);
-        random.fill(nonce_key.as_mut());
-        Self { store, replay, clock, random, audit, settings, nonce_key }
+    ) -> Result<Self, SettingsError> {
+        let mut master = [0u8; 32];
+        random.fill(&mut master);
+        let keys = Keys::new(&master, NAMESPACE).map_err(|_| SettingsError::Keys)?;
+        let origins: Vec<&str> = settings.web_origins.iter().map(AsRef::as_ref).collect();
+        let config = Config::new(NAMESPACE, &settings.issuer, &settings.rp_id, &settings.rp_id, &origins)?
+            .with_limits(LIMITS)
+            .with_policy(Policy { key_bound: true, ..Policy::invite_only() });
+        Ok(Self { store, replay, clock, random, audit, settings, config, keys, ticks: AtomicU64::new(0) })
+    }
+
+    /// Orders the account events of one second.
+    pub(crate) fn tick(&self) -> u16 {
+        u16::try_from(self.ticks.fetch_add(1, Ordering::Relaxed) % 1000).unwrap_or(0)
     }
 
     pub const fn store(&self) -> &P::Store {
@@ -96,12 +126,6 @@ impl<P: Ports> App<P> {
 
     pub fn random_fill(&self, buf: &mut [u8]) {
         self.random.fill(buf);
-    }
-
-    pub(crate) fn random_bytes<const N: usize>(&self) -> [u8; N] {
-        let mut out = [0u8; N];
-        self.random.fill(&mut out);
-        out
     }
 
     pub(crate) async fn load(&self, project: &Id<Project>, who: &Principal) -> Result<Loaded, AppError> {
@@ -143,7 +167,7 @@ impl<P: Ports> App<P> {
         let access = policy::access_changes(None, &state);
         let audit = actor.changed(self.clock.now(), state.project(), entries);
         let commit = Commit { entries, wraps, access: &access, audit: &audit, ..Commit::new(state.project(), 0) };
-        self.store.commit(commit).await?;
+        self.store.commit(Batch { projects: &[commit], ..Batch::default() }).await?;
         Ok(state.head())
     }
 
@@ -156,7 +180,7 @@ impl<P: Ports> App<P> {
         wraps: &[Wrap],
         records: &[Record],
     ) -> Result<Head, AppError> {
-        self.append(who.into(), project, Some(expected_seq), entries, wraps, records, None).await
+        self.append(who.into(), project, Some(expected_seq), entries, wraps, records, Vec::new()).await
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -168,14 +192,15 @@ impl<P: Ports> App<P> {
         entries: &[SignedEntry],
         wraps: &[Wrap],
         records: &[Record],
-        approval: Option<MachineApproval<'_>>,
+        auth: Writes,
     ) -> Result<Head, AppError> {
         if entries.iter().any(|e| matches!(e.entry.body, EntryBody::MemberRekey { .. })) {
             return Err(AppError::Forbidden);
         }
         let change = Change { project, entries, wraps, records };
         let prepared = self.prepare(&actor, expected_seq, change, &[]).await?;
-        self.store.commit(Commit { approval, ..prepared.commit(change) }).await?;
+        let commit = prepared.commit(change);
+        self.store.commit(Batch { projects: &[commit], ..Batch::auth(auth) }).await?;
         Ok(prepared.after.head())
     }
 
@@ -249,7 +274,7 @@ impl<P: Ports> App<P> {
         }
         let audit = actor.wrote(self.clock.now(), project, records);
         let commit = Commit { records, audit: &audit, ..Commit::new(project, loaded.state.head().seq) };
-        Ok(self.store.commit(commit).await?)
+        Ok(self.store.commit(Batch { projects: &[commit], ..Batch::default() }).await?)
     }
 
     pub async fn project_keys(&self, who: &Principal, project: &Id<Project>) -> Result<Vec<PublicKeys>, AppError> {

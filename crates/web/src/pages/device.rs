@@ -52,7 +52,7 @@ pub fn Device(code: String) -> impl IntoView {
         let code = code.get_untracked().trim().to_uppercase();
         let Some(r) = request.get_untracked() else { return };
         ctx.run(
-            async move |login: &mut Login| login.approve(&code, &r.view, &r.keys).await,
+            async move |login: &mut Login| login.approve(ctx, &code, &r.view, &r.keys).await,
             move |()| {
                 request.set(None);
                 done.set(Some(true));

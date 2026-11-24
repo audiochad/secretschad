@@ -8,6 +8,8 @@ repository.workspace = true
 publish.workspace = true
 
 [dependencies]
+auth-chad-core.workspace = true
+auth-chad-sqlite.workspace = true
 secrets-core.workspace = true
 secrets-server-app.workspace = true
 rusqlite.workspace = true

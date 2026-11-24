@@ -11,6 +11,7 @@ publish.workspace = true
 wasm = true
 
 [dependencies]
+auth-chad-e2ee.workspace = true
 secrets-core.workspace = true
 serde.workspace = true
 

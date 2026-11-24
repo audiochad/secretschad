@@ -1,40 +1,17 @@
 use std::net::IpAddr;
 
-use secrets_core::aead::hkdf_sha256;
-use secrets_core::encoding::{aad, b64_encode};
-use secrets_core::jose::{DpopPolicy, verify_dpop};
-use secrets_core::ports::{Clock, UnixTime};
-use secrets_core::{Error, JwtError};
-use sha2::{Digest, Sha256};
-
-use secrets_core::id::{Device, Id};
-use secrets_core::jose::DpopProof;
+use auth_chad_core::{Authenticated, Code, Ctx, DeviceId, Draws, Fresh, Subject, Tenant, UserId};
+use auth_chad_dpop::{Proof, Target};
+use auth_chad_session as session;
+use secrets_core::id::{Device, Id, User};
+use secrets_core::ports::Clock as _;
 
 use crate::app::App;
-use crate::ports::{AccountStore, DeviceStore, Ports, Principal, ReplayGuard, StoreError, TokenStore};
+use crate::error::AppError;
+use crate::ports::{Ports, Principal, Random};
 
-pub const NONCE_WINDOW_SECS: u64 = 300;
-const NONCE_LEN: usize = 16;
-
-#[derive(Clone, Copy, PartialEq, Eq, Debug, thiserror::Error)]
-pub enum AuthError {
-    #[error("missing credentials")]
-    Missing,
-    #[error("invalid token")]
-    InvalidToken,
-    #[error("invalid proof")]
-    InvalidProof,
-    #[error("nonce required")]
-    UseNonce,
-    #[error("storage backend failed")]
-    Backend,
-}
-
-impl From<StoreError> for AuthError {
-    fn from(_: StoreError) -> Self {
-        Self::Backend
-    }
-}
+/// How old a login may be for a change of the account, in seconds.
+pub const SENSITIVE_SECS: u64 = 900;
 
 #[derive(Clone, Copy, Debug)]
 pub struct AuthRequest<'a> {
@@ -45,78 +22,99 @@ pub struct AuthRequest<'a> {
     pub ip: Option<IpAddr>,
 }
 
-pub fn token_hash(token: &str) -> [u8; 32] {
-    Sha256::digest(token.as_bytes()).into()
+pub(crate) const fn user_id(id: &Id<User>) -> UserId {
+    UserId(*id.as_bytes())
 }
 
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) const fn from_user(id: UserId) -> Id<User> {
+    Id::from_bytes(id.0)
+}
+
+pub(crate) const fn device_id(id: &Id<Device>) -> DeviceId {
+    DeviceId(*id.as_bytes())
+}
+
+pub(crate) const fn from_device(id: DeviceId) -> Id<Device> {
+    Id::from_bytes(id.0)
+}
+
+#[derive(Clone, Debug)]
 pub struct Caller {
-    pub principal: Principal,
-    pub device: Option<Id<Device>>,
-    pub session: Option<[u8; 16]>,
+    pub who: Authenticated,
     pub ip: Option<IpAddr>,
 }
 
-impl<P: Ports> App<P> {
-    fn nonce_at(&self, window: u64) -> String {
-        let info = aad(b"secrets/v1/dpop-nonce", &[&window.to_be_bytes()]).unwrap_or_default();
-        let prf = hkdf_sha256(self.nonce_key.as_ref(), None, &info).unwrap_or_default();
-        b64_encode(prf.get(..NONCE_LEN).unwrap_or_default())
+impl Caller {
+    pub const fn principal(&self) -> Principal {
+        match self.who.subject() {
+            Subject::User(u) => Principal::User(from_user(u)),
+            Subject::Machine(d) => Principal::Device(from_device(d)),
+        }
     }
 
-    fn window(&self) -> u64 {
-        self.clock.now().0 / NONCE_WINDOW_SECS
+    pub fn device(&self) -> Option<Id<Device>> {
+        self.who.device().map(from_device)
+    }
+
+    pub(crate) fn address(&self) -> Option<String> {
+        self.ip.map(|i| i.to_string())
+    }
+
+    pub fn user(&self) -> Result<Id<User>, AppError> {
+        self.who.user().map(from_user).map_err(Into::into)
+    }
+}
+
+/// The random source of the application, for the flows.
+pub struct Dice<'a, R>(pub(crate) &'a R);
+
+impl<R: Random> Draws for Dice<'_, R> {
+    fn fill(&mut self, _: &'static str, out: &mut [u8]) {
+        self.0.fill(out);
+    }
+}
+
+impl<P: Ports> App<P> {
+    pub(crate) fn ctx<'a>(&'a self, ip: Option<&'a str>) -> Ctx<'a> {
+        Ctx {
+            now: auth_chad_core::UnixTime(self.clock.now().0),
+            millis: self.tick(),
+            tenant: Tenant::ROOT,
+            config: &self.config,
+            keys: &self.keys,
+            ip,
+            device: None,
+        }
+    }
+
+    /// For a change by a caller: its address and device go into the event.
+    pub(crate) fn ctx_of<'a>(&'a self, caller: &Caller, ip: Option<&'a str>) -> Ctx<'a> {
+        Ctx { device: caller.who.device(), ..self.ctx(ip) }
+    }
+
+    pub(crate) const fn dice(&self) -> Dice<'_, P::Random> {
+        Dice(&self.random)
     }
 
     pub fn nonce(&self) -> String {
-        self.nonce_at(self.window())
+        auth_chad_dpop::nonce(&self.keys, self.ctx(None).now).unwrap_or_default()
     }
 
-    pub fn verify_proof(
-        &self,
-        method: &str,
-        path: &str,
-        access_token: Option<&str>,
-        proof: &str,
-    ) -> Result<DpopProof, AuthError> {
-        let issuer = &self.settings.issuer;
-        let mut htu = String::with_capacity(issuer.len() + path.len());
-        htu.push_str(issuer);
-        htu.push_str(path);
-        let window = self.window();
-        let (current, previous) = (self.nonce_at(window), self.nonce_at(window.saturating_sub(1)));
-        let nonces = [current.as_str(), previous.as_str()];
-        let policy = DpopPolicy { htm: method, htu: &htu, access_token, nonces: &nonces };
-        let checked = verify_dpop(&self.clock, proof, policy).map_err(|e| match e {
-            Error::Jwt(JwtError::Nonce) => AuthError::UseNonce,
-            _ => AuthError::InvalidProof,
-        })?;
-        let now = self.clock.now();
-        let until = UnixTime(now.0.saturating_add(2 * NONCE_WINDOW_SECS));
-        if !self.replay.first_use(&checked.jti, now, until) {
-            return Err(AuthError::InvalidProof);
-        }
-        Ok(checked)
+    pub fn verify_proof(&self, method: &str, path: &str, token: Option<&str>, proof: &str) -> Result<Proof, AppError> {
+        let target = Target { method, path, token };
+        Ok(auth_chad_dpop::verify(&self.ctx(None), &self.replay, proof, target)?)
     }
 
-    pub async fn authenticate(&self, req: AuthRequest<'_>) -> Result<Caller, AuthError> {
-        let token = req.authorization.and_then(|a| a.strip_prefix("DPoP ")).ok_or(AuthError::Missing)?;
-        let proof = req.dpop.ok_or(AuthError::Missing)?;
-        let checked = self.verify_proof(req.method, req.path, Some(token), proof)?;
-        let record = self.store.access_token(&token_hash(token)).await?.ok_or(AuthError::InvalidToken)?;
-        if record.expires <= self.clock.now() || record.jkt != checked.jkt {
-            return Err(AuthError::InvalidToken);
-        }
-        if let Some(id) = record.device
-            && self.store.device(&id).await?.is_none_or(|d| d.revoked)
-        {
-            return Err(AuthError::InvalidToken);
-        }
-        if let Principal::User(id) = record.principal
-            && self.store.user(&id).await?.is_some_and(|u| u.disabled)
-        {
-            return Err(AuthError::InvalidToken);
-        }
-        Ok(Caller { principal: record.principal, device: record.device, session: record.session, ip: req.ip })
+    pub async fn authenticate(&self, req: AuthRequest<'_>) -> Result<Caller, AppError> {
+        let missing = AppError::Auth(Code::Unauthenticated);
+        let token = req.authorization.and_then(|a| a.strip_prefix("DPoP ")).ok_or(missing)?;
+        let proof = self.verify_proof(req.method, req.path, Some(token), req.dpop.ok_or(missing)?)?;
+        let who = session::authenticate_key(&self.ctx(None), &self.store, token, &proof).await?;
+        Ok(Caller { who, ip: req.ip })
+    }
+
+    /// A passkey was used a short time ago. Otherwise the answer is `step_up_required`.
+    pub(crate) fn fresh(&self, caller: &Caller) -> Result<Fresh<SENSITIVE_SECS>, AppError> {
+        Ok(caller.who.fresh(self.ctx(None).now)?)
     }
 }

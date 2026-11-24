@@ -51,6 +51,7 @@ pub struct Stored {
     pub token: String,
     pub expires: u64,
     pub started: u64,
+    pub proved: u64,
     pub handle: String,
     pub user: secrets_core::id::Id<secrets_core::id::User>,
     #[serde(with = "secrets_core::serde_b64")]

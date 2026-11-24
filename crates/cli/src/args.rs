@@ -19,6 +19,9 @@ pub struct Cli {
     /// Answer yes to every question
     #[arg(long, global = true)]
     pub yes: bool,
+    /// JSON output, for ls, check, project ls and env ls
+    #[arg(long, global = true)]
+    pub json: bool,
     #[command(subcommand)]
     pub command: Command,
 }
@@ -34,6 +37,15 @@ pub enum RoleArg {
 pub enum AccessArg {
     Read,
     ReadWrite,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, ValueEnum)]
+pub enum Kind {
+    /// Letters and digits
+    Alnum,
+    Hex,
+    /// Base64url. The length is in characters
+    Base64url,
 }
 
 #[derive(Args)]
@@ -80,6 +92,32 @@ pub enum Command {
     Get { name: String },
     /// Set one value from a prompt or stdin
     Set { name: String },
+    /// Create a random value and store it, without showing it
+    Generate {
+        name: String,
+        #[arg(long, default_value_t = 32, value_parser = clap::value_parser!(u16).range(8..=1024))]
+        length: u16,
+        #[arg(long, default_value = "alnum")]
+        kind: Kind,
+        /// Replace an existing value
+        #[arg(long)]
+        overwrite: bool,
+    },
+    /// Ask a person to enter values in the web app, and wait for them
+    Request {
+        #[arg(required = true)]
+        names: Vec<String>,
+        /// Only print the link
+        #[arg(long)]
+        no_wait: bool,
+        /// Seconds to wait
+        #[arg(long, default_value_t = 900)]
+        timeout: u64,
+    },
+    /// Check that secrets exist: these names, or `required` in .secrets.toml
+    Check { names: Vec<String> },
+    /// Show how a coding agent works with secrets
+    Agent,
     /// Delete a secret
     Rm { name: String },
     /// Write all keys of a file
@@ -107,6 +145,9 @@ pub enum Command {
         select: Select,
         #[arg(long)]
         no_override: bool,
+        /// Replace values in the output with their names. Always on for agents
+        #[arg(long)]
+        mask: bool,
         #[arg(trailing_var_arg = true, required = true, allow_hyphen_values = true)]
         command: Vec<String>,
     },
@@ -123,7 +164,7 @@ pub enum Command {
         #[arg(long)]
         all: bool,
     },
-    /// Approve a device
+    /// Show where a person approves a device
     Approve { user_code: String },
     /// Manage machine devices
     #[command(subcommand)]

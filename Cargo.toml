@@ -15,12 +15,24 @@ publish = false
 secrets-core = { path = "crates/core" }
 secrets-api = { path = "crates/api" }
 secrets-client = { path = "crates/client" }
-secrets-webauthn = { path = "crates/webauthn" }
 secrets-server-app = { path = "crates/server-app" }
 secrets-store-tests = { path = "crates/store-tests" }
 secrets-server-http = { path = "crates/server-http" }
 secrets-store-sqlite = { path = "crates/store-sqlite" }
 secrets-store-postgres = { path = "crates/store-postgres" }
+
+auth-chad-core = { git = "https://github.com/audiochad/auth-chad", rev = "51c95480a1903e74a88454bce0755b56271cd441" }
+auth-chad-device = { git = "https://github.com/audiochad/auth-chad", rev = "51c95480a1903e74a88454bce0755b56271cd441" }
+auth-chad-dpop = { git = "https://github.com/audiochad/auth-chad", rev = "51c95480a1903e74a88454bce0755b56271cd441" }
+auth-chad-e2ee = { git = "https://github.com/audiochad/auth-chad", rev = "51c95480a1903e74a88454bce0755b56271cd441" }
+auth-chad-keys = { git = "https://github.com/audiochad/auth-chad", rev = "51c95480a1903e74a88454bce0755b56271cd441" }
+auth-chad-passkey = { git = "https://github.com/audiochad/auth-chad", rev = "51c95480a1903e74a88454bce0755b56271cd441" }
+auth-chad-recovery = { git = "https://github.com/audiochad/auth-chad", rev = "51c95480a1903e74a88454bce0755b56271cd441" }
+auth-chad-session = { git = "https://github.com/audiochad/auth-chad", rev = "51c95480a1903e74a88454bce0755b56271cd441" }
+auth-chad-signup = { git = "https://github.com/audiochad/auth-chad", rev = "51c95480a1903e74a88454bce0755b56271cd441" }
+auth-chad-sqlite = { git = "https://github.com/audiochad/auth-chad", rev = "51c95480a1903e74a88454bce0755b56271cd441" }
+auth-chad-postgres = { git = "https://github.com/audiochad/auth-chad", rev = "51c95480a1903e74a88454bce0755b56271cd441" }
+auth-chad-testing = { git = "https://github.com/audiochad/auth-chad", rev = "51c95480a1903e74a88454bce0755b56271cd441" }
 
 base64 = { version = "0.23", default-features = false, features = ["alloc"] }
 chacha20poly1305 = { version = "0.11", default-features = false, features = ["zeroize"] }
@@ -48,8 +60,6 @@ getrandom = "0.4"
 clap = { version = "4.6", default-features = false, features = ["std", "derive", "help", "usage", "error-context"] }
 ureq = { version = "3.5", default-features = false, features = ["rustls"] }
 rpassword = "7.5"
-ciborium = { version = "0.2", default-features = false, features = ["std"] }
-p256 = { version = "0.14", default-features = false, features = ["ecdsa", "std"] }
 tokio-postgres = { version = "0.7", default-features = false, features = ["runtime"] }
 tokio-postgres-rustls = { version = "0.14", default-features = false, features = ["ring", "webpki-roots"] }
 

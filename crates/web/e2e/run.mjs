@@ -66,7 +66,7 @@ function cli(args, input = "") {
 }
 function cliLive(args) {
   const c = spawn(bin("secrets-chad"), args, { cwd: dir, env: { PATH: process.env.PATH, XDG_CONFIG_HOME: join(dir, "cfg"), SECRETS_HOST: WEB } });
-  const s = { err: "", code: null, stdin: c.stdin }; c.stderr.on("data", (d) => (s.err += d)); c.on("exit", (x) => (s.code = x)); children.push(c); return s;
+  const s = { err: "", out: "", code: null, stdin: c.stdin }; c.stderr.on("data", (d) => (s.err += d)); c.stdout.on("data", (d) => (s.out += d)); c.on("exit", (x) => (s.code = x)); children.push(c); return s;
 }
 
 let recoveryKey = "", newPage;
@@ -110,9 +110,21 @@ async function screens(page) {
   row = await page.mark("#history .rows", "v1 "); await page.confirm(row + ".restore"); await until("closed", async () => !(await page.js("!!document.querySelector('#history')")));
   assert.equal(cli(["-p", "web-made", "-e", "dev", "get", "WEB_TOKEN"]).out, "hidden-from-server", "restored");
   row = await page.mark("#secrets", "OTHER"); await page.confirm(row + ".delete"); await until("deleted", async () => (await texts("#secrets strong")).join() === "WEB_TOKEN");
+  const asked = cliLive(["-p", "web-made", "-e", "dev", "request", "FIRST_ONE", "SECOND_ONE"]);
+  const askLink = (await until("request link", () => asked.out.match(/http\S+/)))[0];
+  assert.ok(askLink.startsWith(WEB + "/#/p/") && askLink.endsWith("add=FIRST_ONE,SECOND_ONE"), askLink);
+  await page.go(askLink); await page.js("location.reload()"); await sleep(300);
+  for (const [name, value] of [["FIRST_ONE", "1st"], ["SECOND_ONE", "2nd"]]) {
+    await until("asks for " + name, () => page.js(`document.querySelector("#secret-name")?.value === "${name}"`));
+    await page.type("#secret-value", value); await page.click("#save-secret"); await page.idle();
+  }
+  await until("request done", () => asked.code !== null); assert.equal(asked.code, 0, asked.err);
+  assert.equal(cli(["-p", "web-made", "-e", "dev", "get", "SECOND_ONE"]).out, "2nd");
+  for (const n of ["FIRST_ONE", "SECOND_ONE"]) assert.equal(cli(["-p", "web-made", "-e", "dev", "rm", n]).code, 0);
+  console.log("requested secrets ok");
   console.log("secret screens ok");
 
-  const base = page.base = (await page.js("location.hash")).replace(/secrets$/, ""), tab = async (p, t) => { await p.go(`${WEB}/${base}${t}`); await p.enter(); await p.idle(); };
+  const base = page.base = (await page.js("location.hash")).replace(/secrets.*$/, ""), tab = async (p, t) => { await p.go(`${WEB}/${base}${t}`); await p.enter(); await p.idle(); };
   await tab(page, "people"); await page.type("#share-handle", "@bob"); await page.click("#share-look");
   assert.equal(await page.text("#share-fingerprint"), bobPrint, "the fingerprint bob sees"); await page.click("#share"); await page.mark("#people", "@bob"); await page.idle();
   await bob.go(WEB + "/"); await bob.enter(); await bob.click(".tile"); await bob.has("#secrets li"); assert.equal(await bob.text("#role"), "writer");
@@ -252,7 +264,7 @@ try {
   await page.click("#activity"); await page.has("#events .row");
   const activity = (await page.js("[...document.querySelectorAll('#events .row span:first-child')].map((e) => e.textContent)")).reverse();
   const login2 = "Login with a passkey", pair = ["Device approved", "Device logged in"];
-  assert.deepEqual(activity, ["You created the account", login2, login2, ...pair, ...pair, "Device denied", "Invite created", "Invite created", "Invite cancelled", "New recovery key", "Passkey added", "Passkey removed", "Device revoked"]);
+  const out = "Log out"; assert.deepEqual(activity, ["You created the account", out, login2, out, login2, ...pair, ...pair, ...pair, "Device denied", "Invite created", "Invite created", "Invite cancelled", "New recovery key", "Passkey added", "Passkey removed", "Device revoked"]);
   console.log("activity ok");
 
   await page.click("#logout"); await page.has("#login");

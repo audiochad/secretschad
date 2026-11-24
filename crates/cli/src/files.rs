@@ -166,6 +166,9 @@ pub struct ProjectFile {
     pub project: String,
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub env: String,
+    /// Names that the program needs, for `check`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub required: Vec<String>,
 }
 
 pub const PROJECT_FILE: &str = ".secrets.toml";
