@@ -1,0 +1,159 @@
+use std::path::PathBuf;
+
+use clap::{Args, Parser, Subcommand, ValueEnum};
+
+use crate::export::Format;
+
+#[derive(Parser)]
+#[command(name = "secrets", version, about = "End-to-end encrypted secrets")]
+pub struct Cli {
+    /// Server host
+    #[arg(long, global = true)]
+    pub host: Option<String>,
+    /// Project ID or name
+    #[arg(long, short, global = true)]
+    pub project: Option<String>,
+    /// Environment ID or name
+    #[arg(long, short, global = true)]
+    pub env: Option<String>,
+    /// Answer yes to every question
+    #[arg(long, global = true)]
+    pub yes: bool,
+    #[command(subcommand)]
+    pub command: Command,
+}
+
+#[derive(Clone, Copy, ValueEnum)]
+pub enum RoleArg {
+    Owner,
+    Writer,
+    Reader,
+}
+
+#[derive(Clone, Copy, ValueEnum)]
+pub enum AccessArg {
+    Read,
+    ReadWrite,
+}
+
+#[derive(Args)]
+pub struct Select {
+    /// Only these names, separated by commas
+    #[arg(long, value_delimiter = ',')]
+    pub only: Vec<String>,
+    /// Prefix for every key in the output
+    #[arg(long, default_value = "")]
+    pub prefix: String,
+}
+
+#[derive(Subcommand)]
+pub enum Command {
+    /// Log this device in
+    Login {
+        #[arg(long)]
+        name: Option<String>,
+    },
+    /// Delete this device's local keys
+    Logout {
+        #[arg(long, required = true)]
+        local: bool,
+    },
+    /// Show who is logged in
+    Whoami,
+    /// Write .secrets.toml for a project and environment
+    Init,
+    /// Manage projects
+    #[command(subcommand)]
+    Project(ProjectCommand),
+    /// Manage environments
+    #[command(subcommand)]
+    Env(EnvCommand),
+    /// List secrets
+    Ls,
+    /// Print one value
+    Get { name: String },
+    /// Set one value from a prompt or stdin
+    Set { name: String },
+    /// Delete a secret
+    Rm { name: String },
+    /// Write all keys of a file
+    Import {
+        file: PathBuf,
+        #[arg(long, default_value = "env")]
+        format: Format,
+        #[arg(long)]
+        overwrite: bool,
+    },
+    /// Write secrets to stdout or a file
+    Export {
+        #[arg(long)]
+        format: Format,
+        #[arg(long)]
+        out: Option<PathBuf>,
+        #[arg(long, requires = "out")]
+        merge: bool,
+        #[command(flatten)]
+        select: Select,
+    },
+    /// Run a command with secrets in its environment
+    Run {
+        #[command(flatten)]
+        select: Select,
+        #[arg(long)]
+        no_override: bool,
+        #[arg(trailing_var_arg = true, required = true, allow_hyphen_values = true)]
+        command: Vec<String>,
+    },
+    /// Add a member
+    Share {
+        handle: String,
+        #[arg(long)]
+        role: RoleArg,
+    },
+    /// Remove a member and rotate keys
+    Unshare { handle: String },
+    /// Rotate the keys of an environment
+    Rotate {
+        #[arg(long)]
+        all: bool,
+    },
+    /// Approve a device
+    Approve { user_code: String },
+    /// Manage machine devices
+    #[command(subcommand)]
+    Device(DeviceCommand),
+    /// Verify the project log and every secret
+    Verify,
+}
+
+#[derive(Subcommand)]
+pub enum ProjectCommand {
+    /// Create a project with one environment
+    Create { name: String },
+    /// List projects
+    Ls,
+}
+
+#[derive(Subcommand)]
+pub enum EnvCommand {
+    /// Create an environment
+    Create { name: String },
+    /// List environments
+    Ls,
+}
+
+#[derive(Subcommand)]
+pub enum DeviceCommand {
+    /// Enroll this machine and print its credential after approval
+    Enroll {
+        #[arg(long)]
+        name: String,
+        #[arg(long, default_value = "read")]
+        access: AccessArg,
+        /// Write the credential to this file instead of stdout
+        #[arg(long)]
+        out: Option<PathBuf>,
+    },
+    /// Remove a machine device's grant and rotate the environment
+    Revoke { device: String },
+}

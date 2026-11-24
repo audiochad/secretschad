@@ -1,1 +1,23 @@
-fn main() {}
+mod adapters;
+mod args;
+mod commands;
+mod dotenv;
+mod error;
+mod export;
+mod files;
+
+use std::io::Write;
+use std::process::ExitCode;
+
+use clap::Parser;
+
+fn main() -> ExitCode {
+    let cli = args::Cli::parse();
+    match adapters::block_on(commands::run(cli, &|k| std::env::var(k).ok())) {
+        Ok(code) => ExitCode::from(code),
+        Err(e) => {
+            writeln!(std::io::stderr(), "secrets: {e}").ok();
+            ExitCode::from(e.code)
+        }
+    }
+}

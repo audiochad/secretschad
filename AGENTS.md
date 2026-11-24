@@ -21,7 +21,7 @@ Read `docs/spec.md` first. The spec is the contract; change it in the same PR as
   bundle; tests drive the router in memory with real DPoP proofs.
 - `crates/server`: `secrets-server`, the composition root: config (file + `SECRETS_SERVER_*`), backend choice, real
   clock and randomness, listener, graceful shutdown. Cargo features `sqlite` and `postgres` (both on by default).
-- `crates/cli`: the `secrets` CLI.
+- `crates/cli`: the `secrets` CLI, on top of `secrets-client`. Its tests run the real binary against a local server.
 - `crates/web`: the web app (Leptos CSR). Visual design is not decided yet; do not add styles.
 - `crates/test-vectors`: generates and checks `docs/test-vectors/`.
 - `xtask`: `cargo xtask ci` runs the checks for changed crates and their dependents, as CI does.

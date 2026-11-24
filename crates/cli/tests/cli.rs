@@ -1,0 +1,283 @@
+#![allow(clippy::unwrap_used, clippy::indexing_slicing)]
+
+use std::io::Write;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Output, Stdio};
+use std::sync::Arc;
+
+use secrets_client::DeviceCredential;
+use secrets_core::envelope::seal_identity_to_device;
+use secrets_core::id::{Device, Id};
+use secrets_core::keys::KeyPair;
+use secrets_core::ports::{Clock, UnixTime};
+use secrets_core::testing::SeqRng;
+use secrets_server_app::{
+    AccountStore, App, DeviceOwner, DeviceRecord, DeviceRequest, DeviceStore, KeyStore, MemoryReplayGuard, NewUser,
+    PasskeyRecord, Ports, Random, Scope, Settings, UserRecord,
+};
+use secrets_server_http::{HttpOptions, NoLog, RateLimits, router_with};
+use secrets_store_tests::MemStore;
+use secrets_store_tests::fixtures::Person;
+
+struct Real;
+
+impl Clock for Real {
+    fn now(&self) -> UnixTime {
+        UnixTime(std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs())
+    }
+}
+
+impl Random for Real {
+    fn fill(&self, buf: &mut [u8]) {
+        getrandom::fill(buf).unwrap();
+    }
+}
+
+struct TestPorts;
+
+impl Ports for TestPorts {
+    type Store = Arc<MemStore>;
+    type Replay = MemoryReplayGuard;
+    type Clock = Real;
+    type Random = Real;
+}
+
+struct World {
+    _rt: tokio::runtime::Runtime,
+    store: Arc<MemStore>,
+    issuer: String,
+    dir: PathBuf,
+}
+
+impl Drop for World {
+    fn drop(&mut self) {
+        std::fs::remove_dir_all(&self.dir).ok();
+    }
+}
+
+fn world(name: &str) -> World {
+    let rt = tokio::runtime::Builder::new_multi_thread().worker_threads(1).enable_all().build().unwrap();
+    let store = Arc::new(MemStore::default());
+    let listener = rt.block_on(tokio::net::TcpListener::bind("127.0.0.1:0")).unwrap();
+    let issuer = format!("http://{}", listener.local_addr().unwrap());
+    let settings = Settings {
+        issuer: issuer.as_str().into(),
+        web_app: issuer.as_str().into(),
+        web_origins: vec![issuer.as_str().into()].into(),
+        rp_id: "127.0.0.1".into(),
+        server_version: "0",
+    };
+    let app = Arc::new(App::<TestPorts>::new(settings, Arc::clone(&store), MemoryReplayGuard::default(), Real, Real));
+    let options = HttpOptions {
+        rate_limits: RateLimits { auth_per_minute: 10_000, writes_per_minute: 10_000 },
+        ..HttpOptions::default()
+    };
+    let routes = router_with(app, options, NoLog);
+    rt.spawn(async move { axum::serve(listener, routes).await.is_ok() });
+    let dir = std::env::temp_dir().join(format!("secrets-cli-{name}-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    World { _rt: rt, store, issuer, dir }
+}
+
+impl World {
+    fn device_for(&self, n: u8, handle: &str) -> String {
+        let person = Person::new(n);
+        let keys = KeyPair::generate(&mut SeqRng(n.wrapping_mul(31)));
+        let id: Id<Device> = Id::from_bytes([n + 100; 16]);
+        secrets_store_tests::block_on(async {
+            let s = &self.store;
+            s.put_keys(&person.public()).await.unwrap();
+            s.put_keys(&keys.public()).await.unwrap();
+            let env = secrets_core::envelope::IdentityEnvelope {
+                salt: [0; 32],
+                nonce: [0; 24],
+                ciphertext: [0; 64],
+                tag: [0; 16],
+            };
+            let user = UserRecord {
+                id: person.id,
+                handle: handle.into(),
+                display_name: handle.into(),
+                fpr: person.public().fingerprint(),
+                created: UnixTime(1),
+                disabled: false,
+            };
+            let passkey = PasskeyRecord {
+                credential_id: vec![n],
+                user: person.id,
+                public_key: vec![],
+                sign_count: 0,
+                prf_salt: [0; 32],
+                envelope: env,
+                created: UnixTime(1),
+            };
+            s.create_invite(&[n; 32], UnixTime(u64::MAX / 4)).await.unwrap();
+            s.create_user(NewUser { user: &user, passkey: &passkey, recovery: &env, invite: &[n; 32] }).await.unwrap();
+            let fpr = keys.public().fingerprint();
+            let request = DeviceRequest {
+                device_id: id,
+                scope: Scope::User,
+                name: "laptop".into(),
+                fpr,
+                client_info: String::new(),
+                created: 1,
+                expires: u64::MAX / 4,
+            };
+            s.create_device_request(&[n; 32], &[n + 1; 32], &request).await.unwrap();
+            let device = DeviceRecord {
+                id,
+                owner: DeviceOwner::User(person.id),
+                name: "laptop".into(),
+                fpr,
+                created: UnixTime(1),
+                revoked: false,
+            };
+            let sealed =
+                seal_identity_to_device(&mut SeqRng(9), &keys.public().enc, &person.id, &id, &person.keys).unwrap();
+            s.approve_user_device(&[n + 1; 32], &device, &sealed).await.unwrap();
+        });
+        DeviceCredential { issuer: self.issuer.clone(), device: id, keys }.encode().unwrap().to_string()
+    }
+
+    fn run(&self, device: &str, args: &[&str], stdin: &str) -> Output {
+        let config = self.dir.join(format!("config-{}", device.len() + usize::from(device.as_bytes()[30])));
+        let mut child = Command::new(env!("CARGO_BIN_EXE_secrets"))
+            .args(args)
+            .current_dir(&self.dir)
+            .env_clear()
+            .env("PATH", std::env::var("PATH").unwrap_or_default())
+            .env("XDG_CONFIG_HOME", config)
+            .env("SECRETS_DEVICE", device)
+            .env("SECRETS_HOST", &self.issuer)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        child.stdin.take().unwrap().write_all(stdin.as_bytes()).ok();
+        child.wait_with_output().unwrap()
+    }
+
+    fn ok(&self, device: &str, args: &[&str], stdin: &str) -> String {
+        let out = self.run(device, args, stdin);
+        assert!(out.status.success(), "{args:?}: {}", String::from_utf8_lossy(&out.stderr));
+        String::from_utf8(out.stdout).unwrap()
+    }
+
+    fn code(&self, device: &str, args: &[&str], stdin: &str) -> i32 {
+        self.run(device, args, stdin).status.code().unwrap()
+    }
+}
+
+fn mode(path: &Path) -> u32 {
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::metadata(path).unwrap().permissions().mode() & 0o777
+}
+
+#[cfg(unix)]
+#[test]
+fn everyday_use() {
+    let w = world("everyday");
+    let jane = w.device_for(1, "jane");
+    let created = w.ok(&jane, &["project", "create", "shop", "--env", "production"], "");
+    let (project, env) = created.trim().split_once('\t').unwrap();
+    assert!(w.ok(&jane, &["project", "ls"], "").starts_with("shop\tprj_"));
+    w.ok(&jane, &["init", "-p", "shop", "-e", "production"], "");
+    let file = std::fs::read_to_string(w.dir.join(".secrets.toml")).unwrap();
+    assert!(file.contains(project) && file.contains(env));
+
+    w.ok(&jane, &["set", "DB_URL"], "postgres://u:p$@h/\"x\"\n");
+    w.ok(&jane, &["set", "API_KEY"], "two\nlines");
+    assert_eq!(w.ok(&jane, &["get", "DB_URL"], ""), "postgres://u:p$@h/\"x\"");
+    assert_eq!(w.code(&jane, &["set", "A=b"], ""), 2);
+    assert_eq!(w.code(&jane, &["get", "NOPE"], ""), 5);
+    assert_eq!(w.code(&jane, &["get", "DB_URL", "-e", "nope"], ""), 5);
+    assert_eq!(w.code(&jane, &["bogus"], ""), 2);
+    let ls = w.ok(&jane, &["ls"], "");
+    assert!(ls.contains("API_KEY\tv1") && !ls.contains("postgres"));
+
+    let env_text = "API_KEY=\"two\\nlines\"\nDB_URL=\"postgres://u:p\\$@h/\\\"x\\\"\"\n";
+    assert_eq!(w.ok(&jane, &["export", "--format", "env"], ""), env_text);
+    let target = w.dir.join(".env");
+    std::fs::write(&target, "# mine\nDB_URL=old # note\nKEEP=1\n").unwrap();
+    w.ok(&jane, &["export", "--format", "env", "--out", ".env", "--merge"], "");
+    let merged = std::fs::read_to_string(&target).unwrap();
+    assert!(merged.starts_with("# mine\nDB_URL=\"postgres://u:p\\$@h/\\\"x\\\"\" # note\nKEEP=1\n# added by secrets "));
+    assert_eq!(mode(&target), 0o600);
+    std::fs::write(&target, "broken line\n").unwrap();
+    assert_eq!(w.code(&jane, &["export", "--format", "env", "--out", ".env", "--merge"], ""), 1);
+    assert_eq!(std::fs::read_to_string(&target).unwrap(), "broken line\n");
+    assert_eq!(w.code(&jane, &["export", "--format", "docker"], ""), 1);
+    assert_eq!(
+        w.ok(&jane, &["export", "--format", "json", "--only", "API_KEY", "--prefix", "X_"], ""),
+        "{\n  \"X_API_KEY\": \"two\\nlines\"\n}\n"
+    );
+
+    let script = "printf '%s|%s' \"$DB_URL\" \"${SECRETS_DEVICE-unset}\"";
+    assert_eq!(w.ok(&jane, &["run", "--", "sh", "-c", script], ""), "postgres://u:p$@h/\"x\"|unset");
+    assert_eq!(w.code(&jane, &["run", "--", "sh", "-c", "exit 42"], ""), 42);
+
+    std::fs::write(w.dir.join("in.env"), "API_KEY=new\nNEW='v'\n").unwrap();
+    w.ok(&jane, &["import", "in.env"], "");
+    assert_eq!(w.ok(&jane, &["get", "API_KEY"], ""), "two\nlines");
+    w.ok(&jane, &["import", "in.env", "--overwrite"], "");
+    assert_eq!(w.ok(&jane, &["get", "API_KEY"], ""), "new");
+    w.ok(&jane, &["rm", "NEW"], "");
+    assert_eq!(w.code(&jane, &["get", "NEW"], ""), 5);
+    w.ok(&jane, &["set", "NEW"], "again");
+    w.ok(&jane, &["rotate"], "");
+    assert_eq!(w.ok(&jane, &["get", "NEW"], ""), "again");
+    assert!(w.ok(&jane, &["verify"], "").starts_with("OK: 4 log entries, 3 secrets"));
+}
+
+#[cfg(unix)]
+#[test]
+fn sharing_and_roles() {
+    let w = world("sharing");
+    let (jane, bob) = (w.device_for(1, "jane"), w.device_for(2, "bob"));
+    w.ok(&jane, &["project", "create", "shop", "--env", "production"], "");
+    let at = ["-p", "shop", "-e", "production"];
+    let with = |args: &[&'static str]| [args, &at[..]].concat();
+    w.ok(&jane, &with(&["set", "A"]), "1");
+    assert_eq!(w.code(&bob, &with(&["get", "A"]), ""), 5);
+    assert_eq!(w.code(&jane, &with(&["share", "@bob", "--role", "reader"]), ""), 2, "needs a confirmation");
+    w.ok(&jane, &with(&["share", "@bob", "--role", "reader", "--yes"]), "");
+    assert_eq!(w.ok(&bob, &with(&["get", "A"]), ""), "1");
+    assert_eq!(w.code(&bob, &with(&["set", "A"]), "2"), 4);
+    assert_eq!(w.code(&bob, &with(&["env", "create", "x"]), ""), 1);
+    w.ok(&jane, &with(&["unshare", "@bob", "--yes"]), "");
+    assert_eq!(w.code(&bob, &with(&["get", "A"]), ""), 5);
+    assert_eq!(w.ok(&jane, &with(&["get", "A"]), ""), "1");
+    assert_eq!(w.code("sdc1_bogus_credential_that_is_long_enough", &with(&["get", "A"]), ""), 1);
+}
+
+#[cfg(unix)]
+#[test]
+fn a_rolled_back_server_gives_exit_code_6() {
+    let w = world("rollback");
+    let jane = w.device_for(1, "jane");
+    w.ok(&jane, &["project", "create", "shop", "--env", "production"], "");
+    let get = ["get", "A", "-p", "shop", "-e", "production"];
+    w.ok(&jane, &["set", "A", "-p", "shop", "-e", "production"], "1");
+    w.ok(&jane, &get, "");
+    let state: Vec<PathBuf> =
+        walk(&w.dir).into_iter().filter(|p| p.to_string_lossy().ends_with(".pins.json")).collect();
+    assert_eq!(state.len(), 1);
+    assert_eq!(mode(&state[0]), 0o600);
+    let pins = std::fs::read_to_string(&state[0]).unwrap();
+    std::fs::write(&state[0], pins.replace("\"seq\":3", "\"seq\":9")).unwrap();
+    assert_eq!(w.code(&jane, &get, ""), 6);
+    std::fs::write(&state[0], pins.replace("\"version\":1", "\"version\":2")).unwrap();
+    assert_eq!(w.code(&jane, &get, ""), 6);
+    std::fs::write(&state[0], "damaged").unwrap();
+    assert_eq!(w.code(&jane, &get, ""), 6);
+}
+
+fn walk(dir: &Path) -> Vec<PathBuf> {
+    let mut out = Vec::new();
+    for e in std::fs::read_dir(dir).unwrap() {
+        let p = e.unwrap().path();
+        if p.is_dir() { out.extend(walk(&p)) } else { out.push(p) }
+    }
+    out
+}

@@ -45,6 +45,9 @@ tower-http = { version = "0.7", default-features = false }
 http-body-util = "0.1"
 toml = { version = "1", default-features = false, features = ["parse", "serde"] }
 getrandom = "0.4"
+clap = { version = "4.6", default-features = false, features = ["std", "derive", "help", "usage", "error-context"] }
+ureq = { version = "3.5", default-features = false, features = ["rustls"] }
+rpassword = "7.5"
 ciborium = { version = "0.2", default-features = false, features = ["std"] }
 p256 = { version = "0.14", default-features = false, features = ["ecdsa", "std"] }
 tokio-postgres = { version = "0.7", default-features = false, features = ["runtime"] }
