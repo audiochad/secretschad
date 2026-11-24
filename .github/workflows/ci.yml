@@ -16,6 +16,7 @@ env:
   CARGO_TERM_COLOR: always
   CARGO_INCREMENTAL: 0
   RUST_TOOLCHAIN: "1.100.0"
+  GITHUB_HOST_KEY: "github.com ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIOMqqnkVzrm0SdG6UOoqKLsabgH5C9okWi0dh2l9GKJl"
 
 jobs:
   plan:
@@ -27,14 +28,19 @@ jobs:
       - uses: actions/checkout@v5
         with:
           fetch-depth: 0
-      # auth-chad is private for now. Remove this step and the secret when it is public.
+      # auth-chad is private for now: a read-only deploy key. Remove this step and the secret when it is public.
       - env:
-          TOKEN: ${{ secrets.AUTH_CHAD_READ }}
+          KEY: ${{ secrets.AUTH_CHAD_READ }}
         run: |
-          if [ -n "$TOKEN" ]; then
-            git config --global url."https://x-access-token:$TOKEN@github.com/audiochad/auth-chad".insteadOf \
-              "https://github.com/audiochad/auth-chad"
-          fi
+          [ -n "$KEY" ] || exit 0
+          ssh-agent -a "$RUNNER_TEMP/agent.sock" > /dev/null
+          export SSH_AUTH_SOCK="$RUNNER_TEMP/agent.sock"
+          printf '%s\n' "$KEY" | ssh-add -q -
+          printf '%s\n' "$GITHUB_HOST_KEY" > "$RUNNER_TEMP/known_hosts"
+          echo "SSH_AUTH_SOCK=$SSH_AUTH_SOCK" >> "$GITHUB_ENV"
+          git config --global core.sshCommand "ssh -o UserKnownHostsFile=$RUNNER_TEMP/known_hosts"
+          git config --global url."ssh://git@github.com/audiochad/auth-chad".insteadOf \
+            "https://github.com/audiochad/auth-chad"
       - uses: dtolnay/rust-toolchain@master
         with:
           toolchain: ${{ env.RUST_TOOLCHAIN }}
@@ -78,14 +84,19 @@ jobs:
       SECRETS_TEST_PG: ${{ matrix.postgres && 'postgres://postgres:test@localhost:5432/secrets_test' || '' }}
     steps:
       - uses: actions/checkout@v5
-      # auth-chad is private for now. Remove this step and the secret when it is public.
+      # auth-chad is private for now: a read-only deploy key. Remove this step and the secret when it is public.
       - env:
-          TOKEN: ${{ secrets.AUTH_CHAD_READ }}
+          KEY: ${{ secrets.AUTH_CHAD_READ }}
         run: |
-          if [ -n "$TOKEN" ]; then
-            git config --global url."https://x-access-token:$TOKEN@github.com/audiochad/auth-chad".insteadOf \
-              "https://github.com/audiochad/auth-chad"
-          fi
+          [ -n "$KEY" ] || exit 0
+          ssh-agent -a "$RUNNER_TEMP/agent.sock" > /dev/null
+          export SSH_AUTH_SOCK="$RUNNER_TEMP/agent.sock"
+          printf '%s\n' "$KEY" | ssh-add -q -
+          printf '%s\n' "$GITHUB_HOST_KEY" > "$RUNNER_TEMP/known_hosts"
+          echo "SSH_AUTH_SOCK=$SSH_AUTH_SOCK" >> "$GITHUB_ENV"
+          git config --global core.sshCommand "ssh -o UserKnownHostsFile=$RUNNER_TEMP/known_hosts"
+          git config --global url."ssh://git@github.com/audiochad/auth-chad".insteadOf \
+            "https://github.com/audiochad/auth-chad"
       - uses: dtolnay/rust-toolchain@master
         with:
           toolchain: ${{ env.RUST_TOOLCHAIN }}
@@ -108,14 +119,19 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v5
-      # auth-chad is private for now. Remove this step and the secret when it is public.
+      # auth-chad is private for now: a read-only deploy key. Remove this step and the secret when it is public.
       - env:
-          TOKEN: ${{ secrets.AUTH_CHAD_READ }}
+          KEY: ${{ secrets.AUTH_CHAD_READ }}
         run: |
-          if [ -n "$TOKEN" ]; then
-            git config --global url."https://x-access-token:$TOKEN@github.com/audiochad/auth-chad".insteadOf \
-              "https://github.com/audiochad/auth-chad"
-          fi
+          [ -n "$KEY" ] || exit 0
+          ssh-agent -a "$RUNNER_TEMP/agent.sock" > /dev/null
+          export SSH_AUTH_SOCK="$RUNNER_TEMP/agent.sock"
+          printf '%s\n' "$KEY" | ssh-add -q -
+          printf '%s\n' "$GITHUB_HOST_KEY" > "$RUNNER_TEMP/known_hosts"
+          echo "SSH_AUTH_SOCK=$SSH_AUTH_SOCK" >> "$GITHUB_ENV"
+          git config --global core.sshCommand "ssh -o UserKnownHostsFile=$RUNNER_TEMP/known_hosts"
+          git config --global url."ssh://git@github.com/audiochad/auth-chad".insteadOf \
+            "https://github.com/audiochad/auth-chad"
       - uses: taiki-e/install-action@v2
         with:
           tool: cargo-deny
