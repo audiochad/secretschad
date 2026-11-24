@@ -276,8 +276,10 @@ Unlock methods:
    - Registration requires an authenticator that supports PRF. If the authenticator does not return PRF output, the
      web app refuses the registration and explains why.
 2. **Recovery key.** `unlock_secret` is the 32-byte recovery key. One envelope. The recovery key is shown to the user
-   once, at signup, as 52 base32 characters in groups of 4, with a checksum (last 4 characters = base32 of the first 2
-   bytes of SHA-256 of the key). The user can replace it later from the web app (new envelope, old one deleted).
+   once, at signup, as 56 upper-case Crockford base32 characters in 14 groups of 4, joined by `-`: 52 characters for
+   the key, then 4 for a checksum (the first 2 bytes of SHA-256 of the key). Each part is encoded most significant bit
+   first and padded with zero bits. A client that reads a recovery key ignores case, `-` and white space, reads `O` as
+   `0` and `I`/`L` as `1`, and rejects a wrong length, non-zero padding bits or a wrong checksum. The user can replace it later from the web app (new envelope, old one deleted).
 3. **User device.** When a user device is approved, the approving browser seals the identity private key to the
    device's X25519 public key with HPKE (`info = AAD("secrets/v1/identity-to-device", user_id, device_id)`). One
    envelope per user device.

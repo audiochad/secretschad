@@ -6,6 +6,7 @@ use secrets_core::keys::{KeyPair, PublicKeys, Purpose};
 use secrets_core::log::{Access, EntryBody, Head, RotateReason, Rotation, SignedEntry, replay, sign_entry};
 use secrets_core::ports::{FixedClock, UnixTime};
 use secrets_core::record::{EnvSubkeys, RecordContext, Writer, seal_record};
+use secrets_core::recovery::RecoveryKey;
 use secrets_core::{Error, LogError};
 use serde_json::{Value, json};
 
@@ -54,7 +55,11 @@ pub fn encoding() -> Value {
             })
         })
         .collect();
-    json!({ "aad": aad_cases, "ids": id_cases, "fingerprints": fpr_cases })
+    let recovery_cases: Vec<Value> = [[0u8; 32], [0xff; 32], seq::<32>(0x90)]
+        .into_iter()
+        .map(|k| json!({ "key_b64": b64_encode(&k), "display": RecoveryKey::from_bytes(k).display().as_str() }))
+        .collect();
+    json!({ "aad": aad_cases, "ids": id_cases, "fingerprints": fpr_cases, "recovery_keys": recovery_cases })
 }
 
 pub fn signing() -> Value {

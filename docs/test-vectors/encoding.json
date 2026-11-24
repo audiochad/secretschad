@@ -50,5 +50,19 @@
       "bytes_b64": "AQIDBAUGBwgJCgsMDQ4PEA",
       "project_id": "prj_01081g81860w40j2gb1g6gw3rg"
     }
+  ],
+  "recovery_keys": [
+    {
+      "display": "0000-0000-0000-0000-0000-0000-0000-0000-0000-0000-0000-0000-0000-CSM0",
+      "key_b64": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"
+    },
+    {
+      "display": "ZZZZ-ZZZZ-ZZZZ-ZZZZ-ZZZZ-ZZZZ-ZZZZ-ZZZZ-ZZZZ-ZZZZ-ZZZZ-ZZZZ-ZZZG-NYB0",
+      "key_b64": "__________________________________________8"
+    },
+    {
+      "display": "J28S-54WM-JPB9-F64S-KADS-S7CY-KYGA-38N3-MJJT-D9X8-N6NA-QB5D-NTQG-5YXG",
+      "key_b64": "kJGSk5SVlpeYmZqbnJ2en6ChoqOkpaanqKmqq6ytrq8"
+    }
   ]
 }

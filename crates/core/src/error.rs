@@ -26,6 +26,8 @@ pub enum Error {
     ValueTooLong,
     #[error("integrity check failed")]
     Integrity,
+    #[error("checksum mismatch")]
+    Checksum,
     #[error("invalid project log: {0}")]
     Log(#[from] LogError),
 }
