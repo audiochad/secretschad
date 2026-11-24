@@ -324,6 +324,24 @@ pub struct UserKeysResponse {
 }
 
 #[derive(Clone, PartialEq, Eq, Debug, Serialize, Deserialize)]
+pub struct ProjectRekeyDto {
+    pub project_id: Id<Project>,
+    #[serde(flatten)]
+    pub change: AppendLogRequest,
+}
+
+#[derive(Clone, PartialEq, Eq, Debug, Serialize, Deserialize)]
+pub struct ReplaceIdentityRequest {
+    pub assertion: LoginFinishRequest,
+    pub identity: PublicKeysDto,
+    #[serde(with = "secrets_core::serde_b64::array")]
+    pub signature: [u8; 64],
+    pub envelope: IdentityEnvelope,
+    pub recovery_envelope: IdentityEnvelope,
+    pub projects: Vec<ProjectRekeyDto>,
+}
+
+#[derive(Clone, PartialEq, Eq, Debug, Serialize, Deserialize)]
 pub struct DeviceDto {
     pub device_id: Id<Device>,
     pub device_name: String,

@@ -7,20 +7,21 @@ use axum::http::{HeaderMap, StatusCode};
 use secrets_api::{
     AddPasskeyRequest, CeremonyDto, CredentialDto, LoginFinishRequest, PasskeyDto, PasskeysResponse, PublicKeysDto,
     RecoveryEnvelopeRequest, RecoveryFinishRequest, RecoveryStartRequest, RecoveryStartResponse,
-    RegistrationOptionsDto, RenewResponse, SessionResponse, SignupFinishRequest, SignupStartRequest, UserDto,
-    UserKeysResponse,
+    RegistrationOptionsDto, RenewResponse, ReplaceIdentityRequest, SessionResponse, SignupFinishRequest,
+    SignupStartRequest, UserDto, UserKeysResponse,
 };
 use secrets_core::encoding::b64_decode;
 use secrets_core::jose::DpopProof;
 use secrets_core::keys::PublicKeys;
 use secrets_server_app::{
-    App, AppError, AssertionData, AuthError, NewCredential, Ports, RegistrationOptions, SESSION_TOKEN_TTL_SECS,
-    SessionGrant, UserRecord,
+    App, AppError, AssertionData, AuthError, NewCredential, NewIdentity, Ports, ProjectRekey, RegistrationOptions,
+    SESSION_TOKEN_TTL_SECS, SessionGrant, UserRecord,
 };
 
 use crate::Fail;
 use crate::error::ApiError;
 use crate::extract::{Authed, Body, dpop_header};
+use crate::routes::to_wrap;
 
 type St<P> = State<Arc<App<P>>>;
 type Result<T> = core::result::Result<T, ApiError>;
@@ -70,6 +71,16 @@ fn credential(c: &CredentialDto) -> NewCredential<'_> {
     }
 }
 
+fn assertion(r: &LoginFinishRequest) -> AssertionData<'_> {
+    AssertionData {
+        credential_id: &r.credential_id,
+        user_handle: &r.user_handle,
+        client_data_json: &r.client_data_json,
+        authenticator_data: &r.authenticator_data,
+        signature: &r.signature,
+    }
+}
+
 pub async fn invite<P: Ports>(State(s): St<P>, Path(token): Path<String>) -> Result<StatusCode> {
     s.check_invite(&token).await.map_err(|e| s.fail(e))?;
     Ok(StatusCode::NO_CONTENT)
@@ -108,14 +119,7 @@ pub async fn login_finish<P: Ports>(
     Body(req): Body<LoginFinishRequest>,
 ) -> Result<Json<SessionResponse>> {
     let checked = proof(&s, &headers, "/v1/login/finish", None)?;
-    let data = AssertionData {
-        credential_id: &req.credential_id,
-        user_handle: &req.user_handle,
-        client_data_json: &req.client_data_json,
-        authenticator_data: &req.authenticator_data,
-        signature: &req.signature,
-    };
-    s.login_finish(&req.ceremony, &data, &checked).await.map(session).map_err(|e| s.fail(e))
+    s.login_finish(&req.ceremony, &assertion(&req), &checked).await.map(session).map_err(|e| s.fail(e))
 }
 
 pub async fn recovery_start<P: Ports>(
@@ -188,6 +192,40 @@ pub async fn remove_passkey<P: Ports>(
 ) -> Result<StatusCode> {
     let id = b64_decode(&id).map_err(|_| s.fail(AppError::NotFound))?;
     s.remove_passkey(&caller, &id).await.map_err(|e| s.fail(e))?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+pub async fn replace_identity_start<P: Ports>(State(s): St<P>, Authed(caller): Authed) -> Result<Json<CeremonyDto>> {
+    let c = s.replace_identity_start(&caller).map_err(|e| s.fail(e))?;
+    Ok(Json(CeremonyDto { ceremony: c.token, challenge: c.challenge }))
+}
+
+pub async fn replace_identity<P: Ports>(
+    State(s): St<P>,
+    Authed(caller): Authed,
+    Body(req): Body<ReplaceIdentityRequest>,
+) -> Result<StatusCode> {
+    let keys = PublicKeys::try_from(&req.identity).map_err(|e| s.fail(AppError::Invalid(e)))?;
+    let projects: Vec<ProjectRekey> = req
+        .projects
+        .into_iter()
+        .map(|p| ProjectRekey {
+            project: p.project_id,
+            wraps: p.change.wraps.iter().map(to_wrap).collect(),
+            entries: p.change.entries,
+            records: p.change.records,
+        })
+        .collect();
+    let new = NewIdentity {
+        keys,
+        signature: req.signature,
+        envelope: req.envelope,
+        recovery: req.recovery_envelope,
+        projects: &projects,
+    };
+    s.replace_identity(&caller, &req.assertion.ceremony, &assertion(&req.assertion), new)
+        .await
+        .map_err(|e| s.fail(e))?;
     Ok(StatusCode::NO_CONTENT)
 }
 

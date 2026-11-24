@@ -637,3 +637,66 @@ fn the_project_id_is_bound_to_its_first_owner() {
     let own_id = Person { id: p.a.id, keys: KeyPair::from_secret_bytes(&p.b.keys.secret_bytes()) };
     assert_eq!(forge(&own_id, p.a.id, p.b.fpr(), [0; 32]), Some(LogError::Project.into()), "another key");
 }
+
+fn rekey(who: &Person, new: &Person, rotations: Vec<Rotation>) -> EntryBody {
+    EntryBody::MemberRekey { user_id: who.id, identity_fpr: new.fpr(), rotations }
+}
+
+fn rotate_to(epoch: u32, reason: RotateReason) -> EntryBody {
+    EntryBody::Rotate { env_id: ENV, epoch, reason, key_commitment: [0; 32] }
+}
+
+#[test]
+fn an_owner_replaces_their_key_and_rotates_with_the_new_one() {
+    let p = people();
+    let mut log = Log::new(&p);
+    let new = Person { id: p.a.id, keys: KeyPair::generate(&mut SeqRng(230)) };
+    log.dir.push(new.keys.public());
+    let due = vec![Rotation { env_id: ENV, epoch: 2 }];
+    let body = rekey(&p.a, &new, due.clone());
+    let removal = rotate_to(2, RotateReason::Removal);
+    assert_eq!(log.commit(&[(&p.a, body.clone())]), log_err(LogError::PendingRotation));
+    let no_rotation = rekey(&p.a, &new, vec![]);
+    assert_eq!(log.commit(&[(&p.a, no_rotation), (&new, removal.clone())]), log_err(LogError::Inconsistent));
+    assert_eq!(log.commit(&[(&p.a, body.clone()), (&p.a, removal.clone())]), Err(Error::BadSignature), "old key");
+    assert_eq!(log.commit(&[(&new, body.clone()), (&new, removal.clone())]), Err(Error::BadSignature), "new key only");
+    let same = rekey(&p.a, &p.a, due);
+    assert_eq!(log.commit(&[(&p.a, same), (&p.a, removal.clone())]), log_err(LogError::Inconsistent));
+    log.commit(&[(&p.a, body), (&new, removal)]).unwrap();
+    assert_eq!(log.state.member(&p.a.id).map(|m| (m.fpr, m.role)), Some((new.fpr(), Role::Owner)));
+    assert_eq!(log.state.env(&ENV).map(|e| (e.epoch, e.status)), Some((2, EnvStatus::Active)));
+    let rename = EntryBody::ProjectRename { project_name: "x".into() };
+    assert_eq!(log.commit(&[(&p.a, rename.clone())]), Err(Error::BadSignature));
+    log.commit(&[(&new, rename)]).unwrap();
+    assert_eq!(replay(&log.entries, log.dir.as_slice()).unwrap().head(), log.state.head());
+
+    let writer = Writer::User(p.a.id);
+    let head = log.state.head().seq;
+    let ok = |epoch, seq, keys: &PublicKeys| log.state.authorize_record(&record(writer, ENV, epoch, seq), keys).is_ok();
+    assert!(ok(1, 3, &p.a.keys.public()), "old records stay valid");
+    assert!(!ok(1, 3, &new.keys.public()) && !ok(2, head, &p.a.keys.public()));
+    assert!(ok(2, head, &new.keys.public()));
+}
+
+#[test]
+fn other_members_replace_their_key_and_wait_for_an_owner() {
+    let p = people();
+    let mut log = Log::new(&p);
+    log.add(&p.a, &p.b, Role::Writer).unwrap();
+    let new = Person { id: p.b.id, keys: KeyPair::generate(&mut SeqRng(231)) };
+    log.dir.push(new.keys.public());
+    let due = vec![Rotation { env_id: ENV, epoch: 2 }];
+    assert_eq!(log.commit(&[(&p.a, rekey(&p.b, &new, vec![]))]), log_err(LogError::Forbidden), "only for yourself");
+    assert_eq!(log.commit(&[(&p.outsider, rekey(&p.outsider, &new, vec![]))]), log_err(LogError::NotMember));
+    assert_eq!(log.commit(&[(&p.b, rekey(&p.b, &new, due))]), log_err(LogError::Inconsistent));
+    log.commit(&[(&p.b, rekey(&p.b, &new, vec![]))]).unwrap();
+    assert_eq!(log.state.env(&ENV).map(|e| (e.epoch, e.status)), Some((1, EnvStatus::RotationRequired)));
+    let head = log.state.head().seq;
+    let b = Writer::User(p.b.id);
+    let blocked = log.state.authorize_record(&record(b, ENV, 1, head), &new.keys.public());
+    assert_eq!(blocked, Err(Error::Integrity));
+    log.commit(&[(&p.a, rotate_to(2, RotateReason::Manual))]).unwrap();
+    let head = log.state.head().seq;
+    assert_eq!(log.state.authorize_record(&record(b, ENV, 2, head), &new.keys.public()), Ok(()));
+    assert_eq!(log.state.authorize_record(&record(b, ENV, 2, head), &p.b.keys.public()), Err(Error::Integrity));
+}

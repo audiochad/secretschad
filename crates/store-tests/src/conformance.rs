@@ -4,8 +4,8 @@ use secrets_core::ports::UnixTime;
 use secrets_core::record::{Record, Writer};
 use secrets_core::wrap::Sealed;
 use secrets_server_app::{
-    AccessChange, AccessToken, Code, Commit, Conflict, DeviceOwner, DeviceRecord, DeviceRequest, MachineApproval,
-    NewUser, PasskeyRecord, Principal, RequestStatus, Scope, Session, Store, StoreError, UserRecord,
+    AccessChange, AccessToken, Code, Commit, Conflict, DeviceOwner, DeviceRecord, DeviceRequest, IdentityReplacement,
+    MachineApproval, NewUser, PasskeyRecord, Principal, RequestStatus, Scope, Session, Store, StoreError, UserRecord,
 };
 
 use crate::fixtures::{
@@ -19,6 +19,7 @@ async fn seeded<S: Store>(store: &S, owner: &Person, project: &Id<Project>) {
     let (entries, wraps) = new_project(owner, project);
     let commit = Commit {
         rotated: &[],
+        rewrapped: None,
         access: &[],
         approval: None,
         project,
@@ -49,6 +50,7 @@ async fn write<S: Store>(store: &S, project: &Id<Project>, seq: u64, records: &[
     store
         .commit(Commit {
             rotated: &[],
+            rewrapped: None,
             access: &[],
             approval: None,
             project,
@@ -102,6 +104,7 @@ pub async fn stale_head_conflicts<S: Store>(store: S) {
     let (entries, wraps) = new_project(&owner, &PROJECT);
     let again = Commit {
         rotated: &[],
+        rewrapped: None,
         access: &[],
         approval: None,
         project: &PROJECT,
@@ -137,6 +140,7 @@ pub async fn failed_commit_changes_nothing<S: Store>(store: S) {
     let r = rec(&owner, &PROJECT, 1, 1, None, "A");
     let commit = Commit {
         rotated: &[],
+        rewrapped: None,
         access: &[],
         approval: None,
         project: &PROJECT,
@@ -243,6 +247,7 @@ pub async fn rotation_commit_moves_every_secret<S: Store>(store: S) {
     let (a2, b2) = (at2(1, &a1, "A"), at2(2, &b1, "B"));
     let commit = Commit {
         rotated: &[],
+        rewrapped: None,
         access: &[],
         approval: None,
         project: &PROJECT,
@@ -271,6 +276,7 @@ pub async fn wraps_filter_by_recipient_and_env<S: Store>(store: S) {
         chain(&owner, &PROJECT, Some(head), vec![EntryBody::ProjectRename { project_name: "renamed".into() }]);
     let commit = Commit {
         rotated: &[],
+        rewrapped: None,
         access: &[],
         approval: None,
         project: &PROJECT,
@@ -310,6 +316,7 @@ pub async fn concurrent_commits_one_wins<S: Store>(store: S) {
     let (entries, wraps) = new_project(&owner, &PROJECT);
     let create = Commit {
         rotated: &[],
+        rewrapped: None,
         access: &[],
         approval: None,
         project: &PROJECT,
@@ -326,6 +333,7 @@ pub async fn concurrent_commits_one_wins<S: Store>(store: S) {
     let second = chain(&owner, &PROJECT, Some(head), vec![EntryBody::ProjectRename { project_name: "two".into() }]);
     let c1 = Commit {
         rotated: &[],
+        rewrapped: None,
         access: &[],
         approval: None,
         project: &PROJECT,
@@ -336,6 +344,7 @@ pub async fn concurrent_commits_one_wins<S: Store>(store: S) {
     };
     let c2 = Commit {
         rotated: &[],
+        rewrapped: None,
         access: &[],
         approval: None,
         project: &PROJECT,
@@ -450,6 +459,7 @@ pub async fn machine_approval_and_project_index<S: Store>(store: S) {
     let me = [AccessChange { principal: owner.principal(), visible: true }];
     let create = Commit {
         rotated: &[],
+        rewrapped: None,
         access: &me,
         approval: None,
         project: &PROJECT,
@@ -472,6 +482,7 @@ pub async fn machine_approval_and_project_index<S: Store>(store: S) {
     let approval = MachineApproval { user_code: &[2; 32], device: &device };
     let commit = Commit {
         rotated: &[],
+        rewrapped: None,
         access: &add,
         approval: Some(approval),
         project: &PROJECT,
@@ -492,6 +503,7 @@ pub async fn machine_approval_and_project_index<S: Store>(store: S) {
     let again = chain(&owner, &PROJECT, Some(head), vec![EntryBody::ProjectRename { project_name: "again".into() }]);
     let commit = Commit {
         rotated: &[],
+        rewrapped: None,
         access: &[],
         approval: Some(approval),
         project: &PROJECT,
@@ -506,6 +518,7 @@ pub async fn machine_approval_and_project_index<S: Store>(store: S) {
     let remove = [AccessChange { principal: Principal::Device(DEVICE), visible: false }];
     let commit = Commit {
         rotated: &[],
+        rewrapped: None,
         access: &remove,
         approval: None,
         project: &PROJECT,
@@ -659,6 +672,98 @@ pub async fn revocation<S: Store>(store: S) {
     write(&store, &PROJECT, 5, core::slice::from_ref(&r3)).await.unwrap();
 }
 
+pub async fn identity_replacement<S: Store>(store: S) {
+    let owner = Person::new(1);
+    seeded(&store, &owner, &PROJECT).await;
+    seeded(&store, &owner, &OTHER).await;
+    let (jane, bob) = (user_record(1, "jane"), user_record(2, "bob"));
+    let (key_a, key_b) = (passkey(&jane, b"cred-a"), passkey(&jane, b"cred-b"));
+    let key_bob = passkey(&bob, b"cred-bob");
+    for (n, user, key) in [(1, &jane, &key_a), (2, &bob, &key_bob)] {
+        store.create_invite(&[n; 32], UnixTime(1000)).await.unwrap();
+        store.create_user(NewUser { user, passkey: key, recovery: &envelope(6), invite: &[n; 32] }).await.unwrap();
+    }
+    store.add_passkey(&key_b).await.unwrap();
+    for (n, user) in [(3u8, &jane), (4, &jane), (5, &bob)] {
+        let session = Session { id: [n; 16], user: user.id, jkt: [4; 32], created: UnixTime(1), renewed: UnixTime(1) };
+        store.create_session(&session).await.unwrap();
+        let principal = jane_principal(user);
+        let token = AccessToken { principal, device: None, session: Some([n; 16]), jkt: [4; 32], expires: UnixTime(9) };
+        store.put_access_token(&[n; 32], &token).await.unwrap();
+    }
+    let request = device_request(40);
+    store.create_device_request(&[1; 32], &[2; 32], &request).await.unwrap();
+    let sealed = Sealed { enc: [5; 32], ciphertext: [6; 64], tag: [7; 16] };
+    store.approve_user_device(&[2; 32], &device_record(&request, DeviceOwner::User(jane.id)), &sealed).await.unwrap();
+
+    for id in [PROJECT, OTHER] {
+        let access = [AccessChange { principal: owner.principal(), visible: true }];
+        let rename = EntryBody::ProjectRename { project_name: "seen".into() };
+        let head = store.log_entries(&id).await.unwrap().last().unwrap().head().unwrap();
+        let entries = chain(&owner, &id, Some(head), vec![rename]);
+        store.commit(Commit { entries: &entries, access: &access, ..Commit::new(&id, 3) }).await.unwrap();
+    }
+    let new = Person { id: owner.id, keys: secrets_core::keys::KeyPair::generate(&mut crate::fixtures::SeqRng(99)) };
+    let mut logs = Vec::new();
+    for id in [PROJECT, OTHER] {
+        let head = store.log_entries(&id).await.unwrap().last().unwrap().head().unwrap();
+        let rename = EntryBody::ProjectRename { project_name: "renamed".into() };
+        logs.push((
+            id,
+            chain(&owner, &id, Some(head), vec![rename]),
+            wrap(&id, &ENV, 1, owner.principal(), &new.public()),
+        ));
+    }
+    let fpr = new.public().fingerprint();
+    let replacement = IdentityReplacement {
+        user: &jane.id,
+        fpr: &fpr,
+        credential_id: b"cred-a",
+        sign_count: 12,
+        envelope: &envelope(20),
+        recovery: &envelope(21),
+        keep_session: &[3; 16],
+    };
+    let commits = |second_head| {
+        let heads = [4, second_head];
+        logs.iter()
+            .zip(heads)
+            .map(|((id, entries, w), head)| Commit {
+                entries,
+                wraps: core::slice::from_ref(w),
+                rewrapped: Some(owner.principal()),
+                ..Commit::new(id, head)
+            })
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(store.replace_identity(&commits(9), replacement).await, Err(StoreError::Conflict(Conflict::Head)));
+    let wrong = IdentityReplacement { credential_id: b"cred-bob", ..replacement };
+    assert_eq!(store.replace_identity(&commits(4), wrong).await, Err(StoreError::Conflict(Conflict::State)));
+    let some = commits(4);
+    let missing = store.replace_identity(&some[..1], replacement).await;
+    assert_eq!(missing, Err(StoreError::Conflict(Conflict::Projects)));
+    assert_eq!(store.log_entries(&PROJECT).await.unwrap().len(), 4, "all or nothing");
+    assert_eq!(store.user(&jane.id).await.unwrap().unwrap().fpr, jane.fpr);
+    assert_eq!(store.passkeys(&jane.id).await.unwrap().len(), 2);
+
+    store.replace_identity(&commits(4), replacement).await.unwrap();
+    for (id, _, w) in &logs {
+        assert_eq!(store.log_entries(id).await.unwrap().len(), 5);
+        assert_eq!(store.wraps(id, &owner.principal(), None).await.unwrap(), vec![*w]);
+    }
+    assert_eq!(store.user(&jane.id).await.unwrap(), Some(UserRecord { fpr, ..jane.clone() }));
+    assert_eq!(store.recovery_envelope(&jane.id).await.unwrap(), Some(envelope(21)));
+    let kept = PasskeyRecord { envelope: envelope(20), sign_count: 12, ..key_a };
+    assert_eq!(store.passkeys(&jane.id).await.unwrap(), vec![kept]);
+    assert!(store.session(&[3; 16]).await.unwrap().is_some() && store.access_token(&[3; 32]).await.unwrap().is_some());
+    assert!(store.session(&[4; 16]).await.unwrap().is_none() && store.access_token(&[4; 32]).await.unwrap().is_none());
+    assert!(store.device(&request.device_id).await.unwrap().unwrap().revoked);
+    assert_eq!(store.identity_envelope(&request.device_id).await.unwrap(), None);
+    assert_eq!(store.user(&bob.id).await.unwrap(), Some(bob.clone()));
+    assert_eq!(store.passkeys(&bob.id).await.unwrap(), vec![key_bob]);
+    assert!(store.session(&[5; 16]).await.unwrap().is_some() && store.access_token(&[5; 32]).await.unwrap().is_some());
+}
+
 #[macro_export]
 macro_rules! conformance {
     ($make:expr, $block_on:path) => {
@@ -679,7 +784,8 @@ macro_rules! conformance {
             device_requests,
             machine_approval_and_project_index,
             accounts,
-            revocation
+            revocation,
+            identity_replacement
         );
     };
     (@each $make:expr, $block_on:path; $($name:ident),*) => {

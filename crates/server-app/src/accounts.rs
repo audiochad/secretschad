@@ -2,20 +2,22 @@ use hmac::{KeyInit, Mac};
 use secrets_core::aead::hkdf_sha256;
 use secrets_core::encoding::{b64_decode, b64_encode};
 use secrets_core::envelope::IdentityEnvelope;
-use secrets_core::id::{Id, User};
+use secrets_core::id::{Id, Project, User};
 use secrets_core::jose::DpopProof;
 use secrets_core::keys::{PublicKeys, Purpose, Signature};
+use secrets_core::log::{EntryBody, SignedEntry};
 use secrets_core::ports::{Clock, UnixTime};
+use secrets_core::record::Record;
 use secrets_webauthn::{AssertionInput, Registration, RelyingParty, verify_assertion, verify_registration};
 use serde::{Deserialize, Serialize};
 use sha2::Sha256;
 
-use crate::app::App;
+use crate::app::{App, Change};
 use crate::auth::{Caller, token_hash};
 use crate::error::AppError;
 use crate::ports::{
-    AccessToken, AccountStore, Conflict, KeyStore, NewUser, PasskeyRecord, Ports, Principal, ReplayGuard, Session,
-    StoreError, TokenStore, UserRecord,
+    AccessToken, AccountStore, Commit, Conflict, DeviceStore, IdentityReplacement, KeyStore, NewUser, PasskeyRecord,
+    Ports, Principal, ProjectStore, ReplayGuard, Session, StoreError, TokenStore, UserRecord, Wrap,
 };
 
 pub const CEREMONY_TTL_SECS: u64 = 300;
@@ -39,6 +41,9 @@ enum CeremonyKind {
         user: Id<User>,
     },
     AddPasskey {
+        user: Id<User>,
+    },
+    ReplaceIdentity {
         user: Id<User>,
     },
 }
@@ -89,6 +94,23 @@ pub struct AssertionData<'a> {
     pub client_data_json: &'a [u8],
     pub authenticator_data: &'a [u8],
     pub signature: &'a [u8],
+}
+
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub struct ProjectRekey {
+    pub project: Id<Project>,
+    pub entries: Vec<SignedEntry>,
+    pub wraps: Vec<Wrap>,
+    pub records: Vec<Record>,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct NewIdentity<'a> {
+    pub keys: PublicKeys,
+    pub signature: [u8; 64],
+    pub envelope: IdentityEnvelope,
+    pub recovery: IdentityEnvelope,
+    pub projects: &'a [ProjectRekey],
 }
 
 #[derive(Clone, PartialEq, Eq, Debug)]
@@ -293,6 +315,27 @@ impl<P: Ports> App<P> {
         self.open_session(record, &passkey, proof.jkt).await
     }
 
+    async fn check_assertion(
+        &self,
+        challenge: &[u8; 32],
+        assertion: &AssertionData<'_>,
+    ) -> Result<(PasskeyRecord, u32), AppError> {
+        let passkey = self.store.passkey(assertion.credential_id).await?.ok_or(AppError::Forbidden)?;
+        if assertion.user_handle != passkey.user.as_bytes() {
+            return Err(AppError::Forbidden);
+        }
+        let (origins, rp_id) = self.rp();
+        let rp = RelyingParty { id: rp_id, origins: &origins, require_user_verification: true };
+        let input = AssertionInput {
+            client_data_json: assertion.client_data_json,
+            authenticator_data: assertion.authenticator_data,
+            signature: assertion.signature,
+        };
+        let count = verify_assertion(&rp, challenge, &passkey.public_key, passkey.sign_count, input)
+            .map_err(|_| AppError::Forbidden)?;
+        Ok((passkey, count))
+    }
+
     pub fn login_start(&self) -> Result<Ceremony, AppError> {
         self.start_ceremony(CeremonyKind::Login)
     }
@@ -307,20 +350,8 @@ impl<P: Ports> App<P> {
         if state.kind != CeremonyKind::Login {
             return Err(AppError::Invalid(secrets_core::Error::Integrity));
         }
-        let passkey = self.store.passkey(assertion.credential_id).await?.ok_or(AppError::Forbidden)?;
-        if assertion.user_handle != passkey.user.as_bytes() {
-            return Err(AppError::Forbidden);
-        }
+        let (passkey, count) = self.check_assertion(&state.challenge, assertion).await?;
         let user = self.store.user(&passkey.user).await?.filter(|u| !u.disabled).ok_or(AppError::Forbidden)?;
-        let (origins, rp_id) = self.rp();
-        let rp = RelyingParty { id: rp_id, origins: &origins, require_user_verification: true };
-        let input = AssertionInput {
-            client_data_json: assertion.client_data_json,
-            authenticator_data: assertion.authenticator_data,
-            signature: assertion.signature,
-        };
-        let count = verify_assertion(&rp, &state.challenge, &passkey.public_key, passkey.sign_count, input)
-            .map_err(|_| AppError::Forbidden)?;
         self.store.set_sign_count(&passkey.credential_id, count).await?;
         self.open_session(user, &passkey, proof.jkt).await
     }
@@ -432,6 +463,72 @@ impl<P: Ports> App<P> {
 
     pub async fn remove_passkey(&self, caller: &Caller, credential_id: &[u8]) -> Result<(), AppError> {
         Ok(self.store.remove_passkey(&Self::caller_user(caller)?, credential_id).await?)
+    }
+
+    pub fn replace_identity_start(&self, caller: &Caller) -> Result<Ceremony, AppError> {
+        caller.session.ok_or(AppError::Forbidden)?;
+        self.start_ceremony(CeremonyKind::ReplaceIdentity { user: Self::caller_user(caller)? })
+    }
+
+    pub async fn replace_identity(
+        &self,
+        caller: &Caller,
+        ceremony: &str,
+        assertion: &AssertionData<'_>,
+        new: NewIdentity<'_>,
+    ) -> Result<(), AppError> {
+        let user = Self::caller_user(caller)?;
+        let session = caller.session.ok_or(AppError::Forbidden)?;
+        let state = self.finish_ceremony(ceremony)?;
+        if state.kind != (CeremonyKind::ReplaceIdentity { user }) {
+            return Err(AppError::Invalid(secrets_core::Error::Integrity));
+        }
+        let (passkey, sign_count) = self.check_assertion(&state.challenge, assertion).await?;
+        if passkey.user != user {
+            return Err(AppError::Forbidden);
+        }
+        let record = self.store.user(&user).await?.ok_or(AppError::Forbidden)?;
+        let fpr = new.keys.fingerprint();
+        if record.fpr == fpr {
+            return Err(AppError::Invalid(secrets_core::Error::InvalidKey));
+        }
+        let challenge = b64_encode(&state.challenge);
+        let proof = RecoveryProofBody { challenge: &challenge, user_id: user };
+        new.keys.sig.verify(Purpose::IdentityProof, &proof, &Signature(new.signature))?;
+        let mut expected = self.store.projects_for(&caller.principal).await?;
+        let mut given: Vec<Id<Project>> = new.projects.iter().map(|p| p.project).collect();
+        expected.sort_unstable();
+        given.sort_unstable();
+        if expected != given {
+            return Err(AppError::Conflict(Conflict::Projects));
+        }
+        self.store.put_keys(&new.keys).await?;
+        let mut prepared = Vec::with_capacity(new.projects.len());
+        for p in new.projects {
+            let rekeys = matches!(p.entries.first().map(|e| &e.entry.body), Some(EntryBody::MemberRekey { user_id, identity_fpr, .. }) if *user_id == user && *identity_fpr == fpr);
+            let rest = p.entries.iter().skip(1).all(|e| matches!(e.entry.body, EntryBody::Rotate { .. }));
+            if !rekeys || !rest {
+                return Err(AppError::Invalid(secrets_core::Error::Integrity));
+            }
+            let stored = self.store.wraps(&p.project, &caller.principal, None).await?;
+            let slots: Vec<_> = stored.iter().map(|w| (w.env, w.epoch)).collect();
+            let change = Change { project: &p.project, entries: &p.entries, wraps: &p.wraps, records: &p.records };
+            prepared.push((self.prepare(&caller.principal, None, change, &slots).await?, change));
+        }
+        let commits: Vec<Commit<'_>> = prepared
+            .iter()
+            .map(|(p, change)| Commit { rewrapped: Some(caller.principal), ..p.commit(*change) })
+            .collect();
+        let replacement = IdentityReplacement {
+            user: &user,
+            fpr: &fpr,
+            credential_id: assertion.credential_id,
+            sign_count,
+            envelope: &new.envelope,
+            recovery: &new.recovery,
+            keep_session: &session,
+        };
+        Ok(self.store.replace_identity(&commits, replacement).await?)
     }
 
     pub async fn set_recovery(&self, caller: &Caller, envelope: &IdentityEnvelope) -> Result<(), AppError> {

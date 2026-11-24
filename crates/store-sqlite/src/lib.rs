@@ -14,8 +14,8 @@ use secrets_core::record::{HASH_LEN, Record};
 use secrets_core::wrap::Sealed;
 use secrets_server_app::{
     AccessToken, AccountStore, Code, Commit, Conflict, DeviceOwner, DeviceRecord, DeviceRequest, DeviceStore, Health,
-    KeyStore, NewUser, PasskeyRecord, Principal, ProjectStore, RequestStatus, Session, StoreError, StoredRequest,
-    TokenStore, UserRecord, Wrap,
+    IdentityReplacement, KeyStore, NewUser, PasskeyRecord, Principal, ProjectStore, RequestStatus, Session, StoreError,
+    StoredRequest, TokenStore, UserRecord, Wrap,
 };
 
 const SCHEMA: &[&str] = &[
@@ -201,6 +201,7 @@ struct OwnedCommit {
     records: Vec<RecordRow>,
     access: Vec<(Principal, bool)>,
     rotated: Vec<[u8; 16]>,
+    rewrapped: Option<Principal>,
     approval: Option<([u8; 32], DeviceRecord)>,
 }
 
@@ -242,6 +243,36 @@ fn approve(tx: &Transaction<'_>, user_code: &[u8; 32], device: &DeviceRecord) ->
         Err(e) if is_constraint(&e) => Err(StoreError::Conflict(Conflict::Duplicate)),
         other => other.map(|_| ()).map_err(backend),
     }
+}
+
+fn own(commit: &Commit<'_>) -> Result<OwnedCommit, StoreError> {
+    let mut entries = Vec::with_capacity(commit.entries.len());
+    for e in commit.entries {
+        if e.entry.project_id != *commit.project {
+            return Err(StoreError::Conflict(Conflict::Head));
+        }
+        entries.push((e.entry.seq, to_json(e)?));
+    }
+    let mut records = Vec::with_capacity(commit.records.len());
+    for r in commit.records {
+        let b = &r.body;
+        if b.project_id != *commit.project {
+            return Err(StoreError::Conflict(Conflict::Version));
+        }
+        records.push((b.env_id, b.secret_id, b.version, b.name_hmac, to_json(r)?));
+    }
+    let owned = OwnedCommit {
+        project: blob(commit.project),
+        expected_seq: commit.expected_seq,
+        entries,
+        wraps: commit.wraps.iter().map(|w| (*w, w.sealed.to_vec())).collect(),
+        records,
+        access: commit.access.iter().map(|a| (a.principal, a.visible)).collect(),
+        rotated: commit.rotated.iter().map(blob).collect(),
+        rewrapped: commit.rewrapped,
+        approval: commit.approval.map(|a| (*a.user_code, a.device.clone())),
+    };
+    Ok(owned)
 }
 
 fn apply_access(tx: &Transaction<'_>, c: &OwnedCommit) -> Result<(), StoreError> {
@@ -299,6 +330,14 @@ fn apply(tx: &Transaction<'_>, c: &OwnedCommit) -> Result<(), StoreError> {
             }
             insert.execute(params![&c.project, seq(*s)?, body]).map_err(backend)?;
         }
+    }
+    if let Some(who) = &c.rewrapped {
+        let (kind, recipient) = principal_parts(who);
+        tx.execute(
+            "DELETE FROM wraps WHERE project = ?1 AND kind = ?2 AND recipient = ?3",
+            params![&c.project, kind, recipient],
+        )
+        .map_err(backend)?;
     }
     let mut insert_wrap = tx
         .prepare_cached(
@@ -517,31 +556,7 @@ impl ProjectStore for SqliteStore {
     }
 
     async fn commit(&self, commit: Commit<'_>) -> Result<(), StoreError> {
-        let mut entries = Vec::with_capacity(commit.entries.len());
-        for e in commit.entries {
-            if e.entry.project_id != *commit.project {
-                return Err(StoreError::Conflict(Conflict::Head));
-            }
-            entries.push((e.entry.seq, to_json(e)?));
-        }
-        let mut records = Vec::with_capacity(commit.records.len());
-        for r in commit.records {
-            let b = &r.body;
-            if b.project_id != *commit.project {
-                return Err(StoreError::Conflict(Conflict::Version));
-            }
-            records.push((b.env_id, b.secret_id, b.version, b.name_hmac, to_json(r)?));
-        }
-        let owned = OwnedCommit {
-            project: blob(commit.project),
-            expected_seq: commit.expected_seq,
-            entries,
-            wraps: commit.wraps.iter().map(|w| (*w, w.sealed.to_vec())).collect(),
-            records,
-            access: commit.access.iter().map(|a| (a.principal, a.visible)).collect(),
-            rotated: commit.rotated.iter().map(blob).collect(),
-            approval: commit.approval.map(|a| (*a.user_code, a.device.clone())),
-        };
+        let owned = own(&commit)?;
         self.write(move |tx| apply(tx, &owned)).await
     }
 }
@@ -867,6 +882,41 @@ fn insert_passkey(tx: &Transaction<'_>, p: &PasskeyRecord) -> Result<(), StoreEr
 }
 
 impl AccountStore for SqliteStore {
+    async fn replace_identity(&self, commits: &[Commit<'_>], new: IdentityReplacement<'_>) -> Result<(), StoreError> {
+        let commits = commits.iter().map(own).collect::<Result<Vec<_>, _>>()?;
+        let (user, fpr, keep) = (blob(new.user), *new.fpr.as_bytes(), *new.keep_session);
+        let (credential, count) = (new.credential_id.to_vec(), new.sign_count);
+        let (envelope, recovery) = (to_json(new.envelope)?, to_json(new.recovery)?);
+        self.write(move |tx| {
+            for c in &commits {
+                apply(tx, c)?;
+            }
+            let visible = "SELECT COUNT(*) FROM project_access WHERE kind = ?1 AND principal = ?2";
+            let projects: i64 = tx.query_row(visible, params![KIND_USER, user], |r| r.get(0)).map_err(backend)?;
+            if usize::try_from(projects).ok() != Some(commits.len()) {
+                return Err(StoreError::Conflict(Conflict::Projects));
+            }
+            let run = |sql: &str, params: &[&dyn rusqlite::ToSql]| tx.execute(sql, params).map_err(backend);
+            let sql = "UPDATE passkeys SET envelope = ?1, sign_count = ?2 WHERE user = ?3 AND credential_id = ?4";
+            if run(sql, &[&envelope, &count, &user, &credential])? != 1 {
+                return Err(StoreError::Conflict(Conflict::State));
+            }
+            run("DELETE FROM passkeys WHERE user = ?1 AND credential_id <> ?2", &[&user, &credential])?;
+            run("UPDATE users SET fpr = ?1, recovery = ?2 WHERE id = ?3", &[&fpr, &recovery, &user])?;
+            run(
+                "DELETE FROM access_tokens WHERE session IN (SELECT id FROM sessions WHERE user = ?1 AND id <> ?2)",
+                &[&user, &keep],
+            )?;
+            run("DELETE FROM sessions WHERE user = ?1 AND id <> ?2", &[&user, &keep])?;
+            let devices = "(SELECT id FROM devices WHERE kind = ?1 AND owner = ?2)";
+            run(&format!("DELETE FROM access_tokens WHERE device IN {devices}"), &[&KIND_USER, &user])?;
+            run(&format!("DELETE FROM identity_envelopes WHERE device IN {devices}"), &[&KIND_USER, &user])?;
+            run("UPDATE devices SET revoked = 1 WHERE kind = ?1 AND owner = ?2", &[&KIND_USER, &user])?;
+            Ok(())
+        })
+        .await
+    }
+
     async fn create_invite(&self, hash: &[u8; 32], expires: UnixTime) -> Result<(), StoreError> {
         let (hash, expires) = (*hash, seq(expires.0)?);
         self.write(move |tx| {

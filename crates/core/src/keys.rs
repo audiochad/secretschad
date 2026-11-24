@@ -15,6 +15,7 @@ pub enum Purpose {
     Record,
     Log,
     RecoveryProof,
+    IdentityProof,
 }
 
 impl Purpose {
@@ -23,6 +24,7 @@ impl Purpose {
             Self::Record => "record",
             Self::Log => "log",
             Self::RecoveryProof => "recovery-proof",
+            Self::IdentityProof => "identity-proof",
         }
     }
 }

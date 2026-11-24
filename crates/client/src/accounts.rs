@@ -1,9 +1,11 @@
 use secrets_api::{
-    CeremonyDto, CredentialDto, LoginFinishRequest, PublicKeysDto, RecoveryFinishRequest, RecoveryStartRequest,
-    RecoveryStartResponse, RegistrationOptionsDto, SessionResponse, SignupFinishRequest, SignupStartRequest,
+    CeremonyDto, CredentialDto, LoginFinishRequest, ProjectRekeyDto, PublicKeysDto, RecoveryFinishRequest,
+    RecoveryStartRequest, RecoveryStartResponse, RegistrationOptionsDto, ReplaceIdentityRequest, SessionResponse,
+    SignupFinishRequest, SignupStartRequest,
 };
 use secrets_core::encoding::b64_encode;
 use secrets_core::envelope::{UnlockMethod, open_identity, seal_identity};
+use secrets_core::fingerprint::Fingerprint;
 use secrets_core::id::{Id, User};
 use secrets_core::keys::{KeyPair, Purpose};
 use secrets_core::ports::Clock;
@@ -11,9 +13,10 @@ use secrets_core::recovery::RecoveryKey;
 use serde::Serialize;
 use zeroize::Zeroizing;
 
-use crate::api::Api;
+use crate::api::{Api, Call};
+use crate::plan::{self, Opened, Owner};
 use crate::ports::{Entropy, Http};
-use crate::{Error, Identity};
+use crate::{Error, Identity, Pins};
 
 pub const RECOVERY_KID: &str = "recovery";
 
@@ -30,6 +33,19 @@ pub struct SignedPasskey {
     pub client_data_json: Vec<u8>,
     pub authenticator_data: Vec<u8>,
     pub signature: Vec<u8>,
+}
+
+impl SignedPasskey {
+    fn into_request(self, ceremony: &str) -> LoginFinishRequest {
+        LoginFinishRequest {
+            ceremony: ceremony.into(),
+            credential_id: self.id,
+            user_handle: self.user_handle,
+            client_data_json: self.client_data_json,
+            authenticator_data: self.authenticator_data,
+            signature: self.signature,
+        }
+    }
 }
 
 pub struct NewAccount {
@@ -116,6 +132,26 @@ impl Recovery {
     }
 }
 
+pub struct NewIdentity {
+    pub recovery: RecoveryKey,
+    keys: KeyPair,
+}
+
+impl NewIdentity {
+    pub fn generate<E: Entropy>(entropy: &E) -> Self {
+        let mut rng = crate::EntropyRng(entropy);
+        Self { keys: KeyPair::generate(&mut rng), recovery: RecoveryKey::generate(&mut rng) }
+    }
+
+    pub fn fingerprint(&self) -> Fingerprint {
+        self.keys.public().fingerprint()
+    }
+
+    pub fn into_identity(self, user: Id<User>) -> Identity {
+        Identity::User { id: user, keys: self.keys }
+    }
+}
+
 pub fn unlock(session: &SessionResponse, prf: &[u8; 32]) -> Result<Identity, Error> {
     let user: Id<User> = session.user.user_id;
     let kid = b64_encode(&session.credential_id);
@@ -152,20 +188,67 @@ impl<H: Http, C: Clock, E: Entropy> Api<H, C, E> {
         Ok(session)
     }
 
+    pub async fn replace_identity_start(&mut self) -> Result<CeremonyDto, Error> {
+        self.fetch(Call::post("/v1/me/identity/start")).await
+    }
+
+    pub async fn rekey_projects(
+        &mut self,
+        identity: &Identity,
+        new: &NewIdentity,
+        pins: &mut Pins,
+    ) -> Result<Vec<ProjectRekeyDto>, Error> {
+        let old = Owner::of(identity)?;
+        let mut out = Vec::new();
+        for project_id in self.project_ids().await? {
+            let project = self.project(&project_id, pins).await?;
+            let env_keys = self.env_keys(&project, identity).await?;
+            let mut latest = Vec::new();
+            for env in plan::rekey_rotates(&project, old.id) {
+                latest.extend(self.secrets(&project, &env, &env_keys, pins).await?);
+            }
+            let opened = Opened { project: &project, env_keys: &env_keys };
+            let change = plan::rekey(&mut self.rng(), &self.clock, old, &new.keys, opened, &latest)?;
+            out.push(ProjectRekeyDto { project_id, change });
+        }
+        Ok(out)
+    }
+
+    pub async fn replace_identity(
+        &mut self,
+        identity: &Identity,
+        new: &NewIdentity,
+        ceremony: &CeremonyDto,
+        passkey: SignedPasskey,
+        prf: &[u8; 32],
+        projects: Vec<ProjectRekeyDto>,
+    ) -> Result<(), Error> {
+        let user = Owner::of(identity)?.id;
+        let mut rng = self.rng();
+        let kid = b64_encode(&passkey.id);
+        let envelope = seal_identity(&mut rng, prf, user, &kid, UnlockMethod::Prf, &new.keys)?;
+        let recovery_envelope =
+            seal_identity(&mut rng, new.recovery.as_bytes(), user, RECOVERY_KID, UnlockMethod::Recovery, &new.keys)?;
+        let challenge = b64_encode(&ceremony.challenge);
+        let proof = RecoveryProof { challenge: &challenge, user_id: *user };
+        let body = ReplaceIdentityRequest {
+            assertion: passkey.into_request(&ceremony.ceremony),
+            identity: PublicKeysDto::from(&new.keys.public()),
+            signature: new.keys.sig.sign(Purpose::IdentityProof, &proof)?.0,
+            envelope,
+            recovery_envelope,
+            projects,
+        };
+        self.submit(Call::post("/v1/me/identity"), &body).await
+    }
+
     pub async fn login_start(&mut self) -> Result<CeremonyDto, Error> {
         self.public("/v1/login/start", &serde_json::json!({})).await
     }
 
     pub async fn login_finish(&mut self, ceremony: &str, passkey: SignedPasskey) -> Result<SessionResponse, Error> {
         let credential_id = passkey.id.clone();
-        let body = LoginFinishRequest {
-            ceremony: ceremony.into(),
-            credential_id: passkey.id,
-            user_handle: passkey.user_handle,
-            client_data_json: passkey.client_data_json,
-            authenticator_data: passkey.authenticator_data,
-            signature: passkey.signature,
-        };
+        let body = passkey.into_request(ceremony);
         let session: SessionResponse = self.public("/v1/login/finish", &body).await?;
         if session.credential_id != credential_id {
             return Err(Error::Integrity("the server answered for another passkey"));

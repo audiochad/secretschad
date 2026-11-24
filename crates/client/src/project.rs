@@ -49,6 +49,10 @@ impl EnvKeys {
         self.0.iter().find(|(e, n, _)| e == env && *n == epoch).map(|(_, _, k)| k)
     }
 
+    pub fn iter(&self) -> impl Iterator<Item = (&Id<Env>, u32, &EnvKey)> {
+        self.0.iter().map(|(env, epoch, key)| (env, *epoch, key))
+    }
+
     pub fn open(project: &Project, identity: &Identity, wraps: &[WrapDto]) -> Result<Self, Error> {
         let mut out = Vec::with_capacity(wraps.len());
         for wrap in wraps {

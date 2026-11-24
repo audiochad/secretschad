@@ -43,6 +43,7 @@ pub enum Conflict {
     Name(Id<Secret>),
     Duplicate,
     State,
+    Projects,
     RotationRequired,
 }
 
@@ -75,6 +76,7 @@ pub struct Commit<'a> {
     pub records: &'a [Record],
     pub access: &'a [AccessChange],
     pub rotated: &'a [Id<Env>],
+    pub rewrapped: Option<Principal>,
     pub approval: Option<MachineApproval<'a>>,
 }
 
@@ -88,6 +90,7 @@ impl<'a> Commit<'a> {
             records: &[],
             access: &[],
             rotated: &[],
+            rewrapped: None,
             approval: None,
         }
     }
@@ -318,7 +321,24 @@ pub struct NewUser<'a> {
     pub invite: &'a [u8; 32],
 }
 
+#[derive(Clone, Copy, Debug)]
+pub struct IdentityReplacement<'a> {
+    pub user: &'a Id<User>,
+    pub fpr: &'a Fingerprint,
+    pub credential_id: &'a [u8],
+    pub sign_count: u32,
+    pub envelope: &'a IdentityEnvelope,
+    pub recovery: &'a IdentityEnvelope,
+    pub keep_session: &'a [u8; 16],
+}
+
 pub trait AccountStore: Send + Sync {
+    fn replace_identity(
+        &self,
+        commits: &[Commit<'_>],
+        new: IdentityReplacement<'_>,
+    ) -> impl Future<Output = Result<(), StoreError>> + Send;
+
     fn create_invite(&self, hash: &[u8; 32], expires: UnixTime) -> impl Future<Output = Result<(), StoreError>> + Send;
 
     fn invite_expiry(&self, hash: &[u8; 32]) -> impl Future<Output = Result<Option<UnixTime>, StoreError>> + Send;
@@ -546,6 +566,14 @@ impl<T: DeviceStore + ?Sized> DeviceStore for Arc<T> {
 }
 
 impl<T: AccountStore + ?Sized> AccountStore for Arc<T> {
+    fn replace_identity(
+        &self,
+        commits: &[Commit<'_>],
+        new: IdentityReplacement<'_>,
+    ) -> impl Future<Output = Result<(), StoreError>> + Send {
+        (**self).replace_identity(commits, new)
+    }
+
     fn create_invite(&self, hash: &[u8; 32], expires: UnixTime) -> impl Future<Output = Result<(), StoreError>> + Send {
         (**self).create_invite(hash, expires)
     }

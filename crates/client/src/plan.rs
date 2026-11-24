@@ -8,7 +8,7 @@ use secrets_core::log::{
     replay, sign_entry,
 };
 use secrets_core::ports::Clock;
-use secrets_core::record::{EnvSubkeys, RecordContext, Writer, seal_record};
+use secrets_core::record::{EnvSubkeys, Record, RecordContext, Writer, seal_record};
 
 use crate::Error;
 use crate::project::{EnvKeys, Identity, Project, Secret};
@@ -264,14 +264,27 @@ pub fn rotate<R: CryptoRng, C: Clock>(
     }
     let entries = chain(clock, owner, id, Some(project.state.head()), bodies)?;
     let state = after(project, &entries)?;
+    let (wraps, records) = reseal(rng, clock, owner, &state, &project.keys, &keys, latest)?;
+    Ok(AppendLogRequest { entries, wraps, records })
+}
+
+fn reseal<R: CryptoRng, C: Clock>(
+    rng: &mut R,
+    clock: &C,
+    owner: Owner<'_>,
+    state: &ProjectState,
+    public: &[PublicKeys],
+    keys: &[Fresh],
+    latest: &[Secret],
+) -> Result<(Vec<WrapDto>, Vec<Record>), Error> {
     let mut wraps = Vec::new();
-    let mut records = Vec::new();
-    for f in &keys {
-        wraps.extend(wrap_all(rng, &state, &project.keys, f)?);
+    let mut records = Vec::with_capacity(latest.len());
+    for f in keys {
+        wraps.extend(wrap_all(rng, state, public, f)?);
         let subkeys = EnvSubkeys::derive(&f.key, &f.env, f.epoch)?;
         for secret in latest.iter().filter(|s| s.record.body.env_id == f.env) {
             let ctx = RecordContext {
-                project: id,
+                project: state.project(),
                 env: &f.env,
                 secret: &secret.record.body.secret_id,
                 version: secret.record.body.version + 1,
@@ -283,6 +296,50 @@ pub fn rotate<R: CryptoRng, C: Clock>(
             let value = secret.value.as_ref().map(|v| v.as_str());
             records.push(seal_record(rng, clock, &subkeys, &owner.keys.sig, ctx, &secret.name, value)?);
         }
+    }
+    Ok((wraps, records))
+}
+
+pub fn rekey_rotates(project: &Project, user: &Id<User>) -> Vec<Id<Env>> {
+    match project.state.member(user) {
+        Some(m) if m.role == Role::Owner => {
+            project.state.envs().iter().filter(|e| e.status != EnvStatus::Deleted).map(|e| e.id).collect()
+        }
+        _ => Vec::new(),
+    }
+}
+
+pub fn rekey<R: CryptoRng, C: Clock>(
+    rng: &mut R,
+    clock: &C,
+    old: Owner<'_>,
+    new: &KeyPair,
+    opened: Opened<'_>,
+    latest: &[Secret],
+) -> Result<AppendLogRequest, Error> {
+    let Opened { project, env_keys } = opened;
+    let id = project.state.project();
+    let public = new.public();
+    let mut fresh_keys = Vec::new();
+    for env in rekey_rotates(project, old.id) {
+        let epoch = project.state.env(&env).map(|e| e.epoch).ok_or(Error::NotFound("environment"))?;
+        fresh_keys.push(fresh(rng, &env, epoch.checked_add(1).ok_or(Error::Invalid("too many rotations"))?));
+    }
+    let rotations = fresh_keys.iter().map(|f| Rotation { env_id: f.env, epoch: f.epoch }).collect();
+    let body = EntryBody::MemberRekey { user_id: *old.id, identity_fpr: public.fingerprint(), rotations };
+    let mut entries = chain(clock, old, id, Some(project.state.head()), vec![body])?;
+    let head = entries.last().map(SignedEntry::head).transpose()?;
+    let owner = Owner { id: old.id, keys: new };
+    let bodies = fresh_keys.iter().map(|f| rotate_body(id, f, RotateReason::Removal)).collect::<Result<Vec<_>, _>>()?;
+    entries.extend(chain(clock, owner, id, head, bodies)?);
+    let mut keys = project.keys.clone();
+    keys.push(public);
+    let mut state = project.state.clone();
+    state.extend(&entries, keys.as_slice())?;
+    let (mut wraps, records) = reseal(rng, clock, owner, &state, &keys, &fresh_keys, latest)?;
+    for (env, epoch, key) in env_keys.iter() {
+        let at = EnvKeyRef { project: id, env, epoch };
+        wraps.push(wrap_for(rng, at, key, Writer::User(*old.id), &public)?);
     }
     Ok(AppendLogRequest { entries, wraps, records })
 }

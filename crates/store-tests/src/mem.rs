@@ -13,8 +13,8 @@ use secrets_core::record::{HASH_LEN, Record};
 use secrets_core::wrap::Sealed;
 use secrets_server_app::{
     AccessToken, AccountStore, Code, Commit, Conflict, DeviceOwner, DeviceRecord, DeviceRequest, DeviceStore, Health,
-    KeyStore, NewUser, PasskeyRecord, Principal, ProjectStore, RequestStatus, Session, StoreError, StoredRequest,
-    TokenStore, UserRecord, Wrap,
+    IdentityReplacement, KeyStore, NewUser, PasskeyRecord, Principal, ProjectStore, RequestStatus, Session, StoreError,
+    StoredRequest, TokenStore, UserRecord, Wrap,
 };
 
 type SecretKey = (Id<Project>, Id<Env>, Id<Secret>);
@@ -92,6 +92,9 @@ fn apply(inner: &mut Inner, c: &Commit<'_>) -> Result<(), StoreError> {
     }
     for env in c.rotated {
         inner.flags.remove(&(*c.project, *env));
+    }
+    if let Some(who) = c.rewrapped {
+        inner.wraps.retain(|(p, w)| p != c.project || w.recipient != who);
     }
     for w in c.wraps {
         let dup = inner
@@ -375,6 +378,41 @@ impl DeviceStore for MemStore {
 }
 
 impl AccountStore for MemStore {
+    async fn replace_identity(&self, commits: &[Commit<'_>], new: IdentityReplacement<'_>) -> Result<(), StoreError> {
+        let mut g = self.inner.lock().map_err(|_| StoreError::Backend)?;
+        let mut next = g.clone();
+        for c in commits {
+            apply(&mut next, c)?;
+        }
+        let projects = next.access.iter().filter(|(_, p)| *p == Principal::User(*new.user));
+        if projects.count() != commits.len() {
+            return Err(StoreError::Conflict(Conflict::Projects));
+        }
+        let passkey = next.passkeys.iter_mut().find(|p| p.user == *new.user && p.credential_id == new.credential_id);
+        let passkey = passkey.ok_or(StoreError::Conflict(Conflict::State))?;
+        passkey.envelope = *new.envelope;
+        passkey.sign_count = new.sign_count;
+        next.passkeys.retain(|p| p.user != *new.user || p.credential_id == new.credential_id);
+        if let Some(u) = next.users.get_mut(new.user) {
+            u.fpr = *new.fpr;
+        }
+        next.recovery.insert(*new.user, *new.recovery);
+        let gone = |s: &Session| s.user == *new.user && s.id != *new.keep_session;
+        let sessions: Vec<[u8; 16]> = next.sessions.values().filter(|s| gone(s)).map(|s| s.id).collect();
+        next.sessions.retain(|_, s| !gone(s));
+        let mut devices = Vec::new();
+        for d in next.devices.values_mut().filter(|d| d.owner == DeviceOwner::User(*new.user)) {
+            d.revoked = true;
+            devices.push(d.id);
+        }
+        next.envelopes.retain(|d, _| !devices.contains(d));
+        next.tokens.retain(|_, t| {
+            t.session.is_none_or(|s| !sessions.contains(&s)) && t.device.is_none_or(|d| !devices.contains(&d))
+        });
+        *g = next;
+        Ok(())
+    }
+
     async fn create_invite(&self, hash: &[u8; 32], expires: UnixTime) -> Result<(), StoreError> {
         let mut g = self.inner.lock().map_err(|_| StoreError::Backend)?;
         if g.invites.insert(*hash, expires).is_some() {

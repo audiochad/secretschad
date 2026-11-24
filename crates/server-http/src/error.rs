@@ -81,6 +81,9 @@ fn describe(f: Failure) -> Shape {
         Failure::App(AppError::Conflict(Conflict::Duplicate)) => {
             shape(StatusCode::CONFLICT, "duplicate", "Already exists")
         }
+        Failure::App(AppError::Conflict(Conflict::Projects)) => {
+            shape(StatusCode::CONFLICT, "projects_changed", "The projects of this user changed; load them again")
+        }
         Failure::App(AppError::Conflict(Conflict::RotationRequired)) => {
             shape(StatusCode::CONFLICT, "rotation_required", "An owner must rotate this environment first")
         }

@@ -22,6 +22,7 @@ pub use ops::{HttpOptions, LogField, LogFormat, LogSink, NoLog, RateLimits, Requ
 
 pub const SMALL_BODY: usize = 128 * 1024;
 pub const BULK_BODY: usize = 1024 * 1024;
+pub const IDENTITY_BODY: usize = 8 * 1024 * 1024;
 pub const REQUEST_TIMEOUT: Duration = Duration::from_secs(10);
 
 pub trait Fail {
@@ -80,6 +81,8 @@ pub fn router_with<P: Ports, W: LogSink>(app: Arc<App<P>>, options: HttpOptions,
         .route("/v1/me/passkeys/{id}", delete(accounts::remove_passkey::<P>))
         .route("/v1/me/devices", get(oauth::devices::<P>))
         .route("/v1/me/devices/{id}", delete(oauth::revoke_device::<P>))
+        .route("/v1/me/identity/start", post(accounts::replace_identity_start::<P>))
+        .route("/v1/me/identity", post(accounts::replace_identity::<P>).layer(DefaultBodyLimit::max(IDENTITY_BODY)))
         .route("/v1/me/recovery", put(accounts::set_recovery::<P>))
         .route("/v1/users/{handle}", get(accounts::user_by_handle::<P>))
         .route("/v1/projects", get(routes::projects::<P>).post(routes::create_project::<P>).layer(bulk))

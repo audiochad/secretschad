@@ -11,8 +11,8 @@ use secrets_core::record::{HASH_LEN, Record};
 use secrets_core::wrap::Sealed;
 use secrets_server_app::{
     AccessToken, AccountStore, Code, Commit, Conflict, DeviceOwner, DeviceRecord, DeviceRequest, DeviceStore, Health,
-    KeyStore, NewUser, PasskeyRecord, Principal, ProjectStore, RequestStatus, Session, StoreError, StoredRequest,
-    TokenStore, UserRecord, Wrap,
+    IdentityReplacement, KeyStore, NewUser, PasskeyRecord, Principal, ProjectStore, RequestStatus, Session, StoreError,
+    StoredRequest, TokenStore, UserRecord, Wrap,
 };
 use tokio::sync::{Mutex, MutexGuard};
 use tokio_postgres::config::{Host, SslMode};
@@ -274,6 +274,11 @@ async fn apply(tx: &Transaction<'_>, c: &Commit<'_>, entries: &[String], records
             tx.execute(&insert, &[&project, &big(e.entry.seq)?, body]).await.map_err(on_unique(Conflict::Head))?;
         }
     }
+    if let Some(who) = &c.rewrapped {
+        let (kind, recipient) = principal_parts(who);
+        let sql = "DELETE FROM wraps WHERE project = $1 AND kind = $2 AND recipient = $3";
+        tx.execute(sql, &[&project, &kind, &recipient]).await.map_err(backend)?;
+    }
     let insert_wrap = tx
         .prepare("INSERT INTO wraps (project, env, epoch, kind, recipient, sealed) VALUES ($1, $2, $3, $4, $5, $6)")
         .await
@@ -368,6 +373,12 @@ impl KeyStore for PostgresStore {
             .map(|_| ())
             .map_err(backend)
     }
+}
+
+async fn apply_json(tx: &Transaction<'_>, c: &Commit<'_>) -> Result<(), StoreError> {
+    let entries = c.entries.iter().map(|e| serde_json::to_string(e).map_err(backend)).collect::<Result<Vec<_>, _>>()?;
+    let records = c.records.iter().map(|r| serde_json::to_string(r).map_err(backend)).collect::<Result<Vec<_>, _>>()?;
+    apply(tx, c, &entries, &records).await
 }
 
 impl ProjectStore for PostgresStore {
@@ -491,13 +502,9 @@ impl ProjectStore for PostgresStore {
     }
 
     async fn commit(&self, commit: Commit<'_>) -> Result<(), StoreError> {
-        let entries =
-            commit.entries.iter().map(|e| serde_json::to_string(e).map_err(backend)).collect::<Result<Vec<_>, _>>()?;
-        let records =
-            commit.records.iter().map(|r| serde_json::to_string(r).map_err(backend)).collect::<Result<Vec<_>, _>>()?;
         let mut client = self.client().await?;
         let tx = client.transaction().await.map_err(backend)?;
-        apply(&tx, &commit, &entries, &records).await?;
+        apply_json(&tx, &commit).await?;
         tx.commit().await.map_err(on_unique(Conflict::Head))
     }
 }
@@ -809,6 +816,45 @@ async fn insert_passkey(client: &impl tokio_postgres::GenericClient, p: &Passkey
 }
 
 impl AccountStore for PostgresStore {
+    async fn replace_identity(&self, commits: &[Commit<'_>], new: IdentityReplacement<'_>) -> Result<(), StoreError> {
+        let (user, keep) = (new.user.as_bytes().as_slice(), new.keep_session.as_slice());
+        let envelope = serde_json::to_string(new.envelope).map_err(backend)?;
+        let recovery = serde_json::to_string(new.recovery).map_err(backend)?;
+        let mut order: Vec<&Commit<'_>> = commits.iter().collect();
+        order.sort_unstable_by_key(|c| *c.project);
+        let mut client = self.client().await?;
+        let tx = client.transaction().await.map_err(backend)?;
+        for c in order {
+            apply_json(&tx, c).await?;
+        }
+        let visible = "SELECT COUNT(*) FROM project_access WHERE kind = $1 AND principal = $2";
+        let projects: i64 = tx.query_one(visible, &[&KIND_USER, &user]).await.map_err(backend)?.get(0);
+        if usize::try_from(projects).ok() != Some(commits.len()) {
+            return Err(StoreError::Conflict(Conflict::Projects));
+        }
+        let sql = "UPDATE passkeys SET envelope = $1, sign_count = $2 WHERE owner = $3 AND credential_id = $4";
+        let count = i64::from(new.sign_count);
+        if tx.execute(sql, &[&envelope, &count, &user, &new.credential_id]).await.map_err(backend)? != 1 {
+            return Err(StoreError::Conflict(Conflict::State));
+        }
+        let sql = "DELETE FROM passkeys WHERE owner = $1 AND credential_id <> $2";
+        tx.execute(sql, &[&user, &new.credential_id]).await.map_err(backend)?;
+        let sql = "UPDATE users SET fpr = $1, recovery = $2 WHERE id = $3";
+        tx.execute(sql, &[&new.fpr.as_bytes().as_slice(), &recovery, &user]).await.map_err(backend)?;
+        let sql = "DELETE FROM access_tokens WHERE session IN (SELECT id FROM sessions WHERE owner = $1 AND id <> $2)";
+        tx.execute(sql, &[&user, &keep]).await.map_err(backend)?;
+        tx.execute("DELETE FROM sessions WHERE owner = $1 AND id <> $2", &[&user, &keep]).await.map_err(backend)?;
+        let devices = "(SELECT id FROM devices WHERE kind = $1 AND owner = $2)";
+        for sql in [
+            format!("DELETE FROM access_tokens WHERE device IN {devices}"),
+            format!("DELETE FROM identity_envelopes WHERE device IN {devices}"),
+            "UPDATE devices SET revoked = TRUE WHERE kind = $1 AND owner = $2".to_owned(),
+        ] {
+            tx.execute(&sql, &[&KIND_USER, &user]).await.map_err(backend)?;
+        }
+        tx.commit().await.map_err(on_unique(Conflict::Head))
+    }
+
     async fn create_invite(&self, hash: &[u8; 32], expires: UnixTime) -> Result<(), StoreError> {
         let client = self.client().await?;
         client

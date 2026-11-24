@@ -621,6 +621,7 @@ async fn revoke_own<F: Fn(&str) -> Option<String>>(ctx: &Ctx<'_, F>, device: &st
     }
     left.retain(|f| !done.contains(f));
     say(&format!("Device revoked, {} environments rotated.", done.len()));
+    say("The device keeps a copy of your identity key. If you lost control of it, replace the key in the web app.");
     report_flagged(&left);
     Ok(())
 }

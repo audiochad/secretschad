@@ -424,6 +424,7 @@ Entry types and bodies:
 | `member_add` | `user_id`, `identity_fpr`, `role` | Owner |
 | `member_role` | `user_id`, `role` | Owner (an owner may not demote the last owner) |
 | `member_remove` | `user_id`, `rotations` (see below) | Owner (another member); or the member itself (leave). Never the last owner. |
+| `member_rekey` | `user_id`, `identity_fpr`, `rotations` | The member itself, signed with the old identity key ([§9.6](#96-account-reset)) |
 | `env_create` | `env_id`, `env_name` | Owner |
 | `env_rename` | `env_id`, `env_name` | Owner |
 | `env_delete` | `env_id` | Owner |
@@ -483,8 +484,9 @@ The server rejects an invalid entry. A client that sees an invalid log stops wit
 
 ### 6.4 Identity key pinning
 
-- `member_add` pins the member's identity fingerprint. A member's identity key cannot change without a new
-  `member_add` after a `member_remove` (see [§9.6](#96-account-reset)).
+- `member_add` pins the member's identity fingerprint. It changes only with a
+  `member_rekey` that the old identity key signs, or with a `member_remove` and a new `member_add`
+  (see [§9.6](#96-account-reset)).
 - When an owner adds a user, the owner's client fetches the user's public keys from the server, shows the fingerprint,
   and pins it in the entry. If the client has seen this user before (in another project, or cached), it MUST warn
   loudly when the fingerprint differs.
@@ -745,7 +747,7 @@ admin panel has no API to read key material, envelopes or secret records, and th
 | Value size | 64 KiB |
 | Members per project | 50 |
 | Devices per user | 50 |
-| Request body | 1 MiB (bulk writes), 128 KiB otherwise |
+| Request body | 1 MiB (bulk writes), 8 MiB (identity key replacement), 128 KiB otherwise |
 
 ---
 
@@ -789,7 +791,7 @@ Affected environments:
 | Member removed or left | All environments of the project |
 | Machine device grant revoked | That environment |
 | Machine device deleted | Every environment it had a grant on (across projects, one request per project) |
-| User device revoked | All environments of all projects the user is a member of. The user's identity key is also replaced (see [§9.6](#96-account-reset)), because the device held it. |
+| User device revoked | All environments of all projects the user is a member of. The device held the user's identity key, so clients tell the user to replace it (see [§9.6](#96-account-reset)). |
 
 The server enforces this: it rejects a removal entry without the matching rotation.
 
@@ -820,15 +822,34 @@ An owner can rotate an environment at any time (`secrets-chad rotate`, or the we
 
 ### 9.6 Account reset
 
-When a user's identity key must change (lost all unlock methods, or a user device was compromised):
+**Replacing the identity key** (a user device was compromised, and the user still has a passkey):
 
-1. The user (logged in with a passkey) or the admin starts a reset. The admin can only start a reset when the user
-   has lost all passkeys; the user then signs up again through a reset invite with the same handle.
-2. The user's client generates a new identity key and new envelopes.
-3. The server marks the user's memberships `reset_pending`. The old identity key can no longer author log entries.
-4. Each owner of each affected project sees the reset, compares the new fingerprint, and re-adds the user
-   (`member_remove` with rotation, then `member_add` with the new fingerprint). If the user is the only owner of a
-   project and has lost the old key, that project is lost. The UI says so before the reset starts.
+1. The user logs in with a passkey in the browser. The client generates a new identity key and a new recovery key, and
+   the user saves the recovery key.
+2. The client asks for a challenge (`POST /v1/me/identity/start`) and signs it with the passkey.
+3. For every project of the user, the client builds one change:
+   - a `member_rekey` entry with the new fingerprint, signed with the **old** identity key;
+   - if the user is an owner: a `rotate` entry with reason `removal` for every live environment, signed with the
+     **new** key, with the new wraps and the re-encrypted records. `rotations` lists them, as for `member_remove`;
+   - if the user is not an owner: no rotations. The entry makes every live environment `rotation_required`;
+   - a new wrap, sealed to the new key, for every EK wrap that the user holds, old epochs included.
+4. The request carries the passkey assertion, the new public keys, a signature with the **new** key over
+   `{"challenge": <base64url challenge>, "user_id": …}` (purpose `identity-proof`), the two new envelopes, and the
+   changes.
+5. In one transaction the server checks and appends every change, replaces the user's wraps and fingerprint, stores the
+   envelopes, deletes the user's other passkeys and other sessions, and revokes all user devices. If the changes do not
+   cover exactly the user's projects, it refuses with `projects_changed`. It accepts `member_rekey` in no other request.
+
+After the `member_rekey`, the old key can sign nothing in that project, and the old key opens no EK of a later epoch.
+Records that the old key wrote before stay valid. The old key signs the change itself, so until then a thief with the old
+key and control of the server can replace the key first, as they can sign any other entry.
+
+**A user who lost every passkey and the recovery key** has no old key to sign with:
+
+1. The admin starts a reset. The user signs up again through a reset invite with the same handle.
+2. Each owner of each affected project compares the new fingerprint and re-adds the user (`member_remove` with rotation,
+   then `member_add` with the new fingerprint). If the user is the only owner of a project, that project is lost. The UI
+   says so before the reset starts.
 
 ---
 
@@ -859,6 +880,7 @@ When a user's identity key must change (lost all unlock methods, or a user devic
   | 409 | `log_changed` | The log changed during the request; retry |
   | 409 | `version_conflict` | `version` is not latest + 1 |
   | 409 | `rotation_required` | An owner must rotate the environment before it can be written |
+  | 409 | `projects_changed` | The request does not cover exactly the user's projects ([§9.6](#96-account-reset)) |
   | 409 | `request_not_pending` | The device request was already decided |
   | 409 | `name_exists` | A secret with this `name_hmac` exists (`secret_id` field) |
   | 412 | `log_head_mismatch` | `If-Match` does not match the log head (`head` field) |
@@ -899,6 +921,7 @@ Accounts and sessions:
 | `GET /v1/me/keys` | Identity public keys, and for the caller: its envelope (user device) or its EK wraps (machine device) |
 | `GET/POST/DELETE /v1/me/passkeys[/{id}]` | Manage passkeys and their envelopes |
 | `PUT /v1/me/recovery` | Replace the recovery envelope |
+| `POST /v1/me/identity/start`, `POST /v1/me/identity` | Replace the identity key ([§9.6](#96-account-reset)); browser session and passkey only |
 | `GET /v1/me/devices`, `DELETE /v1/me/devices/{id}` | List and revoke own user devices (revoke triggers [§9.4](#94-removal-and-mandatory-rotation)) |
 | `GET /v1/users/{handle}` | Public keys and display name, for sharing |
 

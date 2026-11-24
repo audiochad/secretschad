@@ -91,6 +91,11 @@ pub enum EntryBody {
         user_id: Id<User>,
         rotations: Vec<Rotation>,
     },
+    MemberRekey {
+        user_id: Id<User>,
+        identity_fpr: Fingerprint,
+        rotations: Vec<Rotation>,
+    },
     EnvCreate {
         env_id: Id<Env>,
         env_name: String,
@@ -470,7 +475,7 @@ impl ProjectState {
         if let Some(p) = &self.pending {
             check(matches!(e.body, EntryBody::Rotate { .. }) && p.author == e.author, LogError::PendingRotation)?;
         }
-        let owner_only = !matches!(e.body, EntryBody::MemberRemove { .. });
+        let owner_only = !matches!(e.body, EntryBody::MemberRemove { .. } | EntryBody::MemberRekey { .. });
         check(author.role == Role::Owner || !owner_only, LogError::Forbidden)?;
         let seq = e.seq;
         match &e.body {
@@ -480,6 +485,9 @@ impl ProjectState {
             }
             EntryBody::MemberRole { user_id, role } => self.member_role(seq, user_id, *role)?,
             EntryBody::MemberRemove { user_id, rotations } => self.member_remove(seq, &author, user_id, rotations)?,
+            EntryBody::MemberRekey { user_id, identity_fpr, rotations } => {
+                self.member_rekey(seq, &author, user_id, identity_fpr, rotations)?;
+            }
             EntryBody::EnvCreate { env_id, env_name } => self.env_create(seq, &e.author, env_id, env_name)?,
             EntryBody::EnvRename { env_id, env_name } => self.env_rename(env_id, env_name)?,
             EntryBody::EnvDelete { env_id } => self.env_delete(seq, env_id)?,
@@ -541,21 +549,54 @@ impl ProjectState {
         let i = self.member_index(user)?;
         let target = self.members.get(i).copied().ok_or(LogError::Inconsistent)?;
         check(target.role != Role::Owner || self.owners() > 1, LogError::LastOwner)?;
-        let live: Vec<usize> =
-            (0..self.envs.len()).filter(|&j| self.envs.get(j).is_some_and(Environment::live)).collect();
+        let live = self.live_envs();
         if leave {
             check(rotations.is_empty(), LogError::Inconsistent)?;
-            for &j in &live {
-                if let Some(env) = self.envs.get_mut(j) {
-                    env.status = EnvStatus::RotationRequired;
-                }
-                self.env_event(seq, j, false);
-            }
+            self.require_rotation(seq, &live);
         } else {
             self.start_removal(seq, author.user, rotations, &live)?;
         }
         self.members.remove(i);
         self.access.push(AccessEvent { seq, writer: Writer::User(*user), env: None, fpr: target.fpr, write: false });
+        Ok(())
+    }
+
+    fn live_envs(&self) -> Vec<usize> {
+        (0..self.envs.len()).filter(|&j| self.envs.get(j).is_some_and(Environment::live)).collect()
+    }
+
+    fn require_rotation(&mut self, seq: u64, live: &[usize]) {
+        for &j in live {
+            if let Some(env) = self.envs.get_mut(j) {
+                env.status = EnvStatus::RotationRequired;
+            }
+            self.env_event(seq, j, false);
+        }
+    }
+
+    fn member_rekey(
+        &mut self,
+        seq: u64,
+        author: &Member,
+        user: &Id<User>,
+        fpr: &Fingerprint,
+        rotations: &[Rotation],
+    ) -> Result<(), Error> {
+        check(author.user == *user, LogError::Forbidden)?;
+        check(author.fpr != *fpr, LogError::Inconsistent)?;
+        let i = self.member_index(user)?;
+        let live = self.live_envs();
+        if author.role == Role::Owner {
+            self.start_removal(seq, *user, rotations, &live)?;
+        } else {
+            check(rotations.is_empty(), LogError::Inconsistent)?;
+            self.require_rotation(seq, &live);
+        }
+        if let Some(m) = self.members.get_mut(i) {
+            m.fpr = *fpr;
+        }
+        let writer = Writer::User(*user);
+        self.access.push(AccessEvent { seq, writer, env: None, fpr: *fpr, write: author.role.can_write() });
         Ok(())
     }
 

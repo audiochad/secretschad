@@ -162,6 +162,23 @@ try {
   assert.equal(cli(["set", "API_KEY"], "new").code, 0); assert.equal(machine(["get", "API_KEY"]).stdout, "new");
   console.log("recovery ok");
 
+  await page.go(WEB + "/"); await page.click("#login"); await page.has("#fingerprint"); await page.click("#rekey");
+  const key2 = await page.text("#recovery"); const ask = (await page.text("#wanted")).split(", ").map(Number);
+  assert.notEqual(key2, key, "a new recovery key");
+  await page.type("#groups", ask.map((i) => key2.split("-")[i - 1]).join(" ")); await page.click("#saved"); await page.has("#replaced");
+  const fingerprint2 = await page.text("#fingerprint"); assert.notEqual(fingerprint2, fingerprint);
+  assert.equal(cli(["get", "API_KEY"]).code, 3, "the key replacement logs out every device");
+  assert.equal(machine(["get", "API_KEY"]).stdout, "new", "machine devices keep working");
+  await page.go(WEB + "/"); await page.click("#login"); assert.equal(await page.text("#fingerprint"), fingerprint2, "the passkey opens the new key");
+  const third = cliLive(["login", "--name", "laptop3"]);
+  const code4 = (await until("user code", () => third.err.match(/code ([A-Z]{4}-[A-Z]{4})/)))[1];
+  await page.go(`${WEB}/device?user_code=${code4}`); await page.click("#login"); await page.has("#fingerprint"); await page.click("#show"); await page.click("#approve"); await page.has("#approved");
+  await until("prompt", () => third.err.includes("from the browser: ")); third.stdin.write(fingerprint2 + "\n"); await until("login", () => third.code !== null);
+  assert.equal(third.code, 0, third.err);
+  assert.equal(cli(["get", "API_KEY"]).out, "new", "the secrets stay"); assert.equal(cli(["set", "API_KEY"], "newer").code, 0);
+  assert.equal(machine(["get", "API_KEY"]).stdout, "newer");
+  console.log("identity replacement ok");
+
   const db = ["s.db", "s.db-wal"].map((f) => join(dir, f)).filter(existsSync).map((f) => readFileSync(f, "latin1")).join("");
   assert.ok(!db.includes("s3cret") && !db.includes("API_KEY"), "the database holds no name or value");
   const unexpected = page.problems.filter((p) => !/status of (404|401)|missing at least one of the default algorithm/.test(p));

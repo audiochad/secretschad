@@ -1,12 +1,12 @@
 use secrets_core::id::{Env, Id, Project, Secret};
 use secrets_core::keys::PublicKeys;
-use secrets_core::log::{Head, ProjectState, SignedEntry, replay};
+use secrets_core::log::{EntryBody, Head, ProjectState, SignedEntry, replay};
 use secrets_core::record::{HASH_LEN, Record};
 use zeroize::Zeroizing;
 
 use crate::error::AppError;
 use crate::policy::{self, EnvRecords, StoredWraps};
-use crate::ports::{Commit, KeyStore, MachineApproval, Ports, Principal, ProjectStore, Random, Wrap};
+use crate::ports::{AccessChange, Commit, KeyStore, MachineApproval, Ports, Principal, ProjectStore, Random, Wrap};
 
 #[derive(Clone, Debug)]
 pub struct Settings {
@@ -24,6 +24,34 @@ pub struct App<P: Ports> {
     pub(crate) random: P::Random,
     pub(crate) settings: Settings,
     pub(crate) nonce_key: Zeroizing<[u8; 32]>,
+}
+
+#[derive(Clone, Copy)]
+pub(crate) struct Change<'a> {
+    pub project: &'a Id<Project>,
+    pub entries: &'a [SignedEntry],
+    pub wraps: &'a [Wrap],
+    pub records: &'a [Record],
+}
+
+pub(crate) struct Prepared {
+    pub head: u64,
+    pub after: ProjectState,
+    pub access: Vec<AccessChange>,
+    pub rotated: Vec<Id<Env>>,
+}
+
+impl Prepared {
+    pub fn commit<'a>(&'a self, change: Change<'a>) -> Commit<'a> {
+        Commit {
+            entries: change.entries,
+            wraps: change.wraps,
+            records: change.records,
+            access: &self.access,
+            rotated: &self.rotated,
+            ..Commit::new(change.project, self.head)
+        }
+    }
 }
 
 pub(crate) struct Loaded {
@@ -124,7 +152,24 @@ impl<P: Ports> App<P> {
         records: &[Record],
         approval: Option<MachineApproval<'_>>,
     ) -> Result<Head, AppError> {
+        if entries.iter().any(|e| matches!(e.entry.body, EntryBody::MemberRekey { .. })) {
+            return Err(AppError::Forbidden);
+        }
+        let change = Change { project, entries, wraps, records };
+        let prepared = self.prepare(who, expected_seq, change, &[]).await?;
+        self.store.commit(Commit { approval, ..prepared.commit(change) }).await?;
+        Ok(prepared.after.head())
+    }
+
+    pub(crate) async fn prepare(
+        &self,
+        who: &Principal,
+        expected_seq: Option<u64>,
+        change: Change<'_>,
+        rewrapped: &[(Id<Env>, u32)],
+    ) -> Result<Prepared, AppError> {
         let Principal::User(user) = who else { return Err(AppError::Forbidden) };
+        let Change { project, entries, wraps, records } = change;
         let loaded = self.load(project, who).await?;
         let head = loaded.state.head().seq;
         if expected_seq.is_some_and(|e| e != head) {
@@ -136,27 +181,20 @@ impl<P: Ports> App<P> {
         let keys = self.store.keys(&policy::pinned_fingerprints(loaded.entries.iter().chain(entries))).await?;
         let mut after = loaded.state.clone();
         after.extend(entries, keys.as_slice())?;
-        policy::check_wraps(&after, &self.stored_wraps(project, &after).await?, wraps)?;
+        let new_wraps = policy::split_rewraps(who, rewrapped, wraps)?;
+        policy::check_wraps(&after, &self.stored_wraps(project, &after).await?, &new_wraps)?;
         let mut latest = Vec::new();
         let rotated = policy::rotated_envs(&loaded.state, &after);
         for env in rotated.iter().copied() {
             latest.push(EnvRecords { env, latest: self.store.latest_records(project, &env).await? });
         }
-        let author_fpr = policy::current_fingerprint(&loaded.state, who).ok_or(AppError::Forbidden)?;
+        let author_fpr = policy::current_fingerprint(&after, who)
+            .or_else(|| policy::current_fingerprint(&loaded.state, who))
+            .ok_or(AppError::Forbidden)?;
         let author_keys = keys.iter().find(|k| k.fingerprint() == author_fpr).ok_or(AppError::Forbidden)?;
         policy::check_rotation_records(&after, user, author_keys, &latest, records)?;
         let access = policy::access_changes(Some(&loaded.state), &after);
-        let commit = Commit {
-            entries,
-            wraps,
-            records,
-            access: &access,
-            rotated: &rotated,
-            approval,
-            ..Commit::new(project, head)
-        };
-        self.store.commit(commit).await?;
-        Ok(after.head())
+        Ok(Prepared { head, after, access, rotated })
     }
 
     pub async fn write_records(

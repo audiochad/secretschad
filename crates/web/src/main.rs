@@ -6,8 +6,8 @@ use std::rc::Rc;
 
 use leptos::prelude::*;
 use leptos::task::spawn_local;
-use secrets_api::{DeviceDto, DeviceRequestView, ScopeDto};
-use secrets_client::accounts::{NewAccount, Recovery, unlock};
+use secrets_api::{DeviceDto, DeviceRequestView, ScopeDto, SessionResponse};
+use secrets_client::accounts::{NewAccount, NewIdentity, Recovery, unlock};
 use secrets_client::plan::{self, Opened, Owner};
 use secrets_client::{Api, Entropy, Error, Http, Identity, Pins, Request};
 use secrets_core::keys::{PublicKeys, SigningKey};
@@ -27,6 +27,20 @@ struct Login {
     api: WebApi,
     identity: Identity,
     handle: String,
+    credential_id: Vec<u8>,
+    prf_salt: [u8; 32],
+}
+
+impl Login {
+    fn new(api: WebApi, identity: Identity, session: SessionResponse) -> Self {
+        Self {
+            api,
+            identity,
+            handle: session.user.handle,
+            credential_id: session.credential_id,
+            prf_salt: session.prf_salt,
+        }
+    }
 }
 
 type Shared = Rc<std::cell::RefCell<Option<Login>>>;
@@ -80,7 +94,7 @@ async fn sign_in() -> Result<Login, Error> {
     let session = api.login_finish(&ceremony.ceremony, signed).await?;
     let prf = passkey::evaluate(&rp_id(), &session.credential_id, &session.prf_salt).await.ok_or(PASSKEY)?;
     let identity = unlock(&session, &prf)?;
-    Ok(Login { api, identity, handle: session.user.handle })
+    Ok(Login::new(api, identity, session))
 }
 
 async fn sign_up(invite: &str, handle: &str, name: &str) -> Result<(Login, String), Error> {
@@ -93,7 +107,7 @@ async fn sign_up(invite: &str, handle: &str, name: &str) -> Result<(Login, Strin
     let session = api.signup_finish(&account).await?;
     let identity = unlock(&session, &created.prf)?;
     let recovery = account.recovery.display().as_str().to_owned();
-    Ok((Login { api, identity, handle: session.user.handle }, recovery))
+    Ok((Login::new(api, identity, session), recovery))
 }
 
 async fn recover(handle: &str, key: &str) -> Result<Login, Error> {
@@ -106,7 +120,21 @@ async fn recover(handle: &str, key: &str) -> Result<Login, Error> {
     let request = recovery.finish(&BrowserEntropy, &start, &created, salt)?;
     let session = api.recovery_finish(&request).await?;
     let identity = unlock(&session, &created.prf)?;
-    Ok(Login { api, identity, handle: session.user.handle })
+    Ok(Login::new(api, identity, session))
+}
+
+async fn replace_identity(login: &mut Login, new: NewIdentity) -> Result<(), Error> {
+    let Identity::User { id, .. } = login.identity else { return Err(Error::Forbidden("not a user")) };
+    let prf = passkey::evaluate(&rp_id(), &login.credential_id, &login.prf_salt).await.ok_or(PASSKEY)?;
+    let projects = login.api.rekey_projects(&login.identity, &new, &mut Pins::default()).await?;
+    let ceremony = login.api.replace_identity_start().await?;
+    let signed = passkey::sign(&ceremony.challenge).await.ok_or(PASSKEY)?;
+    if signed.id != login.credential_id {
+        return Err(Error::Invalid("use the passkey you logged in with"));
+    }
+    login.api.replace_identity(&login.identity, &new, &ceremony, signed, &prf, projects).await?;
+    login.identity = new.into_identity(id);
+    Ok(())
 }
 
 async fn approve(login: &mut Login, code: &str, view: &DeviceRequestView, keys: &PublicKeys) -> Result<(), Error> {
@@ -179,6 +207,7 @@ fn App() -> impl IntoView {
             </Show>
             {on_recover.then(|| view! { <Recover who set_message entered /> })}
             {(!on_device && !on_signup).then(|| view! { <Devices who set_message shared /> })}
+            {(!on_device && !on_signup).then(|| view! { <ReplaceKey who set_who set_message shared /> })}
             {on_device.then(|| view! { <Device code=code who set_message shared /> })}
         </main>
     }
@@ -194,7 +223,6 @@ fn Signup<F: Fn(Login) + Copy + Send + Sync + 'static>(
     let (handle, set_handle) = signal(String::new());
     let (name, set_name) = signal(String::new());
     let (recovery, set_recovery) = signal(None::<String>);
-    let (typed, set_typed) = signal(String::new());
     let (confirmed, set_confirmed) = signal(false);
     let invite = StoredValue::new(invite);
     let submit = move |_| {
@@ -208,6 +236,29 @@ fn Signup<F: Fn(Login) + Copy + Send + Sync + 'static>(
             }
         });
     };
+    let saved = move || {
+        set_recovery.set(None);
+        set_confirmed.set(true);
+        set_message.set(String::new());
+    };
+    view! {
+        <Show when=move || who.get().is_none()>
+            <label>"Handle " <input id="new-handle" on:input=move |e| set_handle.set(event_target_value(&e)) /></label>
+            <label>"Display name " <input id="new-name" on:input=move |e| set_name.set(event_target_value(&e)) /></label>
+            <button id="signup" on:click=submit>"Create a passkey"</button>
+        </Show>
+        <SaveKey recovery set_message saved />
+        <Show when=move || confirmed.get()><p id="done">"Your account is ready."</p></Show>
+    }
+}
+
+#[component]
+fn SaveKey<F: Fn() + Copy + Send + Sync + 'static>(
+    recovery: ReadSignal<Option<String>>,
+    set_message: WriteSignal<String>,
+    saved: F,
+) -> impl IntoView {
+    let (typed, set_typed) = signal(String::new());
     let wanted = pick_groups();
     let confirm = move |_| {
         let key = recovery.get_untracked().unwrap_or_default();
@@ -216,19 +267,13 @@ fn Signup<F: Fn(Login) + Copy + Send + Sync + 'static>(
         let text = typed.get_untracked().to_uppercase();
         let got: Vec<&str> = text.split([' ', '-']).filter(|s| !s.is_empty()).collect();
         if got == want {
-            set_recovery.set(None);
-            set_confirmed.set(true);
-            set_message.set(String::new());
+            set_typed.set(String::new());
+            saved();
         } else {
             set_message.set("Those groups do not match.".into());
         }
     };
     view! {
-        <Show when=move || who.get().is_none()>
-            <label>"Handle " <input id="new-handle" on:input=move |e| set_handle.set(event_target_value(&e)) /></label>
-            <label>"Display name " <input id="new-name" on:input=move |e| set_name.set(event_target_value(&e)) /></label>
-            <button id="signup" on:click=submit>"Create a passkey"</button>
-        </Show>
         <Show when=move || recovery.get().is_some()>
             <p>"Save this recovery key now. It is shown only once, and it is the only way back if you lose your passkeys."</p>
             <p><code id="recovery">{move || recovery.get()}</code></p>
@@ -238,7 +283,52 @@ fn Signup<F: Fn(Login) + Copy + Send + Sync + 'static>(
             </label>
             <button id="saved" on:click=confirm>"I saved it"</button>
         </Show>
-        <Show when=move || confirmed.get()><p id="done">"Your account is ready."</p></Show>
+    }
+}
+
+#[component]
+fn ReplaceKey(
+    who: ReadSignal<Option<(String, String)>>,
+    set_who: WriteSignal<Option<(String, String)>>,
+    set_message: WriteSignal<String>,
+    shared: StoredValue<Shared, LocalStorage>,
+) -> impl IntoView {
+    let (recovery, set_recovery) = signal(None::<String>);
+    let (replaced, set_replaced) = signal(false);
+    let pending = StoredValue::new_local(Rc::new(std::cell::RefCell::new(None::<NewIdentity>)));
+    let begin = move |_| {
+        let new = NewIdentity::generate(&BrowserEntropy);
+        set_recovery.set(Some(new.recovery.display().as_str().to_owned()));
+        pending.with_value(|p| *p.borrow_mut() = Some(new));
+        set_replaced.set(false);
+    };
+    let saved = move || {
+        set_recovery.set(None);
+        spawn_local(async move {
+            let Some(new) = pending.with_value(|p| p.borrow_mut().take()) else { return };
+            let Some(mut login) = shared.with_value(|s| s.borrow_mut().take()) else { return };
+            let fpr = new.fingerprint().display().as_str().to_owned();
+            match replace_identity(&mut login, new).await {
+                Ok(()) => {
+                    set_who.set(Some((login.handle.clone(), fpr)));
+                    set_replaced.set(true);
+                    set_message.set(String::new());
+                }
+                Err(e) => set_message.set(format!(
+                    "{e}. If the server refused this, the key did not change: keep your old recovery key, and discard the new one only after you log in again and see the old fingerprint."
+                )),
+            }
+            shared.with_value(|s| *s.borrow_mut() = Some(login));
+        });
+    };
+    view! {
+        <Show when=move || who.get().is_some()>
+            <h2>"Identity key"</h2>
+            <p>"Replace your key if someone took one of your devices. This logs out all your devices, removes your other passkeys, and changes your recovery key and your fingerprint. Your secrets stay. In projects that others own, writes stop until an owner rotates."</p>
+            <button id="rekey" on:click=begin>"Replace my identity key"</button>
+            <SaveKey recovery set_message saved />
+            <Show when=move || replaced.get()><p id="replaced">"Your identity key is new. Log in again on your devices."</p></Show>
+        </Show>
     }
 }
 
@@ -307,7 +397,7 @@ fn Devices(
         <Show when=move || who.get().is_some()>
             <h2>"Devices"</h2>
             <button id="devices" on:click=move |_| run(None)>"Show my devices"</button>
-            <p>"After you revoke a device, rotate your projects with secrets-chad. Writes stop until then."</p>
+            <p>"A revoked device keeps a copy of your identity key. If you lost control of it, replace your identity key below. Otherwise rotate your projects with secrets-chad. Writes stop until then."</p>
             <ul>
                 <For each=move || list.get().unwrap_or_default() key=|d| (d.device_id, d.revoked) let:d>
                     <li>

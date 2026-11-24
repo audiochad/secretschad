@@ -38,9 +38,18 @@ pub fn pinned_fingerprints<'a>(entries: impl IntoIterator<Item = &'a SignedEntry
     let mut out: Vec<Fingerprint> = entries
         .into_iter()
         .filter_map(|e| match &e.entry.body {
-            EntryBody::Genesis { identity_fpr, .. } | EntryBody::MemberAdd { identity_fpr, .. } => Some(*identity_fpr),
+            EntryBody::Genesis { identity_fpr, .. }
+            | EntryBody::MemberAdd { identity_fpr, .. }
+            | EntryBody::MemberRekey { identity_fpr, .. } => Some(*identity_fpr),
             EntryBody::DeviceGrant { device_fpr, .. } => Some(*device_fpr),
-            _ => None,
+            EntryBody::MemberRole { .. }
+            | EntryBody::MemberRemove { .. }
+            | EntryBody::EnvCreate { .. }
+            | EntryBody::EnvRename { .. }
+            | EntryBody::EnvDelete { .. }
+            | EntryBody::DeviceUngrant { .. }
+            | EntryBody::Rotate { .. }
+            | EntryBody::ProjectRename { .. } => None,
         })
         .collect();
     out.sort_unstable_by_key(|f| *f.as_bytes());
@@ -181,4 +190,14 @@ pub fn access_changes(before: Option<&ProjectState>, after: &ProjectState) -> Ve
     let added = new.iter().filter(|p| !old.contains(p)).map(|p| AccessChange { principal: *p, visible: true });
     let removed = old.iter().filter(|p| !new.contains(p)).map(|p| AccessChange { principal: *p, visible: false });
     added.chain(removed).collect()
+}
+
+pub fn split_rewraps(who: &Principal, slots: &[(Id<Env>, u32)], wraps: &[Wrap]) -> Result<Vec<Wrap>, AppError> {
+    let is_rewrap = |w: &Wrap| w.recipient == *who && slots.contains(&(w.env, w.epoch));
+    let (mine, new): (Vec<Wrap>, Vec<Wrap>) = wraps.iter().copied().partition(is_rewrap);
+    let mut given: Vec<(Id<Env>, u32)> = mine.iter().map(|w| (w.env, w.epoch)).collect();
+    let mut wanted = slots.to_vec();
+    given.sort_unstable();
+    wanted.sort_unstable();
+    if given == wanted { Ok(new) } else { Err(AppError::Wraps) }
 }
