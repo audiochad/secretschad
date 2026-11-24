@@ -55,7 +55,7 @@ impl Flow {
 
     fn poll(&self, code: &str) -> Result<secrets_server_app::IssuedToken, OAuthError> {
         let grant = Grant::DeviceCode { device_code: code, client_id: "secrets-cli" };
-        block_on(self.m.app.token(grant, &proof_for(&self.device.sig)))
+        block_on(self.m.app.token(grant, &proof_for(&self.device.sig), Some([203, 0, 113, 7].into())))
     }
 
     fn device_id(&self, user_code: &str) -> Id<Device> {
@@ -95,6 +95,10 @@ fn user_device_flow() {
     assert!(token.access_token.starts_with("sat_"));
     assert_eq!((token.scope, token.device_id, token.user_id, token.expires_in), ("user", id, Some(f.owner.id), 900));
     assert_eq!(f.poll(&auth.device_code), Err(OAuthError::InvalidGrant));
+    let page = block_on(f.m.app.account_audit_page(&user(&f.owner), None)).unwrap();
+    let rows: Vec<_> = page.iter().map(|(_, e)| (e.action.as_str(), e.device, e.target, e.ip)).collect();
+    let ip = Some([203, 0, 113, 7].into());
+    assert_eq!(rows, [("device_login", Some(id), None, ip), ("device_approve", None, Some(id), None)]);
 
     let caller = Caller { principal: f.owner.principal(), device: Some(id), session: None, ip: None };
     let me = block_on(f.m.app.me_keys(&caller)).unwrap();
@@ -106,7 +110,12 @@ fn user_device_flow() {
 fn denied_expired_and_bad_requests() {
     let f = flow();
     let a = f.authorize("user").unwrap();
+    let id = f.device_id(&a.user_code);
     block_on(f.m.app.deny_device(&user(&f.owner), &a.user_code)).unwrap();
+    assert_eq!(block_on(f.m.app.deny_device(&user(&f.owner), &a.user_code)), Err(AppError::NotFound));
+    let page = block_on(f.m.app.account_audit_page(&user(&f.owner), None)).unwrap();
+    let rows: Vec<_> = page.iter().map(|(_, e)| (e.action.as_str(), e.target)).collect();
+    assert_eq!(rows, [("device_deny", Some(id))]);
     assert_eq!(f.poll(&a.device_code), Err(OAuthError::AccessDenied));
     let b = f.authorize("user").unwrap();
     f.m.clock.advance(600);
@@ -116,9 +125,9 @@ fn denied_expired_and_bad_requests() {
     let other = SigningKey::from_seed(&[3; 32]);
     let c = f.authorize("user").unwrap();
     let grant = Grant::DeviceCode { device_code: &c.device_code, client_id: "secrets-cli" };
-    assert_eq!(block_on(f.m.app.token(grant, &proof_for(&other))), Err(OAuthError::InvalidDpopProof));
+    assert_eq!(block_on(f.m.app.token(grant, &proof_for(&other), None)), Err(OAuthError::InvalidDpopProof));
     let grant = Grant::DeviceCode { device_code: &c.device_code, client_id: "other" };
-    assert_eq!(block_on(f.m.app.token(grant, &proof_for(&f.device.sig))), Err(OAuthError::InvalidClient));
+    assert_eq!(block_on(f.m.app.token(grant, &proof_for(&f.device.sig), None)), Err(OAuthError::InvalidClient));
     assert_eq!(f.authorize("admin"), Err(OAuthError::InvalidScope));
     let public = f.device.public();
     let sig = b64_encode(public.sig.as_bytes());
@@ -218,29 +227,29 @@ fn machine_device_flow_and_renewal() {
     let token_url = format!("{ISSUER}/oauth/token");
     let assertion = bearer_assertion(&mut SeqRng(9), f.m.app.clock(), &f.device.sig, &id, &token_url).unwrap();
     let renewed =
-        block_on(f.m.app.token(Grant::JwtBearer { assertion: &assertion }, &proof_for(&f.device.sig))).unwrap();
+        block_on(f.m.app.token(Grant::JwtBearer { assertion: &assertion }, &proof_for(&f.device.sig), None)).unwrap();
     assert_eq!(renewed.device_id, id);
     assert_ne!(renewed.access_token, token.access_token);
     assert_eq!(
-        block_on(f.m.app.token(Grant::JwtBearer { assertion: &assertion }, &proof_for(&f.device.sig))),
+        block_on(f.m.app.token(Grant::JwtBearer { assertion: &assertion }, &proof_for(&f.device.sig), None)),
         Err(OAuthError::InvalidGrant)
     );
     let fresh = bearer_assertion(&mut SeqRng(10), f.m.app.clock(), &f.device.sig, &id, &token_url).unwrap();
     let other = SigningKey::from_seed(&[3; 32]);
     assert_eq!(
-        block_on(f.m.app.token(Grant::JwtBearer { assertion: &fresh }, &proof_for(&other))),
+        block_on(f.m.app.token(Grant::JwtBearer { assertion: &fresh }, &proof_for(&other), None)),
         Err(OAuthError::InvalidDpopProof)
     );
     let forged = bearer_assertion(&mut SeqRng(11), f.m.app.clock(), &other, &id, &token_url).unwrap();
     assert_eq!(
-        block_on(f.m.app.token(Grant::JwtBearer { assertion: &forged }, &proof_for(&other))),
+        block_on(f.m.app.token(Grant::JwtBearer { assertion: &forged }, &proof_for(&other), None)),
         Err(OAuthError::InvalidGrant)
     );
     let unknown =
         bearer_assertion(&mut SeqRng(12), f.m.app.clock(), &f.device.sig, &Id::from_bytes([77; 16]), &token_url)
             .unwrap();
     assert_eq!(
-        block_on(f.m.app.token(Grant::JwtBearer { assertion: &unknown }, &proof_for(&f.device.sig))),
+        block_on(f.m.app.token(Grant::JwtBearer { assertion: &unknown }, &proof_for(&f.device.sig), None)),
         Err(OAuthError::InvalidGrant)
     );
 }

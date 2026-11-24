@@ -20,7 +20,7 @@ use secrets_server_app::{
 
 use crate::Fail;
 use crate::error::ApiError;
-use crate::extract::{Authed, Body, dpop_header};
+use crate::extract::{Authed, Body, Ip, dpop_header};
 use crate::routes::to_wrap;
 
 type St<P> = State<Arc<App<P>>>;
@@ -96,13 +96,14 @@ pub async fn signup_start<P: Ports>(
 
 pub async fn signup_finish<P: Ports>(
     State(s): St<P>,
+    Ip(ip): Ip,
     headers: HeaderMap,
     Body(req): Body<SignupFinishRequest>,
 ) -> Result<Json<SessionResponse>> {
     let checked = proof(&s, &headers, "/v1/signup/finish", None)?;
     let keys = PublicKeys::try_from(&req.identity).map_err(|e| s.fail(AppError::Invalid(e)))?;
     let grant = s
-        .signup_finish(&req.ceremony, &credential(&req.credential), &keys, &req.recovery_envelope, &checked)
+        .signup_finish(&req.ceremony, &credential(&req.credential), &keys, &req.recovery_envelope, &checked, ip)
         .await
         .map_err(|e| s.fail(e))?;
     Ok(session(grant))
@@ -115,11 +116,12 @@ pub async fn login_start<P: Ports>(State(s): St<P>) -> Result<Json<CeremonyDto>>
 
 pub async fn login_finish<P: Ports>(
     State(s): St<P>,
+    Ip(ip): Ip,
     headers: HeaderMap,
     Body(req): Body<LoginFinishRequest>,
 ) -> Result<Json<SessionResponse>> {
     let checked = proof(&s, &headers, "/v1/login/finish", None)?;
-    s.login_finish(&req.ceremony, &assertion(&req), &checked).await.map(session).map_err(|e| s.fail(e))
+    s.login_finish(&req.ceremony, &assertion(&req), &checked, ip).await.map(session).map_err(|e| s.fail(e))
 }
 
 pub async fn recovery_start<P: Ports>(
@@ -132,11 +134,12 @@ pub async fn recovery_start<P: Ports>(
 
 pub async fn recovery_finish<P: Ports>(
     State(s): St<P>,
+    Ip(ip): Ip,
     headers: HeaderMap,
     Body(req): Body<RecoveryFinishRequest>,
 ) -> Result<Json<SessionResponse>> {
     let checked = proof(&s, &headers, "/v1/recovery/finish", None)?;
-    s.recovery_finish(&req.ceremony, &req.signature, &credential(&req.credential), &checked)
+    s.recovery_finish(&req.ceremony, &req.signature, &credential(&req.credential), &checked, ip)
         .await
         .map(session)
         .map_err(|e| s.fail(e))

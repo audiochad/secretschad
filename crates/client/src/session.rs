@@ -187,6 +187,11 @@ impl<H: Http, C: Clock, E: Entropy> Api<H, C, E> {
         Ok(list.rotation_required.into_iter().filter(|e| e.project_id == *project).map(|e| e.env_id).collect())
     }
 
+    pub async fn account_audit(&mut self, cursor: Option<u64>) -> Result<AuditResponse, Error> {
+        let query = cursor.map_or_else(String::new, |c| format!("cursor={c}"));
+        self.fetch(Call { query: &query, ..Call::get("/v1/me/audit") }).await
+    }
+
     pub async fn audit(&mut self, project: &Id<ProjectKind>, cursor: Option<u64>) -> Result<AuditResponse, Error> {
         let path = format!("/v1/projects/{project}/audit");
         let query = cursor.map_or_else(String::new, |c| format!("cursor={c}"));

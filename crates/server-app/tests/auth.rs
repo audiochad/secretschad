@@ -44,7 +44,7 @@ fn with_token(expires: u64) -> MemApp {
         };
         m.store.create_device_request(&[1; 32], &[2; 32], &request).await.unwrap();
         let sealed = Sealed { enc: [0; 32], ciphertext: [0; 64], tag: [0; 16] };
-        m.store.approve_user_device(&[2; 32], &device, &sealed).await.unwrap();
+        m.store.approve_user_device(&[2; 32], &device, &sealed, &[]).await.unwrap();
     });
     let token = AccessToken {
         principal: Principal::Device(DEVICE),
@@ -153,7 +153,7 @@ fn a_revoked_or_unknown_device_is_refused_even_with_a_stored_token() {
         };
         block_on(m.store.put_access_token(&token_hash(hash), &token)).unwrap();
     };
-    block_on(m.store.revoke_device(&DEVICE, &[])).unwrap();
+    block_on(m.store.revoke_device(&DEVICE, &[], &[])).unwrap();
     let n = m.app.nonce();
     assert_eq!(check(&m, AUTHZ, Some(&proof(&key(), 1, "GET", PATH, Some(&n)))), Err(AuthError::InvalidToken));
     store(TOKEN, DEVICE);

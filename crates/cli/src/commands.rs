@@ -3,7 +3,7 @@ use std::io::{IsTerminal, Read, Write};
 use std::path::Path;
 use std::time::Duration;
 
-use secrets_api::EnvRefDto;
+use secrets_api::{AuditEventDto, EnvRefDto};
 use secrets_client::plan::{self, Opened, Owner, Trigger};
 use secrets_client::{Api, DeviceCredential, DeviceParams, EnvKeys, Identity, Pins, Poll, Project, Secret, Session};
 use secrets_core::fingerprint::Fingerprint;
@@ -405,12 +405,14 @@ fn clean(text: &str) -> String {
     text.chars().filter(|c| !c.is_control()).collect()
 }
 
-async fn audit(c: &mut Client<'_>, open: &Open, limit: usize) -> Result<()> {
-    let project = *open.project.state.project();
+async fn events(c: &mut Client<'_>, project: Option<&Id<ProjectKind>>, limit: usize) -> Result<Vec<AuditEventDto>> {
     let mut events = Vec::new();
     let mut cursor = None;
     while events.len() < limit {
-        let page = c.api.audit(&project, cursor).await?;
+        let page = match project {
+            Some(project) => c.api.audit(project, cursor).await?,
+            None => c.api.account_audit(cursor).await?,
+        };
         events.extend(page.events);
         match page.next {
             Some(next) if cursor.is_none_or(|last| next < last) => cursor = Some(next),
@@ -418,6 +420,23 @@ async fn audit(c: &mut Client<'_>, open: &Open, limit: usize) -> Result<()> {
         }
     }
     events.truncate(limit);
+    Ok(events)
+}
+
+async fn activity<F: Fn(&str) -> Option<String>>(ctx: &Ctx<'_, F>, limit: usize) -> Result<()> {
+    let mut c = ctx.connect().await?;
+    for e in events(&mut c, None, limit).await? {
+        let device = e.device_id.map_or_else(|| "browser".into(), |d| d.to_string());
+        let ip = e.ip.as_deref().map_or_else(|| "-".into(), clean);
+        let target = e.target_device_id.map_or_else(|| "-".into(), |d| d.to_string());
+        let (time, action) = (rfc3339(UnixTime(e.time)), clean(&e.action));
+        print(&format!("{}\n", [time.as_str(), &device, &ip, &action, &target].join("\t")))?;
+    }
+    Ok(())
+}
+
+async fn audit(c: &mut Client<'_>, open: &Open, limit: usize) -> Result<()> {
+    let events = events(c, Some(open.project.state.project()), limit).await?;
     let mut names = HashMap::new();
     let envs: BTreeSet<Id<Env>> = events.iter().filter(|e| e.secret_id.is_some()).filter_map(|e| e.env_id).collect();
     for env in envs {
@@ -725,6 +744,7 @@ pub async fn run<F: Fn(&str) -> Option<String>>(cli: Cli, env: &F) -> Result<u8>
             }
         }
         Command::Whoami => whoami(&ctx).await?,
+        Command::Activity { limit } => activity(&ctx, *limit).await?,
         Command::Init => init(&ctx).await?,
         Command::Project(ProjectCommand::Create { name }) => {
             let mut c = ctx.connect().await?;

@@ -232,7 +232,7 @@ pub async fn shutdown_signal() {
 #[allow(clippy::unwrap_used)]
 mod tests {
     use secrets_core::id::Id;
-    use secrets_server_app::{AuditAction, AuditBuffer, AuditEvent, AuditStore};
+    use secrets_server_app::{AuditAction, AuditBuffer, AuditEvent, AuditScope, AuditStore};
     use secrets_store_sqlite::SqliteStore;
 
     use super::*;
@@ -257,6 +257,7 @@ mod tests {
             env: None,
             secret: None,
             number: None,
+            target: None,
         };
         let now = SystemClock.now().0;
         let last_week = event(now - 7 * 86_400, Some([203, 0, 113, 7]));
@@ -264,14 +265,14 @@ mod tests {
         store.append_audit(&[event(now - 400 * 86_400, None), last_month, last_week]).await.unwrap();
         let (stop, stopped) = tokio::sync::oneshot::channel();
         let task = tokio::spawn(keep_audit(Arc::clone(&app), config.audit, stopped));
-        while store.audit(&project, None, 10).await.unwrap().len() != 2 {
+        while store.audit(AuditScope::Project(project), None, 10).await.unwrap().len() != 2 {
             tokio::task::yield_now().await;
         }
         app.audit_buffer().push(event(now, None)).unwrap();
         drop(stop);
         task.await.unwrap();
         let rows: Vec<AuditEvent> =
-            store.audit(&project, None, 10).await.unwrap().into_iter().map(|(_, e)| e).collect();
+            store.audit(AuditScope::Project(project), None, 10).await.unwrap().into_iter().map(|(_, e)| e).collect();
         assert_eq!(rows, vec![event(now, None), last_week, AuditEvent { ip: None, ..last_month }]);
         std::fs::remove_dir_all(&dir).unwrap();
     }

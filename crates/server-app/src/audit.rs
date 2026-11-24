@@ -1,7 +1,7 @@
 use std::net::IpAddr;
 use std::sync::Mutex;
 
-use secrets_core::id::{Device, Env, Id, Project, Secret};
+use secrets_core::id::{Device, Env, Id, Project, Secret, User};
 use secrets_core::log::{EntryBody, SignedEntry};
 use secrets_core::ports::{Clock, UnixTime};
 use secrets_core::record::Record;
@@ -45,6 +45,17 @@ actions! {
     ProjectRename => "project_rename",
     SecretWrite => "secret_write",
     SecretRead => "secret_read",
+    Signup => "signup",
+    Login => "login",
+    Recovery => "recovery",
+    RecoveryKeySet => "recovery_key_set",
+    PasskeyAdd => "passkey_add",
+    PasskeyRemove => "passkey_remove",
+    IdentityReplace => "identity_replace",
+    DeviceApprove => "device_approve",
+    DeviceDeny => "device_deny",
+    DeviceLogin => "device_login",
+    DeviceRevoke => "device_revoke",
 }
 
 impl AuditAction {
@@ -104,21 +115,37 @@ pub struct AuditEvent {
     pub env: Option<Id<Env>>,
     pub secret: Option<Id<Secret>>,
     pub number: Option<u64>,
+    pub target: Option<Id<Device>>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum AuditScope {
+    Project(Id<Project>),
+    Account(Id<User>),
 }
 
 impl Actor {
-    const fn event(&self, time: UnixTime, action: AuditAction, project: &Id<Project>) -> AuditEvent {
+    pub(crate) const fn user(user: Id<User>, ip: Option<IpAddr>) -> Self {
+        Self { principal: Principal::User(user), device: None, ip }
+    }
+
+    pub(crate) const fn account(&self, time: UnixTime, action: AuditAction) -> AuditEvent {
         AuditEvent {
             time,
             actor: Some(self.principal),
             device: self.device,
             ip: self.ip,
             action,
-            project: Some(*project),
+            project: None,
             env: None,
             secret: None,
             number: None,
+            target: None,
         }
+    }
+
+    const fn event(&self, time: UnixTime, action: AuditAction, project: &Id<Project>) -> AuditEvent {
+        AuditEvent { project: Some(*project), ..self.account(time, action) }
     }
 
     pub(crate) fn changed(&self, time: UnixTime, project: &Id<Project>, entries: &[SignedEntry]) -> Vec<AuditEvent> {
@@ -236,7 +263,20 @@ impl<P: Ports> App<P> {
         before: Option<u64>,
     ) -> Result<Vec<(u64, AuditEvent)>, AppError> {
         self.require_owner(caller, project).await?;
-        Ok(self.store.audit(project, before, AUDIT_PAGE).await?)
+        Ok(self.store.audit(AuditScope::Project(*project), before, AUDIT_PAGE).await?)
+    }
+
+    pub async fn account_audit_page(
+        &self,
+        caller: &Caller,
+        before: Option<u64>,
+    ) -> Result<Vec<(u64, AuditEvent)>, AppError> {
+        let user = Self::caller_user(caller)?;
+        Ok(self.store.audit(AuditScope::Account(user), before, AUDIT_PAGE).await?)
+    }
+
+    pub(crate) fn account_event(&self, actor: &Actor, action: AuditAction) -> AuditEvent {
+        actor.account(self.clock.now(), action)
     }
 }
 
@@ -256,7 +296,7 @@ mod tests {
             assert_eq!(AuditAction::parse(a.as_str()), Some(*a));
             assert!(AuditAction::ALL.iter().skip(i + 1).all(|b| b.as_str() != a.as_str()));
         }
-        assert_eq!(AuditAction::parse("login"), None);
+        assert_eq!(AuditAction::parse("logout"), None);
     }
 
     #[test]

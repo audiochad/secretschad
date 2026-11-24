@@ -14,9 +14,9 @@ use secrets_core::ports::UnixTime;
 use secrets_core::record::{HASH_LEN, Record};
 use secrets_core::wrap::Sealed;
 use secrets_server_app::{
-    AccessToken, AccountStore, AuditAction, AuditEvent, AuditStore, Code, Commit, Conflict, DeviceOwner, DeviceRecord,
-    DeviceRequest, DeviceStore, Health, IdentityReplacement, KeyStore, NewUser, PasskeyRecord, Principal, ProjectStore,
-    RequestStatus, Session, StoreError, StoredRequest, TokenStore, UserRecord, Wrap,
+    AccessToken, AccountStore, AuditAction, AuditEvent, AuditScope, AuditStore, Code, Commit, Conflict, DeviceOwner,
+    DeviceRecord, DeviceRequest, DeviceStore, Health, IdentityReplacement, KeyStore, NewUser, PasskeyRecord, Principal,
+    ProjectStore, RequestStatus, Session, StoreError, StoredRequest, TokenStore, UserRecord, Wrap,
 };
 
 const SCHEMA: &[&str] = &[
@@ -26,6 +26,7 @@ const SCHEMA: &[&str] = &[
     include_str!("schema_v4.sql"),
     include_str!("schema_v5.sql"),
     include_str!("schema_v6.sql"),
+    include_str!("schema_v7.sql"),
 ];
 const KIND_USER: i64 = 0;
 const KIND_DEVICE: i64 = 1;
@@ -297,8 +298,8 @@ fn ip_from(bytes: &[u8]) -> Result<IpAddr, StoreError> {
 fn insert_audit(tx: &Transaction<'_>, events: &[AuditEvent]) -> Result<(), StoreError> {
     let mut insert = tx
         .prepare_cached(
-            "INSERT INTO audit (time, kind, actor, device, ip, action, project, env, secret, number)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
+            "INSERT INTO audit (time, kind, actor, device, ip, action, project, env, secret, number, target)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
         )
         .map_err(backend)?;
     for e in events {
@@ -315,6 +316,7 @@ fn insert_audit(tx: &Transaction<'_>, events: &[AuditEvent]) -> Result<(), Store
                 e.env.as_ref().map(blob),
                 e.secret.as_ref().map(blob),
                 e.number.map(seq).transpose()?,
+                e.target.as_ref().map(blob),
             ])
             .map_err(backend)?;
     }
@@ -742,8 +744,8 @@ impl DeviceStore for SqliteStore {
         .await
     }
 
-    async fn deny_device_request(&self, user_code: &[u8; 32]) -> Result<(), StoreError> {
-        let code = *user_code;
+    async fn deny_device_request(&self, user_code: &[u8; 32], audit: &[AuditEvent]) -> Result<(), StoreError> {
+        let (code, audit) = (*user_code, audit.to_vec());
         self.write(move |tx| {
             let changed = tx
                 .execute(
@@ -751,7 +753,7 @@ impl DeviceStore for SqliteStore {
                     params![STATUS_DENIED, code, STATUS_PENDING],
                 )
                 .map_err(backend)?;
-            if changed == 1 { Ok(()) } else { Err(StoreError::Conflict(Conflict::State)) }
+            if changed == 1 { insert_audit(tx, &audit) } else { Err(StoreError::Conflict(Conflict::State)) }
         })
         .await
     }
@@ -761,29 +763,31 @@ impl DeviceStore for SqliteStore {
         user_code: &[u8; 32],
         device: &DeviceRecord,
         envelope: &Sealed<64>,
+        audit: &[AuditEvent],
     ) -> Result<(), StoreError> {
-        let (code, device, sealed) = (*user_code, device.clone(), envelope.to_vec());
+        let (code, device, sealed, audit) = (*user_code, device.clone(), envelope.to_vec(), audit.to_vec());
         self.write(move |tx| {
             approve(tx, &code, &device)?;
             tx.execute(
                 "INSERT INTO identity_envelopes (device, sealed) VALUES (?1, ?2)",
                 params![blob(&device.id), sealed],
             )
-            .map(|_| ())
-            .map_err(backend)
+            .map_err(backend)?;
+            insert_audit(tx, &audit)
         })
         .await
     }
 
-    async fn redeem_device_request(&self, device_code: &[u8; 32]) -> Result<bool, StoreError> {
-        let code = *device_code;
+    async fn redeem_device_request(&self, device_code: &[u8; 32], audit: &[AuditEvent]) -> Result<bool, StoreError> {
+        let (code, audit) = (*device_code, audit.to_vec());
         self.write(move |tx| {
-            tx.execute(
-                "UPDATE device_requests SET status = ?1 WHERE device_code = ?2 AND status = ?3",
-                params![STATUS_REDEEMED, code, STATUS_APPROVED],
-            )
-            .map(|n| n == 1)
-            .map_err(backend)
+            let redeemed = tx
+                .execute(
+                    "UPDATE device_requests SET status = ?1 WHERE device_code = ?2 AND status = ?3",
+                    params![STATUS_REDEEMED, code, STATUS_APPROVED],
+                )
+                .map_err(backend)?;
+            if redeemed == 1 { insert_audit(tx, &audit).map(|()| true) } else { Ok(false) }
         })
         .await
     }
@@ -814,8 +818,13 @@ impl DeviceStore for SqliteStore {
         .await
     }
 
-    async fn revoke_device(&self, device: &Id<DeviceKind>, flags: &[(Id<Project>, Id<Env>)]) -> Result<(), StoreError> {
-        let id = blob(device);
+    async fn revoke_device(
+        &self,
+        device: &Id<DeviceKind>,
+        flags: &[(Id<Project>, Id<Env>)],
+        audit: &[AuditEvent],
+    ) -> Result<(), StoreError> {
+        let (id, audit) = (blob(device), audit.to_vec());
         let flags: Vec<([u8; 16], [u8; 16])> = flags.iter().map(|(p, e)| (blob(p), blob(e))).collect();
         self.write(move |tx| {
             if tx.execute("UPDATE devices SET revoked = 1 WHERE id = ?1 AND revoked = 0", [id]).map_err(backend)? != 1 {
@@ -830,7 +839,7 @@ impl DeviceStore for SqliteStore {
                 )
                 .map_err(backend)?;
             }
-            Ok(())
+            insert_audit(tx, &audit)
         })
         .await
     }
@@ -928,6 +937,9 @@ fn insert_passkey(tx: &Transaction<'_>, p: &PasskeyRecord) -> Result<(), StoreEr
     }
 }
 
+const AUDIT_COLUMNS: &str =
+    "SELECT id, time, kind, actor, device, ip, action, project, env, secret, number, target FROM audit";
+
 struct AuditRow {
     id: i64,
     time: i64,
@@ -935,9 +947,11 @@ struct AuditRow {
     device: Option<[u8; 16]>,
     ip: Option<Vec<u8>>,
     action: String,
+    project: Option<[u8; 16]>,
     env: Option<[u8; 16]>,
     secret: Option<[u8; 16]>,
     number: Option<i64>,
+    target: Option<[u8; 16]>,
 }
 
 fn audit_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<AuditRow> {
@@ -948,23 +962,26 @@ fn audit_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<AuditRow> {
         device: r.get(4)?,
         ip: r.get(5)?,
         action: r.get(6)?,
-        env: r.get(7)?,
-        secret: r.get(8)?,
-        number: r.get(9)?,
+        project: r.get(7)?,
+        env: r.get(8)?,
+        secret: r.get(9)?,
+        number: r.get(10)?,
+        target: r.get(11)?,
     })
 }
 
-fn audit_from(project: Id<Project>, r: &AuditRow) -> Result<(u64, AuditEvent), StoreError> {
+fn audit_from(r: &AuditRow) -> Result<(u64, AuditEvent), StoreError> {
     let event = AuditEvent {
         time: unix(r.time)?,
         actor: r.actor.map(|(kind, who)| principal_from(kind, who)).transpose()?,
         device: r.device.map(Id::from_bytes),
         ip: r.ip.as_deref().map(ip_from).transpose()?,
         action: AuditAction::parse(&r.action).ok_or(StoreError::Backend)?,
-        project: Some(project),
+        project: r.project.map(Id::from_bytes),
         env: r.env.map(Id::from_bytes),
         secret: r.secret.map(Id::from_bytes),
         number: r.number.map(u64::try_from).transpose().map_err(backend)?,
+        target: r.target.map(Id::from_bytes),
     };
     Ok((u64::try_from(r.id).map_err(backend)?, event))
 }
@@ -977,21 +994,21 @@ impl AuditStore for SqliteStore {
 
     async fn audit(
         &self,
-        project: &Id<Project>,
+        scope: AuditScope,
         before: Option<u64>,
         limit: u32,
     ) -> Result<Vec<(u64, AuditEvent)>, StoreError> {
-        let project = *project;
+        let (filter, of) = match scope {
+            AuditScope::Project(p) => ("project = ?1", blob(&p)),
+            AuditScope::Account(u) => ("project IS NULL AND kind = 0 AND actor = ?1", blob(&u)),
+        };
         let before = before.and_then(|b| i64::try_from(b).ok()).unwrap_or(i64::MAX);
         self.read(move |c| {
             let mut stmt = c
-                .prepare_cached(
-                    "SELECT id, time, kind, actor, device, ip, action, env, secret, number FROM audit
-                     WHERE project = ?1 AND id < ?2 ORDER BY id DESC LIMIT ?3",
-                )
+                .prepare_cached(&format!("{AUDIT_COLUMNS} WHERE {filter} AND id < ?2 ORDER BY id DESC LIMIT ?3"))
                 .map_err(backend)?;
-            let rows = stmt.query_map(params![blob(&project), before, limit], audit_row).map_err(backend)?;
-            rows.map(|r| r.map_err(backend).and_then(|r| audit_from(project, &r))).collect()
+            let rows = stmt.query_map(params![of, before, limit], audit_row).map_err(backend)?;
+            rows.map(|r| r.map_err(backend).and_then(|r| audit_from(&r))).collect()
         })
         .await
     }
@@ -1012,7 +1029,7 @@ impl AccountStore for SqliteStore {
         let commits = commits.iter().map(own).collect::<Result<Vec<_>, _>>()?;
         let (user, fpr, keep) = (blob(new.user), *new.fpr.as_bytes(), *new.keep_session);
         let (credential, count) = (new.credential_id.to_vec(), new.sign_count);
-        let (envelope, recovery) = (to_json(new.envelope)?, to_json(new.recovery)?);
+        let (envelope, recovery, audit) = (to_json(new.envelope)?, to_json(new.recovery)?, new.audit.to_vec());
         self.write(move |tx| {
             for c in &commits {
                 apply(tx, c)?;
@@ -1038,7 +1055,7 @@ impl AccountStore for SqliteStore {
             run(&format!("DELETE FROM access_tokens WHERE device IN {devices}"), &[&KIND_USER, &user])?;
             run(&format!("DELETE FROM identity_envelopes WHERE device IN {devices}"), &[&KIND_USER, &user])?;
             run("UPDATE devices SET revoked = 1 WHERE kind = ?1 AND owner = ?2", &[&KIND_USER, &user])?;
-            Ok(())
+            insert_audit(tx, &audit)
         })
         .await
     }
@@ -1067,8 +1084,8 @@ impl AccountStore for SqliteStore {
     }
 
     async fn create_user(&self, new: NewUser<'_>) -> Result<(), StoreError> {
-        let (user, passkey, recovery, invite) =
-            (new.user.clone(), new.passkey.clone(), to_json(new.recovery)?, *new.invite);
+        let (user, passkey, recovery, invite, audit) =
+            (new.user.clone(), new.passkey.clone(), to_json(new.recovery)?, *new.invite, new.audit.to_vec());
         self.write(move |tx| {
             if tx.execute("DELETE FROM invites WHERE hash = ?1", [invite]).map_err(backend)? != 1 {
                 return Err(StoreError::Conflict(Conflict::State));
@@ -1080,7 +1097,8 @@ impl AccountStore for SqliteStore {
                 Err(e) if is_constraint(&e) => return Err(StoreError::Conflict(Conflict::Duplicate)),
                 other => other.map_err(backend)?,
             };
-            insert_passkey(tx, &passkey)
+            insert_passkey(tx, &passkey)?;
+            insert_audit(tx, &audit)
         })
         .await
     }
@@ -1141,13 +1159,18 @@ impl AccountStore for SqliteStore {
         .await
     }
 
-    async fn add_passkey(&self, passkey: &PasskeyRecord) -> Result<(), StoreError> {
-        let passkey = passkey.clone();
-        self.write(move |tx| insert_passkey(tx, &passkey)).await
+    async fn add_passkey(&self, passkey: &PasskeyRecord, audit: &[AuditEvent]) -> Result<(), StoreError> {
+        let (passkey, audit) = (passkey.clone(), audit.to_vec());
+        self.write(move |tx| insert_passkey(tx, &passkey).and_then(|()| insert_audit(tx, &audit))).await
     }
 
-    async fn remove_passkey(&self, user: &Id<User>, credential_id: &[u8]) -> Result<(), StoreError> {
-        let (user, id) = (blob(user), credential_id.to_vec());
+    async fn remove_passkey(
+        &self,
+        user: &Id<User>,
+        credential_id: &[u8],
+        audit: &[AuditEvent],
+    ) -> Result<(), StoreError> {
+        let (user, id, audit) = (blob(user), credential_id.to_vec(), audit.to_vec());
         self.write(move |tx| {
             let owned: i64 =
                 tx.query_row("SELECT COUNT(*) FROM passkeys WHERE user = ?1", [user], |r| r.get(0)).map_err(backend)?;
@@ -1157,7 +1180,7 @@ impl AccountStore for SqliteStore {
             let removed = tx
                 .execute("DELETE FROM passkeys WHERE user = ?1 AND credential_id = ?2", params![user, id])
                 .map_err(backend)?;
-            if removed == 1 { Ok(()) } else { Err(StoreError::Conflict(Conflict::State)) }
+            if removed == 1 { insert_audit(tx, &audit) } else { Err(StoreError::Conflict(Conflict::State)) }
         })
         .await
     }
@@ -1174,23 +1197,29 @@ impl AccountStore for SqliteStore {
         .await
     }
 
-    async fn set_recovery_envelope(&self, user: &Id<User>, envelope: &IdentityEnvelope) -> Result<(), StoreError> {
-        let (user, json) = (blob(user), to_json(envelope)?);
+    async fn set_recovery_envelope(
+        &self,
+        user: &Id<User>,
+        envelope: &IdentityEnvelope,
+        audit: &[AuditEvent],
+    ) -> Result<(), StoreError> {
+        let (user, json, audit) = (blob(user), to_json(envelope)?, audit.to_vec());
         self.write(move |tx| {
-            tx.execute("UPDATE users SET recovery = ?1 WHERE id = ?2", params![json, user]).map(|_| ()).map_err(backend)
+            tx.execute("UPDATE users SET recovery = ?1 WHERE id = ?2", params![json, user]).map_err(backend)?;
+            insert_audit(tx, &audit)
         })
         .await
     }
 
-    async fn create_session(&self, session: &Session) -> Result<(), StoreError> {
-        let s = *session;
+    async fn create_session(&self, session: &Session, audit: &[AuditEvent]) -> Result<(), StoreError> {
+        let (s, audit) = (*session, audit.to_vec());
         self.write(move |tx| {
             tx.execute(
                 "INSERT INTO sessions (id, user, jkt, created, renewed) VALUES (?1, ?2, ?3, ?4, ?5)",
                 params![s.id, blob(&s.user), s.jkt, seq(s.created.0)?, seq(s.renewed.0)?],
             )
-            .map(|_| ())
-            .map_err(backend)
+            .map_err(backend)?;
+            insert_audit(tx, &audit)
         })
         .await
     }
@@ -1263,7 +1292,7 @@ mod tests {
         let conn = rusqlite::Connection::open(&path).unwrap();
         let mode: String = conn.pragma_query_value(None, "journal_mode", |r| r.get(0)).unwrap();
         let version: i64 = conn.pragma_query_value(None, "user_version", |r| r.get(0)).unwrap();
-        assert_eq!((mode.as_str(), version), ("wal", 6));
+        assert_eq!((mode.as_str(), version), ("wal", 7));
         drop((store, conn));
         std::fs::remove_dir_all(&dir).unwrap();
     }

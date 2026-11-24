@@ -1,3 +1,5 @@
+use std::net::IpAddr;
+
 use secrets_core::encoding::{b64_decode_array, b64_encode};
 use secrets_core::id::{Device, Env, Id, Project, User};
 use secrets_core::jose::{DpopProof, assertion_issuer, jwk_thumbprint, verify_assertion};
@@ -7,6 +9,7 @@ use secrets_core::ports::{Clock, UnixTime};
 use secrets_core::wrap::Sealed;
 
 use crate::app::App;
+use crate::audit::{Actor, AuditAction, AuditEvent};
 use crate::auth::{Caller, token_hash};
 use crate::error::AppError;
 use crate::ports::{
@@ -277,9 +280,10 @@ impl<P: Ports> App<P> {
     }
 
     pub async fn deny_device(&self, caller: &Caller, user_code: &str) -> Result<(), AppError> {
-        self.pending_device(caller, user_code).await?;
+        let pending = self.pending_device(caller, user_code).await?;
         let code = normalize_user_code(user_code).ok_or(AppError::NotFound)?;
-        Ok(self.store.deny_device_request(&code_hash(&code)).await?)
+        let audit = [self.device_event(&caller.into(), AuditAction::DeviceDeny, pending.request.device_id)];
+        Ok(self.store.deny_device_request(&code_hash(&code), &audit).await?)
     }
 
     pub async fn approve_user_device(
@@ -301,7 +305,8 @@ impl<P: Ports> App<P> {
             created: self.clock.now(),
             revoked: false,
         };
-        Ok(self.store.approve_user_device(&hash, &device, envelope).await?)
+        let audit = [self.device_event(&caller.into(), AuditAction::DeviceApprove, device.id)];
+        Ok(self.store.approve_user_device(&hash, &device, envelope, &audit).await?)
     }
 
     pub async fn approve_machine_device(
@@ -359,9 +364,20 @@ impl<P: Ports> App<P> {
         self.store.keys(&[device.fpr]).await?.into_iter().next().ok_or(OAuthError::ServerError)
     }
 
-    pub async fn token(&self, grant: Grant<'_>, proof: &DpopProof) -> Result<IssuedToken, OAuthError> {
+    fn device_event(&self, actor: &Actor, action: AuditAction, target: Id<Device>) -> AuditEvent {
+        AuditEvent { target: Some(target), ..self.account_event(actor, action) }
+    }
+
+    pub async fn token(
+        &self,
+        grant: Grant<'_>,
+        proof: &DpopProof,
+        ip: Option<IpAddr>,
+    ) -> Result<IssuedToken, OAuthError> {
         match grant {
-            Grant::DeviceCode { device_code, client_id } => self.device_code_grant(device_code, client_id, proof).await,
+            Grant::DeviceCode { device_code, client_id } => {
+                self.device_code_grant(device_code, client_id, proof, ip).await
+            }
             Grant::JwtBearer { assertion } => self.jwt_bearer_grant(assertion, proof).await,
         }
     }
@@ -371,6 +387,7 @@ impl<P: Ports> App<P> {
         code: &str,
         client_id: &str,
         proof: &DpopProof,
+        ip: Option<IpAddr>,
     ) -> Result<IssuedToken, OAuthError> {
         if client_id != CLIENT_ID {
             return Err(OAuthError::InvalidClient);
@@ -392,10 +409,17 @@ impl<P: Ports> App<P> {
                 Err(if too_fast { OAuthError::SlowDown } else { OAuthError::AuthorizationPending })
             }
             RequestStatus::Approved(_) => {
-                if !self.store.redeem_device_request(&hash).await? {
+                let device = self.store.device(&stored.request.device_id).await?.ok_or(OAuthError::ServerError)?;
+                let login = match device.owner {
+                    DeviceOwner::User(user) => {
+                        let actor = Actor { device: Some(device.id), ..Actor::user(user, ip) };
+                        Some(self.account_event(&actor, AuditAction::DeviceLogin))
+                    }
+                    DeviceOwner::Machine(_) => None,
+                };
+                if !self.store.redeem_device_request(&hash, login.as_slice()).await? {
                     return Err(OAuthError::InvalidGrant);
                 }
-                let device = self.store.device(&stored.request.device_id).await?.ok_or(OAuthError::ServerError)?;
                 self.issue(&device, proof.jkt).await
             }
         }
@@ -447,7 +471,8 @@ impl<P: Ports> App<P> {
             let loaded = self.load(&project, &caller.principal).await?;
             flags.extend(crate::policy::wrap_slots(&loaded.state).map(|(env, _)| (project, env)));
         }
-        self.store.revoke_device(id, &flags).await?;
+        let audit = [self.device_event(&caller.into(), AuditAction::DeviceRevoke, *id)];
+        self.store.revoke_device(id, &flags, &audit).await?;
         Ok(flags)
     }
 

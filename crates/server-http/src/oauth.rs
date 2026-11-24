@@ -15,7 +15,7 @@ use serde::Deserialize;
 
 use crate::Fail;
 use crate::error::ApiError;
-use crate::extract::{Authed, Body, dpop_header};
+use crate::extract::{Authed, Body, Ip, dpop_header};
 use crate::routes::{id, to_wrap};
 
 type St<P> = State<Arc<App<P>>>;
@@ -102,6 +102,7 @@ pub struct TokenForm {
 
 pub async fn token<P: Ports>(
     State(s): St<P>,
+    Ip(ip): Ip,
     headers: HeaderMap,
     form: Result<Form<TokenForm>, FormRejection>,
 ) -> Result<Json<TokenResponse>, OAuthFailure> {
@@ -115,7 +116,7 @@ pub async fn token<P: Ports>(
         _ => return Err(OAuthError::UnsupportedGrantType.into()),
     };
     let checked = proof(&s, &headers, "/oauth/token")?;
-    let issued = s.token(grant, &checked).await?;
+    let issued = s.token(grant, &checked, ip).await?;
     Ok(Json(TokenResponse {
         access_token: issued.access_token,
         token_type: "DPoP".into(),

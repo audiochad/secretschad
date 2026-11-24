@@ -52,6 +52,8 @@ fn credential<'a>(
     }
 }
 
+const IP: Option<std::net::IpAddr> = Some(std::net::IpAddr::V4(std::net::Ipv4Addr::new(203, 0, 113, 7)));
+
 fn signup() -> Account {
     let m = mem_app();
     let person = Person::new(1);
@@ -66,6 +68,7 @@ fn signup() -> Account {
         &person.public(),
         &envelope(3),
         &proof_for(&browser()),
+        IP,
     ))
     .unwrap();
     assert_eq!(block_on(m.app.check_invite(&invite)), Err(AppError::NotFound));
@@ -86,7 +89,7 @@ fn login_as(a: &Account, count: u32, user_handle: &[u8]) -> Result<SessionGrant,
         authenticator_data: &got.authenticator_data,
         signature: &got.signature,
     };
-    block_on(a.m.app.login_finish(&c.token, &data, &proof_for(&browser())))
+    block_on(a.m.app.login_finish(&c.token, &data, &proof_for(&browser()), IP))
 }
 
 #[test]
@@ -137,7 +140,7 @@ fn ceremonies_are_signed_single_use_and_typed() {
         authenticator_data: &got.authenticator_data,
         signature: &got.signature,
     };
-    let finish = |token: &str| block_on(a.m.app.login_finish(token, &data, &proof_for(&browser())));
+    let finish = |token: &str| block_on(a.m.app.login_finish(token, &data, &proof_for(&browser()), IP));
     let mut tampered = c.token.clone();
     tampered.insert(3, 'A');
     assert!(matches!(finish(&tampered), Err(AppError::Invalid(_))));
@@ -186,8 +189,14 @@ fn recovery_with_the_identity_key() {
     let created = new_key.create(&opts.registration.ceremony.challenge);
     let cred = credential(&new_key, &created, 4);
     assert_eq!(
-        block_on(a.m.app.recovery_finish(&opts.registration.ceremony.token, &wrong.0, &cred, &proof_for(&browser())))
-            .err(),
+        block_on(a.m.app.recovery_finish(
+            &opts.registration.ceremony.token,
+            &wrong.0,
+            &cred,
+            &proof_for(&browser()),
+            IP
+        ))
+        .err(),
         Some(AppError::Invalid(secrets_core::Error::BadSignature))
     );
     let opts = block_on(a.m.app.recovery_start("jane")).unwrap();
@@ -200,9 +209,14 @@ fn recovery_with_the_identity_key() {
         &sig.0,
         &credential(&new_key, &created, 4),
         &proof_for(&browser()),
+        IP,
     ))
     .unwrap();
     assert_eq!((grant.credential_id, grant.envelope), (new_key.credential_id.clone(), envelope(4)));
+    let caller = Caller { principal: Principal::User(a.grant.user.id), device: None, session: None, ip: None };
+    let page = block_on(a.m.app.account_audit_page(&caller, None)).unwrap();
+    let rows: Vec<_> = page.iter().rev().map(|(_, e)| (e.action.as_str(), e.ip)).collect();
+    assert_eq!(rows, [("signup", IP), ("recovery", IP)]);
 }
 
 #[test]
@@ -232,6 +246,31 @@ fn passkey_management() {
 }
 
 #[test]
+fn account_changes_are_recorded_for_their_owner_only() {
+    let a = signup();
+    login(&a, 1).unwrap();
+    assert!(login(&a, 1).is_err());
+    let user = Principal::User(a.grant.user.id);
+    let caller = Caller { principal: user, device: None, session: None, ip: None };
+    let opts = block_on(a.m.app.add_passkey_start(&caller)).unwrap();
+    let second = authenticator(7);
+    let created = second.create(&opts.ceremony.challenge);
+    block_on(a.m.app.add_passkey_finish(&caller, &opts.ceremony.token, &credential(&second, &created, 6))).unwrap();
+    block_on(a.m.app.remove_passkey(&caller, &second.credential_id)).unwrap();
+    block_on(a.m.app.set_recovery(&caller, &envelope(9))).unwrap();
+    let page = block_on(a.m.app.account_audit_page(&caller, None)).unwrap();
+    let rows: Vec<_> = page.iter().rev().map(|(_, e)| (e.action.as_str(), e.ip)).collect();
+    let want =
+        [("signup", IP), ("login", IP), ("passkey_add", None), ("passkey_remove", None), ("recovery_key_set", None)];
+    assert_eq!(rows, want);
+    assert!(page.iter().all(|(_, e)| e.actor == Some(user) && e.device.is_none() && e.project.is_none()));
+    let other = Caller { principal: Principal::User(Person::new(2).id), ..caller };
+    assert_eq!(block_on(a.m.app.account_audit_page(&other, None)).unwrap(), vec![]);
+    let machine = Caller { principal: Principal::Device(secrets_store_tests::fixtures::DEVICE), ..caller };
+    assert_eq!(block_on(a.m.app.account_audit_page(&machine, None)).err(), Some(AppError::Forbidden));
+}
+
+#[test]
 fn login_requires_the_user_handle_of_the_credential() {
     let a = signup();
     let id = a.grant.user.id;
@@ -252,7 +291,7 @@ fn the_registration_counter_is_the_starting_point() {
     let cred = credential(&key, &created, 2);
     let proof = proof_for(&browser());
     let grant =
-        block_on(m.app.signup_finish(&opts.ceremony.token, &cred, &person.public(), &envelope(3), &proof)).unwrap();
+        block_on(m.app.signup_finish(&opts.ceremony.token, &cred, &person.public(), &envelope(3), &proof, IP)).unwrap();
     let a = Account { m, person, key, grant };
     assert_eq!(login(&a, 1), Err(AppError::Forbidden));
     assert_eq!(login(&a, 40), Err(AppError::Forbidden));

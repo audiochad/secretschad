@@ -15,7 +15,7 @@ use secrets_core::encoding::b64_decode_array;
 use secrets_core::id::{Env, Id, IdKind, Project, Secret};
 use secrets_core::log::Head;
 use secrets_core::record::{Record, Writer};
-use secrets_server_app::{AUDIT_PAGE, App, Health, Ports, Principal, Wrap};
+use secrets_server_app::{AUDIT_PAGE, App, AuditEvent, Health, Ports, Principal, Wrap};
 
 use crate::Fail;
 use crate::error::{ApiError, Failure};
@@ -227,16 +227,11 @@ pub async fn version<P: Ports>(
     list.into_iter().find(|r| r.body.version == wanted).map(Json).ok_or_else(|| s.fail(Failure::NotFound))
 }
 
-pub async fn audit<P: Ports>(
-    State(s): St<P>,
-    Authed(caller): Authed,
-    Path(p): Path<String>,
-    RawQuery(q): RawQuery,
-) -> Result<Json<AuditResponse>> {
-    let project: Id<Project> = id(&s, &p)?;
-    let before =
-        query(q.as_deref(), "cursor").map(|v| v.parse().map_err(|_| s.fail(Failure::BadRequest))).transpose()?;
-    let page = s.audit_page(&caller, &project, before).await.map_err(|e| s.fail(e))?;
+fn cursor<P: Ports>(s: &App<P>, q: Option<&str>) -> Result<Option<u64>> {
+    query(q, "cursor").map(|v| v.parse().map_err(|_| s.fail(Failure::BadRequest))).transpose()
+}
+
+fn audit_response(page: Vec<(u64, AuditEvent)>) -> Json<AuditResponse> {
     let full = page.len() == usize::try_from(AUDIT_PAGE).unwrap_or(usize::MAX);
     let next = page.last().filter(|_| full).map(|(id, _)| *id);
     let events = page
@@ -250,7 +245,28 @@ pub async fn audit<P: Ports>(
             env_id: e.env,
             secret_id: e.secret,
             number: e.number,
+            target_device_id: e.target,
         })
         .collect();
-    Ok(Json(AuditResponse { events, next }))
+    Json(AuditResponse { events, next })
+}
+
+pub async fn audit<P: Ports>(
+    State(s): St<P>,
+    Authed(caller): Authed,
+    Path(p): Path<String>,
+    RawQuery(q): RawQuery,
+) -> Result<Json<AuditResponse>> {
+    let project: Id<Project> = id(&s, &p)?;
+    let before = cursor(&s, q.as_deref())?;
+    s.audit_page(&caller, &project, before).await.map(audit_response).map_err(|e| s.fail(e))
+}
+
+pub async fn account_audit<P: Ports>(
+    State(s): St<P>,
+    Authed(caller): Authed,
+    RawQuery(q): RawQuery,
+) -> Result<Json<AuditResponse>> {
+    let before = cursor(&s, q.as_deref())?;
+    s.account_audit_page(&caller, before).await.map(audit_response).map_err(|e| s.fail(e))
 }

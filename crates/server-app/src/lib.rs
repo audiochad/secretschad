@@ -14,7 +14,9 @@ pub use accounts::{
     SessionGrant, valid_handle,
 };
 pub use app::{App, Settings};
-pub use audit::{AUDIT_BUFFER, AUDIT_PAGE, Actor, AuditAction, AuditBuffer, AuditEvent, AuditFull, MemoryAuditBuffer};
+pub use audit::{
+    AUDIT_BUFFER, AUDIT_PAGE, Actor, AuditAction, AuditBuffer, AuditEvent, AuditFull, AuditScope, MemoryAuditBuffer,
+};
 pub use auth::{AuthError, AuthRequest, Caller, NONCE_WINDOW_SECS, token_hash};
 pub use devices::{
     ACCESS_TOKEN_TTL_SECS, AuthorizationRequest, CLIENT_ID, DEVICE_CODE_TTL_SECS, DeviceAuthorization, Grant,

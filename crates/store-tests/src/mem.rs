@@ -13,7 +13,7 @@ use secrets_core::ports::UnixTime;
 use secrets_core::record::{HASH_LEN, Record};
 use secrets_core::wrap::Sealed;
 use secrets_server_app::{
-    AccessToken, AccountStore, AuditEvent, AuditStore, Code, Commit, Conflict, DeviceOwner, DeviceRecord,
+    AccessToken, AccountStore, AuditEvent, AuditScope, AuditStore, Code, Commit, Conflict, DeviceOwner, DeviceRecord,
     DeviceRequest, DeviceStore, Health, IdentityReplacement, KeyStore, NewUser, PasskeyRecord, Principal, ProjectStore,
     RequestStatus, Session, StoreError, StoredRequest, TokenStore, UserRecord, Wrap,
 };
@@ -309,11 +309,12 @@ impl DeviceStore for MemStore {
         Ok(())
     }
 
-    async fn deny_device_request(&self, user_code: &[u8; 32]) -> Result<(), StoreError> {
+    async fn deny_device_request(&self, user_code: &[u8; 32], audit: &[AuditEvent]) -> Result<(), StoreError> {
         let mut g = self.inner.lock().map_err(|_| StoreError::Backend)?;
         match g.request_by_user_code(user_code) {
             Some(r) if r.status == RequestStatus::Pending => {
                 r.status = RequestStatus::Denied;
+                g.append_audit(audit);
                 Ok(())
             }
             _ => Err(StoreError::Conflict(Conflict::State)),
@@ -325,18 +326,21 @@ impl DeviceStore for MemStore {
         user_code: &[u8; 32],
         device: &DeviceRecord,
         envelope: &Sealed<64>,
+        audit: &[AuditEvent],
     ) -> Result<(), StoreError> {
         let mut g = self.inner.lock().map_err(|_| StoreError::Backend)?;
         g.approve(user_code, device)?;
         g.envelopes.insert(device.id, *envelope);
+        g.append_audit(audit);
         Ok(())
     }
 
-    async fn redeem_device_request(&self, device_code: &[u8; 32]) -> Result<bool, StoreError> {
+    async fn redeem_device_request(&self, device_code: &[u8; 32], audit: &[AuditEvent]) -> Result<bool, StoreError> {
         let mut g = self.inner.lock().map_err(|_| StoreError::Backend)?;
         match g.requests.get_mut(device_code) {
             Some((_, r)) if matches!(r.status, RequestStatus::Approved(_)) => {
                 r.status = RequestStatus::Redeemed;
+                g.append_audit(audit);
                 Ok(true)
             }
             _ => Ok(false),
@@ -368,7 +372,12 @@ impl DeviceStore for MemStore {
         })
     }
 
-    async fn revoke_device(&self, device: &Id<Device>, flags: &[(Id<Project>, Id<Env>)]) -> Result<(), StoreError> {
+    async fn revoke_device(
+        &self,
+        device: &Id<Device>,
+        flags: &[(Id<Project>, Id<Env>)],
+        audit: &[AuditEvent],
+    ) -> Result<(), StoreError> {
         let mut g = self.inner.lock().map_err(|_| StoreError::Backend)?;
         match g.devices.get_mut(device) {
             Some(d) if !d.revoked => d.revoked = true,
@@ -377,6 +386,7 @@ impl DeviceStore for MemStore {
         g.tokens.retain(|_, t| t.device != Some(*device));
         g.envelopes.remove(device);
         g.flags.extend(flags.iter().copied());
+        g.append_audit(audit);
         Ok(())
     }
 
@@ -400,12 +410,15 @@ impl AuditStore for MemStore {
 
     async fn audit(
         &self,
-        project: &Id<Project>,
+        scope: AuditScope,
         before: Option<u64>,
         limit: u32,
     ) -> Result<Vec<(u64, AuditEvent)>, StoreError> {
         self.read(|i| {
-            let mine = i.audit.iter().rev().filter(|(_, e)| e.project == Some(*project));
+            let mine = i.audit.iter().rev().filter(|(_, e)| match scope {
+                AuditScope::Project(p) => e.project == Some(p),
+                AuditScope::Account(u) => e.project.is_none() && e.actor == Some(Principal::User(u)),
+            });
             let page = mine.filter(|(id, _)| before.is_none_or(|b| *id < b));
             page.take(usize::try_from(limit).unwrap_or(usize::MAX)).copied().collect()
         })
@@ -441,6 +454,7 @@ impl AccountStore for MemStore {
             u.fpr = *new.fpr;
         }
         next.recovery.insert(*new.user, *new.recovery);
+        next.append_audit(new.audit);
         let gone = |s: &Session| s.user == *new.user && s.id != *new.keep_session;
         let sessions: Vec<[u8; 16]> = next.sessions.values().filter(|s| gone(s)).map(|s| s.id).collect();
         next.sessions.retain(|_, s| !gone(s));
@@ -484,6 +498,7 @@ impl AccountStore for MemStore {
         g.users.insert(new.user.id, new.user.clone());
         g.passkeys.push(new.passkey.clone());
         g.recovery.insert(new.user.id, *new.recovery);
+        g.append_audit(new.audit);
         Ok(())
     }
 
@@ -511,22 +526,29 @@ impl AccountStore for MemStore {
         Ok(())
     }
 
-    async fn add_passkey(&self, passkey: &PasskeyRecord) -> Result<(), StoreError> {
+    async fn add_passkey(&self, passkey: &PasskeyRecord, audit: &[AuditEvent]) -> Result<(), StoreError> {
         let mut g = self.inner.lock().map_err(|_| StoreError::Backend)?;
         if g.passkeys.iter().any(|p| p.credential_id == passkey.credential_id) {
             return Err(StoreError::Conflict(Conflict::Duplicate));
         }
         g.passkeys.push(passkey.clone());
+        g.append_audit(audit);
         Ok(())
     }
 
-    async fn remove_passkey(&self, user: &Id<User>, credential_id: &[u8]) -> Result<(), StoreError> {
+    async fn remove_passkey(
+        &self,
+        user: &Id<User>,
+        credential_id: &[u8],
+        audit: &[AuditEvent],
+    ) -> Result<(), StoreError> {
         let mut g = self.inner.lock().map_err(|_| StoreError::Backend)?;
         let owned = g.passkeys.iter().filter(|p| p.user == *user).count();
         let found = g.passkeys.iter().position(|p| p.user == *user && p.credential_id == credential_id);
         match found {
             Some(i) if owned > 1 => {
                 g.passkeys.remove(i);
+                g.append_audit(audit);
                 Ok(())
             }
             _ => Err(StoreError::Conflict(Conflict::State)),
@@ -537,15 +559,22 @@ impl AccountStore for MemStore {
         self.read(|i| i.recovery.get(user).copied())
     }
 
-    async fn set_recovery_envelope(&self, user: &Id<User>, envelope: &IdentityEnvelope) -> Result<(), StoreError> {
+    async fn set_recovery_envelope(
+        &self,
+        user: &Id<User>,
+        envelope: &IdentityEnvelope,
+        audit: &[AuditEvent],
+    ) -> Result<(), StoreError> {
         let mut g = self.inner.lock().map_err(|_| StoreError::Backend)?;
         g.recovery.insert(*user, *envelope);
+        g.append_audit(audit);
         Ok(())
     }
 
-    async fn create_session(&self, session: &Session) -> Result<(), StoreError> {
+    async fn create_session(&self, session: &Session, audit: &[AuditEvent]) -> Result<(), StoreError> {
         let mut g = self.inner.lock().map_err(|_| StoreError::Backend)?;
         g.sessions.insert(session.id, *session);
+        g.append_audit(audit);
         Ok(())
     }
 

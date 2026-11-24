@@ -61,6 +61,11 @@ pub enum Command {
     },
     /// Show who is logged in
     Whoami,
+    /// Show logins, device and passkey changes of your account
+    Activity {
+        #[arg(long, default_value_t = 50)]
+        limit: usize,
+    },
     /// Write .secrets.toml for a project and environment
     Init,
     /// Manage projects

@@ -148,6 +148,12 @@ try {
   assert.equal(machine(["get", "API_KEY"]).stdout, "s3cret", "machine devices keep working");
   console.log("revocation ok");
 
+  await page.click("#activity"); await page.has(".row");
+  const activity = (await page.js("[...document.querySelectorAll('.row span:first-child')].map((e) => e.textContent)")).reverse();
+  const pair = ["Login with a passkey", "Device approved", "Device logged in"];
+  assert.deepEqual(activity, ["You created the account", ...pair, ...pair, "Login with a passkey", "Login with a passkey", "Device revoked"]);
+  console.log("activity ok");
+
   await page.send("WebAuthn.clearCredentials", { authenticatorId: auth });
   await page.go(WEB + "/recover/"); await page.type("#recover-handle", "jane");
   await page.type("#recover-key", key.replace(/.$/, (c) => (c === "0" ? "1" : "0"))); await page.click("#recover");

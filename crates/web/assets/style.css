@@ -310,7 +310,8 @@ code {
 .rows:empty {
   display: none;
 }
-.rows li {
+.rows li,
+.row {
   display: grid;
   grid-template-columns: minmax(8rem, 1fr) minmax(0, 3fr) auto;
   align-items: center;
@@ -339,6 +340,7 @@ code {
     width: min(60%, 14rem);
   }
   .rows li,
+  .row,
   .facts {
     grid-template-columns: minmax(0, 1fr);
   }

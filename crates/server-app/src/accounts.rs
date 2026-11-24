@@ -1,3 +1,5 @@
+use std::net::IpAddr;
+
 use hmac::{KeyInit, Mac};
 use secrets_core::aead::hkdf_sha256;
 use secrets_core::encoding::{b64_decode, b64_encode};
@@ -13,6 +15,7 @@ use serde::{Deserialize, Serialize};
 use sha2::Sha256;
 
 use crate::app::{App, Change};
+use crate::audit::{Actor, AuditAction, AuditEvent};
 use crate::auth::{Caller, token_hash};
 use crate::error::AppError;
 use crate::ports::{
@@ -210,10 +213,11 @@ impl<P: Ports> App<P> {
         user: UserRecord,
         passkey: &PasskeyRecord,
         jkt: [u8; 32],
+        audit: &[AuditEvent],
     ) -> Result<SessionGrant, AppError> {
         let now = self.clock.now();
         let session = Session { id: self.random_bytes(), user: user.id, jkt, created: now, renewed: now };
-        self.store.create_session(&session).await?;
+        self.store.create_session(&session, audit).await?;
         let access_token = self.session_token(&session).await?;
         Ok(SessionGrant {
             access_token,
@@ -295,6 +299,7 @@ impl<P: Ports> App<P> {
         keys: &PublicKeys,
         recovery: &IdentityEnvelope,
         proof: &DpopProof,
+        ip: Option<IpAddr>,
     ) -> Result<SessionGrant, AppError> {
         let state = self.finish_ceremony(ceremony)?;
         let CeremonyKind::Signup { invite, handle, display_name, user } = state.kind else {
@@ -311,8 +316,10 @@ impl<P: Ports> App<P> {
         };
         let passkey = self.passkey_record(user, reg, credential);
         self.store.put_keys(keys).await?;
-        self.store.create_user(NewUser { user: &record, passkey: &passkey, recovery, invite: &invite }).await?;
-        self.open_session(record, &passkey, proof.jkt).await
+        let audit = [self.account_event(&Actor::user(user, ip), AuditAction::Signup)];
+        let new = NewUser { user: &record, passkey: &passkey, recovery, invite: &invite, audit: &audit };
+        self.store.create_user(new).await?;
+        self.open_session(record, &passkey, proof.jkt, &[]).await
     }
 
     async fn check_assertion(
@@ -345,6 +352,7 @@ impl<P: Ports> App<P> {
         ceremony: &str,
         assertion: &AssertionData<'_>,
         proof: &DpopProof,
+        ip: Option<IpAddr>,
     ) -> Result<SessionGrant, AppError> {
         let state = self.finish_ceremony(ceremony)?;
         if state.kind != CeremonyKind::Login {
@@ -353,7 +361,8 @@ impl<P: Ports> App<P> {
         let (passkey, count) = self.check_assertion(&state.challenge, assertion).await?;
         let user = self.store.user(&passkey.user).await?.filter(|u| !u.disabled).ok_or(AppError::Forbidden)?;
         self.store.set_sign_count(&passkey.credential_id, count).await?;
-        self.open_session(user, &passkey, proof.jkt).await
+        let audit = [self.account_event(&Actor::user(user.id, ip), AuditAction::Login)];
+        self.open_session(user, &passkey, proof.jkt, &audit).await
     }
 
     pub async fn renew_session(&self, token: &str, proof: &DpopProof) -> Result<String, AppError> {
@@ -395,6 +404,7 @@ impl<P: Ports> App<P> {
         signature: &[u8; 64],
         credential: &NewCredential<'_>,
         proof: &DpopProof,
+        ip: Option<IpAddr>,
     ) -> Result<SessionGrant, AppError> {
         let state = self.finish_ceremony(ceremony)?;
         let CeremonyKind::Recovery { user } = state.kind else {
@@ -410,8 +420,9 @@ impl<P: Ports> App<P> {
         )?;
         let reg = self.check_credential(&state.challenge, credential)?;
         let passkey = self.passkey_record(user, reg, credential);
-        self.store.add_passkey(&passkey).await?;
-        self.open_session(record, &passkey, proof.jkt).await
+        let audit = [self.account_event(&Actor::user(user, ip), AuditAction::Recovery)];
+        self.store.add_passkey(&passkey, &audit).await?;
+        self.open_session(record, &passkey, proof.jkt, &[]).await
     }
 
     pub async fn user_by_handle(&self, handle: &str) -> Result<(UserRecord, PublicKeys), AppError> {
@@ -420,7 +431,7 @@ impl<P: Ports> App<P> {
         Ok((user, keys))
     }
 
-    fn caller_user(caller: &Caller) -> Result<Id<User>, AppError> {
+    pub(crate) fn caller_user(caller: &Caller) -> Result<Id<User>, AppError> {
         match caller.principal {
             Principal::User(u) => Ok(u),
             Principal::Device(_) => Err(AppError::Forbidden),
@@ -458,11 +469,13 @@ impl<P: Ports> App<P> {
             return Err(AppError::Invalid(secrets_core::Error::Integrity));
         }
         let reg = self.check_credential(&state.challenge, credential)?;
-        Ok(self.store.add_passkey(&self.passkey_record(user, reg, credential)).await?)
+        let audit = [self.account_event(&caller.into(), AuditAction::PasskeyAdd)];
+        Ok(self.store.add_passkey(&self.passkey_record(user, reg, credential), &audit).await?)
     }
 
     pub async fn remove_passkey(&self, caller: &Caller, credential_id: &[u8]) -> Result<(), AppError> {
-        Ok(self.store.remove_passkey(&Self::caller_user(caller)?, credential_id).await?)
+        let audit = [self.account_event(&caller.into(), AuditAction::PasskeyRemove)];
+        Ok(self.store.remove_passkey(&Self::caller_user(caller)?, credential_id, &audit).await?)
     }
 
     pub fn replace_identity_start(&self, caller: &Caller) -> Result<Ceremony, AppError> {
@@ -527,11 +540,13 @@ impl<P: Ports> App<P> {
             envelope: &new.envelope,
             recovery: &new.recovery,
             keep_session: &session,
+            audit: &[self.account_event(&caller.into(), AuditAction::IdentityReplace)],
         };
         Ok(self.store.replace_identity(&commits, replacement).await?)
     }
 
     pub async fn set_recovery(&self, caller: &Caller, envelope: &IdentityEnvelope) -> Result<(), AppError> {
-        Ok(self.store.set_recovery_envelope(&Self::caller_user(caller)?, envelope).await?)
+        let audit = [self.account_event(&caller.into(), AuditAction::RecoveryKeySet)];
+        Ok(self.store.set_recovery_envelope(&Self::caller_user(caller)?, envelope, &audit).await?)
     }
 }

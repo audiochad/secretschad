@@ -3,10 +3,11 @@ mod net;
 mod passkey;
 
 use std::rc::Rc;
+use std::time::Duration;
 
 use leptos::prelude::*;
 use leptos::task::spawn_local;
-use secrets_api::{DeviceDto, DeviceRequestView, ScopeDto, SessionResponse};
+use secrets_api::{AuditEventDto, DeviceDto, DeviceRequestView, ScopeDto, SessionResponse};
 use secrets_client::accounts::{NewAccount, NewIdentity, Recovery, unlock};
 use secrets_client::plan::{self, Opened, Owner};
 use secrets_client::{Api, Entropy, Error, Http, Identity, Pins, Request};
@@ -225,6 +226,7 @@ fn App() -> impl IntoView {
                     </section>
                 </Show>
                 {(!on_device && !on_signup).then(|| view! { <Devices who set_message shared /> })}
+                {(!on_device && !on_signup).then(|| view! { <Activity who set_message shared /> })}
                 {(!on_device && !on_signup).then(|| view! { <ReplaceKey who set_who set_message shared /> })}
                 {on_device.then(|| view! { <Device code=code who set_message shared /> })}
             </div>
@@ -479,6 +481,73 @@ fn Devices(
                         </li>
                     </For>
                 </ul>
+            </section>
+        </Show>
+    }
+}
+
+fn describe_event(e: &AuditEventDto) -> String {
+    let text = match e.action.as_str() {
+        "signup" => "You created the account",
+        "login" => "Login with a passkey",
+        "recovery" => "Login with the recovery key",
+        "recovery_key_set" => "New recovery key",
+        "passkey_add" => "Passkey added",
+        "passkey_remove" => "Passkey removed",
+        "identity_replace" => "Identity key replaced",
+        "device_approve" => "Device approved",
+        "device_deny" => "Device denied",
+        "device_login" => "Device logged in",
+        "device_revoke" => "Device revoked",
+        other => other,
+    };
+    text.into()
+}
+
+fn local_time(seconds: u64) -> String {
+    let date = js_sys::Date::new(&wasm_bindgen::JsValue::from_f64(Duration::from_secs(seconds).as_secs_f64() * 1000.0));
+    date.to_locale_string("default", &wasm_bindgen::JsValue::UNDEFINED).into()
+}
+
+#[component]
+fn Activity(
+    who: ReadSignal<Option<(String, String)>>,
+    set_message: WriteSignal<String>,
+    shared: StoredValue<Shared, LocalStorage>,
+) -> impl IntoView {
+    let (list, set_list) = signal(Vec::<AuditEventDto>::new());
+    let show = move |_| {
+        spawn_local(async move {
+            let Some(mut login) = shared.with_value(|s| s.borrow_mut().take()) else { return };
+            match login.api.account_audit(None).await {
+                Ok(page) => set_list.set(page.events),
+                Err(e) => set_message.set(e.to_string()),
+            }
+            shared.with_value(|s| *s.borrow_mut() = Some(login));
+        });
+    };
+    let rows = move || {
+        list.get()
+            .into_iter()
+            .map(|e| {
+                view! {
+                    <div class="row">
+                        <span>{describe_event(&e)}</span>
+                        <code>{e.target_device_id.or(e.device_id).map_or_else(|| "browser".into(), |d| d.to_string())}</code>
+                        <span class="soft">{e.ip.clone().unwrap_or_default()} " " {local_time(e.time)}</span>
+                    </div>
+                }
+            })
+            .collect_view()
+    };
+    view! {
+        <Show when=move || who.get().is_some()>
+            <section class="card wide">
+                <p class="eyebrow">"Activity"</p>
+                <h2>"Was it you?"</h2>
+                <p class="soft">"Logins, and changes to your passkeys and devices. If you see one that was not you, replace your identity key below."</p>
+                <button id="activity" on:click=show>"Show my activity"</button>
+                <div class="rows">{rows}</div>
             </section>
         </Show>
     }

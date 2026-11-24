@@ -119,7 +119,9 @@ impl World {
                 created: UnixTime(1),
             };
             s.create_invite(&[n; 32], UnixTime(u64::MAX / 4)).await.unwrap();
-            s.create_user(NewUser { user: &user, passkey: &passkey, recovery: &env, invite: &[n; 32] }).await.unwrap();
+            s.create_user(NewUser { user: &user, passkey: &passkey, recovery: &env, invite: &[n; 32], audit: &[] })
+                .await
+                .unwrap();
         });
         self.second_device(n, n)
     }
@@ -152,7 +154,7 @@ impl World {
             };
             let sealed =
                 seal_identity_to_device(&mut SeqRng(9), &keys.public().enc, &person.id, &id, &person.keys).unwrap();
-            s.approve_user_device(&[n + 100; 32], &device, &sealed).await.unwrap();
+            s.approve_user_device(&[n + 100; 32], &device, &sealed, &[]).await.unwrap();
         });
         DeviceCredential { issuer: self.issuer.clone(), device: id, keys }.encode().unwrap().to_string()
     }
@@ -362,6 +364,22 @@ fn the_audit_log_is_readable_for_owners() {
     assert!(!log.contains("hunter2"));
     assert_eq!(w.ok(&jane, &["audit", "-p", "shop", "--limit", "2"], "").lines().count(), 2);
     assert_eq!(w.code(&bob, &["audit", "-p", "shop"], ""), 4);
+}
+
+#[cfg(unix)]
+#[test]
+fn the_account_activity_is_readable_for_its_owner() {
+    let w = world("activity");
+    let (jane, other, bob) = (w.device_for(1, "jane"), w.second_device(1, 60), w.device_for(2, "bob"));
+    let target = DeviceCredential::decode(&other).unwrap().device.to_string();
+    assert_eq!(w.ok(&jane, &["activity"], ""), "");
+    w.ok(&jane, &["device", "revoke", &target, "--yes"], "");
+    let log = w.ok(&jane, &["activity"], "");
+    let fields: Vec<&str> = log.trim_end().split('\t').collect();
+    let device = DeviceCredential::decode(&jane).unwrap().device.to_string();
+    assert_eq!(&fields[1..], [device.as_str(), "127.0.0.1", "device_revoke", &target]);
+    assert_eq!(w.ok(&jane, &["activity", "--limit", "0"], ""), "");
+    assert_eq!(w.ok(&bob, &["activity"], ""), "");
 }
 
 #[cfg(unix)]

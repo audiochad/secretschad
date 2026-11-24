@@ -79,6 +79,7 @@ pub fn router_with<P: Ports, W: LogSink>(app: Arc<App<P>>, options: HttpOptions,
         .route("/v1/me/passkeys", get(accounts::passkeys::<P>).post(accounts::add_passkey::<P>))
         .route("/v1/me/passkeys/start", post(accounts::add_passkey_start::<P>))
         .route("/v1/me/passkeys/{id}", delete(accounts::remove_passkey::<P>))
+        .route("/v1/me/audit", get(routes::account_audit::<P>))
         .route("/v1/me/devices", get(oauth::devices::<P>))
         .route("/v1/me/devices/{id}", delete(oauth::revoke_device::<P>))
         .route("/v1/me/identity/start", post(accounts::replace_identity_start::<P>))

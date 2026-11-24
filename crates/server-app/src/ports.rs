@@ -1,7 +1,7 @@
 use core::future::Future;
 use std::sync::Arc;
 
-use crate::audit::{AuditBuffer, AuditEvent};
+use crate::audit::{AuditBuffer, AuditEvent, AuditScope};
 use secrets_core::envelope::IdentityEnvelope;
 use secrets_core::fingerprint::Fingerprint;
 use secrets_core::id::{Device, Env, Id, Project, Secret, User};
@@ -254,16 +254,25 @@ pub trait DeviceStore: Send + Sync {
     fn record_poll(&self, device_code: &[u8; 32], now: UnixTime)
     -> impl Future<Output = Result<(), StoreError>> + Send;
 
-    fn deny_device_request(&self, user_code: &[u8; 32]) -> impl Future<Output = Result<(), StoreError>> + Send;
+    fn deny_device_request(
+        &self,
+        user_code: &[u8; 32],
+        audit: &[AuditEvent],
+    ) -> impl Future<Output = Result<(), StoreError>> + Send;
 
     fn approve_user_device(
         &self,
         user_code: &[u8; 32],
         device: &DeviceRecord,
         envelope: &Sealed<64>,
+        audit: &[AuditEvent],
     ) -> impl Future<Output = Result<(), StoreError>> + Send;
 
-    fn redeem_device_request(&self, device_code: &[u8; 32]) -> impl Future<Output = Result<bool, StoreError>> + Send;
+    fn redeem_device_request(
+        &self,
+        device_code: &[u8; 32],
+        audit: &[AuditEvent],
+    ) -> impl Future<Output = Result<bool, StoreError>> + Send;
 
     fn device(&self, id: &Id<Device>) -> impl Future<Output = Result<Option<DeviceRecord>, StoreError>> + Send;
 
@@ -280,6 +289,7 @@ pub trait DeviceStore: Send + Sync {
         &self,
         device: &Id<Device>,
         flags: &[(Id<Project>, Id<Env>)],
+        audit: &[AuditEvent],
     ) -> impl Future<Output = Result<(), StoreError>> + Send;
 
     fn rotation_required(&self, project: &Id<Project>)
@@ -322,6 +332,7 @@ pub struct NewUser<'a> {
     pub passkey: &'a PasskeyRecord,
     pub recovery: &'a IdentityEnvelope,
     pub invite: &'a [u8; 32],
+    pub audit: &'a [AuditEvent],
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -333,6 +344,7 @@ pub struct IdentityReplacement<'a> {
     pub envelope: &'a IdentityEnvelope,
     pub recovery: &'a IdentityEnvelope,
     pub keep_session: &'a [u8; 16],
+    pub audit: &'a [AuditEvent],
 }
 
 pub trait AccountStore: Send + Sync {
@@ -358,12 +370,17 @@ pub trait AccountStore: Send + Sync {
 
     fn set_sign_count(&self, credential_id: &[u8], count: u32) -> impl Future<Output = Result<(), StoreError>> + Send;
 
-    fn add_passkey(&self, passkey: &PasskeyRecord) -> impl Future<Output = Result<(), StoreError>> + Send;
+    fn add_passkey(
+        &self,
+        passkey: &PasskeyRecord,
+        audit: &[AuditEvent],
+    ) -> impl Future<Output = Result<(), StoreError>> + Send;
 
     fn remove_passkey(
         &self,
         user: &Id<User>,
         credential_id: &[u8],
+        audit: &[AuditEvent],
     ) -> impl Future<Output = Result<(), StoreError>> + Send;
 
     fn recovery_envelope(
@@ -375,9 +392,14 @@ pub trait AccountStore: Send + Sync {
         &self,
         user: &Id<User>,
         envelope: &IdentityEnvelope,
+        audit: &[AuditEvent],
     ) -> impl Future<Output = Result<(), StoreError>> + Send;
 
-    fn create_session(&self, session: &Session) -> impl Future<Output = Result<(), StoreError>> + Send;
+    fn create_session(
+        &self,
+        session: &Session,
+        audit: &[AuditEvent],
+    ) -> impl Future<Output = Result<(), StoreError>> + Send;
 
     fn session(&self, id: &[u8; 16]) -> impl Future<Output = Result<Option<Session>, StoreError>> + Send;
 
@@ -391,7 +413,7 @@ pub trait AuditStore: Send + Sync {
 
     fn audit(
         &self,
-        project: &Id<Project>,
+        scope: AuditScope,
         before: Option<u64>,
         limit: u32,
     ) -> impl Future<Output = Result<Vec<(u64, AuditEvent)>, StoreError>> + Send;
@@ -406,11 +428,11 @@ impl<T: AuditStore + ?Sized> AuditStore for Arc<T> {
 
     fn audit(
         &self,
-        project: &Id<Project>,
+        scope: AuditScope,
         before: Option<u64>,
         limit: u32,
     ) -> impl Future<Output = Result<Vec<(u64, AuditEvent)>, StoreError>> + Send {
-        (**self).audit(project, before, limit)
+        (**self).audit(scope, before, limit)
     }
 
     fn prune_audit(&self, events: UnixTime, ips: UnixTime) -> impl Future<Output = Result<(), StoreError>> + Send {
@@ -549,8 +571,12 @@ impl<T: DeviceStore + ?Sized> DeviceStore for Arc<T> {
         (**self).record_poll(device_code, now)
     }
 
-    fn deny_device_request(&self, user_code: &[u8; 32]) -> impl Future<Output = Result<(), StoreError>> + Send {
-        (**self).deny_device_request(user_code)
+    fn deny_device_request(
+        &self,
+        user_code: &[u8; 32],
+        audit: &[AuditEvent],
+    ) -> impl Future<Output = Result<(), StoreError>> + Send {
+        (**self).deny_device_request(user_code, audit)
     }
 
     fn approve_user_device(
@@ -558,12 +584,17 @@ impl<T: DeviceStore + ?Sized> DeviceStore for Arc<T> {
         user_code: &[u8; 32],
         device: &DeviceRecord,
         envelope: &Sealed<64>,
+        audit: &[AuditEvent],
     ) -> impl Future<Output = Result<(), StoreError>> + Send {
-        (**self).approve_user_device(user_code, device, envelope)
+        (**self).approve_user_device(user_code, device, envelope, audit)
     }
 
-    fn redeem_device_request(&self, device_code: &[u8; 32]) -> impl Future<Output = Result<bool, StoreError>> + Send {
-        (**self).redeem_device_request(device_code)
+    fn redeem_device_request(
+        &self,
+        device_code: &[u8; 32],
+        audit: &[AuditEvent],
+    ) -> impl Future<Output = Result<bool, StoreError>> + Send {
+        (**self).redeem_device_request(device_code, audit)
     }
 
     fn device(&self, id: &Id<Device>) -> impl Future<Output = Result<Option<DeviceRecord>, StoreError>> + Send {
@@ -589,8 +620,9 @@ impl<T: DeviceStore + ?Sized> DeviceStore for Arc<T> {
         &self,
         device: &Id<Device>,
         flags: &[(Id<Project>, Id<Env>)],
+        audit: &[AuditEvent],
     ) -> impl Future<Output = Result<(), StoreError>> + Send {
-        (**self).revoke_device(device, flags)
+        (**self).revoke_device(device, flags, audit)
     }
 
     fn rotation_required(
@@ -642,16 +674,21 @@ impl<T: AccountStore + ?Sized> AccountStore for Arc<T> {
         (**self).set_sign_count(credential_id, count)
     }
 
-    fn add_passkey(&self, passkey: &PasskeyRecord) -> impl Future<Output = Result<(), StoreError>> + Send {
-        (**self).add_passkey(passkey)
+    fn add_passkey(
+        &self,
+        passkey: &PasskeyRecord,
+        audit: &[AuditEvent],
+    ) -> impl Future<Output = Result<(), StoreError>> + Send {
+        (**self).add_passkey(passkey, audit)
     }
 
     fn remove_passkey(
         &self,
         user: &Id<User>,
         credential_id: &[u8],
+        audit: &[AuditEvent],
     ) -> impl Future<Output = Result<(), StoreError>> + Send {
-        (**self).remove_passkey(user, credential_id)
+        (**self).remove_passkey(user, credential_id, audit)
     }
 
     fn recovery_envelope(
@@ -665,12 +702,17 @@ impl<T: AccountStore + ?Sized> AccountStore for Arc<T> {
         &self,
         user: &Id<User>,
         envelope: &IdentityEnvelope,
+        audit: &[AuditEvent],
     ) -> impl Future<Output = Result<(), StoreError>> + Send {
-        (**self).set_recovery_envelope(user, envelope)
+        (**self).set_recovery_envelope(user, envelope, audit)
     }
 
-    fn create_session(&self, session: &Session) -> impl Future<Output = Result<(), StoreError>> + Send {
-        (**self).create_session(session)
+    fn create_session(
+        &self,
+        session: &Session,
+        audit: &[AuditEvent],
+    ) -> impl Future<Output = Result<(), StoreError>> + Send {
+        (**self).create_session(session, audit)
     }
 
     fn session(&self, id: &[u8; 16]) -> impl Future<Output = Result<Option<Session>, StoreError>> + Send {

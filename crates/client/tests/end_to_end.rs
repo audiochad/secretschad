@@ -1038,6 +1038,7 @@ fn reads_stop_when_they_cannot_be_recorded() {
             env: None,
             secret: None,
             number: None,
+            target: None,
         };
         w.app.store().audit_down.store(true, Ordering::Relaxed);
         a.pairs(&id, &env).await.unwrap();
@@ -1051,6 +1052,50 @@ fn reads_stop_when_they_cannot_be_recorded() {
         assert_eq!(a.pairs(&id, &env).await.unwrap(), vec![pair("A", "1")]);
         let reads = a.audit(&id).await.iter().filter(|e| e.action == "secret_read").count();
         assert_eq!(reads, 2, "the rows of the failed flush are there");
+    });
+}
+
+#[test]
+fn the_account_log_shows_logins_devices_and_the_key_replacement() {
+    run(async {
+        for hidden in [false, true] {
+            let w = world_with(hidden);
+            *w.wire.ip.borrow_mut() = Some("203.0.113.7");
+            let mut jane = Account::new(&w, 70, "jane").await;
+            let mut bob = Account::new(&w, 80, "bob").await;
+            *w.wire.ip.borrow_mut() = Some("198.51.100.9");
+            jane.log_in(&w, 71).await.unwrap();
+            let (mut api, pending) = w.device("user").await;
+            let code = pending.authorization.user_code.clone();
+            let (view, keys) = jane.user.api.device_request(&code).await.unwrap();
+            jane.user.api.approve_user_device(&code, &jane.user.identity, &view, &keys).await.unwrap();
+            *w.wire.ip.borrow_mut() = Some("192.0.2.1");
+            assert!(matches!(api.poll_login(&pending).await, Ok(Poll::Done(_))));
+            jane.user.api.revoke_my_device(&view.device_id).await.unwrap();
+            jane.replace(|_| ()).await.unwrap();
+
+            let page = jane.user.api.account_audit(None).await.unwrap();
+            assert_eq!(page.next, None);
+            let rows: Vec<_> = page
+                .events
+                .iter()
+                .rev()
+                .map(|e| (e.action.as_str(), e.ip.as_deref(), e.device_id, e.target_device_id))
+                .collect();
+            let ip = |text| (!hidden).then_some(text);
+            let first = Some(view.device_id);
+            let want = [
+                ("signup", ip("203.0.113.7"), None, None),
+                ("login", ip("198.51.100.9"), None, None),
+                ("device_approve", ip("198.51.100.9"), None, first),
+                ("device_login", ip("192.0.2.1"), first, None),
+                ("device_revoke", ip("192.0.2.1"), None, first),
+                ("identity_replace", ip("192.0.2.1"), None, None),
+            ];
+            assert_eq!(rows, want);
+            let theirs = bob.user.api.account_audit(None).await.unwrap().events;
+            assert_eq!(theirs.iter().map(|e| e.action.as_str()).collect::<Vec<_>>(), ["signup"]);
+        }
     });
 }
 

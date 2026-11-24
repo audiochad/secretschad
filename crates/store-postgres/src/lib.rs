@@ -11,9 +11,9 @@ use secrets_core::ports::UnixTime;
 use secrets_core::record::{HASH_LEN, Record};
 use secrets_core::wrap::Sealed;
 use secrets_server_app::{
-    AccessToken, AccountStore, AuditAction, AuditEvent, AuditStore, Code, Commit, Conflict, DeviceOwner, DeviceRecord,
-    DeviceRequest, DeviceStore, Health, IdentityReplacement, KeyStore, NewUser, PasskeyRecord, Principal, ProjectStore,
-    RequestStatus, Session, StoreError, StoredRequest, TokenStore, UserRecord, Wrap,
+    AccessToken, AccountStore, AuditAction, AuditEvent, AuditScope, AuditStore, Code, Commit, Conflict, DeviceOwner,
+    DeviceRecord, DeviceRequest, DeviceStore, Health, IdentityReplacement, KeyStore, NewUser, PasskeyRecord, Principal,
+    ProjectStore, RequestStatus, Session, StoreError, StoredRequest, TokenStore, UserRecord, Wrap,
 };
 use tokio::sync::{Mutex, MutexGuard};
 use tokio_postgres::config::{Host, SslMode};
@@ -30,6 +30,7 @@ const SCHEMA: &[&str] = &[
     include_str!("schema_v4.sql"),
     include_str!("schema_v5.sql"),
     include_str!("schema_v6.sql"),
+    include_str!("schema_v7.sql"),
 ];
 const MIGRATION_LOCK: i64 = 0x7365_6372_6574_7301;
 const KIND_USER: i16 = 0;
@@ -240,14 +241,14 @@ async fn insert_audit(tx: &Transaction<'_>, events: &[AuditEvent]) -> Result<(),
     }
     let insert = tx
         .prepare(
-            "INSERT INTO audit (time, kind, actor, device, ip, action, project, env, secret, number)
-             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)",
+            "INSERT INTO audit (time, kind, actor, device, ip, action, project, env, secret, number, target)
+             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11)",
         )
         .await
         .map_err(backend)?;
     for e in events {
         let (kind, actor) = e.actor.as_ref().map(principal_parts).unzip();
-        let params: [&(dyn tokio_postgres::types::ToSql + Sync); 10] = [
+        let params: [&(dyn tokio_postgres::types::ToSql + Sync); 11] = [
             &big(e.time.0)?,
             &kind,
             &actor,
@@ -258,6 +259,7 @@ async fn insert_audit(tx: &Transaction<'_>, events: &[AuditEvent]) -> Result<(),
             &e.env.as_ref().map(|v| v.as_bytes().as_slice()),
             &e.secret.as_ref().map(|s| s.as_bytes().as_slice()),
             &e.number.map(big).transpose()?,
+            &e.target.as_ref().map(|d| d.as_bytes().as_slice()),
         ];
         tx.execute(&insert, &params).await.map_err(backend)?;
     }
@@ -694,16 +696,21 @@ impl DeviceStore for PostgresStore {
             .map_err(backend)
     }
 
-    async fn deny_device_request(&self, user_code: &[u8; 32]) -> Result<(), StoreError> {
-        let client = self.client().await?;
-        let changed = client
+    async fn deny_device_request(&self, user_code: &[u8; 32], audit: &[AuditEvent]) -> Result<(), StoreError> {
+        let mut client = self.client().await?;
+        let tx = client.transaction().await.map_err(backend)?;
+        let changed = tx
             .execute(
                 "UPDATE device_requests SET status = $1 WHERE user_code = $2 AND status = $3",
                 &[&STATUS_DENIED, &user_code.as_slice(), &STATUS_PENDING],
             )
             .await
             .map_err(backend)?;
-        if changed == 1 { Ok(()) } else { Err(StoreError::Conflict(Conflict::State)) }
+        if changed != 1 {
+            return Err(StoreError::Conflict(Conflict::State));
+        }
+        insert_audit(&tx, audit).await?;
+        tx.commit().await.map_err(backend)
     }
 
     async fn approve_user_device(
@@ -711,6 +718,7 @@ impl DeviceStore for PostgresStore {
         user_code: &[u8; 32],
         device: &DeviceRecord,
         envelope: &Sealed<64>,
+        audit: &[AuditEvent],
     ) -> Result<(), StoreError> {
         let mut client = self.client().await?;
         let tx = client.transaction().await.map_err(backend)?;
@@ -721,19 +729,25 @@ impl DeviceStore for PostgresStore {
         )
         .await
         .map_err(backend)?;
+        insert_audit(&tx, audit).await?;
         tx.commit().await.map_err(backend)
     }
 
-    async fn redeem_device_request(&self, device_code: &[u8; 32]) -> Result<bool, StoreError> {
-        let client = self.client().await?;
-        client
+    async fn redeem_device_request(&self, device_code: &[u8; 32], audit: &[AuditEvent]) -> Result<bool, StoreError> {
+        let mut client = self.client().await?;
+        let tx = client.transaction().await.map_err(backend)?;
+        let redeemed = tx
             .execute(
                 "UPDATE device_requests SET status = $1 WHERE device_code = $2 AND status = $3",
                 &[&STATUS_REDEEMED, &device_code.as_slice(), &STATUS_APPROVED],
             )
             .await
-            .map(|n| n == 1)
-            .map_err(backend)
+            .map_err(backend)?;
+        if redeemed != 1 {
+            return Ok(false);
+        }
+        insert_audit(&tx, audit).await?;
+        tx.commit().await.map(|()| true).map_err(backend)
     }
 
     async fn device(&self, device: &Id<Device>) -> Result<Option<DeviceRecord>, StoreError> {
@@ -757,7 +771,12 @@ impl DeviceStore for PostgresStore {
         rows.iter().map(device_from).collect()
     }
 
-    async fn revoke_device(&self, device: &Id<Device>, flags: &[(Id<Project>, Id<Env>)]) -> Result<(), StoreError> {
+    async fn revoke_device(
+        &self,
+        device: &Id<Device>,
+        flags: &[(Id<Project>, Id<Env>)],
+        audit: &[AuditEvent],
+    ) -> Result<(), StoreError> {
         let device = device.as_bytes().as_slice();
         let mut flags = flags.to_vec();
         flags.sort_unstable();
@@ -778,6 +797,7 @@ impl DeviceStore for PostgresStore {
             let sql = "INSERT INTO rotation_required (project, env) VALUES ($1, $2) ON CONFLICT DO NOTHING";
             tx.execute(sql, &[&project, &env]).await.map_err(backend)?;
         }
+        insert_audit(&tx, audit).await?;
         tx.commit().await.map_err(backend)
     }
 
@@ -868,20 +888,24 @@ fn optional_id<K: IdKind>(r: &Row, i: usize) -> Result<Option<Id<K>>, StoreError
     bytes.map(|b| b.try_into().map(Id::from_bytes).map_err(backend)).transpose()
 }
 
-fn audit_from(project: Id<Project>, r: &Row) -> Result<(u64, AuditEvent), StoreError> {
+const AUDIT_COLUMNS: &str =
+    "SELECT id, time, kind, actor, device, ip, action, project, env, secret, number, target FROM audit";
+
+fn audit_from(r: &Row) -> Result<(u64, AuditEvent), StoreError> {
     let kind: Option<i16> = r.try_get(2).map_err(backend)?;
     let ip: Option<&[u8]> = r.try_get(5).map_err(backend)?;
-    let number: Option<i64> = r.try_get(9).map_err(backend)?;
+    let number: Option<i64> = r.try_get(10).map_err(backend)?;
     let event = AuditEvent {
         time: UnixTime(unsigned(r.try_get(1).map_err(backend)?)?),
         actor: kind.map(|_| principal(r, 2, 3)).transpose()?,
         device: optional_id(r, 4)?,
         ip: ip.map(ip_from).transpose()?,
         action: AuditAction::parse(r.try_get(6).map_err(backend)?).ok_or(StoreError::Backend)?,
-        project: Some(project),
-        env: optional_id(r, 7)?,
-        secret: optional_id(r, 8)?,
+        project: optional_id(r, 7)?,
+        env: optional_id(r, 8)?,
+        secret: optional_id(r, 9)?,
         number: number.map(unsigned).transpose()?,
+        target: optional_id(r, 11)?,
     };
     Ok((unsigned(r.try_get(0).map_err(backend)?)?, event))
 }
@@ -896,21 +920,24 @@ impl AuditStore for PostgresStore {
 
     async fn audit(
         &self,
-        project: &Id<Project>,
+        scope: AuditScope,
         before: Option<u64>,
         limit: u32,
     ) -> Result<Vec<(u64, AuditEvent)>, StoreError> {
+        let (filter, of) = match &scope {
+            AuditScope::Project(p) => ("project = $1", p.as_bytes().as_slice()),
+            AuditScope::Account(u) => ("project IS NULL AND kind = 0 AND actor = $1", u.as_bytes().as_slice()),
+        };
         let before = before.and_then(|b| i64::try_from(b).ok()).unwrap_or(i64::MAX);
         let client = self.client().await?;
         let rows = client
             .query(
-                "SELECT id, time, kind, actor, device, ip, action, env, secret, number FROM audit
-                 WHERE project = $1 AND id < $2 ORDER BY id DESC LIMIT $3",
-                &[&project.as_bytes().as_slice(), &before, &i64::from(limit)],
+                &format!("{AUDIT_COLUMNS} WHERE {filter} AND id < $2 ORDER BY id DESC LIMIT $3"),
+                &[&of, &before, &i64::from(limit)],
             )
             .await
             .map_err(backend)?;
-        rows.iter().map(|r| audit_from(*project, r)).collect()
+        rows.iter().map(audit_from).collect()
     }
 
     async fn prune_audit(&self, events: UnixTime, ips: UnixTime) -> Result<(), StoreError> {
@@ -959,6 +986,7 @@ impl AccountStore for PostgresStore {
         ] {
             tx.execute(&sql, &[&KIND_USER, &user]).await.map_err(backend)?;
         }
+        insert_audit(&tx, new.audit).await?;
         tx.commit().await.map_err(on_unique(Conflict::Head))
     }
 
@@ -1003,6 +1031,7 @@ impl AccountStore for PostgresStore {
         .await
         .map_err(on_unique(Conflict::Duplicate))?;
         insert_passkey(&tx, new.passkey).await?;
+        insert_audit(&tx, new.audit).await?;
         tx.commit().await.map_err(backend)
     }
 
@@ -1054,12 +1083,20 @@ impl AccountStore for PostgresStore {
             .map_err(backend)
     }
 
-    async fn add_passkey(&self, passkey: &PasskeyRecord) -> Result<(), StoreError> {
-        let client = self.client().await?;
-        insert_passkey(&*client, passkey).await
+    async fn add_passkey(&self, passkey: &PasskeyRecord, audit: &[AuditEvent]) -> Result<(), StoreError> {
+        let mut client = self.client().await?;
+        let tx = client.transaction().await.map_err(backend)?;
+        insert_passkey(&tx, passkey).await?;
+        insert_audit(&tx, audit).await?;
+        tx.commit().await.map_err(backend)
     }
 
-    async fn remove_passkey(&self, user: &Id<User>, credential_id: &[u8]) -> Result<(), StoreError> {
+    async fn remove_passkey(
+        &self,
+        user: &Id<User>,
+        credential_id: &[u8],
+        audit: &[AuditEvent],
+    ) -> Result<(), StoreError> {
         let mut client = self.client().await?;
         let tx = client.transaction().await.map_err(backend)?;
         let owner = user.as_bytes().as_slice();
@@ -1080,6 +1117,7 @@ impl AccountStore for PostgresStore {
         if removed != 1 {
             return Err(StoreError::Conflict(Conflict::State));
         }
+        insert_audit(&tx, audit).await?;
         tx.commit().await.map_err(backend)
     }
 
@@ -1092,32 +1130,39 @@ impl AccountStore for PostgresStore {
         row.map(|r| serde_json::from_str(r.try_get::<_, &str>(0).map_err(backend)?).map_err(backend)).transpose()
     }
 
-    async fn set_recovery_envelope(&self, user: &Id<User>, envelope: &IdentityEnvelope) -> Result<(), StoreError> {
+    async fn set_recovery_envelope(
+        &self,
+        user: &Id<User>,
+        envelope: &IdentityEnvelope,
+        audit: &[AuditEvent],
+    ) -> Result<(), StoreError> {
         let json = serde_json::to_string(envelope).map_err(backend)?;
-        let client = self.client().await?;
-        client
-            .execute("UPDATE users SET recovery = $1 WHERE id = $2", &[&json, &user.as_bytes().as_slice()])
+        let mut client = self.client().await?;
+        let tx = client.transaction().await.map_err(backend)?;
+        tx.execute("UPDATE users SET recovery = $1 WHERE id = $2", &[&json, &user.as_bytes().as_slice()])
             .await
-            .map(|_| ())
-            .map_err(backend)
+            .map_err(backend)?;
+        insert_audit(&tx, audit).await?;
+        tx.commit().await.map_err(backend)
     }
 
-    async fn create_session(&self, session: &Session) -> Result<(), StoreError> {
-        let client = self.client().await?;
-        client
-            .execute(
-                "INSERT INTO sessions (id, owner, jkt, created, renewed) VALUES ($1, $2, $3, $4, $5)",
-                &[
-                    &session.id.as_slice(),
-                    &session.user.as_bytes().as_slice(),
-                    &session.jkt.as_slice(),
-                    &big(session.created.0)?,
-                    &big(session.renewed.0)?,
-                ],
-            )
-            .await
-            .map(|_| ())
-            .map_err(backend)
+    async fn create_session(&self, session: &Session, audit: &[AuditEvent]) -> Result<(), StoreError> {
+        let mut client = self.client().await?;
+        let tx = client.transaction().await.map_err(backend)?;
+        tx.execute(
+            "INSERT INTO sessions (id, owner, jkt, created, renewed) VALUES ($1, $2, $3, $4, $5)",
+            &[
+                &session.id.as_slice(),
+                &session.user.as_bytes().as_slice(),
+                &session.jkt.as_slice(),
+                &big(session.created.0)?,
+                &big(session.renewed.0)?,
+            ],
+        )
+        .await
+        .map_err(backend)?;
+        insert_audit(&tx, audit).await?;
+        tx.commit().await.map_err(backend)
     }
 
     async fn session(&self, session: &[u8; 16]) -> Result<Option<Session>, StoreError> {

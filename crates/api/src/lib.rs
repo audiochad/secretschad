@@ -351,6 +351,7 @@ pub struct AuditEventDto {
     pub env_id: Option<Id<Env>>,
     pub secret_id: Option<Id<Secret>>,
     pub number: Option<u64>,
+    pub target_device_id: Option<Id<Device>>,
 }
 
 #[derive(Clone, PartialEq, Eq, Debug, Serialize, Deserialize)]

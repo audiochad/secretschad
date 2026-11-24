@@ -921,6 +921,7 @@ Accounts and sessions:
 | `GET /v1/me` | Profile, roles, quotas |
 | `GET /v1/me/keys` | Identity public keys, and for the caller: its envelope (user device) or its EK wraps (machine device) |
 | `GET/POST/DELETE /v1/me/passkeys[/{id}]` | Manage passkeys and their envelopes |
+| `GET /v1/me/audit?cursor=` | Own account activity ([§10.3](#103-audit-log)) |
 | `PUT /v1/me/recovery` | Replace the recovery envelope |
 | `POST /v1/me/identity/start`, `POST /v1/me/identity` | Replace the identity key ([§9.6](#96-account-reset)); browser session and passkey only |
 | `GET /v1/me/devices`, `DELETE /v1/me/devices/{id}` | List and revoke own user devices (revoke triggers [§9.4](#94-removal-and-mandatory-rotation)) |
@@ -975,10 +976,16 @@ written secret). It does not record the user agent: a client can send any text t
   The server keeps these rows in memory and stores them at least once per second and at shutdown. A crash can lose the
   last second of reads, but never a change. When the rows cannot be stored and the memory buffer (16,384 rows) is
   full, the server answers reads with `503`: it does not serve what it cannot record.
+- **Account:** one row per account action, in the same transaction as the action: `signup`, `login` (passkey), `recovery`,
+  `recovery_key_set`, `passkey_add`, `passkey_remove`, `identity_replace`, `device_approve`, `device_deny`, `device_login`
+  (the approved device collects its first token) and `device_revoke`. Approve, deny and revoke rows name the target
+  device. These rows belong to no project. Refused attempts, token refreshes and logouts get no row. A machine device's
+  approval is the `device_grant` row of its project.
 - **Retention:** rows 365 days, IP addresses 30 days, by default (`[audit]` in the server config). `ip_days = 0` stores no
   IP addresses.
 - `GET /v1/projects/{p}/audit` returns up to 100 rows, newest first, to owners: `{"events": […], "next": <cursor>}`. `next`
   is null on the last page. Clients show environment and secret names by decrypting them.
+- `GET /v1/me/audit` returns the caller's own account rows in the same form. Machine devices cannot read it.
 - The audit log is the server's statement: it is not signed, and a malicious server can change it. The project log
   ([§6](#6-the-project-log)) is the signed record of changes.
 
@@ -1111,6 +1118,7 @@ When `SECRETS_DEVICE` is set, the CLI uses that credential and ignores the keyri
 | `secrets-chad unshare @handle` | Remove a member, with rotation. |
 | `secrets-chad approve [USER_CODE]` | Approve a device request from the terminal (same checks and display as the web app). |
 | `secrets-chad rotate [--env E \| --all]` | Rotate keys, and complete pending required rotations. |
+| `secrets-chad activity [--limit N]` | Own account activity, newest first, one tab-separated line per row: time, acting device, IP address, action, target device. |
 | `secrets-chad audit [--limit N]` | Project audit log, newest first, one tab-separated line per row: time, actor, device, IP address, action, environment, secret, number. Showing secret names fetches them, which is itself a recorded read. |
 | `secrets-chad verify` | Fetch and verify the whole project log and every latest record; print the result. |
 
