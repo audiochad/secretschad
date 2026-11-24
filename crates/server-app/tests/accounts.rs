@@ -1,0 +1,233 @@
+#![allow(clippy::unwrap_used, clippy::indexing_slicing)]
+
+use secrets_core::encoding::b64_encode;
+use secrets_core::envelope::IdentityEnvelope;
+use secrets_core::jose::{DpopProof, jwk_thumbprint};
+use secrets_core::keys::{Purpose, SigningKey};
+use secrets_core::ports::UnixTime;
+use secrets_server_app::{
+    AppError, AssertionData, Caller, NewCredential, Principal, SessionGrant, TokenStore, token_hash,
+};
+use secrets_store_tests::block_on;
+use secrets_store_tests::fixtures::{MemApp, NOW, Person, WEB_APP, mem_app};
+use secrets_webauthn::testing::SoftAuthenticator;
+
+const RP_ID: &str = "secrets.example.com";
+
+fn proof_for(key: &SigningKey) -> DpopProof {
+    let vk = key.verifying_key();
+    DpopProof { key: vk, jkt: jwk_thumbprint(&vk), jti: "j".into(), iat: UnixTime(NOW) }
+}
+
+fn browser() -> SigningKey {
+    SigningKey::from_seed(&[60; 32])
+}
+
+fn envelope(n: u8) -> IdentityEnvelope {
+    IdentityEnvelope { salt: [n; 32], nonce: [n; 24], ciphertext: [n; 64], tag: [n; 16] }
+}
+
+fn authenticator(seed: u8) -> SoftAuthenticator {
+    SoftAuthenticator::new(seed, RP_ID, WEB_APP).unwrap()
+}
+
+struct Account {
+    m: MemApp,
+    person: Person,
+    key: SoftAuthenticator,
+    grant: SessionGrant,
+}
+
+fn credential<'a>(
+    key: &'a SoftAuthenticator,
+    created: &'a secrets_webauthn::testing::Created,
+    n: u8,
+) -> NewCredential<'a> {
+    NewCredential {
+        credential_id: &key.credential_id,
+        client_data_json: &created.client_data_json,
+        attestation_object: &created.attestation_object,
+        prf_salt: [n; 32],
+        envelope: envelope(n),
+    }
+}
+
+fn signup() -> Account {
+    let m = mem_app();
+    let person = Person::new(1);
+    let invite = block_on(m.app.create_invite()).unwrap();
+    let opts = block_on(m.app.signup_start(&invite, "jane", "Jane Doe")).unwrap();
+    assert_eq!((opts.rp_id.as_str(), opts.user_name.as_str()), (RP_ID, "jane"));
+    let key = authenticator(5);
+    let created = key.create(&opts.ceremony.challenge);
+    let grant = block_on(m.app.signup_finish(
+        &opts.ceremony.token,
+        &credential(&key, &created, 2),
+        &person.public(),
+        &envelope(3),
+        &proof_for(&browser()),
+    ))
+    .unwrap();
+    assert_eq!(block_on(m.app.check_invite(&invite)), Err(AppError::NotFound));
+    Account { m, person, key, grant }
+}
+
+fn login(a: &Account, count: u32) -> Result<SessionGrant, AppError> {
+    let c = a.m.app.login_start().unwrap();
+    let got = a.key.get(&c.challenge, count);
+    let data = AssertionData {
+        credential_id: &a.key.credential_id,
+        client_data_json: &got.client_data_json,
+        authenticator_data: &got.authenticator_data,
+        signature: &got.signature,
+    };
+    block_on(a.m.app.login_finish(&c.token, &data, &proof_for(&browser())))
+}
+
+#[test]
+fn signup_then_login() {
+    let a = signup();
+    assert_eq!(a.grant.user.handle, "jane");
+    assert_eq!((a.grant.prf_salt, a.grant.envelope), ([2; 32], envelope(2)));
+    let token = block_on(a.m.store.access_token(&token_hash(&a.grant.access_token))).unwrap().unwrap();
+    assert_eq!(token.principal, Principal::User(a.grant.user.id));
+    assert!(token.session.is_some() && token.device.is_none());
+    assert_eq!(token.jkt, jwk_thumbprint(&browser().verifying_key()));
+
+    let again = login(&a, 1).unwrap();
+    assert_eq!((again.user.id, again.credential_id), (a.grant.user.id, a.key.credential_id.clone()));
+    assert_eq!(login(&a, 1), Err(AppError::Forbidden));
+    assert!(login(&a, 2).is_ok());
+    let (user, keys) = block_on(a.m.app.user_by_handle("jane")).unwrap();
+    assert_eq!((user.display_name.as_str(), keys), ("Jane Doe", a.person.public()));
+    assert_eq!(block_on(a.m.app.user_by_handle("nobody")).err(), Some(AppError::NotFound));
+}
+
+#[test]
+fn signup_rules() {
+    let m = mem_app();
+    let invite = block_on(m.app.create_invite()).unwrap();
+    for bad in ["ab", "Jane", "jane doe", &"a".repeat(33)] {
+        assert!(block_on(m.app.signup_start(&invite, bad, "Jane")).is_err(), "{bad}");
+    }
+    assert!(block_on(m.app.signup_start(&invite, "jane", "")).is_err());
+    assert_eq!(block_on(m.app.signup_start("nope", "jane", "Jane")).err(), Some(AppError::NotFound));
+    let a = signup();
+    let invite = block_on(a.m.app.create_invite()).unwrap();
+    assert_eq!(
+        block_on(a.m.app.signup_start(&invite, "jane", "Other")).err(),
+        Some(AppError::Conflict(secrets_server_app::Conflict::Duplicate))
+    );
+    m.clock.advance(secrets_server_app::INVITE_TTL_SECS);
+    assert_eq!(block_on(m.app.signup_start(&invite, "bob", "Bob")).err(), Some(AppError::NotFound));
+}
+
+#[test]
+fn ceremonies_are_signed_single_use_and_typed() {
+    let a = signup();
+    let c = a.m.app.login_start().unwrap();
+    let got = a.key.get(&c.challenge, 1);
+    let data = AssertionData {
+        credential_id: &a.key.credential_id,
+        client_data_json: &got.client_data_json,
+        authenticator_data: &got.authenticator_data,
+        signature: &got.signature,
+    };
+    let finish = |token: &str| block_on(a.m.app.login_finish(token, &data, &proof_for(&browser())));
+    let mut tampered = c.token.clone();
+    tampered.insert(3, 'A');
+    assert!(matches!(finish(&tampered), Err(AppError::Invalid(_))));
+    assert!(matches!(finish("garbage"), Err(AppError::Invalid(_))));
+    a.m.clock.advance(301);
+    assert!(matches!(finish(&c.token), Err(AppError::Invalid(_))));
+    a.m.clock.set(NOW);
+    assert!(finish(&c.token).is_ok());
+    assert!(matches!(finish(&c.token), Err(AppError::Invalid(_))));
+    let caller = Caller { principal: Principal::User(a.grant.user.id), device: None, session: None };
+    let add = block_on(a.m.app.add_passkey_start(&caller)).unwrap();
+    assert!(matches!(finish(&add.ceremony.token), Err(AppError::Invalid(_))));
+}
+
+#[test]
+fn sessions_renew_within_limits_and_end_at_logout() {
+    let a = signup();
+    let renew = |token: &str, key: &SigningKey| block_on(a.m.app.renew_session(token, &proof_for(key)));
+    a.m.clock.advance(1000);
+    let second = renew(&a.grant.access_token, &browser()).unwrap();
+    assert_ne!(second, a.grant.access_token);
+    assert_eq!(renew(&second, &SigningKey::from_seed(&[61; 32])), Err(AppError::Forbidden));
+    a.m.clock.advance(3600);
+    assert_eq!(renew(&second, &browser()), Err(AppError::Forbidden));
+    let b = signup();
+    let session = block_on(b.m.store.access_token(&token_hash(&b.grant.access_token))).unwrap().unwrap().session;
+    let caller = Caller { principal: Principal::User(b.grant.user.id), device: None, session };
+    block_on(b.m.app.logout(&caller)).unwrap();
+    assert_eq!(block_on(b.m.store.access_token(&token_hash(&b.grant.access_token))).unwrap(), None);
+    assert_eq!(
+        block_on(b.m.app.renew_session(&b.grant.access_token, &proof_for(&browser()))),
+        Err(AppError::Forbidden)
+    );
+    let c = signup();
+    for _ in 0..13 {
+        c.m.clock.advance(3500);
+        let _ = block_on(c.m.app.renew_session(&c.grant.access_token, &proof_for(&browser())));
+    }
+    assert_eq!(
+        block_on(c.m.app.renew_session(&c.grant.access_token, &proof_for(&browser()))),
+        Err(AppError::Forbidden)
+    );
+}
+
+#[test]
+fn recovery_with_the_identity_key() {
+    let a = signup();
+    let opts = block_on(a.m.app.recovery_start("jane")).unwrap();
+    assert_eq!(opts.envelope, envelope(3));
+    assert_eq!(block_on(a.m.app.recovery_start("nobody")).err(), Some(AppError::NotFound));
+    let challenge = b64_encode(&opts.registration.ceremony.challenge);
+    let body = serde_json::json!({ "challenge": challenge, "user_id": a.grant.user.id });
+    let wrong = Person::new(2).keys.sig.sign(Purpose::RecoveryProof, &body).unwrap();
+    let new_key = authenticator(9);
+    let created = new_key.create(&opts.registration.ceremony.challenge);
+    let cred = credential(&new_key, &created, 4);
+    assert_eq!(
+        block_on(a.m.app.recovery_finish(&opts.registration.ceremony.token, &wrong.0, &cred, &proof_for(&browser())))
+            .err(),
+        Some(AppError::Invalid(secrets_core::Error::BadSignature))
+    );
+    let opts = block_on(a.m.app.recovery_start("jane")).unwrap();
+    let challenge = b64_encode(&opts.registration.ceremony.challenge);
+    let body = serde_json::json!({ "challenge": challenge, "user_id": a.grant.user.id });
+    let sig = a.person.keys.sig.sign(Purpose::RecoveryProof, &body).unwrap();
+    let created = new_key.create(&opts.registration.ceremony.challenge);
+    let grant = block_on(a.m.app.recovery_finish(
+        &opts.registration.ceremony.token,
+        &sig.0,
+        &credential(&new_key, &created, 4),
+        &proof_for(&browser()),
+    ))
+    .unwrap();
+    assert_eq!((grant.credential_id, grant.envelope), (new_key.credential_id.clone(), envelope(4)));
+}
+
+#[test]
+fn passkey_management() {
+    let a = signup();
+    let caller = Caller { principal: Principal::User(a.grant.user.id), device: None, session: None };
+    assert_eq!(
+        block_on(a.m.app.remove_passkey(&caller, &a.key.credential_id)).err(),
+        Some(AppError::Conflict(secrets_server_app::Conflict::State))
+    );
+    let opts = block_on(a.m.app.add_passkey_start(&caller)).unwrap();
+    let second = authenticator(7);
+    let created = second.create(&opts.ceremony.challenge);
+    block_on(a.m.app.add_passkey_finish(&caller, &opts.ceremony.token, &credential(&second, &created, 6))).unwrap();
+    assert_eq!(block_on(a.m.app.passkeys(&caller)).unwrap().len(), 2);
+    block_on(a.m.app.remove_passkey(&caller, &a.key.credential_id)).unwrap();
+    assert_eq!(login(&a, 5), Err(AppError::Forbidden));
+    block_on(a.m.app.set_recovery(&caller, &envelope(9))).unwrap();
+    assert_eq!(block_on(a.m.app.recovery_start("jane")).unwrap().envelope, envelope(9));
+    let device =
+        Caller { principal: Principal::Device(secrets_store_tests::fixtures::DEVICE), device: None, session: None };
+    assert_eq!(block_on(a.m.app.passkeys(&device)).err(), Some(AppError::Forbidden));
+}

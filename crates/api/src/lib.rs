@@ -1,5 +1,6 @@
 use std::borrow::Cow;
 
+use secrets_core::envelope::IdentityEnvelope;
 use secrets_core::id::{Device, Env, Id, Project, Secret, User};
 use secrets_core::keys::{EncryptionPublic, PublicKeys, VerifyingKey};
 use secrets_core::log::Access;
@@ -183,6 +184,141 @@ pub struct MeKeysResponse {
 #[derive(Clone, PartialEq, Eq, Debug, Serialize, Deserialize)]
 pub struct ProjectsResponse<'a> {
     pub projects: Cow<'a, [Id<Project>]>,
+}
+
+#[derive(Clone, PartialEq, Eq, Debug, Serialize, Deserialize)]
+pub struct SignupStartRequest {
+    pub invite: String,
+    pub handle: String,
+    pub display_name: String,
+}
+
+#[derive(Clone, PartialEq, Eq, Debug, Serialize, Deserialize)]
+pub struct RegistrationOptionsDto {
+    pub ceremony: String,
+    #[serde(with = "secrets_core::serde_b64::array")]
+    pub challenge: [u8; 32],
+    pub user_id: Id<User>,
+    pub user_name: String,
+    pub display_name: String,
+    pub rp_id: String,
+    pub pub_key_cred_params: Vec<i64>,
+}
+
+#[derive(Clone, PartialEq, Eq, Debug, Serialize, Deserialize)]
+pub struct CredentialDto {
+    #[serde(with = "secrets_core::serde_b64")]
+    pub id: Vec<u8>,
+    #[serde(with = "secrets_core::serde_b64")]
+    pub client_data_json: Vec<u8>,
+    #[serde(with = "secrets_core::serde_b64")]
+    pub attestation_object: Vec<u8>,
+    #[serde(with = "secrets_core::serde_b64::array")]
+    pub prf_salt: [u8; 32],
+    pub envelope: IdentityEnvelope,
+}
+
+#[derive(Clone, PartialEq, Eq, Debug, Serialize, Deserialize)]
+pub struct SignupFinishRequest {
+    pub ceremony: String,
+    pub credential: CredentialDto,
+    pub identity: PublicKeysDto,
+    pub recovery_envelope: IdentityEnvelope,
+}
+
+#[derive(Clone, PartialEq, Eq, Debug, Serialize, Deserialize)]
+pub struct CeremonyDto {
+    pub ceremony: String,
+    #[serde(with = "secrets_core::serde_b64::array")]
+    pub challenge: [u8; 32],
+}
+
+#[derive(Clone, PartialEq, Eq, Debug, Serialize, Deserialize)]
+pub struct LoginFinishRequest {
+    pub ceremony: String,
+    #[serde(with = "secrets_core::serde_b64")]
+    pub credential_id: Vec<u8>,
+    #[serde(with = "secrets_core::serde_b64")]
+    pub client_data_json: Vec<u8>,
+    #[serde(with = "secrets_core::serde_b64")]
+    pub authenticator_data: Vec<u8>,
+    #[serde(with = "secrets_core::serde_b64")]
+    pub signature: Vec<u8>,
+}
+
+#[derive(Clone, PartialEq, Eq, Debug, Serialize, Deserialize)]
+pub struct UserDto {
+    pub user_id: Id<User>,
+    pub handle: String,
+    pub display_name: String,
+}
+
+#[derive(Clone, PartialEq, Eq, Debug, Serialize, Deserialize)]
+pub struct SessionResponse {
+    pub access_token: String,
+    pub token_type: String,
+    pub expires_in: u64,
+    pub user: UserDto,
+    #[serde(with = "secrets_core::serde_b64")]
+    pub credential_id: Vec<u8>,
+    #[serde(with = "secrets_core::serde_b64::array")]
+    pub prf_salt: [u8; 32],
+    pub envelope: IdentityEnvelope,
+}
+
+#[derive(Clone, PartialEq, Eq, Debug, Serialize, Deserialize)]
+pub struct RenewResponse {
+    pub access_token: String,
+    pub expires_in: u64,
+}
+
+#[derive(Clone, PartialEq, Eq, Debug, Serialize, Deserialize)]
+pub struct RecoveryStartRequest {
+    pub handle: String,
+}
+
+#[derive(Clone, PartialEq, Eq, Debug, Serialize, Deserialize)]
+pub struct RecoveryStartResponse {
+    pub registration: RegistrationOptionsDto,
+    pub envelope: IdentityEnvelope,
+}
+
+#[derive(Clone, PartialEq, Eq, Debug, Serialize, Deserialize)]
+pub struct RecoveryFinishRequest {
+    pub ceremony: String,
+    #[serde(with = "secrets_core::serde_b64::array")]
+    pub signature: [u8; 64],
+    pub credential: CredentialDto,
+}
+
+#[derive(Clone, PartialEq, Eq, Debug, Serialize, Deserialize)]
+pub struct AddPasskeyRequest {
+    pub ceremony: String,
+    pub credential: CredentialDto,
+}
+
+#[derive(Clone, PartialEq, Eq, Debug, Serialize, Deserialize)]
+pub struct PasskeyDto {
+    #[serde(with = "secrets_core::serde_b64")]
+    pub credential_id: Vec<u8>,
+    pub created: u64,
+}
+
+#[derive(Clone, PartialEq, Eq, Debug, Serialize, Deserialize)]
+pub struct PasskeysResponse {
+    pub passkeys: Vec<PasskeyDto>,
+}
+
+#[derive(Clone, PartialEq, Eq, Debug, Serialize, Deserialize)]
+pub struct RecoveryEnvelopeRequest {
+    pub envelope: IdentityEnvelope,
+}
+
+#[derive(Clone, PartialEq, Eq, Debug, Serialize, Deserialize)]
+pub struct UserKeysResponse {
+    pub user: UserDto,
+    pub keys: PublicKeysDto,
+    pub fingerprint: String,
 }
 
 #[cfg(test)]

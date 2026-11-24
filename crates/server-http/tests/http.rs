@@ -49,6 +49,7 @@ async fn world() -> World {
         let token = AccessToken {
             principal: who.principal(),
             device: None,
+            session: None,
             jkt: jwk_thumbprint(&client.key.verifying_key()),
             expires: UnixTime(NOW + 900),
         };
@@ -353,4 +354,92 @@ async fn device_login_over_http() {
     let r = w.call(&as_device, Method::GET, "/v1/projects", None, None).await;
     assert_eq!(r.body["projects"], json!([PROJECT]));
     assert_eq!(w.call(&w.as_outsider, Method::GET, "/v1/projects", None, None).await.body["projects"], json!([]));
+}
+
+async fn json_post(w: &World, path: &str, body: &Value, key: Option<&SigningKey>, token: Option<&str>) -> Reply {
+    let mut req = Request::post(path).header("content-type", "application/json");
+    if let Some(key) = key {
+        let htu = format!("{ISSUER}{path}");
+        let nonce = w.app.nonce();
+        let dpop = DpopRequest { htm: "POST", htu: &htu, access_token: token, nonce: Some(&nonce) };
+        let seed = w.seed.fetch_add(17, Ordering::Relaxed);
+        req = req.header("dpop", dpop_proof(&mut SeqRng(seed), &FixedClock(UnixTime(NOW)), key, dpop).unwrap());
+    }
+    if let Some(token) = token {
+        req = req.header("authorization", format!("DPoP {token}"));
+    }
+    w.send(req.body(Body::from(body.to_string())).unwrap()).await
+}
+
+#[tokio::test]
+async fn passkey_accounts_over_http() {
+    let w = world().await;
+    let invite = w.app.create_invite().await.unwrap();
+    let r = w.send(Request::get(format!("/v1/invites/{invite}")).body(Body::empty()).unwrap()).await;
+    assert_eq!(r.status, StatusCode::NO_CONTENT);
+    let r = json_post(
+        &w,
+        "/v1/signup/start",
+        &json!({ "invite": invite, "handle": "jane", "display_name": "Jane Doe" }),
+        None,
+        None,
+    )
+    .await;
+    assert_eq!(r.status, StatusCode::OK);
+    assert_eq!(r.body["pub_key_cred_params"], json!([-7, -8]));
+    assert_eq!(r.body["rp_id"], "secrets.example.com");
+    let challenge = secrets_core::encoding::b64_decode(r.body["challenge"].as_str().unwrap()).unwrap();
+    let authenticator =
+        secrets_webauthn::testing::SoftAuthenticator::new(5, "secrets.example.com", "https://secrets.example.com")
+            .unwrap();
+    let created = authenticator.create(&challenge);
+    let b64 = secrets_core::encoding::b64_encode;
+    let env =
+        json!({ "salt": b64(&[1; 32]), "nonce": b64(&[2; 24]), "ciphertext": b64(&[3; 64]), "tag": b64(&[4; 16]) });
+    let identity = Person::new(3).public();
+    let finish = json!({
+        "ceremony": r.body["ceremony"],
+        "credential": {
+            "id": b64(&authenticator.credential_id),
+            "client_data_json": b64(&created.client_data_json),
+            "attestation_object": b64(&created.attestation_object),
+            "prf_salt": b64(&[9; 32]),
+            "envelope": env,
+        },
+        "identity": { "sig_pub": b64(identity.sig.as_bytes()), "enc_pub": b64(&identity.enc.0) },
+        "recovery_envelope": env,
+    });
+    let browser = SigningKey::from_seed(&[70; 32]);
+    assert_eq!(json_post(&w, "/v1/signup/finish", &finish, None, None).await.status, StatusCode::UNAUTHORIZED);
+    let r = json_post(&w, "/v1/signup/finish", &finish, Some(&browser), None).await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.body);
+    assert_eq!(r.body["user"]["handle"], "jane");
+    let session =
+        Client { token: r.body["access_token"].as_str().unwrap().to_owned(), key: SigningKey::from_seed(&[70; 32]) };
+    let r = w.call(&session, Method::GET, "/v1/me", None, None).await;
+    assert_eq!((r.status, r.body["display_name"].as_str()), (StatusCode::OK, Some("Jane Doe")));
+    let r = w.call(&session, Method::GET, "/v1/users/jane", None, None).await;
+    assert_eq!(r.body["fingerprint"], identity.fingerprint().display().as_str());
+
+    let r = json_post(&w, "/v1/login/start", &json!({}), None, None).await;
+    let challenge = secrets_core::encoding::b64_decode(r.body["challenge"].as_str().unwrap()).unwrap();
+    let got = authenticator.get(&challenge, 1);
+    let login = json!({
+        "ceremony": r.body["ceremony"],
+        "credential_id": b64(&authenticator.credential_id),
+        "client_data_json": b64(&got.client_data_json),
+        "authenticator_data": b64(&got.authenticator_data),
+        "signature": b64(&got.signature),
+    });
+    let r = json_post(&w, "/v1/login/finish", &login, Some(&browser), None).await;
+    assert_eq!(r.status, StatusCode::OK);
+    assert_eq!(r.body["prf_salt"], b64(&[9; 32]));
+    let token = r.body["access_token"].as_str().unwrap().to_owned();
+
+    let r = json_post(&w, "/v1/session/renew", &json!({}), Some(&browser), Some(&token)).await;
+    assert_eq!(r.status, StatusCode::OK);
+    let renewed =
+        Client { token: r.body["access_token"].as_str().unwrap().to_owned(), key: SigningKey::from_seed(&[70; 32]) };
+    assert_eq!(w.call(&renewed, Method::POST, "/v1/logout", None, None).await.status, StatusCode::NO_CONTENT);
+    assert_eq!(w.call(&renewed, Method::GET, "/v1/me", None, None).await.status, StatusCode::UNAUTHORIZED);
 }

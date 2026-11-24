@@ -3,16 +3,18 @@
 use std::collections::{HashMap, HashSet};
 use std::sync::Mutex;
 
+use secrets_core::envelope::IdentityEnvelope;
 use secrets_core::fingerprint::Fingerprint;
-use secrets_core::id::{Device, Env, Id, Project, Secret};
+use secrets_core::id::{Device, Env, Id, Project, Secret, User};
 use secrets_core::keys::PublicKeys;
 use secrets_core::log::SignedEntry;
 use secrets_core::ports::UnixTime;
 use secrets_core::record::{HASH_LEN, Record};
 use secrets_core::wrap::Sealed;
 use secrets_server_app::{
-    AccessToken, Code, Commit, Conflict, DeviceOwner, DeviceRecord, DeviceRequest, DeviceStore, Health, KeyStore,
-    Principal, ProjectStore, RequestStatus, StoreError, StoredRequest, TokenStore, Wrap,
+    AccessToken, AccountStore, Code, Commit, Conflict, DeviceOwner, DeviceRecord, DeviceRequest, DeviceStore, Health,
+    KeyStore, NewUser, PasskeyRecord, Principal, ProjectStore, RequestStatus, Session, StoreError, StoredRequest,
+    TokenStore, UserRecord, Wrap,
 };
 
 type SecretKey = (Id<Project>, Id<Env>, Id<Secret>);
@@ -30,6 +32,11 @@ struct Inner {
     devices: HashMap<Id<Device>, DeviceRecord>,
     envelopes: HashMap<Id<Device>, Sealed<64>>,
     access: HashSet<(Id<Project>, Principal)>,
+    invites: HashMap<[u8; 32], UnixTime>,
+    users: HashMap<Id<User>, UserRecord>,
+    passkeys: Vec<PasskeyRecord>,
+    recovery: HashMap<Id<User>, IdentityEnvelope>,
+    sessions: HashMap<[u8; 16], Session>,
 }
 
 impl Inner {
@@ -328,5 +335,118 @@ impl DeviceStore for MemStore {
             out.sort_unstable();
             out
         })
+    }
+}
+
+impl AccountStore for MemStore {
+    async fn create_invite(&self, hash: &[u8; 32], expires: UnixTime) -> Result<(), StoreError> {
+        let mut g = self.inner.lock().map_err(|_| StoreError::Backend)?;
+        if g.invites.insert(*hash, expires).is_some() {
+            return Err(StoreError::Conflict(Conflict::Duplicate));
+        }
+        Ok(())
+    }
+
+    async fn invite_expiry(&self, hash: &[u8; 32]) -> Result<Option<UnixTime>, StoreError> {
+        self.read(|i| i.invites.get(hash).copied())
+    }
+
+    async fn create_user(&self, new: NewUser<'_>) -> Result<(), StoreError> {
+        let mut g = self.inner.lock().map_err(|_| StoreError::Backend)?;
+        if !g.invites.contains_key(new.invite) {
+            return Err(StoreError::Conflict(Conflict::State));
+        }
+        let taken = g.users.contains_key(&new.user.id)
+            || g.users.values().any(|u| u.handle == new.user.handle)
+            || g.passkeys.iter().any(|p| p.credential_id == new.passkey.credential_id);
+        if taken {
+            return Err(StoreError::Conflict(Conflict::Duplicate));
+        }
+        g.invites.remove(new.invite);
+        g.users.insert(new.user.id, new.user.clone());
+        g.passkeys.push(new.passkey.clone());
+        g.recovery.insert(new.user.id, *new.recovery);
+        Ok(())
+    }
+
+    async fn user(&self, id: &Id<User>) -> Result<Option<UserRecord>, StoreError> {
+        self.read(|i| i.users.get(id).cloned())
+    }
+
+    async fn user_by_handle(&self, handle: &str) -> Result<Option<UserRecord>, StoreError> {
+        self.read(|i| i.users.values().find(|u| u.handle == handle).cloned())
+    }
+
+    async fn passkey(&self, credential_id: &[u8]) -> Result<Option<PasskeyRecord>, StoreError> {
+        self.read(|i| i.passkeys.iter().find(|p| p.credential_id == credential_id).cloned())
+    }
+
+    async fn passkeys(&self, user: &Id<User>) -> Result<Vec<PasskeyRecord>, StoreError> {
+        self.read(|i| i.passkeys.iter().filter(|p| p.user == *user).cloned().collect())
+    }
+
+    async fn set_sign_count(&self, credential_id: &[u8], count: u32) -> Result<(), StoreError> {
+        let mut g = self.inner.lock().map_err(|_| StoreError::Backend)?;
+        if let Some(p) = g.passkeys.iter_mut().find(|p| p.credential_id == credential_id) {
+            p.sign_count = count;
+        }
+        Ok(())
+    }
+
+    async fn add_passkey(&self, passkey: &PasskeyRecord) -> Result<(), StoreError> {
+        let mut g = self.inner.lock().map_err(|_| StoreError::Backend)?;
+        if g.passkeys.iter().any(|p| p.credential_id == passkey.credential_id) {
+            return Err(StoreError::Conflict(Conflict::Duplicate));
+        }
+        g.passkeys.push(passkey.clone());
+        Ok(())
+    }
+
+    async fn remove_passkey(&self, user: &Id<User>, credential_id: &[u8]) -> Result<(), StoreError> {
+        let mut g = self.inner.lock().map_err(|_| StoreError::Backend)?;
+        let owned = g.passkeys.iter().filter(|p| p.user == *user).count();
+        let found = g.passkeys.iter().position(|p| p.user == *user && p.credential_id == credential_id);
+        match found {
+            Some(i) if owned > 1 => {
+                g.passkeys.remove(i);
+                Ok(())
+            }
+            _ => Err(StoreError::Conflict(Conflict::State)),
+        }
+    }
+
+    async fn recovery_envelope(&self, user: &Id<User>) -> Result<Option<IdentityEnvelope>, StoreError> {
+        self.read(|i| i.recovery.get(user).copied())
+    }
+
+    async fn set_recovery_envelope(&self, user: &Id<User>, envelope: &IdentityEnvelope) -> Result<(), StoreError> {
+        let mut g = self.inner.lock().map_err(|_| StoreError::Backend)?;
+        g.recovery.insert(*user, *envelope);
+        Ok(())
+    }
+
+    async fn create_session(&self, session: &Session) -> Result<(), StoreError> {
+        let mut g = self.inner.lock().map_err(|_| StoreError::Backend)?;
+        g.sessions.insert(session.id, *session);
+        Ok(())
+    }
+
+    async fn session(&self, id: &[u8; 16]) -> Result<Option<Session>, StoreError> {
+        self.read(|i| i.sessions.get(id).copied())
+    }
+
+    async fn renew_session(&self, id: &[u8; 16], now: UnixTime) -> Result<(), StoreError> {
+        let mut g = self.inner.lock().map_err(|_| StoreError::Backend)?;
+        if let Some(s) = g.sessions.get_mut(id) {
+            s.renewed = now;
+        }
+        Ok(())
+    }
+
+    async fn delete_session(&self, id: &[u8; 16]) -> Result<(), StoreError> {
+        let mut g = self.inner.lock().map_err(|_| StoreError::Backend)?;
+        g.sessions.remove(id);
+        g.tokens.retain(|_, t| t.session != Some(*id));
+        Ok(())
     }
 }

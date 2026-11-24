@@ -5,7 +5,7 @@ use secrets_core::record::{Record, Writer};
 use secrets_core::wrap::Sealed;
 use secrets_server_app::{
     AccessChange, AccessToken, Code, Commit, Conflict, DeviceOwner, DeviceRecord, DeviceRequest, MachineApproval,
-    Principal, RequestStatus, Scope, Store, StoreError,
+    NewUser, PasskeyRecord, Principal, RequestStatus, Scope, Session, Store, StoreError, UserRecord,
 };
 
 use crate::fixtures::{
@@ -327,10 +327,12 @@ pub async fn access_tokens<S: Store>(store: S) {
     let token = AccessToken {
         principal: Principal::Device(DEVICE),
         device: Some(DEVICE),
+        session: None,
         jkt: [7; 32],
         expires: UnixTime(1_800_000_000),
     };
-    let user_token = AccessToken { principal: Person::new(1).principal(), device: None, ..token };
+    let user_token =
+        AccessToken { principal: Person::new(1).principal(), device: None, session: Some([9; 16]), ..token };
     assert_eq!(store.access_token(&[1; 32]).await.unwrap(), None);
     store.put_access_token(&[1; 32], &token).await.unwrap();
     store.put_access_token(&[2; 32], &user_token).await.unwrap();
@@ -486,6 +488,89 @@ pub async fn machine_approval_and_project_index<S: Store>(store: S) {
     assert_eq!(store.projects_for(&owner.principal()).await.unwrap(), vec![PROJECT]);
 }
 
+fn envelope(n: u8) -> secrets_core::envelope::IdentityEnvelope {
+    secrets_core::envelope::IdentityEnvelope { salt: [n; 32], nonce: [n; 24], ciphertext: [n; 64], tag: [n; 16] }
+}
+
+fn user_record(n: u8, handle: &str) -> UserRecord {
+    UserRecord {
+        id: secrets_core::id::Id::from_bytes([n; 16]),
+        handle: handle.into(),
+        display_name: "Jane Doe".into(),
+        fpr: Person::new(n).public().fingerprint(),
+        created: UnixTime(100),
+        disabled: false,
+    }
+}
+
+fn passkey(user: &UserRecord, cred: &[u8]) -> PasskeyRecord {
+    PasskeyRecord {
+        credential_id: cred.to_vec(),
+        user: user.id,
+        public_key: vec![1, 2, 3],
+        sign_count: 0,
+        prf_salt: [4; 32],
+        envelope: envelope(5),
+        created: UnixTime(100),
+    }
+}
+
+pub async fn accounts<S: Store>(store: S) {
+    store.create_invite(&[1; 32], UnixTime(1000)).await.unwrap();
+    store.create_invite(&[2; 32], UnixTime(1000)).await.unwrap();
+    assert_eq!(store.create_invite(&[1; 32], UnixTime(1000)).await, Err(StoreError::Conflict(Conflict::Duplicate)));
+    assert_eq!(store.invite_expiry(&[1; 32]).await.unwrap(), Some(UnixTime(1000)));
+    assert_eq!(store.invite_expiry(&[9; 32]).await.unwrap(), None);
+    let jane = user_record(1, "jane");
+    let key_a = passkey(&jane, b"cred-a");
+    let new = NewUser { user: &jane, passkey: &key_a, recovery: &envelope(6), invite: &[1; 32] };
+    store.create_user(new).await.unwrap();
+    assert_eq!(store.invite_expiry(&[1; 32]).await.unwrap(), None);
+    assert_eq!(store.create_user(new).await, Err(StoreError::Conflict(Conflict::State)));
+    let clash = user_record(2, "jane");
+    let key_c = passkey(&clash, b"cred-c");
+    let dup = NewUser { user: &clash, passkey: &key_c, recovery: &envelope(6), invite: &[2; 32] };
+    assert_eq!(store.create_user(dup).await, Err(StoreError::Conflict(Conflict::Duplicate)));
+    assert_eq!(store.invite_expiry(&[2; 32]).await.unwrap(), Some(UnixTime(1000)));
+    assert_eq!(store.user(&jane.id).await.unwrap(), Some(jane.clone()));
+    assert_eq!(store.user_by_handle("jane").await.unwrap(), Some(jane.clone()));
+    assert_eq!(store.user_by_handle("nobody").await.unwrap(), None);
+    assert_eq!(store.passkey(b"cred-a").await.unwrap(), Some(key_a.clone()));
+    store.set_sign_count(b"cred-a", 7).await.unwrap();
+    assert_eq!(store.passkey(b"cred-a").await.unwrap().unwrap().sign_count, 7);
+    assert_eq!(store.remove_passkey(&jane.id, b"cred-a").await, Err(StoreError::Conflict(Conflict::State)));
+    let key_b = passkey(&jane, b"cred-b");
+    store.add_passkey(&key_b).await.unwrap();
+    assert_eq!(store.add_passkey(&key_b).await, Err(StoreError::Conflict(Conflict::Duplicate)));
+    assert_eq!(store.passkeys(&jane.id).await.unwrap().len(), 2);
+    store.remove_passkey(&jane.id, b"cred-a").await.unwrap();
+    assert_eq!(store.passkeys(&jane.id).await.unwrap(), vec![key_b]);
+    assert_eq!(store.recovery_envelope(&jane.id).await.unwrap(), Some(envelope(6)));
+    store.set_recovery_envelope(&jane.id, &envelope(8)).await.unwrap();
+    assert_eq!(store.recovery_envelope(&jane.id).await.unwrap(), Some(envelope(8)));
+
+    let session = Session { id: [3; 16], user: jane.id, jkt: [4; 32], created: UnixTime(100), renewed: UnixTime(100) };
+    store.create_session(&session).await.unwrap();
+    assert_eq!(store.session(&[3; 16]).await.unwrap(), Some(session));
+    store.renew_session(&[3; 16], UnixTime(150)).await.unwrap();
+    assert_eq!(store.session(&[3; 16]).await.unwrap().unwrap().renewed, UnixTime(150));
+    let token = AccessToken {
+        principal: jane_principal(&jane),
+        device: None,
+        session: Some([3; 16]),
+        jkt: [4; 32],
+        expires: UnixTime(999),
+    };
+    store.put_access_token(&[5; 32], &token).await.unwrap();
+    store.delete_session(&[3; 16]).await.unwrap();
+    assert_eq!(store.session(&[3; 16]).await.unwrap(), None);
+    assert_eq!(store.access_token(&[5; 32]).await.unwrap(), None);
+}
+
+const fn jane_principal(user: &UserRecord) -> Principal {
+    Principal::User(user.id)
+}
+
 #[macro_export]
 macro_rules! conformance {
     ($make:expr, $block_on:path) => {
@@ -504,7 +589,8 @@ macro_rules! conformance {
             concurrent_commits_one_wins,
             access_tokens,
             device_requests,
-            machine_approval_and_project_index
+            machine_approval_and_project_index,
+            accounts
         );
     };
     (@each $make:expr, $block_on:path; $($name:ident),*) => {

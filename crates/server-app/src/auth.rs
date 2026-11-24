@@ -50,6 +50,7 @@ pub fn token_hash(token: &str) -> [u8; 32] {
 pub struct Caller {
     pub principal: Principal,
     pub device: Option<Id<Device>>,
+    pub session: Option<[u8; 16]>,
 }
 
 impl<P: Ports> App<P> {
@@ -102,6 +103,6 @@ impl<P: Ports> App<P> {
         if record.expires <= self.clock.now() || record.jkt != checked.jkt {
             return Err(AuthError::InvalidToken);
         }
-        Ok(Caller { principal: record.principal, device: record.device })
+        Ok(Caller { principal: record.principal, device: record.device, session: record.session })
     }
 }

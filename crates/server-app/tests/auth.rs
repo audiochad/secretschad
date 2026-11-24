@@ -11,7 +11,7 @@ use secrets_store_tests::fixtures::{DEVICE, ISSUER, MemApp, NOW, mem_app};
 const PATH: &str = "/v1/projects";
 const TOKEN: &str = "sat_test_token";
 const AUTHZ: Option<&str> = Some("DPoP sat_test_token");
-const CALLER: Caller = Caller { principal: Principal::Device(DEVICE), device: Some(DEVICE) };
+const CALLER: Caller = Caller { principal: Principal::Device(DEVICE), device: Some(DEVICE), session: None };
 
 fn key() -> SigningKey {
     SigningKey::from_seed(&[9; 32])
@@ -22,6 +22,7 @@ fn with_token(expires: u64) -> MemApp {
     let token = AccessToken {
         principal: Principal::Device(DEVICE),
         device: Some(DEVICE),
+        session: None,
         jkt: jwk_thumbprint(&key().verifying_key()),
         expires: UnixTime(expires),
     };

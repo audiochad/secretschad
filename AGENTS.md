@@ -6,6 +6,8 @@ Read `docs/spec.md` first. The spec is the contract; change it in the same PR as
 
 - `crates/core`: `secrets-core`. All cryptography, encodings and validation. `no_std` + `alloc`, no I/O.
 - `crates/api`: `secrets-api`, the JSON wire types shared by server, CLI and web.
+- `crates/webauthn`: minimal WebAuthn verifier (attestation `none`, ES256 and EdDSA), pure; tested against the W3C
+  test vectors. `testing` feature: a software authenticator for tests.
 - `crates/server-app`: the server's application layer. Use cases (`App`) and the ports they need (`Store`, …), generic
   over the ports. Pure policy functions in `policy`. No I/O.
 - `crates/store-tests`: the `Store` conformance suite (`conformance!` macro), the in-memory reference `MemStore`, and

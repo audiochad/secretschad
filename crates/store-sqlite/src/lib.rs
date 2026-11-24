@@ -3,6 +3,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
 use rusqlite::{Connection, ErrorCode, OpenFlags, OptionalExtension, Transaction, TransactionBehavior, params};
+use secrets_core::envelope::IdentityEnvelope;
 use secrets_core::fingerprint::Fingerprint;
 use secrets_core::id::Device as DeviceKind;
 use secrets_core::id::{Device, Env, Id, IdKind, Project, Secret, User};
@@ -12,11 +13,17 @@ use secrets_core::ports::UnixTime;
 use secrets_core::record::{HASH_LEN, Record};
 use secrets_core::wrap::Sealed;
 use secrets_server_app::{
-    AccessToken, Code, Commit, Conflict, DeviceOwner, DeviceRecord, DeviceRequest, DeviceStore, Health, KeyStore,
-    Principal, ProjectStore, RequestStatus, StoreError, StoredRequest, TokenStore, Wrap,
+    AccessToken, AccountStore, Code, Commit, Conflict, DeviceOwner, DeviceRecord, DeviceRequest, DeviceStore, Health,
+    KeyStore, NewUser, PasskeyRecord, Principal, ProjectStore, RequestStatus, Session, StoreError, StoredRequest,
+    TokenStore, UserRecord, Wrap,
 };
 
-const SCHEMA: &[&str] = &[include_str!("schema_v1.sql"), include_str!("schema_v2.sql"), include_str!("schema_v3.sql")];
+const SCHEMA: &[&str] = &[
+    include_str!("schema_v1.sql"),
+    include_str!("schema_v2.sql"),
+    include_str!("schema_v3.sql"),
+    include_str!("schema_v4.sql"),
+];
 const KIND_USER: i64 = 0;
 const KIND_DEVICE: i64 = 1;
 
@@ -163,7 +170,10 @@ fn is_constraint(e: &rusqlite::Error) -> bool {
 }
 
 type WrapRow = (Vec<u8>, u32, i64, [u8; 16], Vec<u8>);
-type TokenRow = (i64, [u8; 16], [u8; 32], i64, Option<[u8; 16]>);
+type TokenRow = (i64, [u8; 16], [u8; 32], i64, Option<[u8; 16]>, Option<[u8; 16]>);
+type UserRow = ([u8; 16], String, String, [u8; 20], i64, bool);
+type PasskeyRow = (Vec<u8>, [u8; 16], Vec<u8>, u32, [u8; 32], String, i64);
+type SessionRow = ([u8; 16], [u8; 16], [u8; 32], i64, i64);
 type RequestRow = (String, i64, Option<[u8; 16]>, Option<i64>);
 type DeviceRow = (i64, [u8; 16], String, [u8; 20], i64, bool);
 type RecordRow = (Id<Env>, Id<Secret>, u64, [u8; HASH_LEN], String);
@@ -527,15 +537,18 @@ impl TokenStore for SqliteStore {
         let hash = *hash;
         self.read(move |c| {
             let row: Option<TokenRow> = c
-                .prepare_cached("SELECT kind, principal, jkt, expires, device FROM access_tokens WHERE hash = ?1")
+                .prepare_cached(
+                    "SELECT kind, principal, jkt, expires, device, session FROM access_tokens WHERE hash = ?1",
+                )
                 .map_err(backend)?
-                .query_row([hash], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)))
+                .query_row([hash], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?)))
                 .optional()
                 .map_err(backend)?;
-            row.map(|(kind, who, jkt, expires, device)| {
+            row.map(|(kind, who, jkt, expires, device, session)| {
                 Ok(AccessToken {
                     principal: principal_from(kind, who)?,
                     device: device.map(Id::from_bytes),
+                    session,
                     jkt,
                     expires: UnixTime(u64::try_from(expires).map_err(backend)?),
                 })
@@ -551,8 +564,8 @@ impl TokenStore for SqliteStore {
         self.write(move |tx| {
             let (kind, who) = principal_parts(&token.principal);
             match tx.execute(
-                "INSERT INTO access_tokens (hash, kind, principal, jkt, expires, device) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
-                params![hash, kind, who, token.jkt, expires, token.device.as_ref().map(blob)],
+                "INSERT INTO access_tokens (hash, kind, principal, jkt, expires, device, session) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+                params![hash, kind, who, token.jkt, expires, token.device.as_ref().map(blob), token.session],
             ) {
                 Err(e) if is_constraint(&e) => Err(StoreError::Conflict(Conflict::Duplicate)),
                 other => other.map(|_| ()).map_err(backend),
@@ -728,6 +741,246 @@ impl DeviceStore for SqliteStore {
     }
 }
 
+fn unix(t: i64) -> Result<UnixTime, StoreError> {
+    u64::try_from(t).map(UnixTime).map_err(backend)
+}
+
+fn user_from(row: UserRow) -> Result<UserRecord, StoreError> {
+    let (id, handle, display_name, fpr, created, disabled) = row;
+    Ok(UserRecord {
+        id: Id::from_bytes(id),
+        handle,
+        display_name,
+        fpr: Fingerprint::from_bytes(fpr),
+        created: unix(created)?,
+        disabled,
+    })
+}
+
+fn passkey_from(row: PasskeyRow) -> Result<PasskeyRecord, StoreError> {
+    let (credential_id, user, public_key, sign_count, prf_salt, envelope, created) = row;
+    Ok(PasskeyRecord {
+        credential_id,
+        user: Id::from_bytes(user),
+        public_key,
+        sign_count,
+        prf_salt,
+        envelope: from_json(&envelope)?,
+        created: unix(created)?,
+    })
+}
+
+const USER_COLUMNS: &str = "SELECT id, handle, display_name, fpr, created, disabled FROM users";
+const PASSKEY_COLUMNS: &str =
+    "SELECT credential_id, user, public_key, sign_count, prf_salt, envelope, created FROM passkeys";
+
+fn user_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<UserRow> {
+    Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?))
+}
+
+fn passkey_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<PasskeyRow> {
+    Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?, r.get(6)?))
+}
+
+fn insert_passkey(tx: &Transaction<'_>, p: &PasskeyRecord) -> Result<(), StoreError> {
+    let envelope = to_json(&p.envelope)?;
+    match tx.execute(
+        "INSERT INTO passkeys (credential_id, user, public_key, sign_count, prf_salt, envelope, created) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+        params![p.credential_id, blob(&p.user), p.public_key, p.sign_count, p.prf_salt, envelope, seq(p.created.0)?],
+    ) {
+        Err(e) if is_constraint(&e) => Err(StoreError::Conflict(Conflict::Duplicate)),
+        other => other.map(|_| ()).map_err(backend),
+    }
+}
+
+impl AccountStore for SqliteStore {
+    async fn create_invite(&self, hash: &[u8; 32], expires: UnixTime) -> Result<(), StoreError> {
+        let (hash, expires) = (*hash, seq(expires.0)?);
+        self.write(move |tx| {
+            match tx.execute("INSERT INTO invites (hash, expires) VALUES (?1, ?2)", params![hash, expires]) {
+                Err(e) if is_constraint(&e) => Err(StoreError::Conflict(Conflict::Duplicate)),
+                other => other.map(|_| ()).map_err(backend),
+            }
+        })
+        .await
+    }
+
+    async fn invite_expiry(&self, hash: &[u8; 32]) -> Result<Option<UnixTime>, StoreError> {
+        let hash = *hash;
+        self.read(move |c| {
+            let row: Option<i64> = c
+                .query_row("SELECT expires FROM invites WHERE hash = ?1", [hash], |r| r.get(0))
+                .optional()
+                .map_err(backend)?;
+            row.map(unix).transpose()
+        })
+        .await
+    }
+
+    async fn create_user(&self, new: NewUser<'_>) -> Result<(), StoreError> {
+        let (user, passkey, recovery, invite) =
+            (new.user.clone(), new.passkey.clone(), to_json(new.recovery)?, *new.invite);
+        self.write(move |tx| {
+            if tx.execute("DELETE FROM invites WHERE hash = ?1", [invite]).map_err(backend)? != 1 {
+                return Err(StoreError::Conflict(Conflict::State));
+            }
+            match tx.execute(
+                "INSERT INTO users (id, handle, display_name, fpr, created, disabled, recovery) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+                params![blob(&user.id), user.handle, user.display_name, user.fpr.as_bytes(), seq(user.created.0)?, user.disabled, recovery],
+            ) {
+                Err(e) if is_constraint(&e) => return Err(StoreError::Conflict(Conflict::Duplicate)),
+                other => other.map_err(backend)?,
+            };
+            insert_passkey(tx, &passkey)
+        })
+        .await
+    }
+
+    async fn user(&self, id: &Id<User>) -> Result<Option<UserRecord>, StoreError> {
+        let id = blob(id);
+        self.read(move |c| {
+            let row =
+                c.query_row(&format!("{USER_COLUMNS} WHERE id = ?1"), [id], user_row).optional().map_err(backend)?;
+            row.map(user_from).transpose()
+        })
+        .await
+    }
+
+    async fn user_by_handle(&self, handle: &str) -> Result<Option<UserRecord>, StoreError> {
+        let handle = handle.to_owned();
+        self.read(move |c| {
+            let row = c
+                .query_row(&format!("{USER_COLUMNS} WHERE handle = ?1"), [handle], user_row)
+                .optional()
+                .map_err(backend)?;
+            row.map(user_from).transpose()
+        })
+        .await
+    }
+
+    async fn passkey(&self, credential_id: &[u8]) -> Result<Option<PasskeyRecord>, StoreError> {
+        let id = credential_id.to_vec();
+        self.read(move |c| {
+            let row = c
+                .query_row(&format!("{PASSKEY_COLUMNS} WHERE credential_id = ?1"), [id], passkey_row)
+                .optional()
+                .map_err(backend)?;
+            row.map(passkey_from).transpose()
+        })
+        .await
+    }
+
+    async fn passkeys(&self, user: &Id<User>) -> Result<Vec<PasskeyRecord>, StoreError> {
+        let user = blob(user);
+        self.read(move |c| {
+            let mut stmt = c
+                .prepare_cached(&format!("{PASSKEY_COLUMNS} WHERE user = ?1 ORDER BY created, credential_id"))
+                .map_err(backend)?;
+            let rows = stmt.query_map([user], passkey_row).map_err(backend)?;
+            rows.map(|r| r.map_err(backend).and_then(passkey_from)).collect()
+        })
+        .await
+    }
+
+    async fn set_sign_count(&self, credential_id: &[u8], count: u32) -> Result<(), StoreError> {
+        let id = credential_id.to_vec();
+        self.write(move |tx| {
+            tx.execute("UPDATE passkeys SET sign_count = ?1 WHERE credential_id = ?2", params![count, id])
+                .map(|_| ())
+                .map_err(backend)
+        })
+        .await
+    }
+
+    async fn add_passkey(&self, passkey: &PasskeyRecord) -> Result<(), StoreError> {
+        let passkey = passkey.clone();
+        self.write(move |tx| insert_passkey(tx, &passkey)).await
+    }
+
+    async fn remove_passkey(&self, user: &Id<User>, credential_id: &[u8]) -> Result<(), StoreError> {
+        let (user, id) = (blob(user), credential_id.to_vec());
+        self.write(move |tx| {
+            let owned: i64 =
+                tx.query_row("SELECT COUNT(*) FROM passkeys WHERE user = ?1", [user], |r| r.get(0)).map_err(backend)?;
+            if owned <= 1 {
+                return Err(StoreError::Conflict(Conflict::State));
+            }
+            let removed = tx
+                .execute("DELETE FROM passkeys WHERE user = ?1 AND credential_id = ?2", params![user, id])
+                .map_err(backend)?;
+            if removed == 1 { Ok(()) } else { Err(StoreError::Conflict(Conflict::State)) }
+        })
+        .await
+    }
+
+    async fn recovery_envelope(&self, user: &Id<User>) -> Result<Option<IdentityEnvelope>, StoreError> {
+        let user = blob(user);
+        self.read(move |c| {
+            let row: Option<String> = c
+                .query_row("SELECT recovery FROM users WHERE id = ?1", [user], |r| r.get(0))
+                .optional()
+                .map_err(backend)?;
+            row.map(|t| from_json(&t)).transpose()
+        })
+        .await
+    }
+
+    async fn set_recovery_envelope(&self, user: &Id<User>, envelope: &IdentityEnvelope) -> Result<(), StoreError> {
+        let (user, json) = (blob(user), to_json(envelope)?);
+        self.write(move |tx| {
+            tx.execute("UPDATE users SET recovery = ?1 WHERE id = ?2", params![json, user]).map(|_| ()).map_err(backend)
+        })
+        .await
+    }
+
+    async fn create_session(&self, session: &Session) -> Result<(), StoreError> {
+        let s = *session;
+        self.write(move |tx| {
+            tx.execute(
+                "INSERT INTO sessions (id, user, jkt, created, renewed) VALUES (?1, ?2, ?3, ?4, ?5)",
+                params![s.id, blob(&s.user), s.jkt, seq(s.created.0)?, seq(s.renewed.0)?],
+            )
+            .map(|_| ())
+            .map_err(backend)
+        })
+        .await
+    }
+
+    async fn session(&self, id: &[u8; 16]) -> Result<Option<Session>, StoreError> {
+        let id = *id;
+        self.read(move |c| {
+            let row: Option<SessionRow> = c
+                .query_row("SELECT id, user, jkt, created, renewed FROM sessions WHERE id = ?1", [id], |r| {
+                    Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?))
+                })
+                .optional()
+                .map_err(backend)?;
+            row.map(|(id, user, jkt, created, renewed)| {
+                Ok(Session { id, user: Id::from_bytes(user), jkt, created: unix(created)?, renewed: unix(renewed)? })
+            })
+            .transpose()
+        })
+        .await
+    }
+
+    async fn renew_session(&self, id: &[u8; 16], now: UnixTime) -> Result<(), StoreError> {
+        let (id, now) = (*id, seq(now.0)?);
+        self.write(move |tx| {
+            tx.execute("UPDATE sessions SET renewed = ?1 WHERE id = ?2", params![now, id]).map(|_| ()).map_err(backend)
+        })
+        .await
+    }
+
+    async fn delete_session(&self, id: &[u8; 16]) -> Result<(), StoreError> {
+        let id = *id;
+        self.write(move |tx| {
+            tx.execute("DELETE FROM access_tokens WHERE session = ?1", [id]).map_err(backend)?;
+            tx.execute("DELETE FROM sessions WHERE id = ?1", [id]).map(|_| ()).map_err(backend)
+        })
+        .await
+    }
+}
+
 #[cfg(test)]
 #[allow(clippy::unwrap_used)]
 mod tests {
@@ -761,7 +1014,7 @@ mod tests {
         let conn = rusqlite::Connection::open(&path).unwrap();
         let mode: String = conn.pragma_query_value(None, "journal_mode", |r| r.get(0)).unwrap();
         let version: i64 = conn.pragma_query_value(None, "user_version", |r| r.get(0)).unwrap();
-        assert_eq!((mode.as_str(), version), ("wal", 3));
+        assert_eq!((mode.as_str(), version), ("wal", 4));
         drop((store, conn));
         std::fs::remove_dir_all(&dir).unwrap();
     }

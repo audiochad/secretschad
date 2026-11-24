@@ -26,11 +26,15 @@ impl UnlockMethod {
     }
 }
 
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+#[derive(Clone, Copy, PartialEq, Eq, Debug, serde::Serialize, serde::Deserialize)]
 pub struct IdentityEnvelope {
+    #[serde(with = "crate::serde_b64::array")]
     pub salt: [u8; SALT_LEN],
+    #[serde(with = "crate::serde_b64::array")]
     pub nonce: [u8; NONCE_LEN],
+    #[serde(with = "crate::serde_b64::array")]
     pub ciphertext: [u8; SECRET_LEN],
+    #[serde(with = "crate::serde_b64::array")]
     pub tag: [u8; TAG_LEN],
 }
 

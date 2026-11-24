@@ -1,6 +1,7 @@
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
+use secrets_core::envelope::IdentityEnvelope;
 use secrets_core::fingerprint::Fingerprint;
 use secrets_core::id::{Device, Env, Id, IdKind, Project, Secret, User};
 use secrets_core::keys::{EncryptionPublic, PublicKeys, VerifyingKey};
@@ -9,8 +10,9 @@ use secrets_core::ports::UnixTime;
 use secrets_core::record::{HASH_LEN, Record};
 use secrets_core::wrap::Sealed;
 use secrets_server_app::{
-    AccessToken, Code, Commit, Conflict, DeviceOwner, DeviceRecord, DeviceRequest, DeviceStore, Health, KeyStore,
-    Principal, ProjectStore, RequestStatus, StoreError, StoredRequest, TokenStore, Wrap,
+    AccessToken, AccountStore, Code, Commit, Conflict, DeviceOwner, DeviceRecord, DeviceRequest, DeviceStore, Health,
+    KeyStore, NewUser, PasskeyRecord, Principal, ProjectStore, RequestStatus, Session, StoreError, StoredRequest,
+    TokenStore, UserRecord, Wrap,
 };
 use tokio::sync::{Mutex, MutexGuard};
 use tokio_postgres::error::SqlState;
@@ -18,7 +20,12 @@ use tokio_postgres::{Client, Config, NoTls, Row, Transaction};
 
 pub use tokio_postgres::Config as PostgresConfig;
 
-const SCHEMA: &[&str] = &[include_str!("schema_v1.sql"), include_str!("schema_v2.sql"), include_str!("schema_v3.sql")];
+const SCHEMA: &[&str] = &[
+    include_str!("schema_v1.sql"),
+    include_str!("schema_v2.sql"),
+    include_str!("schema_v3.sql"),
+    include_str!("schema_v4.sql"),
+];
 const MIGRATION_LOCK: i64 = 0x7365_6372_6574_7301;
 const KIND_USER: i16 = 0;
 const KIND_DEVICE: i16 = 1;
@@ -457,7 +464,7 @@ impl TokenStore for PostgresStore {
         let client = self.client().await?;
         let row = client
             .query_opt(
-                "SELECT kind, principal, jkt, expires, device FROM access_tokens WHERE hash = $1",
+                "SELECT kind, principal, jkt, expires, device, session FROM access_tokens WHERE hash = $1",
                 &[&hash.as_slice()],
             )
             .await
@@ -469,6 +476,11 @@ impl TokenStore for PostgresStore {
                     .try_get::<_, Option<&[u8]>>(4)
                     .map_err(backend)?
                     .map(|b| b.try_into().map(Id::from_bytes).map_err(backend))
+                    .transpose()?,
+                session: r
+                    .try_get::<_, Option<&[u8]>>(5)
+                    .map_err(backend)?
+                    .map(|b| b.try_into().map_err(backend))
                     .transpose()?,
                 jkt: array(&r, 2)?,
                 expires: UnixTime(unsigned(r.try_get(3).map_err(backend)?)?),
@@ -482,7 +494,7 @@ impl TokenStore for PostgresStore {
         let client = self.client().await?;
         client
             .execute(
-                "INSERT INTO access_tokens (hash, kind, principal, jkt, expires, device) VALUES ($1, $2, $3, $4, $5, $6)",
+                "INSERT INTO access_tokens (hash, kind, principal, jkt, expires, device, session) VALUES ($1, $2, $3, $4, $5, $6, $7)",
                 &[
                     &hash.as_slice(),
                     &kind,
@@ -490,6 +502,7 @@ impl TokenStore for PostgresStore {
                     &token.jkt.as_slice(),
                     &big(token.expires.0)?,
                     &token.device.as_ref().map(|d| d.as_bytes().as_slice()),
+                    &token.session.as_ref().map(<[u8; 16]>::as_slice),
                 ],
             )
             .await
@@ -651,6 +664,248 @@ impl DeviceStore for PostgresStore {
             .await
             .map_err(backend)?;
         rows.iter().map(|r| id(r, 0)).collect()
+    }
+}
+
+const USER_COLUMNS: &str = "SELECT id, handle, display_name, fpr, created, disabled FROM users";
+const PASSKEY_COLUMNS: &str =
+    "SELECT credential_id, owner, public_key, sign_count, prf_salt, envelope, created FROM passkeys";
+
+fn user_from(r: &Row) -> Result<UserRecord, StoreError> {
+    Ok(UserRecord {
+        id: id(r, 0)?,
+        handle: r.try_get(1).map_err(backend)?,
+        display_name: r.try_get(2).map_err(backend)?,
+        fpr: Fingerprint::from_bytes(array(r, 3)?),
+        created: UnixTime(unsigned(r.try_get(4).map_err(backend)?)?),
+        disabled: r.try_get(5).map_err(backend)?,
+    })
+}
+
+fn passkey_from(r: &Row) -> Result<PasskeyRecord, StoreError> {
+    Ok(PasskeyRecord {
+        credential_id: r.try_get(0).map_err(backend)?,
+        user: id(r, 1)?,
+        public_key: r.try_get(2).map_err(backend)?,
+        sign_count: u32::try_from(r.try_get::<_, i64>(3).map_err(backend)?).map_err(backend)?,
+        prf_salt: array(r, 4)?,
+        envelope: serde_json::from_str(r.try_get::<_, &str>(5).map_err(backend)?).map_err(backend)?,
+        created: UnixTime(unsigned(r.try_get(6).map_err(backend)?)?),
+    })
+}
+
+async fn insert_passkey(client: &impl tokio_postgres::GenericClient, p: &PasskeyRecord) -> Result<(), StoreError> {
+    let envelope = serde_json::to_string(&p.envelope).map_err(backend)?;
+    client
+        .execute(
+            "INSERT INTO passkeys (credential_id, owner, public_key, sign_count, prf_salt, envelope, created) VALUES ($1, $2, $3, $4, $5, $6, $7)",
+            &[
+                &p.credential_id,
+                &p.user.as_bytes().as_slice(),
+                &p.public_key,
+                &i64::from(p.sign_count),
+                &p.prf_salt.as_slice(),
+                &envelope,
+                &big(p.created.0)?,
+            ],
+        )
+        .await
+        .map(|_| ())
+        .map_err(on_unique(Conflict::Duplicate))
+}
+
+impl AccountStore for PostgresStore {
+    async fn create_invite(&self, hash: &[u8; 32], expires: UnixTime) -> Result<(), StoreError> {
+        let client = self.client().await?;
+        client
+            .execute("INSERT INTO invites (hash, expires) VALUES ($1, $2)", &[&hash.as_slice(), &big(expires.0)?])
+            .await
+            .map(|_| ())
+            .map_err(on_unique(Conflict::Duplicate))
+    }
+
+    async fn invite_expiry(&self, hash: &[u8; 32]) -> Result<Option<UnixTime>, StoreError> {
+        let client = self.client().await?;
+        let row = client
+            .query_opt("SELECT expires FROM invites WHERE hash = $1", &[&hash.as_slice()])
+            .await
+            .map_err(backend)?;
+        row.map(|r| Ok(UnixTime(unsigned(r.try_get(0).map_err(backend)?)?))).transpose()
+    }
+
+    async fn create_user(&self, new: NewUser<'_>) -> Result<(), StoreError> {
+        let recovery = serde_json::to_string(new.recovery).map_err(backend)?;
+        let u = new.user;
+        let mut client = self.client().await?;
+        let tx = client.transaction().await.map_err(backend)?;
+        if tx.execute("DELETE FROM invites WHERE hash = $1", &[&new.invite.as_slice()]).await.map_err(backend)? != 1 {
+            return Err(StoreError::Conflict(Conflict::State));
+        }
+        tx.execute(
+            "INSERT INTO users (id, handle, display_name, fpr, created, disabled, recovery) VALUES ($1, $2, $3, $4, $5, $6, $7)",
+            &[
+                &u.id.as_bytes().as_slice(),
+                &u.handle,
+                &u.display_name,
+                &u.fpr.as_bytes().as_slice(),
+                &big(u.created.0)?,
+                &u.disabled,
+                &recovery,
+            ],
+        )
+        .await
+        .map_err(on_unique(Conflict::Duplicate))?;
+        insert_passkey(&tx, new.passkey).await?;
+        tx.commit().await.map_err(backend)
+    }
+
+    async fn user(&self, user: &Id<User>) -> Result<Option<UserRecord>, StoreError> {
+        let client = self.client().await?;
+        let row = client
+            .query_opt(&format!("{USER_COLUMNS} WHERE id = $1"), &[&user.as_bytes().as_slice()])
+            .await
+            .map_err(backend)?;
+        row.as_ref().map(user_from).transpose()
+    }
+
+    async fn user_by_handle(&self, handle: &str) -> Result<Option<UserRecord>, StoreError> {
+        let client = self.client().await?;
+        let row = client.query_opt(&format!("{USER_COLUMNS} WHERE handle = $1"), &[&handle]).await.map_err(backend)?;
+        row.as_ref().map(user_from).transpose()
+    }
+
+    async fn passkey(&self, credential_id: &[u8]) -> Result<Option<PasskeyRecord>, StoreError> {
+        let client = self.client().await?;
+        let row = client
+            .query_opt(&format!("{PASSKEY_COLUMNS} WHERE credential_id = $1"), &[&credential_id])
+            .await
+            .map_err(backend)?;
+        row.as_ref().map(passkey_from).transpose()
+    }
+
+    async fn passkeys(&self, user: &Id<User>) -> Result<Vec<PasskeyRecord>, StoreError> {
+        let client = self.client().await?;
+        let rows = client
+            .query(
+                &format!("{PASSKEY_COLUMNS} WHERE owner = $1 ORDER BY created, credential_id"),
+                &[&user.as_bytes().as_slice()],
+            )
+            .await
+            .map_err(backend)?;
+        rows.iter().map(passkey_from).collect()
+    }
+
+    async fn set_sign_count(&self, credential_id: &[u8], count: u32) -> Result<(), StoreError> {
+        let client = self.client().await?;
+        client
+            .execute(
+                "UPDATE passkeys SET sign_count = $1 WHERE credential_id = $2",
+                &[&i64::from(count), &credential_id],
+            )
+            .await
+            .map(|_| ())
+            .map_err(backend)
+    }
+
+    async fn add_passkey(&self, passkey: &PasskeyRecord) -> Result<(), StoreError> {
+        let client = self.client().await?;
+        insert_passkey(&*client, passkey).await
+    }
+
+    async fn remove_passkey(&self, user: &Id<User>, credential_id: &[u8]) -> Result<(), StoreError> {
+        let mut client = self.client().await?;
+        let tx = client.transaction().await.map_err(backend)?;
+        let owner = user.as_bytes().as_slice();
+        tx.execute("SELECT id FROM users WHERE id = $1 FOR UPDATE", &[&owner]).await.map_err(backend)?;
+        let count: i64 = tx
+            .query_one("SELECT COUNT(*) FROM passkeys WHERE owner = $1", &[&owner])
+            .await
+            .map_err(backend)?
+            .try_get(0)
+            .map_err(backend)?;
+        if count <= 1 {
+            return Err(StoreError::Conflict(Conflict::State));
+        }
+        let removed = tx
+            .execute("DELETE FROM passkeys WHERE owner = $1 AND credential_id = $2", &[&owner, &credential_id])
+            .await
+            .map_err(backend)?;
+        if removed != 1 {
+            return Err(StoreError::Conflict(Conflict::State));
+        }
+        tx.commit().await.map_err(backend)
+    }
+
+    async fn recovery_envelope(&self, user: &Id<User>) -> Result<Option<IdentityEnvelope>, StoreError> {
+        let client = self.client().await?;
+        let row = client
+            .query_opt("SELECT recovery FROM users WHERE id = $1", &[&user.as_bytes().as_slice()])
+            .await
+            .map_err(backend)?;
+        row.map(|r| serde_json::from_str(r.try_get::<_, &str>(0).map_err(backend)?).map_err(backend)).transpose()
+    }
+
+    async fn set_recovery_envelope(&self, user: &Id<User>, envelope: &IdentityEnvelope) -> Result<(), StoreError> {
+        let json = serde_json::to_string(envelope).map_err(backend)?;
+        let client = self.client().await?;
+        client
+            .execute("UPDATE users SET recovery = $1 WHERE id = $2", &[&json, &user.as_bytes().as_slice()])
+            .await
+            .map(|_| ())
+            .map_err(backend)
+    }
+
+    async fn create_session(&self, session: &Session) -> Result<(), StoreError> {
+        let client = self.client().await?;
+        client
+            .execute(
+                "INSERT INTO sessions (id, owner, jkt, created, renewed) VALUES ($1, $2, $3, $4, $5)",
+                &[
+                    &session.id.as_slice(),
+                    &session.user.as_bytes().as_slice(),
+                    &session.jkt.as_slice(),
+                    &big(session.created.0)?,
+                    &big(session.renewed.0)?,
+                ],
+            )
+            .await
+            .map(|_| ())
+            .map_err(backend)
+    }
+
+    async fn session(&self, session: &[u8; 16]) -> Result<Option<Session>, StoreError> {
+        let client = self.client().await?;
+        let row = client
+            .query_opt("SELECT id, owner, jkt, created, renewed FROM sessions WHERE id = $1", &[&session.as_slice()])
+            .await
+            .map_err(backend)?;
+        row.map(|r| {
+            Ok(Session {
+                id: array(&r, 0)?,
+                user: id(&r, 1)?,
+                jkt: array(&r, 2)?,
+                created: UnixTime(unsigned(r.try_get(3).map_err(backend)?)?),
+                renewed: UnixTime(unsigned(r.try_get(4).map_err(backend)?)?),
+            })
+        })
+        .transpose()
+    }
+
+    async fn renew_session(&self, session: &[u8; 16], now: UnixTime) -> Result<(), StoreError> {
+        let client = self.client().await?;
+        client
+            .execute("UPDATE sessions SET renewed = $1 WHERE id = $2", &[&big(now.0)?, &session.as_slice()])
+            .await
+            .map(|_| ())
+            .map_err(backend)
+    }
+
+    async fn delete_session(&self, session: &[u8; 16]) -> Result<(), StoreError> {
+        let mut client = self.client().await?;
+        let tx = client.transaction().await.map_err(backend)?;
+        tx.execute("DELETE FROM access_tokens WHERE session = $1", &[&session.as_slice()]).await.map_err(backend)?;
+        tx.execute("DELETE FROM sessions WHERE id = $1", &[&session.as_slice()]).await.map_err(backend)?;
+        tx.commit().await.map_err(backend)
     }
 }
 

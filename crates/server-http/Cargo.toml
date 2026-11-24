@@ -17,6 +17,7 @@ serde_json = { workspace = true, features = ["std"] }
 tower-http = { workspace = true, features = ["set-header", "timeout"] }
 
 [dev-dependencies]
+secrets-webauthn = { workspace = true, features = ["testing"] }
 secrets-core = { workspace = true, features = ["testing"] }
 secrets-store-tests.workspace = true
 http-body-util.workspace = true

@@ -335,7 +335,7 @@ impl<P: Ports> App<P> {
             DeviceOwner::Machine(_) => (Principal::Device(device.id), None, "machine"),
         };
         let expires = UnixTime(self.clock.now().0 + ACCESS_TOKEN_TTL_SECS);
-        let record = AccessToken { principal, device: Some(device.id), jkt, expires };
+        let record = AccessToken { principal, device: Some(device.id), session: None, jkt, expires };
         for _ in 0..CREATE_ATTEMPTS {
             let access_token = format!("sat_{}", b64_encode(&self.random_bytes::<32>()));
             match self.store.put_access_token(&token_hash(&access_token), &record).await {

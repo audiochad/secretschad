@@ -12,6 +12,8 @@ use crate::ports::{Commit, KeyStore, MachineApproval, Ports, Principal, ProjectS
 pub struct Settings {
     pub issuer: Box<str>,
     pub web_app: Box<str>,
+    pub web_origins: Box<[Box<str>]>,
+    pub rp_id: Box<str>,
     pub server_version: &'static str,
 }
 

@@ -167,7 +167,13 @@ pub struct MemApp {
 pub fn mem_app() -> MemApp {
     let store = Arc::new(MemStore::default());
     let clock = Arc::new(ManualClock::new(NOW));
-    let settings = Settings { issuer: ISSUER.into(), web_app: WEB_APP.into(), server_version: "0.0.0" };
+    let settings = Settings {
+        issuer: ISSUER.into(),
+        web_app: WEB_APP.into(),
+        web_origins: vec![WEB_APP.into()].into(),
+        rp_id: "secrets.example.com".into(),
+        server_version: "0.0.0",
+    };
     let app =
         App::new(settings, Arc::clone(&store), MemoryReplayGuard::default(), Arc::clone(&clock), SeqRandom::default());
     MemApp { app, store, clock }

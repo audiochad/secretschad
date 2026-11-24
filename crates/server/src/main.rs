@@ -6,7 +6,7 @@ use std::process::ExitCode;
 
 use crate::wiring::StartError;
 
-const USAGE: &str = "usage: secrets-server [--config PATH] | --version";
+const USAGE: &str = "usage: secrets-server [--config PATH] [admin invite] | --version";
 
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
@@ -19,19 +19,33 @@ fn main() -> ExitCode {
     }
 }
 
-fn config_path(args: &[String]) -> Result<Option<&str>, String> {
-    match args {
-        [] => Ok(Some(config::DEFAULT_PATH)),
-        [flag] if flag == "--version" => Ok(None),
-        [flag, path] if flag == "--config" => Ok(Some(path)),
+#[derive(Debug, PartialEq, Eq)]
+enum Command<'a> {
+    Version,
+    Serve(&'a str),
+    Invite(&'a str),
+}
+
+fn command(args: &[String]) -> Result<Command<'_>, String> {
+    let words: Vec<&str> = args.iter().map(String::as_str).collect();
+    match words.as_slice() {
+        ["--version"] => Ok(Command::Version),
+        [] => Ok(Command::Serve(config::DEFAULT_PATH)),
+        ["--config", path] => Ok(Command::Serve(path)),
+        ["admin", "invite"] => Ok(Command::Invite(config::DEFAULT_PATH)),
+        ["--config", path, "admin", "invite"] => Ok(Command::Invite(path)),
         _ => Err(USAGE.into()),
     }
 }
 
 fn run(args: &[String]) -> Result<(), String> {
-    let Some(path) = config_path(args)? else {
-        writeln!(std::io::stdout(), "secrets-server {}", env!("CARGO_PKG_VERSION")).ok();
-        return Ok(());
+    let (path, invite) = match command(args)? {
+        Command::Version => {
+            writeln!(std::io::stdout(), "secrets-server {}", env!("CARGO_PKG_VERSION")).ok();
+            return Ok(());
+        }
+        Command::Serve(path) => (path, false),
+        Command::Invite(path) => (path, true),
     };
     let text = std::fs::read_to_string(path).map_err(|_| StartError::Read(path.into()).to_string())?;
     let config = config::load(&text, |k| std::env::var(k).ok()).map_err(|e| e.to_string())?;
@@ -39,10 +53,19 @@ fn run(args: &[String]) -> Result<(), String> {
         tokio::runtime::Builder::new_multi_thread().enable_all().build().map_err(|_| "cannot start the runtime")?;
     runtime
         .block_on(async {
-            let listener = wiring::bind(&config).await?;
-            wiring::start(config, listener, wiring::shutdown_signal()).await
+            let task = if invite {
+                wiring::Task::Invite
+            } else {
+                wiring::Task::Serve(wiring::bind(&config).await?, Box::pin(wiring::shutdown_signal()))
+            };
+            wiring::start(config, task).await
         })
         .map_err(|e| e.to_string())
+        .map(|link| {
+            if let Some(link) = link {
+                writeln!(std::io::stdout(), "{link}").ok();
+            }
+        })
 }
 
 #[cfg(test)]
@@ -53,11 +76,13 @@ mod tests {
     #[test]
     fn arguments() {
         let s = |v: &[&str]| v.iter().map(|x| (*x).to_owned()).collect::<Vec<_>>();
-        assert_eq!(config_path(&s(&[])), Ok(Some(config::DEFAULT_PATH)));
-        assert_eq!(config_path(&s(&["--version"])), Ok(None));
-        assert_eq!(config_path(&s(&["--config", "/x.toml"])), Ok(Some("/x.toml")));
-        assert!(config_path(&s(&["--config"])).is_err());
-        assert!(config_path(&s(&["serve"])).is_err());
+        assert_eq!(command(&s(&[])), Ok(Command::Serve(config::DEFAULT_PATH)));
+        assert_eq!(command(&s(&["--version"])), Ok(Command::Version));
+        assert_eq!(command(&s(&["--config", "/x.toml"])), Ok(Command::Serve("/x.toml")));
+        assert_eq!(command(&s(&["admin", "invite"])), Ok(Command::Invite(config::DEFAULT_PATH)));
+        assert_eq!(command(&s(&["--config", "/x.toml", "admin", "invite"])), Ok(Command::Invite("/x.toml")));
+        assert!(command(&s(&["--config"])).is_err());
+        assert!(command(&s(&["serve"])).is_err());
     }
 
     #[cfg(feature = "sqlite")]
@@ -76,9 +101,11 @@ mod tests {
             let listener = wiring::bind(&config).await.unwrap();
             let addr = listener.local_addr().unwrap();
             let (stop, stopped) = tokio::sync::oneshot::channel::<()>();
-            let server = tokio::spawn(wiring::start(config, listener, async move {
+            let shutdown = Box::pin(async move {
                 stopped.await.ok();
-            }));
+            });
+            let invite_config = config.clone();
+            let server = tokio::spawn(wiring::start(config, wiring::Task::Serve(listener, shutdown)));
             for (path, expect) in
                 [("/healthz", "ok"), ("/.well-known/secrets-server", "\"issuer\":\"http://localhost:8470\"")]
             {
@@ -92,8 +119,10 @@ mod tests {
                 assert!(out.contains(expect), "{out}");
                 assert!(out.to_ascii_lowercase().contains("cache-control: no-store"));
             }
+            let link = wiring::start(invite_config, wiring::Task::Invite).await.unwrap().unwrap();
+            assert!(link.starts_with("http://localhost:3000/signup?invite="));
             stop.send(()).unwrap();
-            server.await.unwrap().unwrap();
+            assert_eq!(server.await.unwrap().unwrap(), None);
         });
         std::fs::remove_dir_all(&dir).unwrap();
     }

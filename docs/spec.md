@@ -535,16 +535,26 @@ The server implements RFC 9449 with these choices:
   2. The server verifies the assertion and returns a **browser session**: an access token bound to the browser DPoP
      key, the user's envelope for that credential, and the user's public data.
   3. The web app unwraps the identity key in memory.
-- **Browser session lifetime:** access token 15 minutes, renewable with `POST /v1/session/renew` (DPoP proof only) for
-  up to 1 hour idle and 12 hours absolute. After that, the user logs in again with a passkey.
+- **Credential algorithms and attestation:** the server offers ES256 (`-7`) and EdDSA (`-8`) in
+  `pubKeyCredParams` and accepts attestation format `none` only. It requires the UP and UV flags, rejects a signature
+  counter that does not increase (when either side is non-zero), and rejects `crossOrigin: true`.
+- **Ceremonies are stateless:** `…/start` returns an opaque `ceremony` token (a MAC over the challenge, its kind and
+  expiry, valid 5 minutes) that the client sends back to `…/finish`. Each challenge is accepted once.
+- **Envelope key IDs:** a passkey envelope uses `kid` = base64url of the credential ID; the recovery envelope uses
+  `kid` = `recovery` ([§5.4](#54-identity-key-protection)).
+- **Login response:** the session token, the user, and the `credential_id`, `prf_salt` and envelope of the passkey that
+  signed. A web app that does not know the salt yet evaluates PRF with a second local `get` after login.
+- **Browser session lifetime:** access token 15 minutes, renewable with `POST /v1/session/renew` (the current token in
+  `Authorization` and a DPoP proof over it; the token may already be expired) for up to 1 hour idle and 12 hours
+  absolute. After that, the user logs in again with a passkey.
 - **Keeping the identity key across page reloads:** the web app stores the identity private key in IndexedDB
   encrypted with a non-extractable WebCrypto AES-GCM key, for the life of the browser session, and MUST delete both at
   logout or expiry.
 - **More passkeys:** a logged-in user can add passkeys (each with its own PRF envelope) and remove them, as long as one
   passkey remains.
 - **Recovery:** a user with the recovery key logs in with any new passkey: the server issues a one-time
-  `recovery_challenge`; the web app downloads the recovery envelope, unwraps it, signs the challenge with the identity
-  key to prove possession, and registers the new passkey with a new PRF envelope. Recovery login also needs the
+  `recovery_challenge`; the web app downloads the recovery envelope, unwraps it, signs `{"challenge": <base64url challenge>, "user_id": …}`
+  with the identity key (purpose `recovery-proof`) to prove possession, and registers the new passkey with a new PRF envelope. Recovery login also needs the
   handle, and is rate-limited per account.
 
 ### 7.4 CLI and machines: Device Authorization Grant (RFC 8628)
@@ -1120,6 +1130,9 @@ serves.
 register the first admin passkey and link it to a user handle. It also prints a user invite link for that person.
 `secrets-server admin add-admin <handle>` does the same for another admin.
 
+Until the admin panel exists, `secrets-server [--config PATH] admin invite` creates a user invite (valid 7 days, single
+use) and prints the signup link `<web origin>/signup?invite=<token>`.
+
 ### 13.3 Admin actions
 
 | Action | Notes |
@@ -1151,7 +1164,7 @@ database_password_file = ""             # PostgreSQL password auth only; see §1
 
 issuer        = "https://secrets-api.example.com"   # public URL of the API; used for htu and aud checks
 web_origins   = ["https://secrets.example.com"]     # CORS and WebAuthn origins
-rp_id         = "secrets.example.com"
+rp_id         = "secrets.example.com"   # default: host of the first web origin; must cover every web origin
 admin_origin  = "https://secrets-admin.internal.example.com"
 admin_rp_id   = "secrets-admin.internal.example.com"
 
@@ -1300,7 +1313,7 @@ in-memory fakes without HTTP or a database.
 - Stable Rust, MSRV pinned in `rust-toolchain.toml` and `Cargo.toml` (`rust-version`).
 - `#![forbid(unsafe_code)]` in `core`, `cli` and `web`; `server` allows `unsafe` only through dependencies.
 - Planned dependencies: `axum`, `tokio`, `tower`, `tower-http`, `rusqlite` (bundled), `tokio-postgres`, `rustls`,
-  `webauthn-rs`, `serde`,
+  `p256` and `ciborium` (for the in-repo WebAuthn verifier, `crates/webauthn`), `serde`,
   `serde_json`, `tracing`, `clap`, `reqwest` (rustls only), `keyring`, `leptos`, crypto crates from
   [§5.1](#51-primitives). Any new dependency needs a reason in the PR.
 - `cargo-deny` checks licenses (permissive only: MIT, Apache-2.0, BSD, ISC, Zlib, Unicode, CC0, BSL-1.0, CDLA-Permissive-2.0), advisories and duplicate versions.

@@ -1,6 +1,7 @@
 use core::future::Future;
 use std::sync::Arc;
 
+use secrets_core::envelope::IdentityEnvelope;
 use secrets_core::fingerprint::Fingerprint;
 use secrets_core::id::{Device, Env, Id, Project, Secret, User};
 use secrets_core::keys::PublicKeys;
@@ -204,6 +205,7 @@ pub trait ProjectStore: Send + Sync {
 pub struct AccessToken {
     pub principal: Principal,
     pub device: Option<Id<Device>>,
+    pub session: Option<[u8; 16]>,
     pub jkt: [u8; 32],
     pub expires: UnixTime,
 }
@@ -256,6 +258,89 @@ pub trait DeviceStore: Send + Sync {
     fn projects_for(&self, who: &Principal) -> impl Future<Output = Result<Vec<Id<Project>>, StoreError>> + Send;
 }
 
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub struct UserRecord {
+    pub id: Id<User>,
+    pub handle: String,
+    pub display_name: String,
+    pub fpr: Fingerprint,
+    pub created: UnixTime,
+    pub disabled: bool,
+}
+
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub struct PasskeyRecord {
+    pub credential_id: Vec<u8>,
+    pub user: Id<User>,
+    pub public_key: Vec<u8>,
+    pub sign_count: u32,
+    pub prf_salt: [u8; 32],
+    pub envelope: IdentityEnvelope,
+    pub created: UnixTime,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct Session {
+    pub id: [u8; 16],
+    pub user: Id<User>,
+    pub jkt: [u8; 32],
+    pub created: UnixTime,
+    pub renewed: UnixTime,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct NewUser<'a> {
+    pub user: &'a UserRecord,
+    pub passkey: &'a PasskeyRecord,
+    pub recovery: &'a IdentityEnvelope,
+    pub invite: &'a [u8; 32],
+}
+
+pub trait AccountStore: Send + Sync {
+    fn create_invite(&self, hash: &[u8; 32], expires: UnixTime) -> impl Future<Output = Result<(), StoreError>> + Send;
+
+    fn invite_expiry(&self, hash: &[u8; 32]) -> impl Future<Output = Result<Option<UnixTime>, StoreError>> + Send;
+
+    fn create_user(&self, new: NewUser<'_>) -> impl Future<Output = Result<(), StoreError>> + Send;
+
+    fn user(&self, id: &Id<User>) -> impl Future<Output = Result<Option<UserRecord>, StoreError>> + Send;
+
+    fn user_by_handle(&self, handle: &str) -> impl Future<Output = Result<Option<UserRecord>, StoreError>> + Send;
+
+    fn passkey(&self, credential_id: &[u8]) -> impl Future<Output = Result<Option<PasskeyRecord>, StoreError>> + Send;
+
+    fn passkeys(&self, user: &Id<User>) -> impl Future<Output = Result<Vec<PasskeyRecord>, StoreError>> + Send;
+
+    fn set_sign_count(&self, credential_id: &[u8], count: u32) -> impl Future<Output = Result<(), StoreError>> + Send;
+
+    fn add_passkey(&self, passkey: &PasskeyRecord) -> impl Future<Output = Result<(), StoreError>> + Send;
+
+    fn remove_passkey(
+        &self,
+        user: &Id<User>,
+        credential_id: &[u8],
+    ) -> impl Future<Output = Result<(), StoreError>> + Send;
+
+    fn recovery_envelope(
+        &self,
+        user: &Id<User>,
+    ) -> impl Future<Output = Result<Option<IdentityEnvelope>, StoreError>> + Send;
+
+    fn set_recovery_envelope(
+        &self,
+        user: &Id<User>,
+        envelope: &IdentityEnvelope,
+    ) -> impl Future<Output = Result<(), StoreError>> + Send;
+
+    fn create_session(&self, session: &Session) -> impl Future<Output = Result<(), StoreError>> + Send;
+
+    fn session(&self, id: &[u8; 16]) -> impl Future<Output = Result<Option<Session>, StoreError>> + Send;
+
+    fn renew_session(&self, id: &[u8; 16], now: UnixTime) -> impl Future<Output = Result<(), StoreError>> + Send;
+
+    fn delete_session(&self, id: &[u8; 16]) -> impl Future<Output = Result<(), StoreError>> + Send;
+}
+
 pub trait Random: Send + Sync {
     fn fill(&self, buf: &mut [u8]);
 }
@@ -267,9 +352,9 @@ pub trait Ports: Send + Sync + 'static {
     type Random: Random + 'static;
 }
 
-pub trait Store: Health + KeyStore + ProjectStore + TokenStore + DeviceStore {}
+pub trait Store: Health + KeyStore + ProjectStore + TokenStore + DeviceStore + AccountStore {}
 
-impl<T: Health + KeyStore + ProjectStore + TokenStore + DeviceStore> Store for T {}
+impl<T: Health + KeyStore + ProjectStore + TokenStore + DeviceStore + AccountStore> Store for T {}
 
 impl<T: Health + ?Sized> Health for Arc<T> {
     fn ping(&self) -> impl Future<Output = Result<(), StoreError>> + Send {
@@ -416,5 +501,82 @@ impl<T: DeviceStore + ?Sized> DeviceStore for Arc<T> {
 
     fn projects_for(&self, who: &Principal) -> impl Future<Output = Result<Vec<Id<Project>>, StoreError>> + Send {
         (**self).projects_for(who)
+    }
+}
+
+impl<T: AccountStore + ?Sized> AccountStore for Arc<T> {
+    fn create_invite(&self, hash: &[u8; 32], expires: UnixTime) -> impl Future<Output = Result<(), StoreError>> + Send {
+        (**self).create_invite(hash, expires)
+    }
+
+    fn invite_expiry(&self, hash: &[u8; 32]) -> impl Future<Output = Result<Option<UnixTime>, StoreError>> + Send {
+        (**self).invite_expiry(hash)
+    }
+
+    fn create_user(&self, new: NewUser<'_>) -> impl Future<Output = Result<(), StoreError>> + Send {
+        (**self).create_user(new)
+    }
+
+    fn user(&self, id: &Id<User>) -> impl Future<Output = Result<Option<UserRecord>, StoreError>> + Send {
+        (**self).user(id)
+    }
+
+    fn user_by_handle(&self, handle: &str) -> impl Future<Output = Result<Option<UserRecord>, StoreError>> + Send {
+        (**self).user_by_handle(handle)
+    }
+
+    fn passkey(&self, credential_id: &[u8]) -> impl Future<Output = Result<Option<PasskeyRecord>, StoreError>> + Send {
+        (**self).passkey(credential_id)
+    }
+
+    fn passkeys(&self, user: &Id<User>) -> impl Future<Output = Result<Vec<PasskeyRecord>, StoreError>> + Send {
+        (**self).passkeys(user)
+    }
+
+    fn set_sign_count(&self, credential_id: &[u8], count: u32) -> impl Future<Output = Result<(), StoreError>> + Send {
+        (**self).set_sign_count(credential_id, count)
+    }
+
+    fn add_passkey(&self, passkey: &PasskeyRecord) -> impl Future<Output = Result<(), StoreError>> + Send {
+        (**self).add_passkey(passkey)
+    }
+
+    fn remove_passkey(
+        &self,
+        user: &Id<User>,
+        credential_id: &[u8],
+    ) -> impl Future<Output = Result<(), StoreError>> + Send {
+        (**self).remove_passkey(user, credential_id)
+    }
+
+    fn recovery_envelope(
+        &self,
+        user: &Id<User>,
+    ) -> impl Future<Output = Result<Option<IdentityEnvelope>, StoreError>> + Send {
+        (**self).recovery_envelope(user)
+    }
+
+    fn set_recovery_envelope(
+        &self,
+        user: &Id<User>,
+        envelope: &IdentityEnvelope,
+    ) -> impl Future<Output = Result<(), StoreError>> + Send {
+        (**self).set_recovery_envelope(user, envelope)
+    }
+
+    fn create_session(&self, session: &Session) -> impl Future<Output = Result<(), StoreError>> + Send {
+        (**self).create_session(session)
+    }
+
+    fn session(&self, id: &[u8; 16]) -> impl Future<Output = Result<Option<Session>, StoreError>> + Send {
+        (**self).session(id)
+    }
+
+    fn renew_session(&self, id: &[u8; 16], now: UnixTime) -> impl Future<Output = Result<(), StoreError>> + Send {
+        (**self).renew_session(id, now)
+    }
+
+    fn delete_session(&self, id: &[u8; 16]) -> impl Future<Output = Result<(), StoreError>> + Send {
+        (**self).delete_session(id)
     }
 }

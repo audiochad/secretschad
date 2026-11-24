@@ -14,6 +14,7 @@ publish = false
 [workspace.dependencies]
 secrets-core = { path = "crates/core" }
 secrets-api = { path = "crates/api" }
+secrets-webauthn = { path = "crates/webauthn" }
 secrets-server-app = { path = "crates/server-app" }
 secrets-store-tests = { path = "crates/store-tests" }
 secrets-server-http = { path = "crates/server-http" }
@@ -43,6 +44,8 @@ tower-http = { version = "0.7", default-features = false }
 http-body-util = "0.1"
 toml = { version = "1", default-features = false, features = ["parse", "serde"] }
 getrandom = "0.4"
+ciborium = { version = "0.2", default-features = false, features = ["std"] }
+p256 = { version = "0.14", default-features = false, features = ["ecdsa", "std"] }
 tokio-postgres = { version = "0.7", default-features = false, features = ["runtime"] }
 
 proptest = { version = "1.12", default-features = false, features = ["std"] }

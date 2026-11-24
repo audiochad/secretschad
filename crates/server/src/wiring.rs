@@ -62,6 +62,8 @@ fn app<S: Store + Clone + 'static>(store: S, config: &Config) -> Result<Arc<App<
     let settings = Settings {
         issuer: config.issuer.as_str().into(),
         web_app: config.web_origins.first().map_or("", String::as_str).into(),
+        web_origins: config.web_origins.iter().map(|o| o.as_str().into()).collect(),
+        rp_id: config.rp_id.as_str().into(),
         server_version: env!("CARGO_PKG_VERSION"),
     };
     Ok(Arc::new(App::new(settings, store, MemoryReplayGuard::default(), SystemClock, OsRandom)))
@@ -94,16 +96,32 @@ fn read_secret_file(path: &str) -> Result<Vec<u8>, StartError> {
     Ok(bytes)
 }
 
-pub async fn start(
-    config: Config,
-    listener: TcpListener,
-    shutdown: impl Future<Output = ()> + Send + 'static,
-) -> Result<(), StartError> {
+pub enum Task {
+    Serve(TcpListener, std::pin::Pin<Box<dyn Future<Output = ()> + Send>>),
+    Invite,
+}
+
+async fn run_task<S: Store + Clone + 'static>(
+    store: S,
+    config: &Config,
+    task: Task,
+) -> Result<Option<String>, StartError> {
+    match task {
+        Task::Serve(listener, shutdown) => serve(store, config, listener, shutdown).await.map(|()| None),
+        Task::Invite => {
+            let token = app(store, config)?.create_invite().await.map_err(|_| StartError::Database)?;
+            let web = config.web_origins.first().map_or("", String::as_str);
+            Ok(Some(format!("{web}/signup?invite={token}")))
+        }
+    }
+}
+
+pub async fn start(config: Config, task: Task) -> Result<Option<String>, StartError> {
     match Database::parse(&config.database)? {
         #[cfg(feature = "sqlite")]
         Database::Sqlite(path) => {
             let store = secrets_store_sqlite::SqliteStore::open(&path, 4).map_err(|_| StartError::Database)?;
-            serve(store, &config, listener, shutdown).await
+            run_task(store, &config, task).await
         }
         #[cfg(feature = "postgres")]
         Database::Postgres(url) => {
@@ -114,7 +132,7 @@ pub async fn start(
             let store = secrets_store_postgres::PostgresStore::connect(&pg, "secrets", 8)
                 .await
                 .map_err(|_| StartError::Database)?;
-            serve(store, &config, listener, shutdown).await
+            run_task(store, &config, task).await
         }
         #[allow(unreachable_patterns)]
         _ => Err(StartError::Database),

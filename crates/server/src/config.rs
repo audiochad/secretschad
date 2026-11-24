@@ -17,6 +17,8 @@ pub struct Config {
     pub database_password_file: String,
     pub issuer: String,
     pub web_origins: Vec<String>,
+    #[serde(default)]
+    pub rp_id: String,
 }
 
 fn default_listen() -> SocketAddr {
@@ -35,13 +37,15 @@ pub enum ConfigError {
     Issuer,
     #[error("web_origins must list at least one https:// origin (http:// for localhost only)")]
     WebOrigins,
+    #[error("rp_id must be the web origins' host or a parent domain of it")]
+    RpId,
     #[error("database must start with sqlite:// or postgres://")]
     DatabaseScheme,
     #[error("this build has no {0} support")]
     NotBuilt(&'static str),
 }
 
-const KEYS: &[&str] = &["public_listen", "database", "database_password_file", "issuer", "web_origins"];
+const KEYS: &[&str] = &["public_listen", "database", "database_password_file", "issuer", "web_origins", "rp_id"];
 
 pub fn load(text: &str, env: impl Fn(&str) -> Option<String>) -> Result<Config, ConfigError> {
     let mut table: toml::Table = text.parse().map_err(|e: toml::de::Error| ConfigError::Parse(e.message().into()))?;
@@ -66,7 +70,25 @@ pub fn load(text: &str, env: impl Fn(&str) -> Option<String>) -> Result<Config, 
     if config.web_origins.is_empty() || !config.web_origins.iter().all(|o| origin_ok(o)) {
         return Err(ConfigError::WebOrigins);
     }
+    if config.rp_id.is_empty() {
+        config.rp_id = host(config.web_origins.first().map_or("", String::as_str)).into();
+    }
+    if !config.web_origins.iter().all(|o| host_matches(host(o), &config.rp_id)) {
+        return Err(ConfigError::RpId);
+    }
     Ok(config)
+}
+
+fn host(origin: &str) -> &str {
+    let rest = origin.split_once("://").map_or(origin, |(_, r)| r);
+    if rest.starts_with('[') {
+        return rest.split_inclusive(']').next().unwrap_or(rest);
+    }
+    rest.split(':').next().unwrap_or(rest)
+}
+
+fn host_matches(host: &str, rp_id: &str) -> bool {
+    host == rp_id || host.strip_suffix(rp_id).is_some_and(|p| p.ends_with('.'))
 }
 
 fn origin_ok(url: &str) -> bool {
@@ -128,6 +150,19 @@ mod tests {
         assert_eq!(c.database, "sqlite:///var/lib/secrets/secrets.db");
         assert_eq!(c.issuer, "https://secrets-api.example.com");
         assert_eq!(c.database_password_file, "");
+        assert_eq!(c.rp_id, "secrets.example.com");
+    }
+
+    #[test]
+    fn rp_id_rules() {
+        let with = |rp: &str| load(&format!("{MINIMAL}\nrp_id = \"{rp}\""), no_env);
+        assert!(with("example.com").is_ok());
+        assert!(with("secrets.example.com").is_ok());
+        assert_eq!(with("other.com").err(), Some(ConfigError::RpId));
+        assert_eq!(with("ample.com").err(), Some(ConfigError::RpId));
+        let local =
+            load("issuer = \"http://localhost:8470\"\nweb_origins = [\"http://localhost:3000\"]", no_env).unwrap();
+        assert_eq!(local.rp_id, "localhost");
     }
 
     #[test]
@@ -135,13 +170,13 @@ mod tests {
         let env = |k: &str| match k {
             "SECRETS_SERVER_DATABASE" => Some("postgres:///secrets?host=/run/postgresql".into()),
             "SECRETS_SERVER_PUBLIC_LISTEN" => Some("0.0.0.0:9000".into()),
-            "SECRETS_SERVER_WEB_ORIGINS" => Some("https://a.example.com, https://b.example.com".into()),
+            "SECRETS_SERVER_WEB_ORIGINS" => Some("https://secrets.example.com, https://alt.secrets.example.com".into()),
             _ => None,
         };
         let c = load(MINIMAL, env).unwrap();
         assert_eq!(c.database, "postgres:///secrets?host=/run/postgresql");
         assert_eq!(c.public_listen.port(), 9000);
-        assert_eq!(c.web_origins, vec!["https://a.example.com", "https://b.example.com"]);
+        assert_eq!(c.web_origins, vec!["https://secrets.example.com", "https://alt.secrets.example.com"]);
     }
 
     #[test]

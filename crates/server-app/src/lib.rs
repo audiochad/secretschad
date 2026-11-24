@@ -1,3 +1,4 @@
+mod accounts;
 mod app;
 mod auth;
 mod devices;
@@ -6,6 +7,11 @@ pub mod policy;
 pub mod ports;
 mod replay;
 
+pub use accounts::{
+    AssertionData, CEREMONY_TTL_SECS, Ceremony, INVITE_TTL_SECS, NewCredential, RECOVERY_KID, RecoveryOptions,
+    RegistrationOptions, SESSION_IDLE_SECS, SESSION_MAX_SECS, SESSION_TOKEN_TTL_SECS, SessionGrant, passkey_kid,
+    valid_handle,
+};
 pub use app::{App, Settings};
 pub use auth::{AuthError, AuthRequest, Caller, NONCE_WINDOW_SECS, token_hash};
 pub use devices::{
@@ -14,8 +20,8 @@ pub use devices::{
 };
 pub use error::AppError;
 pub use ports::{
-    AccessChange, AccessToken, Code, Commit, Conflict, DeviceOwner, DeviceRecord, DeviceRequest, DeviceStore,
-    EnvAccess, Health, KeyStore, MachineApproval, Ports, Principal, ProjectStore, Random, ReplayGuard, RequestStatus,
-    Scope, Store, StoreError, StoredRequest, TokenStore, Wrap,
+    AccessChange, AccessToken, AccountStore, Code, Commit, Conflict, DeviceOwner, DeviceRecord, DeviceRequest,
+    DeviceStore, EnvAccess, Health, KeyStore, MachineApproval, NewUser, PasskeyRecord, Ports, Principal, ProjectStore,
+    Random, ReplayGuard, RequestStatus, Scope, Session, Store, StoreError, StoredRequest, TokenStore, UserRecord, Wrap,
 };
 pub use replay::MemoryReplayGuard;
