@@ -1,0 +1,16 @@
+[package]
+name = "secrets-store-tests"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[dependencies]
+secrets-core.workspace = true
+secrets-server-app.workspace = true
+rand_core.workspace = true
+
+[lints]
+workspace = true

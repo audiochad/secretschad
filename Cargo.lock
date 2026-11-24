@@ -1460,6 +1460,25 @@ name = "secrets-server"
 version = "0.0.0"
 
 [[package]]
+name = "secrets-server-app"
+version = "0.0.0"
+dependencies = [
+ "rand_core",
+ "secrets-core",
+ "secrets-store-tests",
+ "thiserror 2.0.21",
+]
+
+[[package]]
+name = "secrets-store-tests"
+version = "0.0.0"
+dependencies = [
+ "rand_core",
+ "secrets-core",
+ "secrets-server-app",
+]
+
+[[package]]
 name = "secrets-test-vectors"
 version = "0.0.0"
 dependencies = [

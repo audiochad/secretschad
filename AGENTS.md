@@ -5,11 +5,21 @@ Read `docs/spec.md` first. The spec is the contract; change it in the same PR as
 ## Layout
 
 - `crates/core`: `secrets-core`. All cryptography, encodings and validation. `no_std` + `alloc`, no I/O.
-- `crates/server`: `secrets-server`.
+- `crates/server-app`: the server's application layer. Use cases (`App`) and the ports they need (`Store`, …), generic
+  over the ports. Pure policy functions in `policy`. No I/O.
+- `crates/store-tests`: the `Store` conformance suite (`conformance!` macro), the in-memory reference `MemStore`, and
+  shared test fixtures.
+- `crates/server`: `secrets-server`, the composition root.
 - `crates/cli`: the `secrets` CLI.
 - `crates/web`: the web app (Leptos CSR). Visual design is not decided yet; do not add styles.
 - `crates/test-vectors`: generates and checks `docs/test-vectors/`.
 - `xtask`: `cargo xtask ci` runs the checks for changed crates and their dependents, as CI does.
+
+## Server architecture
+
+Ports and adapters. Dependencies point inward: adapters (`server-http`, `store-*`) → `server-app` → `core`. A new
+storage backend implements `Store` and runs `secrets_store_tests::conformance!` in its tests. Keep use cases free of
+transport and database details; keep adapters free of rules.
 
 ## Code rules
 

@@ -1,0 +1,183 @@
+#![allow(clippy::unused_async_trait_impl)]
+
+use std::collections::HashMap;
+use std::sync::Mutex;
+
+use secrets_core::fingerprint::Fingerprint;
+use secrets_core::id::{Env, Id, Project, Secret};
+use secrets_core::keys::PublicKeys;
+use secrets_core::log::SignedEntry;
+use secrets_core::record::{HASH_LEN, Record};
+use secrets_server_app::{Commit, Conflict, Principal, Store, StoreError, Wrap};
+
+type SecretKey = (Id<Project>, Id<Env>, Id<Secret>);
+type NameKey = (Id<Project>, Id<Env>, [u8; HASH_LEN]);
+
+#[derive(Clone, Default)]
+struct Inner {
+    logs: HashMap<Id<Project>, Vec<SignedEntry>>,
+    keys: HashMap<Fingerprint, PublicKeys>,
+    wraps: Vec<(Id<Project>, Wrap)>,
+    records: HashMap<SecretKey, Vec<Record>>,
+    names: HashMap<NameKey, Id<Secret>>,
+}
+
+#[derive(Default)]
+pub struct MemStore {
+    inner: Mutex<Inner>,
+}
+
+impl MemStore {
+    fn read<T>(&self, f: impl FnOnce(&Inner) -> T) -> Result<T, StoreError> {
+        self.inner.lock().map(|g| f(&g)).map_err(|_| StoreError::Backend)
+    }
+}
+
+fn apply(inner: &mut Inner, c: &Commit<'_>) -> Result<(), StoreError> {
+    let conflict = |k| Err(StoreError::Conflict(k));
+    let log = inner.logs.entry(*c.project).or_default();
+    if log.len() as u64 != c.expected_seq {
+        return conflict(Conflict::Head);
+    }
+    for (i, e) in c.entries.iter().enumerate() {
+        if e.entry.project_id != *c.project || e.entry.seq != c.expected_seq + 1 + i as u64 {
+            return conflict(Conflict::Head);
+        }
+    }
+    log.extend_from_slice(c.entries);
+    for w in c.wraps {
+        let dup = inner
+            .wraps
+            .iter()
+            .any(|(p, x)| p == c.project && x.env == w.env && x.epoch == w.epoch && x.recipient == w.recipient);
+        if dup {
+            return conflict(Conflict::Duplicate);
+        }
+        inner.wraps.push((*c.project, *w));
+    }
+    for r in c.records {
+        let b = &r.body;
+        if b.project_id != *c.project {
+            return conflict(Conflict::Version);
+        }
+        let versions = inner.records.entry((*c.project, b.env_id, b.secret_id)).or_default();
+        let latest = versions.last().map_or(0, |v| v.body.version);
+        if latest + 1 != b.version {
+            return conflict(Conflict::Version);
+        }
+        if let Some(old) = versions.last() {
+            inner.names.remove(&(*c.project, b.env_id, old.body.name_hmac));
+        }
+        versions.push(r.clone());
+    }
+    for r in c.records {
+        let b = &r.body;
+        match inner.names.insert((*c.project, b.env_id, b.name_hmac), b.secret_id) {
+            Some(other) if other != b.secret_id => return conflict(Conflict::Name(other)),
+            _ => {}
+        }
+    }
+    Ok(())
+}
+
+impl Store for MemStore {
+    async fn log_entries(&self, project: &Id<Project>) -> Result<Vec<SignedEntry>, StoreError> {
+        self.read(|i| i.logs.get(project).cloned().unwrap_or_default())
+    }
+
+    async fn keys(&self, fingerprints: &[Fingerprint]) -> Result<Vec<PublicKeys>, StoreError> {
+        self.read(|i| fingerprints.iter().filter_map(|f| i.keys.get(f).copied()).collect())
+    }
+
+    async fn put_keys(&self, keys: &PublicKeys) -> Result<(), StoreError> {
+        let mut g = self.inner.lock().map_err(|_| StoreError::Backend)?;
+        g.keys.insert(keys.fingerprint(), *keys);
+        Ok(())
+    }
+
+    async fn wraps(
+        &self,
+        project: &Id<Project>,
+        recipient: &Principal,
+        env: Option<&Id<Env>>,
+    ) -> Result<Vec<Wrap>, StoreError> {
+        self.read(|i| {
+            i.wraps
+                .iter()
+                .filter(|(p, w)| p == project && w.recipient == *recipient && env.is_none_or(|e| *e == w.env))
+                .map(|(_, w)| *w)
+                .collect()
+        })
+    }
+
+    async fn wrap_recipients(
+        &self,
+        project: &Id<Project>,
+        env: &Id<Env>,
+        epoch: u32,
+    ) -> Result<Vec<Principal>, StoreError> {
+        self.read(|i| {
+            i.wraps
+                .iter()
+                .filter(|(p, w)| p == project && w.env == *env && w.epoch == epoch)
+                .map(|(_, w)| w.recipient)
+                .collect()
+        })
+    }
+
+    async fn latest_records(&self, project: &Id<Project>, env: &Id<Env>) -> Result<Vec<Record>, StoreError> {
+        self.read(|i| {
+            let mut out: Vec<Record> = i
+                .records
+                .iter()
+                .filter(|((p, e, _), _)| p == project && e == env)
+                .filter_map(|(_, v)| v.last().cloned())
+                .collect();
+            out.sort_unstable_by_key(|r| r.body.secret_id);
+            out
+        })
+    }
+
+    async fn latest_record(
+        &self,
+        project: &Id<Project>,
+        env: &Id<Env>,
+        secret: &Id<Secret>,
+    ) -> Result<Option<Record>, StoreError> {
+        self.read(|i| i.records.get(&(*project, *env, *secret)).and_then(|v| v.last().cloned()))
+    }
+
+    async fn record_by_name(
+        &self,
+        project: &Id<Project>,
+        env: &Id<Env>,
+        name_hmac: &[u8; HASH_LEN],
+    ) -> Result<Option<Record>, StoreError> {
+        self.read(|i| {
+            i.names
+                .get(&(*project, *env, *name_hmac))
+                .and_then(|s| i.records.get(&(*project, *env, *s)))
+                .and_then(|v| v.last().cloned())
+        })
+    }
+
+    async fn record_versions(
+        &self,
+        project: &Id<Project>,
+        env: &Id<Env>,
+        secret: &Id<Secret>,
+    ) -> Result<Vec<Record>, StoreError> {
+        self.read(|i| i.records.get(&(*project, *env, *secret)).cloned().unwrap_or_default())
+    }
+
+    async fn commit(&self, commit: Commit<'_>) -> Result<(), StoreError> {
+        let mut g = self.inner.lock().map_err(|_| StoreError::Backend)?;
+        let mut next = g.clone();
+        apply(&mut next, &commit)?;
+        if next.logs.get(commit.project).is_some_and(Vec::is_empty) {
+            next.logs.remove(commit.project);
+        }
+        *g = next;
+        Ok(())
+    }
+}

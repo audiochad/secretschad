@@ -1,0 +1,272 @@
+use secrets_core::id::{Id, Project};
+use secrets_core::log::{EntryBody, RotateReason};
+use secrets_core::record::{Record, Writer};
+use secrets_server_app::{Commit, Conflict, Principal, Store, StoreError};
+
+use crate::fixtures::{
+    DEVICE, ENV, ENV2, PROJECT, Person, RecordSpec, chain, device_keys, new_project, record, secret, wrap,
+};
+
+const OTHER: Id<Project> = Id::from_bytes([11; 16]);
+
+async fn seeded<S: Store>(store: &S, owner: &Person, project: &Id<Project>) {
+    store.put_keys(&owner.public()).await.unwrap();
+    let (entries, wraps) = new_project(owner, project);
+    let commit = Commit { project, expected_seq: 0, entries: &entries, wraps: &wraps, records: &[] };
+    store.commit(commit).await.unwrap();
+}
+
+fn rec(owner: &Person, project: &Id<Project>, n: u8, version: u64, prev: Option<&Record>, name: &str) -> Record {
+    let spec = RecordSpec {
+        project,
+        env: &ENV,
+        secret: secret(n),
+        version,
+        epoch: 1,
+        log_seq: 3,
+        prev,
+        name,
+        value: Some("v"),
+    };
+    record(&owner.keys, Writer::User(owner.id), &spec)
+}
+
+async fn write<S: Store>(store: &S, project: &Id<Project>, seq: u64, records: &[Record]) -> Result<(), StoreError> {
+    store.commit(Commit { project, expected_seq: seq, entries: &[], wraps: &[], records }).await
+}
+
+pub async fn empty_store<S: Store>(store: S) {
+    assert_eq!(store.log_entries(&PROJECT).await.unwrap(), vec![]);
+    assert_eq!(store.keys(&[Person::new(1).public().fingerprint()]).await.unwrap(), vec![]);
+    assert_eq!(store.latest_records(&PROJECT, &ENV).await.unwrap(), vec![]);
+    assert_eq!(store.latest_record(&PROJECT, &ENV, &secret(1)).await.unwrap(), None);
+    assert_eq!(store.record_by_name(&PROJECT, &ENV, &[0; 32]).await.unwrap(), None);
+    assert_eq!(store.record_versions(&PROJECT, &ENV, &secret(1)).await.unwrap(), vec![]);
+    assert_eq!(store.wraps(&PROJECT, &Principal::User(Person::new(1).id), None).await.unwrap(), vec![]);
+}
+
+pub async fn keys_round_trip<S: Store>(store: S) {
+    let (a, b, c) = (Person::new(1), Person::new(2), Person::new(3));
+    store.put_keys(&a.public()).await.unwrap();
+    store.put_keys(&b.public()).await.unwrap();
+    store.put_keys(&a.public()).await.unwrap();
+    let mut got =
+        store.keys(&[a.public().fingerprint(), c.public().fingerprint(), b.public().fingerprint()]).await.unwrap();
+    got.sort_unstable_by_key(|k| *k.fingerprint().as_bytes());
+    let mut want = vec![a.public(), b.public()];
+    want.sort_unstable_by_key(|k| *k.fingerprint().as_bytes());
+    assert_eq!(got, want);
+}
+
+pub async fn commit_and_read_back<S: Store>(store: S) {
+    let owner = Person::new(1);
+    seeded(&store, &owner, &PROJECT).await;
+    let (entries, wraps) = new_project(&owner, &PROJECT);
+    assert_eq!(store.log_entries(&PROJECT).await.unwrap(), entries);
+    assert_eq!(store.wraps(&PROJECT, &owner.principal(), None).await.unwrap(), wraps);
+    assert_eq!(store.wraps(&PROJECT, &owner.principal(), Some(&ENV)).await.unwrap(), wraps);
+    assert_eq!(store.wraps(&PROJECT, &owner.principal(), Some(&ENV2)).await.unwrap(), vec![]);
+    assert_eq!(store.wrap_recipients(&PROJECT, &ENV, 1).await.unwrap(), vec![owner.principal()]);
+    assert_eq!(store.wrap_recipients(&PROJECT, &ENV, 2).await.unwrap(), vec![]);
+}
+
+pub async fn stale_head_conflicts<S: Store>(store: S) {
+    let owner = Person::new(1);
+    seeded(&store, &owner, &PROJECT).await;
+    let (entries, wraps) = new_project(&owner, &PROJECT);
+    let again = Commit { project: &PROJECT, expected_seq: 0, entries: &entries, wraps: &wraps, records: &[] };
+    assert_eq!(store.commit(again).await, Err(StoreError::Conflict(Conflict::Head)));
+    let r = rec(&owner, &PROJECT, 1, 1, None, "A");
+    assert_eq!(write(&store, &PROJECT, 2, core::slice::from_ref(&r)).await, Err(StoreError::Conflict(Conflict::Head)));
+    assert_eq!(write(&store, &PROJECT, 4, core::slice::from_ref(&r)).await, Err(StoreError::Conflict(Conflict::Head)));
+    assert_eq!(store.log_entries(&PROJECT).await.unwrap().len(), 3);
+    assert_eq!(store.latest_records(&PROJECT, &ENV).await.unwrap(), vec![]);
+}
+
+pub async fn failed_commit_changes_nothing<S: Store>(store: S) {
+    let owner = Person::new(1);
+    seeded(&store, &owner, &PROJECT).await;
+    let head = store.log_entries(&PROJECT).await.unwrap().last().unwrap().head().unwrap();
+    let entries = chain(
+        &owner,
+        &PROJECT,
+        Some(head),
+        vec![EntryBody::Rotate { env_id: ENV, epoch: 2, reason: RotateReason::Manual }],
+    );
+    let dup = wrap(&PROJECT, &ENV, 1, owner.principal(), &owner.public());
+    let r = rec(&owner, &PROJECT, 1, 1, None, "A");
+    let commit = Commit {
+        project: &PROJECT,
+        expected_seq: 3,
+        entries: &entries,
+        wraps: &[dup],
+        records: core::slice::from_ref(&r),
+    };
+    assert_eq!(store.commit(commit).await, Err(StoreError::Conflict(Conflict::Duplicate)));
+    assert_eq!(store.log_entries(&PROJECT).await.unwrap().len(), 3);
+    assert_eq!(store.latest_record(&PROJECT, &ENV, &secret(1)).await.unwrap(), None);
+    assert_eq!(store.wrap_recipients(&PROJECT, &ENV, 1).await.unwrap().len(), 1);
+}
+
+pub async fn records_versions_and_names<S: Store>(store: S) {
+    let owner = Person::new(1);
+    seeded(&store, &owner, &PROJECT).await;
+    let v1 = rec(&owner, &PROJECT, 1, 1, None, "A");
+    write(&store, &PROJECT, 3, core::slice::from_ref(&v1)).await.unwrap();
+    let v2 = rec(&owner, &PROJECT, 1, 2, Some(&v1), "RENAMED");
+    write(&store, &PROJECT, 3, core::slice::from_ref(&v2)).await.unwrap();
+    assert_eq!(store.latest_record(&PROJECT, &ENV, &secret(1)).await.unwrap(), Some(v2.clone()));
+    assert_eq!(store.record_versions(&PROJECT, &ENV, &secret(1)).await.unwrap(), vec![v1.clone(), v2.clone()]);
+    assert_eq!(store.record_by_name(&PROJECT, &ENV, &v2.body.name_hmac).await.unwrap(), Some(v2.clone()));
+    assert_eq!(store.record_by_name(&PROJECT, &ENV, &v1.body.name_hmac).await.unwrap(), None);
+    assert_eq!(store.latest_records(&PROJECT, &ENV).await.unwrap(), vec![v2]);
+}
+
+pub async fn version_rules<S: Store>(store: S) {
+    let owner = Person::new(1);
+    seeded(&store, &owner, &PROJECT).await;
+    let v1 = rec(&owner, &PROJECT, 1, 1, None, "A");
+    let v2 = rec(&owner, &PROJECT, 1, 2, Some(&v1), "A");
+    let v3 = rec(&owner, &PROJECT, 1, 3, Some(&v2), "A");
+    assert_eq!(
+        write(&store, &PROJECT, 3, core::slice::from_ref(&v2)).await,
+        Err(StoreError::Conflict(Conflict::Version))
+    );
+    write(&store, &PROJECT, 3, core::slice::from_ref(&v1)).await.unwrap();
+    assert_eq!(
+        write(&store, &PROJECT, 3, core::slice::from_ref(&v1)).await,
+        Err(StoreError::Conflict(Conflict::Version))
+    );
+    assert_eq!(
+        write(&store, &PROJECT, 3, core::slice::from_ref(&v3)).await,
+        Err(StoreError::Conflict(Conflict::Version))
+    );
+    assert_eq!(
+        write(&store, &PROJECT, 3, &[v2.clone(), v2.clone()]).await,
+        Err(StoreError::Conflict(Conflict::Version))
+    );
+    assert_eq!(store.record_versions(&PROJECT, &ENV, &secret(1)).await.unwrap(), vec![v1]);
+}
+
+pub async fn name_conflict_names_the_existing_secret<S: Store>(store: S) {
+    let owner = Person::new(1);
+    seeded(&store, &owner, &PROJECT).await;
+    let a = rec(&owner, &PROJECT, 1, 1, None, "SAME");
+    let b = rec(&owner, &PROJECT, 2, 1, None, "SAME");
+    write(&store, &PROJECT, 3, core::slice::from_ref(&a)).await.unwrap();
+    assert_eq!(
+        write(&store, &PROJECT, 3, core::slice::from_ref(&b)).await,
+        Err(StoreError::Conflict(Conflict::Name(secret(1))))
+    );
+    let c = rec(&owner, &PROJECT, 3, 1, None, "OTHER");
+    let d = rec(&owner, &PROJECT, 4, 1, None, "OTHER");
+    assert_eq!(write(&store, &PROJECT, 3, &[c, d]).await, Err(StoreError::Conflict(Conflict::Name(secret(3)))));
+    assert_eq!(store.latest_records(&PROJECT, &ENV).await.unwrap(), vec![a]);
+}
+
+pub async fn rotation_commit_moves_every_secret<S: Store>(store: S) {
+    let owner = Person::new(1);
+    seeded(&store, &owner, &PROJECT).await;
+    let a1 = rec(&owner, &PROJECT, 1, 1, None, "A");
+    let b1 = rec(&owner, &PROJECT, 2, 1, None, "B");
+    write(&store, &PROJECT, 3, &[a1.clone(), b1.clone()]).await.unwrap();
+    let head = store.log_entries(&PROJECT).await.unwrap().last().unwrap().head().unwrap();
+    let entries = chain(
+        &owner,
+        &PROJECT,
+        Some(head),
+        vec![EntryBody::Rotate { env_id: ENV, epoch: 2, reason: RotateReason::Manual }],
+    );
+    let wraps = [wrap(&PROJECT, &ENV, 2, owner.principal(), &owner.public())];
+    let at2 = |n, prev: &Record, name| {
+        let spec = RecordSpec {
+            project: &PROJECT,
+            env: &ENV,
+            secret: secret(n),
+            version: 2,
+            epoch: 2,
+            log_seq: 4,
+            prev: Some(prev),
+            name,
+            value: Some("v"),
+        };
+        record(&owner.keys, Writer::User(owner.id), &spec)
+    };
+    let (a2, b2) = (at2(1, &a1, "A"), at2(2, &b1, "B"));
+    let commit = Commit {
+        project: &PROJECT,
+        expected_seq: 3,
+        entries: &entries,
+        wraps: &wraps,
+        records: &[a2.clone(), b2.clone()],
+    };
+    store.commit(commit).await.unwrap();
+    assert_eq!(store.log_entries(&PROJECT).await.unwrap().len(), 4);
+    assert_eq!(store.wrap_recipients(&PROJECT, &ENV, 2).await.unwrap(), vec![owner.principal()]);
+    assert_eq!(store.record_by_name(&PROJECT, &ENV, &a2.body.name_hmac).await.unwrap(), Some(a2.clone()));
+    assert_eq!(store.record_by_name(&PROJECT, &ENV, &a1.body.name_hmac).await.unwrap(), None);
+    let mut latest = store.latest_records(&PROJECT, &ENV).await.unwrap();
+    latest.sort_unstable_by_key(|r| r.body.secret_id);
+    assert_eq!(latest, vec![a2, b2]);
+}
+
+pub async fn wraps_filter_by_recipient_and_env<S: Store>(store: S) {
+    let owner = Person::new(1);
+    seeded(&store, &owner, &PROJECT).await;
+    let dev = device_keys().public();
+    let device_wrap = wrap(&PROJECT, &ENV, 1, Principal::Device(DEVICE), &dev);
+    let head = store.log_entries(&PROJECT).await.unwrap().last().unwrap().head().unwrap();
+    let entries =
+        chain(&owner, &PROJECT, Some(head), vec![EntryBody::ProjectRename { project_name: "renamed".into() }]);
+    let commit = Commit { project: &PROJECT, expected_seq: 3, entries: &entries, wraps: &[device_wrap], records: &[] };
+    store.commit(commit).await.unwrap();
+    assert_eq!(store.wraps(&PROJECT, &Principal::Device(DEVICE), None).await.unwrap(), vec![device_wrap]);
+    assert_eq!(store.wraps(&PROJECT, &owner.principal(), None).await.unwrap().len(), 1);
+    let mut recipients = store.wrap_recipients(&PROJECT, &ENV, 1).await.unwrap();
+    recipients.sort_unstable();
+    assert_eq!(recipients, vec![owner.principal(), Principal::Device(DEVICE)]);
+}
+
+pub async fn projects_are_isolated<S: Store>(store: S) {
+    let owner = Person::new(1);
+    seeded(&store, &owner, &PROJECT).await;
+    seeded(&store, &owner, &OTHER).await;
+    let a = rec(&owner, &PROJECT, 1, 1, None, "A");
+    let b = rec(&owner, &OTHER, 1, 1, None, "A");
+    write(&store, &PROJECT, 3, core::slice::from_ref(&a)).await.unwrap();
+    write(&store, &OTHER, 3, core::slice::from_ref(&b)).await.unwrap();
+    assert_eq!(store.latest_records(&PROJECT, &ENV).await.unwrap(), vec![a.clone()]);
+    assert_eq!(store.latest_records(&OTHER, &ENV).await.unwrap(), vec![b]);
+    assert_eq!(
+        write(&store, &PROJECT, 3, core::slice::from_ref(&rec(&owner, &OTHER, 2, 1, None, "B"))).await,
+        Err(StoreError::Conflict(Conflict::Version))
+    );
+    assert_eq!(store.log_entries(&OTHER).await.unwrap().len(), 3);
+}
+
+#[macro_export]
+macro_rules! conformance {
+    ($make:expr, $block_on:path) => {
+        $crate::conformance!(@each $make, $block_on;
+            empty_store,
+            keys_round_trip,
+            commit_and_read_back,
+            stale_head_conflicts,
+            failed_commit_changes_nothing,
+            records_versions_and_names,
+            version_rules,
+            name_conflict_names_the_existing_secret,
+            rotation_commit_moves_every_secret,
+            wraps_filter_by_recipient_and_env,
+            projects_are_isolated
+        );
+    };
+    (@each $make:expr, $block_on:path; $($name:ident),*) => {
+        $(
+            #[test]
+            fn $name() {
+                $block_on(async { $crate::conformance::$name($make).await });
+            }
+        )*
+    };
+}
