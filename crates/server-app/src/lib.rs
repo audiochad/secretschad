@@ -9,8 +9,7 @@ mod replay;
 
 pub use accounts::{
     AssertionData, CEREMONY_TTL_SECS, Ceremony, INVITE_TTL_SECS, NewCredential, RECOVERY_KID, RecoveryOptions,
-    RegistrationOptions, SESSION_IDLE_SECS, SESSION_MAX_SECS, SESSION_TOKEN_TTL_SECS, SessionGrant, passkey_kid,
-    valid_handle,
+    RegistrationOptions, SESSION_IDLE_SECS, SESSION_MAX_SECS, SESSION_TOKEN_TTL_SECS, SessionGrant, valid_handle,
 };
 pub use app::{App, Settings};
 pub use auth::{AuthError, AuthRequest, Caller, NONCE_WINDOW_SECS, token_hash};

@@ -536,8 +536,17 @@ The server implements RFC 9449 with these choices:
      key, the user's envelope for that credential, and the user's public data.
   3. The web app unwraps the identity key in memory.
 - **Credential algorithms and attestation:** the server offers ES256 (`-7`) and EdDSA (`-8`) in
-  `pubKeyCredParams` and accepts attestation format `none` only. It requires the UP and UV flags, rejects a signature
-  counter that does not increase (when either side is non-zero), and rejects `crossOrigin: true`.
+  `pubKeyCredParams` and accepts attestation format `none` only. It follows WebAuthn Level 3 §7.1 and §7.2 with this
+  policy:
+  - UP and UV are required. BS without BE is rejected.
+  - `crossOrigin: true` and any `topOrigin` are rejected. The origin must match exactly.
+  - The credential public key has exactly the required COSE parameters. Duplicate or optional parameters are rejected.
+  - The signature counter starts at the registered value. It must increase when either side is non-zero.
+  - Authenticator data has no trailing bytes. Extension data, if present, is one CBOR map. An assertion carries no
+    attested credential data.
+  - Client data that is not valid UTF-8 is rejected (stricter than WebAuthn, which replaces invalid sequences).
+  - The WebAuthn user handle is the 16 raw bytes of the user ID. `login/finish` MUST carry it (`user_handle`), and it
+    MUST match the owner of the credential.
 - **Ceremonies are stateless:** `…/start` returns an opaque `ceremony` token (a MAC over the challenge, its kind and
   expiry, valid 5 minutes) that the client sends back to `…/finish`. Each challenge is accepted once.
 - **Envelope key IDs:** a passkey envelope uses `kid` = base64url of the credential ID; the recovery envelope uses

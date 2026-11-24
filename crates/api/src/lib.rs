@@ -239,6 +239,8 @@ pub struct LoginFinishRequest {
     #[serde(with = "secrets_core::serde_b64")]
     pub credential_id: Vec<u8>,
     #[serde(with = "secrets_core::serde_b64")]
+    pub user_handle: Vec<u8>,
+    #[serde(with = "secrets_core::serde_b64")]
     pub client_data_json: Vec<u8>,
     #[serde(with = "secrets_core::serde_b64")]
     pub authenticator_data: Vec<u8>,

@@ -6,7 +6,7 @@ use secrets_core::id::{Id, User};
 use secrets_core::jose::DpopProof;
 use secrets_core::keys::{PublicKeys, Purpose, Signature};
 use secrets_core::ports::{Clock, UnixTime};
-use secrets_webauthn::{AssertionInput, RelyingParty, verify_assertion, verify_registration};
+use secrets_webauthn::{AssertionInput, Registration, RelyingParty, verify_assertion, verify_registration};
 use serde::{Deserialize, Serialize};
 use sha2::Sha256;
 
@@ -85,6 +85,7 @@ pub struct NewCredential<'a> {
 #[derive(Clone, Copy, Debug)]
 pub struct AssertionData<'a> {
     pub credential_id: &'a [u8],
+    pub user_handle: &'a [u8],
     pub client_data_json: &'a [u8],
     pub authenticator_data: &'a [u8],
     pub signature: &'a [u8],
@@ -113,10 +114,6 @@ pub fn valid_handle(handle: &str) -> bool {
 
 fn valid_display_name(name: &str) -> bool {
     !name.trim().is_empty() && name.chars().count() <= 64 && !name.chars().any(char::is_control)
-}
-
-pub fn passkey_kid(credential_id: &[u8]) -> String {
-    b64_encode(credential_id)
 }
 
 pub const RECOVERY_KID: &str = "recovery";
@@ -163,7 +160,7 @@ impl<P: Ports> App<P> {
         Ok(state)
     }
 
-    fn check_credential(&self, challenge: &[u8; 32], credential: &NewCredential<'_>) -> Result<Vec<u8>, AppError> {
+    fn check_credential(&self, challenge: &[u8; 32], credential: &NewCredential<'_>) -> Result<Registration, AppError> {
         let (origins, rp_id) = self.rp();
         let rp = RelyingParty { id: rp_id, origins: &origins, require_user_verification: true };
         let reg = verify_registration(&rp, challenge, credential.client_data_json, credential.attestation_object)
@@ -171,15 +168,15 @@ impl<P: Ports> App<P> {
         if reg.credential_id != credential.credential_id {
             return Err(AppError::Invalid(secrets_core::Error::Integrity));
         }
-        Ok(reg.public_key)
+        Ok(reg)
     }
 
-    fn passkey_record(&self, user: Id<User>, public_key: Vec<u8>, credential: &NewCredential<'_>) -> PasskeyRecord {
+    fn passkey_record(&self, user: Id<User>, reg: Registration, credential: &NewCredential<'_>) -> PasskeyRecord {
         PasskeyRecord {
             credential_id: credential.credential_id.to_vec(),
             user,
-            public_key,
-            sign_count: 0,
+            public_key: reg.public_key,
+            sign_count: reg.sign_count,
             prf_salt: credential.prf_salt,
             envelope: credential.envelope,
             created: self.clock.now(),
@@ -281,7 +278,7 @@ impl<P: Ports> App<P> {
         let CeremonyKind::Signup { invite, handle, display_name, user } = state.kind else {
             return Err(AppError::Invalid(secrets_core::Error::Integrity));
         };
-        let public_key = self.check_credential(&state.challenge, credential)?;
+        let reg = self.check_credential(&state.challenge, credential)?;
         let record = UserRecord {
             id: user,
             handle,
@@ -290,7 +287,7 @@ impl<P: Ports> App<P> {
             created: self.clock.now(),
             disabled: false,
         };
-        let passkey = self.passkey_record(user, public_key, credential);
+        let passkey = self.passkey_record(user, reg, credential);
         self.store.put_keys(keys).await?;
         self.store.create_user(NewUser { user: &record, passkey: &passkey, recovery, invite: &invite }).await?;
         self.open_session(record, &passkey, proof.jkt).await
@@ -311,6 +308,9 @@ impl<P: Ports> App<P> {
             return Err(AppError::Invalid(secrets_core::Error::Integrity));
         }
         let passkey = self.store.passkey(assertion.credential_id).await?.ok_or(AppError::Forbidden)?;
+        if assertion.user_handle != passkey.user.as_bytes() {
+            return Err(AppError::Forbidden);
+        }
         let user = self.store.user(&passkey.user).await?.filter(|u| !u.disabled).ok_or(AppError::Forbidden)?;
         let (origins, rp_id) = self.rp();
         let rp = RelyingParty { id: rp_id, origins: &origins, require_user_verification: true };
@@ -331,7 +331,7 @@ impl<P: Ports> App<P> {
         let session = self.store.session(&id).await?.ok_or(AppError::Forbidden)?;
         let now = self.clock.now().0;
         let alive = now < session.renewed.0 + SESSION_IDLE_SECS && now < session.created.0 + SESSION_MAX_SECS;
-        if !alive || session.jkt != proof.jkt || record.jkt != proof.jkt {
+        if !alive || session.jkt != proof.jkt {
             return Err(AppError::Forbidden);
         }
         self.store.renew_session(&id, self.clock.now()).await?;
@@ -377,8 +377,8 @@ impl<P: Ports> App<P> {
             &RecoveryProofBody { challenge: &challenge, user_id: user },
             &Signature(*signature),
         )?;
-        let public_key = self.check_credential(&state.challenge, credential)?;
-        let passkey = self.passkey_record(user, public_key, credential);
+        let reg = self.check_credential(&state.challenge, credential)?;
+        let passkey = self.passkey_record(user, reg, credential);
         self.store.add_passkey(&passkey).await?;
         self.open_session(record, &passkey, proof.jkt).await
     }
@@ -426,8 +426,8 @@ impl<P: Ports> App<P> {
         if state.kind != (CeremonyKind::AddPasskey { user }) {
             return Err(AppError::Invalid(secrets_core::Error::Integrity));
         }
-        let public_key = self.check_credential(&state.challenge, credential)?;
-        Ok(self.store.add_passkey(&self.passkey_record(user, public_key, credential)).await?)
+        let reg = self.check_credential(&state.challenge, credential)?;
+        Ok(self.store.add_passkey(&self.passkey_record(user, reg, credential)).await?)
     }
 
     pub async fn remove_passkey(&self, caller: &Caller, credential_id: &[u8]) -> Result<(), AppError> {

@@ -42,7 +42,7 @@ impl SoftAuthenticator {
             .into_bytes()
     }
 
-    fn auth_data(&self, flags: u8, count: u32, tail: &[u8]) -> Vec<u8> {
+    pub fn auth_data(&self, flags: u8, count: u32, tail: &[u8]) -> Vec<u8> {
         let mut out = Sha256::digest(self.rp_id.as_bytes()).to_vec();
         out.push(flags);
         out.extend_from_slice(&count.to_be_bytes());
@@ -50,20 +50,31 @@ impl SoftAuthenticator {
         out
     }
 
-    pub fn create(&self, challenge: &[u8]) -> Created {
+    pub fn cose(&self) -> Vec<u8> {
         let point = self.key.verifying_key().to_sec1_point(false);
-        let cose = cbor(&Value::Map(vec![
+        cbor(&Value::Map(vec![
             (1.into(), 2.into()),
             (3.into(), (-7).into()),
             ((-1).into(), 1.into()),
             ((-2).into(), Value::Bytes(point.x().map_or_default(|x| x.to_vec()))),
             ((-3).into(), Value::Bytes(point.y().map_or_default(|y| y.to_vec()))),
-        ]));
+        ]))
+    }
+
+    pub fn attested_data(&self) -> Vec<u8> {
         let mut tail = vec![0; 16];
         tail.extend_from_slice(&u16::try_from(self.credential_id.len()).unwrap_or(0).to_be_bytes());
         tail.extend_from_slice(&self.credential_id);
-        tail.extend_from_slice(&cose);
-        let auth = self.auth_data(0x45, 0, &tail);
+        tail.extend_from_slice(&self.cose());
+        tail
+    }
+
+    pub fn create(&self, challenge: &[u8]) -> Created {
+        self.create_counted(challenge, 0)
+    }
+
+    pub fn create_counted(&self, challenge: &[u8], count: u32) -> Created {
+        let auth = self.auth_data(0x45, count, &self.attested_data());
         let attestation_object = cbor(&Value::Map(vec![
             ("fmt".into(), "none".into()),
             ("attStmt".into(), Value::Map(vec![])),
@@ -72,12 +83,29 @@ impl SoftAuthenticator {
         Created { client_data_json: self.client_data("webauthn.create", challenge), attestation_object }
     }
 
-    pub fn get(&self, challenge: &[u8], count: u32) -> Asserted {
-        let client_data_json = self.client_data("webauthn.get", challenge);
-        let authenticator_data = self.auth_data(0x05, count, &[]);
+    pub fn sign_assertion(&self, client_data_json: &[u8], flags: u8, count: u32, tail: &[u8]) -> Asserted {
+        let authenticator_data = self.auth_data(flags, count, tail);
         let mut msg = authenticator_data.clone();
-        msg.extend_from_slice(&Sha256::digest(&client_data_json));
+        msg.extend_from_slice(&Sha256::digest(client_data_json));
         let sig: p256::ecdsa::Signature = self.key.sign(&msg);
-        Asserted { client_data_json, authenticator_data, signature: sig.to_der().as_bytes().to_vec() }
+        Asserted {
+            client_data_json: client_data_json.to_vec(),
+            authenticator_data,
+            signature: sig.to_der().as_bytes().to_vec(),
+        }
+    }
+
+    pub fn get(&self, challenge: &[u8], count: u32) -> Asserted {
+        self.sign_assertion(&self.client_data("webauthn.get", challenge), 0x05, count, &[])
+    }
+}
+
+impl Asserted {
+    pub fn input(&self) -> crate::AssertionInput<'_> {
+        crate::AssertionInput {
+            client_data_json: &self.client_data_json,
+            authenticator_data: &self.authenticator_data,
+            signature: &self.signature,
+        }
     }
 }

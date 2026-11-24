@@ -110,6 +110,7 @@ pub async fn login_finish<P: Ports>(
     let checked = proof(&s, &headers, "/v1/login/finish", None)?;
     let data = AssertionData {
         credential_id: &req.credential_id,
+        user_handle: &req.user_handle,
         client_data_json: &req.client_data_json,
         authenticator_data: &req.authenticator_data,
         signature: &req.signature,

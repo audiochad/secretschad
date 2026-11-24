@@ -421,12 +421,15 @@ async fn passkey_accounts_over_http() {
     let r = w.call(&session, Method::GET, "/v1/users/jane", None, None).await;
     assert_eq!(r.body["fingerprint"], identity.fingerprint().display().as_str());
 
+    let user = w.app.user_by_handle("jane").await.unwrap().0;
+    let user_handle = *user.id.as_bytes();
     let r = json_post(&w, "/v1/login/start", &json!({}), None, None).await;
     let challenge = secrets_core::encoding::b64_decode(r.body["challenge"].as_str().unwrap()).unwrap();
     let got = authenticator.get(&challenge, 1);
     let login = json!({
         "ceremony": r.body["ceremony"],
         "credential_id": b64(&authenticator.credential_id),
+        "user_handle": b64(&user_handle),
         "client_data_json": b64(&got.client_data_json),
         "authenticator_data": b64(&got.authenticator_data),
         "signature": b64(&got.signature),

@@ -73,10 +73,15 @@ fn signup() -> Account {
 }
 
 fn login(a: &Account, count: u32) -> Result<SessionGrant, AppError> {
+    login_as(a, count, a.grant.user.id.as_bytes())
+}
+
+fn login_as(a: &Account, count: u32, user_handle: &[u8]) -> Result<SessionGrant, AppError> {
     let c = a.m.app.login_start().unwrap();
     let got = a.key.get(&c.challenge, count);
     let data = AssertionData {
         credential_id: &a.key.credential_id,
+        user_handle,
         client_data_json: &got.client_data_json,
         authenticator_data: &got.authenticator_data,
         signature: &got.signature,
@@ -118,8 +123,6 @@ fn signup_rules() {
         block_on(a.m.app.signup_start(&invite, "jane", "Other")).err(),
         Some(AppError::Conflict(secrets_server_app::Conflict::Duplicate))
     );
-    m.clock.advance(secrets_server_app::INVITE_TTL_SECS);
-    assert_eq!(block_on(m.app.signup_start(&invite, "bob", "Bob")).err(), Some(AppError::NotFound));
 }
 
 #[test]
@@ -129,6 +132,7 @@ fn ceremonies_are_signed_single_use_and_typed() {
     let got = a.key.get(&c.challenge, 1);
     let data = AssertionData {
         credential_id: &a.key.credential_id,
+        user_handle: a.grant.user.id.as_bytes(),
         client_data_json: &got.client_data_json,
         authenticator_data: &got.authenticator_data,
         signature: &got.signature,
@@ -165,15 +169,6 @@ fn sessions_renew_within_limits_and_end_at_logout() {
     assert_eq!(block_on(b.m.store.access_token(&token_hash(&b.grant.access_token))).unwrap(), None);
     assert_eq!(
         block_on(b.m.app.renew_session(&b.grant.access_token, &proof_for(&browser()))),
-        Err(AppError::Forbidden)
-    );
-    let c = signup();
-    for _ in 0..13 {
-        c.m.clock.advance(3500);
-        let _ = block_on(c.m.app.renew_session(&c.grant.access_token, &proof_for(&browser())));
-    }
-    assert_eq!(
-        block_on(c.m.app.renew_session(&c.grant.access_token, &proof_for(&browser()))),
         Err(AppError::Forbidden)
     );
 }
@@ -230,4 +225,78 @@ fn passkey_management() {
     let device =
         Caller { principal: Principal::Device(secrets_store_tests::fixtures::DEVICE), device: None, session: None };
     assert_eq!(block_on(a.m.app.passkeys(&device)).err(), Some(AppError::Forbidden));
+}
+
+#[test]
+fn login_requires_the_user_handle_of_the_credential() {
+    let a = signup();
+    let id = a.grant.user.id;
+    for wrong in [&[][..], &[0; 16], &id.as_bytes()[..15], id.encode().as_str().as_bytes()] {
+        assert_eq!(login_as(&a, 1, wrong), Err(AppError::Forbidden));
+    }
+    assert!(login_as(&a, 1, id.as_bytes()).is_ok());
+}
+
+#[test]
+fn the_registration_counter_is_the_starting_point() {
+    let m = mem_app();
+    let invite = block_on(m.app.create_invite()).unwrap();
+    let opts = block_on(m.app.signup_start(&invite, "jane", "Jane Doe")).unwrap();
+    let key = authenticator(5);
+    let created = key.create_counted(&opts.ceremony.challenge, 40);
+    let person = Person::new(1);
+    let cred = credential(&key, &created, 2);
+    let proof = proof_for(&browser());
+    let grant =
+        block_on(m.app.signup_finish(&opts.ceremony.token, &cred, &person.public(), &envelope(3), &proof)).unwrap();
+    let a = Account { m, person, key, grant };
+    assert_eq!(login(&a, 1), Err(AppError::Forbidden));
+    assert_eq!(login(&a, 40), Err(AppError::Forbidden));
+    assert!(login(&a, 41).is_ok());
+}
+
+#[test]
+fn invites_last_exactly_seven_days() {
+    let m = mem_app();
+    let invite = block_on(m.app.create_invite()).unwrap();
+    m.clock.set(NOW + 604_800 - 1);
+    assert!(block_on(m.app.signup_start(&invite, "jane", "Jane")).is_ok());
+    m.clock.set(NOW + 604_800);
+    assert_eq!(block_on(m.app.check_invite(&invite)), Err(AppError::NotFound));
+    assert_eq!(block_on(m.app.signup_start(&invite, "jane", "Jane")).err(), Some(AppError::NotFound));
+}
+
+#[test]
+fn handles() {
+    for ok in ["abc", "jane_doe", "jane-doe", "j4ne", "007", "___", "---", &"a".repeat(32)] {
+        assert!(secrets_server_app::valid_handle(ok), "{ok}");
+    }
+    for bad in ["", "ab", "Jane", "jane doe", "jane.doe", "jan\u{e9}", "jane/", &"a".repeat(33)] {
+        assert!(!secrets_server_app::valid_handle(bad), "{bad}");
+    }
+}
+
+#[test]
+fn session_tokens_last_fifteen_minutes() {
+    let a = signup();
+    let record = block_on(a.m.store.access_token(&token_hash(&a.grant.access_token))).unwrap().unwrap();
+    assert_eq!(record.expires, UnixTime(NOW + 900));
+}
+
+#[test]
+fn session_limits_are_exact() {
+    let renew = |a: &Account, at: u64| {
+        a.m.clock.set(NOW + at);
+        block_on(a.m.app.renew_session(&a.grant.access_token, &proof_for(&browser()))).is_ok()
+    };
+    let idle = signup();
+    assert!(renew(&idle, 3599));
+    assert!(renew(&idle, 3599 + 3599));
+    assert!(!renew(&idle, 3599 + 3599 + 3600));
+    let absolute = signup();
+    for at in (3000..=42_000).step_by(3000) {
+        assert!(renew(&absolute, at), "{at}");
+    }
+    assert!(renew(&absolute, 43_199));
+    assert!(!renew(&absolute, 43_200));
 }
