@@ -22,6 +22,7 @@ zeroize.workspace = true
 [dev-dependencies]
 secrets-core = { workspace = true, features = ["testing"] }
 secrets-server-app.workspace = true
+secrets-webauthn = { workspace = true, features = ["testing"] }
 secrets-server-http.workspace = true
 secrets-store-tests.workspace = true
 axum.workspace = true

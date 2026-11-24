@@ -19,6 +19,11 @@ use crate::{Error, Identity, Project};
 const DEVICE_CODE: &str = "urn:ietf:params:oauth:grant-type:device_code";
 const CLIENT_ID: &str = "secrets-cli";
 
+fn segment(text: &str) -> Result<&str, Error> {
+    let ok = !text.is_empty() && text.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_');
+    if ok { Ok(text) } else { Err(Error::Invalid("not a valid code or handle")) }
+}
+
 #[derive(Clone, Copy, Debug)]
 pub struct DeviceParams<'a> {
     pub scope: &'a str,
@@ -172,7 +177,7 @@ impl<H: Http, C: Clock, E: Entropy> Api<H, C, E> {
     }
 
     pub async fn user(&mut self, handle: &str) -> Result<(UserKeysResponse, PublicKeys), Error> {
-        let user: UserKeysResponse = self.fetch(Call::get(&format!("/v1/users/{handle}"))).await?;
+        let user: UserKeysResponse = self.fetch(Call::get(&format!("/v1/users/{}", segment(handle)?))).await?;
         let keys = PublicKeys::try_from(&user.keys)?;
         if user.user.handle != handle || user.fingerprint != keys.fingerprint().display().as_str() {
             return Err(Error::Integrity("the server sent inconsistent user keys"));
@@ -203,7 +208,8 @@ impl<H: Http, C: Clock, E: Entropy> Api<H, C, E> {
     }
 
     pub async fn device_request(&mut self, user_code: &str) -> Result<(DeviceRequestView, PublicKeys), Error> {
-        let view: DeviceRequestView = self.fetch(Call::get(&format!("/v1/device_requests/{user_code}"))).await?;
+        let view: DeviceRequestView =
+            self.fetch(Call::get(&format!("/v1/device_requests/{}", segment(user_code)?))).await?;
         let keys = PublicKeys::try_from(&view.keys)?;
         if view.fingerprint != keys.fingerprint().display().as_str() {
             return Err(Error::Integrity("the device fingerprint does not match its keys"));
@@ -222,12 +228,15 @@ impl<H: Http, C: Clock, E: Entropy> Api<H, C, E> {
             return Err(Error::Forbidden("a machine device cannot approve devices"));
         };
         let envelope = seal_identity_to_device(&mut self.rng(), &keys.enc, id, &view.device_id, mine)?;
-        self.submit(Call::post(&format!("/v1/device_requests/{user_code}/approve")), &ApproveRequest::User { envelope })
-            .await
+        self.submit(
+            Call::post(&format!("/v1/device_requests/{}/approve", segment(user_code)?)),
+            &ApproveRequest::User { envelope },
+        )
+        .await
     }
 
     pub async fn approve_machine_device(&mut self, user_code: &str, request: AppendLogRequest) -> Result<(), Error> {
         let body = ApproveRequest::Machine { entries: request.entries, wraps: request.wraps };
-        self.submit(Call::post(&format!("/v1/device_requests/{user_code}/approve")), &body).await
+        self.submit(Call::post(&format!("/v1/device_requests/{}/approve", segment(user_code)?)), &body).await
     }
 }

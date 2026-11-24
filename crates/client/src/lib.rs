@@ -1,3 +1,4 @@
+pub mod accounts;
 pub mod api;
 mod error;
 mod pins;

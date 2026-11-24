@@ -2279,6 +2279,7 @@ dependencies = [
  "secrets-server-app",
  "secrets-server-http",
  "secrets-store-tests",
+ "secrets-webauthn",
  "serde",
  "serde_json",
  "thiserror 2.0.21",
@@ -2405,7 +2406,18 @@ dependencies = [
 name = "secrets-web"
 version = "0.0.0"
 dependencies = [
+ "getrandom 0.4.3",
+ "js-sys",
  "leptos",
+ "secrets-api",
+ "secrets-client",
+ "secrets-core",
+ "serde",
+ "serde_json",
+ "wasm-bindgen",
+ "wasm-bindgen-futures",
+ "web-sys",
+ "zeroize",
 ]
 
 [[package]]

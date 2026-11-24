@@ -44,6 +44,12 @@ transport and database details; keep adapters free of rules.
 - No comments that repeat the code. Comment only a non-obvious reason.
 - Every cryptographic format has test vectors in `docs/test-vectors/`.
 
+## Web bundle
+
+`cargo xtask web --issuer URL --web URL` writes `target/web` (needs `wasm-bindgen-cli` with the version in `Cargo.lock`).
+`node crates/web/e2e/run.mjs` tests it in headless Chromium with a virtual passkey, the real server and the real CLI. It is
+not in CI yet.
+
 ## Tests
 
 - Tests are fast, independent and run in parallel (`cargo nextest run`). No shared state, no sleeps, no network, no

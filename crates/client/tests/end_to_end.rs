@@ -315,6 +315,18 @@ fn devices_log_in_work_and_lose_access() {
 }
 
 #[test]
+fn user_input_cannot_change_the_path() {
+    run(async {
+        let w = world();
+        let mut a = w.user(&Person::new(1)).await;
+        for bad in ["", "../me", "a/b", "a?b", "a%2fb", "a b"] {
+            assert!(matches!(a.api.device_request(bad).await, Err(Error::Invalid(_))), "{bad}");
+            assert!(matches!(a.api.user(bad).await, Err(Error::Invalid(_))), "{bad}");
+        }
+    });
+}
+
+#[test]
 fn environments() {
     run(async {
         let w = world();
@@ -442,5 +454,59 @@ fn a_malicious_server_is_caught() {
         assert!(integrity(&a.pairs(&id, &env).await), "another project's log");
         w.honest();
         assert_eq!(a.pairs(&id, &env).await.unwrap().len(), 2);
+    });
+}
+
+#[test]
+fn signup_and_login_with_a_passkey() {
+    use secrets_client::accounts::{CreatedPasskey, NewAccount, SignedPasskey, unlock};
+    run(async {
+        let w = world();
+        let passkey =
+            secrets_webauthn::testing::SoftAuthenticator::new(5, "secrets.example.com", "https://secrets.example.com")
+                .unwrap();
+        let api = |n: u8| {
+            Api::new(
+                w.wire.clone(),
+                Arc::clone(&w.clock),
+                w.random.clone(),
+                ISSUER.into(),
+                SigningKey::from_seed(&[n; 32]),
+            )
+        };
+        let invite = w.app.create_invite().await.unwrap();
+        let mut browser = api(70);
+        let options = browser.signup_start(&invite, "jane", "Jane Doe").await.unwrap();
+        let created = passkey.create(&options.challenge);
+        let prf = [7; 32];
+        let created = CreatedPasskey {
+            id: passkey.credential_id.clone(),
+            client_data_json: created.client_data_json,
+            attestation_object: created.attestation_object,
+            prf: zeroize::Zeroizing::new(prf),
+        };
+        let account = NewAccount::build(&w.random, &options, &created, [9; 32]).unwrap();
+        let session = browser.signup_finish(&account).await.unwrap();
+        let me = unlock(&session, &prf).unwrap();
+        assert_eq!(me.keys().public(), account.keys.public());
+        let new = browser.create_project(&me, "shop", "production").await.unwrap();
+
+        let mut later = api(71);
+        let ceremony = later.login_start().await.unwrap();
+        let got = passkey.get(&ceremony.challenge, 1);
+        let signed = SignedPasskey {
+            id: passkey.credential_id.clone(),
+            user_handle: options.user_id.as_bytes().to_vec(),
+            client_data_json: got.client_data_json,
+            authenticator_data: got.authenticator_data,
+            signature: got.signature,
+        };
+        let session = later.login_finish(&ceremony.ceremony, signed).await.unwrap();
+        assert_eq!(session.prf_salt, [9; 32]);
+        assert!(matches!(unlock(&session, &[8; 32]), Err(Error::Integrity(_))));
+        let identity = unlock(&session, &prf).unwrap();
+        let mut user = User { api: later, identity, pins: Pins::default() };
+        user.set(&new.id, &new.env, &[("A", Some("1"))]).await.unwrap();
+        assert_eq!(user.pairs(&new.id, &new.env).await.unwrap(), vec![pair("A", "1")]);
     });
 }

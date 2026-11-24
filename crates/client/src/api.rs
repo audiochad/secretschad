@@ -191,6 +191,15 @@ impl<H: Http, C: Clock, E: Entropy> Api<H, C, E> {
         }
     }
 
+    pub async fn public<B: Serialize, T: DeserializeOwned>(&mut self, path: &str, body: &B) -> Result<T, Error> {
+        let body = serde_json::to_vec(body).map_err(|_| Error::Response)?;
+        let res = self.attempt(Call::post(path), None, Some("application/json"), &body).await?;
+        if res.status == 200 {
+            return serde_json::from_slice(&res.body).map_err(|_| Error::Response);
+        }
+        Err(Error::Status { status: res.status, code: problem_code(&res).unwrap_or_default() })
+    }
+
     pub async fn renew(&mut self) -> Result<(), Error> {
         let device = self.device.ok_or(Error::OAuth("not_logged_in".into()))?;
         let url = format!("{}/oauth/token", self.issuer);
