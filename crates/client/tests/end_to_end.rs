@@ -510,3 +510,76 @@ fn signup_and_login_with_a_passkey() {
         assert_eq!(user.pairs(&new.id, &new.env).await.unwrap(), vec![pair("A", "1")]);
     });
 }
+
+#[test]
+fn a_new_client_rejects_a_project_the_server_invented() {
+    use secrets_core::log::{Head, RotateReason, SignedEntry, project_id, sign_entry};
+    run(async {
+        let w = world();
+        let (victim, fake) = (Person::new(1), Person::new(9));
+        let mut a = w.user(&victim).await;
+        let (id, env) = a.new_project().await;
+        a.set(&id, &env, &[("A", Some("real"))]).await.unwrap();
+
+        let forge = |id: &Id<ProjectKind>| {
+            let ek = EnvKey::from_bytes([0x66; 32]);
+            let at = EnvKeyRef { project: id, env: &env, epoch: 1 };
+            let fpr = fake.public().fingerprint();
+            let bodies = vec![
+                EntryBody::Genesis { project_name: "shop".into(), user_id: fake.id, identity_fpr: fpr, nonce: [5; 32] },
+                EntryBody::EnvCreate { env_id: env, env_name: "production".into() },
+                EntryBody::Rotate {
+                    env_id: env,
+                    epoch: 1,
+                    reason: RotateReason::Create,
+                    key_commitment: ek.commitment(at).unwrap(),
+                },
+                EntryBody::MemberAdd {
+                    user_id: victim.id,
+                    identity_fpr: victim.public().fingerprint(),
+                    role: Role::Owner,
+                },
+            ];
+            let mut head: Option<Head> = None;
+            let entries: Vec<SignedEntry> = bodies
+                .into_iter()
+                .map(|b| {
+                    let e = sign_entry(&w.clock, &fake.keys.sig, &fake.id, id, head, b).unwrap();
+                    head = Some(e.head().unwrap());
+                    e
+                })
+                .collect();
+            let mut rng = secrets_core::testing::SeqRng(3);
+            let sealed = wrap_env_key(&mut rng, &ek, at, &victim.id, &victim.public().enc).unwrap();
+            let keys = [&victim, &fake].map(|p| json!(secrets_api::PublicKeysDto::from(&p.public())));
+            let wrap = json!({ "env_id": env, "epoch": 1, "recipient": { "kind": "user", "id": victim.id }, "sealed": sealed });
+            (json!({ "entries": entries }), json!({ "keys": keys }), json!({ "wraps": [wrap] }))
+        };
+        let serve = |log: Value, keys: Value, wraps: Value| {
+            w.tamper(move |p, v| {
+                if p.ends_with("/log") {
+                    *v = log.clone();
+                } else if p.ends_with("/keys") {
+                    *v = keys.clone();
+                } else if p.ends_with("/wraps") {
+                    *v = wraps.clone();
+                } else if p.ends_with("/secrets") {
+                    *v = json!({ "records": [] });
+                }
+            });
+        };
+        a.pins = Pins::default();
+        let (log, keys, wraps) = forge(&id);
+        serve(log, keys, wraps);
+        assert!(integrity(&a.pairs(&id, &env).await), "read");
+        assert!(matches!(a.set(&id, &env, &[("NEW", Some("secret"))]).await, Err(Error::Integrity(_))), "write");
+
+        let honest_id = project_id(&fake.id, &fake.public().fingerprint(), &[5; 32]).unwrap();
+        let (log, keys, wraps) = forge(&honest_id);
+        serve(log, keys, wraps);
+        a.pins = Pins::default();
+        assert!(a.pairs(&honest_id, &env).await.is_ok(), "the forgery is otherwise well formed");
+        a.pins = Pins::default();
+        assert!(integrity(&a.pairs(&id, &env).await), "and is still refused under the real ID");
+    });
+}

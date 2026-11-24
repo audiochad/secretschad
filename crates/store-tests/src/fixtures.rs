@@ -14,7 +14,8 @@ use secrets_server_app::{App, MemoryReplayGuard, Ports, Principal, Random, Setti
 use crate::MemStore;
 
 pub const CLOCK: FixedClock = FixedClock(UnixTime(1_795_464_840));
-pub const PROJECT: Id<Project> = Id::from_bytes([10; 16]);
+pub const PROJECT: Id<Project> =
+    Id::from_bytes([0x34, 0xfd, 0x76, 0x1e, 0xfa, 0xf9, 0x63, 0xe3, 0xc2, 0x34, 0xc4, 0x91, 0xfa, 0x2d, 0xb7, 0x12]);
 pub const ENV: Id<Env> = Id::from_bytes([20; 16]);
 pub const ENV2: Id<Env> = Id::from_bytes([21; 16]);
 pub const DEVICE: Id<Device> = Id::from_bytes([30; 16]);
@@ -90,6 +91,7 @@ pub fn new_project(owner: &Person, project: &Id<Project>) -> (Vec<SignedEntry>, 
                 project_name: "app".into(),
                 user_id: owner.id,
                 identity_fpr: owner.public().fingerprint(),
+                nonce: [0; 32],
             },
             EntryBody::EnvCreate { env_id: ENV, env_name: "production".into() },
             EntryBody::Rotate {

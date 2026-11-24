@@ -32,7 +32,8 @@ fn people() -> People {
 }
 
 const CLOCK: FixedClock = FixedClock(UnixTime(1_795_464_840));
-const PROJECT: Id<Project> = Id::from_bytes([10; 16]);
+const PROJECT: Id<Project> =
+    Id::from_bytes([0x34, 0xfd, 0x76, 0x1e, 0xfa, 0xf9, 0x63, 0xe3, 0xc2, 0x34, 0xc4, 0x91, 0xfa, 0x2d, 0xb7, 0x12]);
 const ENV: Id<Env> = Id::from_bytes([20; 16]);
 const ENV2: Id<Env> = Id::from_bytes([21; 16]);
 const DEVICE: Id<Device> = Id::from_bytes([30; 16]);
@@ -52,7 +53,11 @@ fn sign(by: &Person, prev: Option<Head>, body: EntryBody) -> SignedEntry {
 }
 
 fn genesis(by: &Person) -> SignedEntry {
-    sign(by, None, EntryBody::Genesis { project_name: "app".into(), user_id: by.id, identity_fpr: by.fpr() })
+    sign(
+        by,
+        None,
+        EntryBody::Genesis { project_name: "app".into(), user_id: by.id, identity_fpr: by.fpr(), nonce: [0; 32] },
+    )
 }
 
 impl Log {
@@ -170,13 +175,19 @@ fn genesis_rules() {
     let mut e = ok;
     e.entry.seq = 2;
     assert_eq!(ProjectState::genesis(&e, dir.as_slice()).err(), Some(LogError::Chain.into()));
-    let other =
-        sign(&p.b, None, EntryBody::Genesis { project_name: "app".into(), user_id: p.a.id, identity_fpr: p.a.fpr() });
+    let other = sign(
+        &p.b,
+        None,
+        EntryBody::Genesis { project_name: "app".into(), user_id: p.a.id, identity_fpr: p.a.fpr(), nonce: [0; 32] },
+    );
     assert_eq!(ProjectState::genesis(&other, dir.as_slice()).err(), Some(LogError::Inconsistent.into()));
     let unknown = genesis(&p.b);
     assert_eq!(ProjectState::genesis(&unknown, dir.as_slice()).err(), Some(LogError::UnknownKey.into()));
-    let bad_name =
-        sign(&p.a, None, EntryBody::Genesis { project_name: "App".into(), user_id: p.a.id, identity_fpr: p.a.fpr() });
+    let bad_name = sign(
+        &p.a,
+        None,
+        EntryBody::Genesis { project_name: "App".into(), user_id: p.a.id, identity_fpr: p.a.fpr(), nonce: [0; 32] },
+    );
     assert_eq!(ProjectState::genesis(&bad_name, dir.as_slice()).err(), Some(Error::InvalidName));
     let not_genesis = sign(&p.a, None, EntryBody::ProjectRename { project_name: "x".into() });
     assert_eq!(ProjectState::genesis(&not_genesis, dir.as_slice()).err(), Some(LogError::Chain.into()));
@@ -606,4 +617,23 @@ fn env_keys_must_match_the_signed_commitment() {
     assert_eq!(log.state.check_env_key(&ENV, 1, &key), Err(Error::Integrity));
     assert_eq!(log.state.check_env_key(&ENV, 3, &key), Err(Error::Integrity));
     assert_eq!(log.state.check_env_key(&ENV2, 2, &key), Err(Error::Integrity));
+}
+
+#[test]
+fn the_project_id_is_bound_to_its_first_owner() {
+    let p = people();
+    assert_eq!(project_id(&p.a.id, &p.a.fpr(), &[0; 32]), Ok(PROJECT));
+    assert_ne!(project_id(&p.b.id, &p.a.fpr(), &[0; 32]), Ok(PROJECT));
+    assert_ne!(project_id(&p.a.id, &p.b.fpr(), &[0; 32]), Ok(PROJECT));
+    assert_ne!(project_id(&p.a.id, &p.a.fpr(), &[1; 32]), Ok(PROJECT));
+    let dir = [p.a.keys.public(), p.b.keys.public()];
+    let forge = |by: &Person, user_id, identity_fpr, nonce| {
+        let body = EntryBody::Genesis { project_name: "app".into(), user_id, identity_fpr, nonce };
+        ProjectState::genesis(&sign(by, None, body), dir.as_slice()).err()
+    };
+    assert_eq!(forge(&p.a, p.a.id, p.a.fpr(), [0; 32]), None);
+    assert_eq!(forge(&p.b, p.b.id, p.b.fpr(), [0; 32]), Some(LogError::Project.into()), "another owner");
+    assert_eq!(forge(&p.a, p.a.id, p.a.fpr(), [1; 32]), Some(LogError::Project.into()), "another nonce");
+    let own_id = Person { id: p.a.id, keys: KeyPair::from_secret_bytes(&p.b.keys.secret_bytes()) };
+    assert_eq!(forge(&own_id, p.a.id, p.b.fpr(), [0; 32]), Some(LogError::Project.into()), "another key");
 }

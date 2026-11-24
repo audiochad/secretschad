@@ -420,7 +420,7 @@ Entry types and bodies:
 
 | Type | Body | Who may author |
 |---|---|---|
-| `genesis` | `project_name`, creator `user_id`, creator `identity_fpr` | Any user (creates the project) |
+| `genesis` | `project_name`, creator `user_id`, creator `identity_fpr`, `nonce` (32 random bytes) | Any user (creates the project) |
 | `member_add` | `user_id`, `identity_fpr`, `role` | Owner |
 | `member_role` | `user_id`, `role` | Owner (an owner may not demote the last owner) |
 | `member_remove` | `user_id`, `rotations` (see below) | Owner (another member); or the member itself (leave). Never the last owner. |
@@ -435,6 +435,12 @@ Entry types and bodies:
 Field encodings: fingerprints (`identity_fpr`, `device_fpr`) are the 20 fingerprint bytes in base64url; `prev_hash` is
 base64url; `project_name` and `env_name` match `^[a-z0-9][a-z0-9_-]{0,63}$`; `created_at` is whole-second UTC
 (`YYYY-MM-DDTHH:MM:SSZ`). The entry hash is `SHA-256(JCS(entry including sig))`.
+
+**The project ID is bound to its first owner:** `project_id` is the first 16 bytes of
+`SHA-256(AAD("secrets/v1/project-id", user_id, identity_fpr, nonce))` over the genesis fields (`identity_fpr` and
+`nonce` as raw bytes). The server and every client MUST check it. A server can therefore not invent a log for a project
+ID that a client got from a source it trusts (a project file, a flag, a device scope). It can still list an invented
+project under a familiar *name*, so clients MUST store and use IDs after the first lookup.
 
 `rotations` lists `{env_id, epoch}` for each environment the removed party could read, in the order the environments
 were created, each with the epoch after the current one:
@@ -647,7 +653,9 @@ On success:
 }
 ```
 
-The device then fetches its key material (`GET /v1/me/keys`) and verifies it. The response has `device_id`,
+The device then fetches its key material (`GET /v1/me/keys`) and verifies it. The envelope that holds the identity key is
+not authenticated: the server could seal an identity of its own. A client MUST therefore make the user enter the
+identity fingerprint that the approving browser shows, and compare it, before it stores anything. No flag skips this. The response has `device_id`,
 `device_name`, `user_id` (user devices) and `envelope` (the identity key sealed to the device, user devices only).
 A machine device lists its projects with `GET /v1/projects` and fetches its EK wraps per project.
 

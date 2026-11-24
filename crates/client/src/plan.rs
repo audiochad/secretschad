@@ -4,7 +4,8 @@ use secrets_core::envelope::{EnvKey, EnvKeyRef, wrap_env_key};
 use secrets_core::id::{Device, Env, Id, Project as ProjectKind, Secret as SecretKind, User};
 use secrets_core::keys::{KeyPair, PublicKeys};
 use secrets_core::log::{
-    Access, EntryBody, EnvStatus, Head, ProjectState, Role, RotateReason, Rotation, SignedEntry, replay, sign_entry,
+    Access, EntryBody, EnvStatus, Head, NONCE_LEN, ProjectState, Role, RotateReason, Rotation, SignedEntry, project_id,
+    replay, sign_entry,
 };
 use secrets_core::ports::Clock;
 use secrets_core::record::{EnvSubkeys, RecordContext, Writer, seal_record};
@@ -121,12 +122,14 @@ pub fn create_project<R: CryptoRng, C: Clock>(
     name: &str,
     env_name: &str,
 ) -> Result<NewProject, Error> {
-    let id = Id::random(rng);
+    let mut nonce = [0; NONCE_LEN];
+    rng.fill_bytes(&mut nonce);
+    let public = owner.keys.public();
+    let id = project_id(owner.id, &public.fingerprint(), &nonce)?;
     let env = Id::random(rng);
     let f = fresh(rng, &env, 1);
-    let public = owner.keys.public();
     let bodies = vec![
-        EntryBody::Genesis { project_name: name.into(), user_id: *owner.id, identity_fpr: public.fingerprint() },
+        EntryBody::Genesis { project_name: name.into(), user_id: *owner.id, identity_fpr: public.fingerprint(), nonce },
         EntryBody::EnvCreate { env_id: env, env_name: env_name.into() },
         rotate_body(&id, &f, RotateReason::Create)?,
     ];

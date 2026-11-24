@@ -4,7 +4,7 @@ use secrets_core::fingerprint::Fingerprint;
 use secrets_core::id::{Device, Env, Id, Project, Secret, User};
 use secrets_core::jose::{DpopRequest, access_token_hash, bearer_assertion, dpop_proof, jwk_thumbprint};
 use secrets_core::keys::{KeyPair, PublicKeys, Purpose};
-use secrets_core::log::{Access, EntryBody, Head, RotateReason, Rotation, SignedEntry, replay, sign_entry};
+use secrets_core::log::{Access, EntryBody, Head, RotateReason, Rotation, SignedEntry, project_id, replay, sign_entry};
 use secrets_core::ports::{FixedClock, UnixTime};
 use secrets_core::record::{EnvSubkeys, RecordContext, Writer, seal_record};
 use secrets_core::recovery::RecoveryKey;
@@ -248,11 +248,9 @@ fn build_log() -> Option<Value> {
     let (a, b): (Id<User>, Id<User>) = (Id::from_bytes(seq::<16>(1)), Id::from_bytes(seq::<16>(2)));
     let dev: Id<Device> = Id::from_bytes(seq::<16>(6));
     let (prod, staging): (Id<Env>, Id<Env>) = (Id::from_bytes(seq::<16>(4)), Id::from_bytes(seq::<16>(7)));
-    let mut log = LogBuilder {
-        project: Id::from_bytes(seq::<16>(3)),
-        clock: FixedClock(UnixTime(1_795_464_840)),
-        entries: Vec::new(),
-    };
+    let nonce = seq::<32>(0xe0);
+    let project_id = project_id(&a, &owner.public().fingerprint(), &nonce).ok()?;
+    let mut log = LogBuilder { project: project_id, clock: FixedClock(UnixTime(1_795_464_840)), entries: Vec::new() };
     let fpr = |k: &KeyPair| k.public().fingerprint();
     let env_key = |env: &Id<Env>, epoch: u32| {
         let mut bytes = seq::<32>(0x30);
@@ -260,13 +258,16 @@ fn build_log() -> Option<Value> {
         bytes[1] = u8::try_from(epoch).unwrap_or(0);
         EnvKey::from_bytes(bytes)
     };
-    let project_id = Id::from_bytes(seq::<16>(3));
     let commit = |env: &Id<Env>, epoch: u32| {
         env_key(env, epoch).commitment(EnvKeyRef { project: &project_id, env, epoch }).unwrap_or_default()
     };
     let rotate =
         |env_id, epoch, reason| EntryBody::Rotate { env_id, epoch, reason, key_commitment: commit(&env_id, epoch) };
-    log.push(&owner, a, EntryBody::Genesis { project_name: "app".into(), user_id: a, identity_fpr: fpr(&owner) })?;
+    log.push(
+        &owner,
+        a,
+        EntryBody::Genesis { project_name: "app".into(), user_id: a, identity_fpr: fpr(&owner), nonce },
+    )?;
     log.push(&owner, a, EntryBody::EnvCreate { env_id: prod, env_name: "production".into() })?;
     log.push(&owner, a, rotate(prod, 1, RotateReason::Create))?;
     log.push(
@@ -347,8 +348,20 @@ pub fn jose() -> Value {
     })
 }
 
+fn sorted(value: &Value) -> Value {
+    match value {
+        Value::Object(map) => {
+            let mut entries: Vec<(&String, &Value)> = map.iter().collect();
+            entries.sort_unstable_by_key(|(k, _)| *k);
+            Value::Object(entries.into_iter().map(|(k, v)| (k.clone(), sorted(v))).collect())
+        }
+        Value::Array(items) => Value::Array(items.iter().map(sorted).collect()),
+        other => other.clone(),
+    }
+}
+
 pub fn render(value: &Value) -> String {
-    let mut out = serde_json::to_string_pretty(value).unwrap_or_default();
+    let mut out = serde_json::to_string_pretty(&sorted(value)).unwrap_or_default();
     out.push('\n');
     out
 }

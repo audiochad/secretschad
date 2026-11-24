@@ -61,7 +61,7 @@ function cli(args, input = "") {
 }
 function cliLive(args) {
   const c = spawn(bin("secrets-chad"), args, { cwd: dir, env: { PATH: process.env.PATH, XDG_CONFIG_HOME: join(dir, "cfg"), SECRETS_HOST: WEB } });
-  const s = { err: "", code: null }; c.stderr.on("data", (d) => (s.err += d)); c.on("exit", (x) => (s.code = x)); children.push(c); return s;
+  const s = { err: "", code: null, stdin: c.stdin }; c.stderr.on("data", (d) => (s.err += d)); c.on("exit", (x) => (s.code = x)); children.push(c); return s;
 }
 
 try {
@@ -107,8 +107,15 @@ try {
   assert.equal(await page.text("#device-fingerprint"), device); assert.equal(await page.text("#device-name"), "laptop");
   assert.equal(await page.text("#device-scope"), "your full account");
   await page.click("#approve"); await page.has("#approved");
-  await until("cli login", () => login.code !== null);
-  assert.equal(login.code, 0, login.err); assert.ok(login.err.includes("Identity fingerprint: " + fingerprint));
+  const asked = (n) => until("fingerprint prompt " + n, () => login.err.split("from the browser: ").length > n);
+  await asked(1); login.stdin.write("yes\n"); await asked(2); login.stdin.write(fingerprint.toLowerCase() + "\n");
+  await until("cli login", () => login.code !== null); assert.equal(login.code, 0, login.err);
+
+  const wrong = cliLive(["--yes", "login", "--name", "other"]);
+  const code0 = (await until("user code", () => wrong.err.match(/code ([A-Z]{4}-[A-Z]{4})/)))[1];
+  await page.go(`${WEB}/device?user_code=${code0}`); await page.click("#login"); await page.has("#fingerprint"); await page.click("#show"); await page.click("#approve"); await page.has("#approved");
+  await until("prompt", () => wrong.err.includes("from the browser: ")); wrong.stdin.end();
+  await until("refused", () => wrong.code !== null); assert.equal(wrong.code, 6, "--yes does not skip the identity check");
   console.log("device login ok");
 
   const made = cli(["project", "create", "shop", "--env", "production"]); assert.equal(made.code, 0, made.err);

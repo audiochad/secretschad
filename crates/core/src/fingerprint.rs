@@ -31,6 +31,16 @@ impl Fingerprint {
         &self.0
     }
 
+    pub fn matches_text(&self, text: &str) -> bool {
+        let skip = |c: &u8| *c == b'-' || c.is_ascii_whitespace();
+        let typed = text.bytes().filter(|c| !skip(c)).map(|c| match c.to_ascii_uppercase() {
+            b'O' => b'0',
+            b'I' | b'L' => b'1',
+            c => c,
+        });
+        typed.eq(self.display().as_str().bytes().filter(|c| *c != b'-'))
+    }
+
     pub fn display(&self) -> FingerprintBuf {
         let mut buf = [b'-'; DISPLAY_LEN];
         for i in 0..GROUPS * GROUP_LEN {
@@ -79,6 +89,25 @@ impl<'de> serde::Deserialize<'de> for Fingerprint {
 mod tests {
     use super::*;
     use proptest::prelude::*;
+
+    #[test]
+    fn typed_fingerprints() {
+        let f = Fingerprint::from_bytes([0x5a; LEN]);
+        let text = std::string::String::from(f.display().as_str());
+        assert!(f.matches_text(&text));
+        assert!(f.matches_text(&std::format!(" {}\n", text.to_lowercase().replace('-', " "))));
+        assert!(Fingerprint::from_bytes([0; LEN]).matches_text(&"O".repeat(32)));
+        for bad in ["", "-", &text[1..], &std::format!("{text}0"), &text[..text.len() - 1], "y", "yes"] {
+            assert!(!f.matches_text(bad), "{bad}");
+        }
+        for i in 0..text.len() {
+            let mut other = text.clone().into_bytes();
+            if other[i] != b'-' {
+                other[i] = if other[i] == b'7' { b'8' } else { b'7' };
+                assert!(!f.matches_text(core::str::from_utf8(&other).unwrap()), "{i}");
+            }
+        }
+    }
 
     fn reference_display(bytes: &[u8; LEN]) -> std::string::String {
         let mut bits = std::vec::Vec::new();

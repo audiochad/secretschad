@@ -5,6 +5,7 @@ use alloc::vec::Vec;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
+use crate::encoding::aad;
 use crate::envelope::{COMMITMENT_LEN, EnvKey, EnvKeyRef};
 use crate::fingerprint::Fingerprint;
 use crate::id::{Device, Env, Id, Project, User};
@@ -15,6 +16,14 @@ use crate::time::rfc3339;
 use crate::{Error, LogError};
 
 pub const MAX_LABEL_LEN: usize = 64;
+pub const NONCE_LEN: usize = 32;
+
+pub fn project_id(owner: &Id<User>, identity_fpr: &Fingerprint, nonce: &[u8; NONCE_LEN]) -> Result<Id<Project>, Error> {
+    let input = aad(b"secrets/v1/project-id", &[owner.encode().as_str().as_bytes(), identity_fpr.as_bytes(), nonce])?;
+    let digest: [u8; HASH_LEN] = Sha256::digest(input).into();
+    let (id, _) = digest.split_first_chunk().ok_or(Error::InvalidLength)?;
+    Ok(Id::from_bytes(*id))
+}
 
 pub fn validate_label(label: &str) -> Result<(), Error> {
     let bytes = label.as_bytes();
@@ -66,6 +75,8 @@ pub enum EntryBody {
         project_name: String,
         user_id: Id<User>,
         identity_fpr: Fingerprint,
+        #[serde(with = "crate::serde_b64::array")]
+        nonce: [u8; NONCE_LEN],
     },
     MemberAdd {
         user_id: Id<User>,
@@ -291,13 +302,14 @@ pub fn replay<D: KeyDirectory + ?Sized>(entries: &[SignedEntry], dir: &D) -> Res
 impl ProjectState {
     pub fn genesis<D: KeyDirectory + ?Sized>(entry: &SignedEntry, dir: &D) -> Result<Self, Error> {
         let e = &entry.entry;
-        let EntryBody::Genesis { project_name, user_id, identity_fpr } = &e.body else {
+        let EntryBody::Genesis { project_name, user_id, identity_fpr, nonce } = &e.body else {
             return Err(LogError::Chain.into());
         };
         check(e.seq == 1 && e.prev_hash.is_none(), LogError::Chain)?;
         check(e.author == *user_id, LogError::Inconsistent)?;
         validate_label(project_name)?;
         verify(dir, identity_fpr, entry)?;
+        check(project_id(user_id, identity_fpr, nonce)? == e.project_id, LogError::Project)?;
         let writer = Writer::User(*user_id);
         Ok(Self {
             project: e.project_id,

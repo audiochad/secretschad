@@ -4,6 +4,7 @@ use std::time::Duration;
 
 use secrets_client::plan::{self, Opened, Owner, Trigger};
 use secrets_client::{Api, DeviceCredential, DeviceParams, EnvKeys, Identity, Pins, Poll, Project, Secret, Session};
+use secrets_core::fingerprint::Fingerprint;
 use secrets_core::id::{Device, Env, Id, Project as ProjectKind};
 use secrets_core::log::{Access, EnvStatus, Role};
 use secrets_core::ports::Clock;
@@ -261,6 +262,27 @@ async fn begin(host: &str, scope: &str, name: &str) -> Result<(CliApi, secrets_c
     Ok(Api::begin_login(net, SystemClock, OsEntropy, doc.issuer.into_owned(), params).await?)
 }
 
+fn check_identity(received: &Fingerprint) -> Result<()> {
+    say("This device received an identity key. To be sure that it is yours and not one the server made,");
+    say("copy the identity fingerprint that the browser shows.");
+    for _ in 0..3 {
+        write!(std::io::stderr(), "Identity fingerprint from the browser: ").ok();
+        let mut line = String::new();
+        let read = std::io::stdin().read_line(&mut line).map_err(|_| Failure::new(1, "cannot read the answer"))?;
+        if received.matches_text(&line) {
+            return Ok(());
+        }
+        if read == 0 {
+            break;
+        }
+        say("It does not match.");
+    }
+    Err(Failure::new(
+        6,
+        "the identity fingerprint does not match. Nothing was stored. Do not use this device until you know why.",
+    ))
+}
+
 async fn login<F: Fn(&str) -> Option<String>>(ctx: &Ctx<'_, F>, name: Option<&str>) -> Result<()> {
     let host = ctx.host()?;
     let fallback = ctx.var("HOSTNAME").unwrap_or_else(|| "device".into());
@@ -272,8 +294,7 @@ async fn login<F: Fn(&str) -> Option<String>>(ctx: &Ctx<'_, F>, name: Option<&st
     let Identity::User { .. } = &session.identity else {
         return Err(Failure::new(6, "the server did not log in a user"));
     };
-    say(&format!("Identity fingerprint: {}", session.identity.keys().public().fingerprint()));
-    ctx.confirm("Does the browser show the same identity fingerprint?")?;
+    check_identity(&session.identity.keys().public().fingerprint())?;
     ctx.store.save_device(&device.to_string(), &credential.encode()?)?;
     let mut config = ctx.store.config()?;
     config.hosts.insert(host.clone(), HostConfig { issuer: credential.issuer.clone(), device: device.to_string() });
