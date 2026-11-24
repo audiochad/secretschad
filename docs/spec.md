@@ -48,7 +48,7 @@ The key words MUST, MUST NOT, SHOULD, SHOULD NOT and MAY are used as described i
    with passkeys (WebAuthn Level 3).
 6. **Easy to use in deploys.** One CLI call runs a command with secrets in its environment, or writes them to a `.env`
    or JSON file, or merges them into an existing file.
-7. **Self-hostable.** One server binary, SQLite, a static web app. Any client can point at any compliant server.
+7. **Self-hostable.** One server binary, an embedded SQLite database or a PostgreSQL server, a static web app. Any client can point at any compliant server.
 8. **Open protocol.** This spec is precise enough for an independent compatible implementation. The reference
    implementation (this repo) is the source of truth where the two disagree, until the spec is fixed.
 9. **Small and fast.** A small VM (1 vCPU, 1 GB RAM) serves hundreds of users. A bulk read of an environment
@@ -65,7 +65,8 @@ The key words MUST, MUST NOT, SHOULD, SHOULD NOT and MAY are used as described i
 - Workload identity federation (for example CI OIDC tokens). CI uses an exported machine-device credential
   ([§7.6](#76-device-credential-storage)).
 - Secret references (a value that points at another secret). Each value is plain text.
-- High availability. One server process with one SQLite database.
+- High availability. One server process per database. (PostgreSQL can be made highly available on its own, but the
+  server does not coordinate several processes.)
 
 ---
 
@@ -103,7 +104,7 @@ The key words MUST, MUST NOT, SHOULD, SHOULD NOT and MAY are used as described i
 
 | Adversary | Can | Cannot (guaranteed by design) |
 |---|---|---|
-| **Stolen database or backup** (SQLite file, backup replica in object storage, disk snapshot) | Read metadata: user handles and display names, project and environment names, secret IDs and counts, version counts, ciphertext sizes, timestamps, public keys, audit log. | Read any secret name or value, or any private key. Use any credential (tokens are stored hashed; device auth needs private keys the server never has). |
+| **Stolen database or backup** (database files or dump, backup replica in object storage, disk snapshot) | Read metadata: user handles and display names, project and environment names, secret IDs and counts, version counts, ciphertext sizes, timestamps, public keys, audit log. | Read any secret name or value, or any private key. Use any credential (tokens are stored hashed; device auth needs private keys the server never has). |
 | **Network or CDN** (TLS-terminating proxy, tunnel provider) | See the same metadata as above, in transit. Drop or delay requests. | Read secret values. Replay requests (DPoP proofs are bound to method, URL, time, token, and a server nonce). |
 | **Malicious or compromised server** (root on the host) | Everything above. Refuse service. Withhold new versions from a client that has not seen them (freeze). Serve stale data to a client with no local state. Offer a wrong public key for a user being invited (mitigated by fingerprints, see below). | Read secret values. Add a member, device or grant (needs an owner signature). Forge or alter a secret value (needs a writer signature). Roll back a client that has seen a newer state (detected by the client's cached log head and versions). |
 | **Compromised web app hosting** (whoever can change the JS/WASM served to browsers) | Steal keys from users who log in while the hosting is compromised. | Nothing for CLI-only users. This is why the recommended deployment serves the web app from a host separate from the API server; see [§4.3](#43-recommended-deployment). |
@@ -134,7 +135,7 @@ The key words MUST, MUST NOT, SHOULD, SHOULD NOT and MAY are used as described i
 ```
 ┌──────────────┐  HTTPS (DPoP)   ┌─────────────────────────┐
 │ CLI          │────────────────▶│ secrets-server          │
-│ (secrets)    │                 │  public listener        │──▶ SQLite (WAL) ──▶ replication ──▶ object storage
+│ (secrets)    │                 │  public listener        │──▶ storage: SQLite or PostgreSQL ──▶ backups
 └──────────────┘                 │  admin listener         │
 ┌──────────────┐  HTTPS (DPoP)   │                         │
 │ Web app      │────────────────▶│                         │
@@ -148,7 +149,9 @@ The key words MUST, MUST NOT, SHOULD, SHOULD NOT and MAY are used as described i
 
 - **`secrets-core`** (Rust library, compiles to native and `wasm32-unknown-unknown`): all cryptography, encodings,
   project log validation, request signing. The CLI, the web app and the server use the same crate.
-- **`secrets-server`** (Rust binary): HTTP API, WebAuthn verification, OAuth endpoints, storage, admin panel. It
+- **`secrets-server`** (Rust binary): HTTP API, WebAuthn verification, OAuth endpoints, storage, admin panel. The
+  storage backend is SQLite or PostgreSQL, chosen at build time (cargo features) and at run time (`database` URL); see
+  [§14.2](#142-storage). It
   stores ciphertext, public keys and signed records, and validates signatures and rules. It never needs a private key
   of any user, device or environment, and it has no secret configuration of its own (see [§14.5](#145-server-secrets)).
 - **`secrets`** (Rust binary, the CLI): login, device enrollment, read/write, export, run, owner actions.
@@ -198,7 +201,8 @@ The web origin and the API origin MAY be the same (the server can serve the web 
   overlay network with HTTPS).
 - The web app is a release bundle from this repo, served by a static host or CDN at the web origin, with the
   deployment's `config.json` and discovery document added ([§12.3](#123-runtime-configuration)).
-- A SQLite replication tool (for example Litestream) copies the database to object storage
+- Storage is the embedded SQLite backend, and a SQLite replication tool (for example Litestream) copies the database
+  to object storage. A deployment that already runs PostgreSQL can use it instead, with its own backups
   ([§14.2](#142-storage)).
 
 Two reasons to host the web app separately from the API server:
@@ -1087,7 +1091,7 @@ register the first admin passkey and link it to a user handle. It also prints a 
 | Delete a user | Only when the user is in no project, or after a 30-day disable. |
 | Start a reset invite for a user who lost all passkeys | [§9.6](#96-account-reset). |
 | Set quotas (instance defaults, per user) | |
-| View instance audit log, server version, database size, replication status | Replication status from Litestream's metrics, if configured. |
+| View instance audit log, server version, storage backend, database size, replication status | Replication status from Litestream's metrics, if configured (SQLite only). |
 
 The admin panel cannot approve devices, add members, read secret names, or see envelopes, wraps or records.
 
@@ -1103,7 +1107,8 @@ variables:
 ```toml
 public_listen = "127.0.0.1:8470"
 admin_listen  = "127.0.0.1:8471"
-database      = "/var/lib/secrets/secrets.db"
+database      = "sqlite:///var/lib/secrets/secrets.db"   # or "postgres:///secrets?host=/run/postgresql"
+database_password_file = ""             # PostgreSQL password auth only; see §14.5
 
 issuer        = "https://secrets-api.example.com"   # public URL of the API; used for htu and aud checks
 web_origins   = ["https://secrets.example.com"]     # CORS and WebAuthn origins
@@ -1125,14 +1130,50 @@ The server refuses to start if `admin_listen` binds a non-loopback, non-private 
 
 ### 14.2 Storage
 
-- SQLite (bundled through `rusqlite`), one file.
-- Pragmas: `journal_mode=WAL`, `synchronous=NORMAL`, `foreign_keys=ON`, `busy_timeout=5000`.
-- The server does not run `wal_checkpoint(TRUNCATE)` or `VACUUM` on its own, so Litestream can manage checkpoints.
-- One writer connection behind a single async task; a pool of read connections (default 4). All SQLite calls run on
-  blocking threads.
-- Migrations are embedded and run at startup in a transaction. The schema version is in `PRAGMA user_version`.
-- Backups: any tool that copies a SQLite WAL database consistently. Litestream is one such tool. Backups
-  contain no plaintext secrets and no credentials (see [§3](#3-threat-model)).
+The protocol does not depend on a database engine. A storage backend MUST provide:
+
+1. **Atomic transactions over many rows.** A log append commits its entries, EK wraps, re-encrypted records and audit
+   rows together, or nothing ([§9.4](#94-removal-and-mandatory-rotation)). A batch secret write is atomic.
+2. **Serialized appends per project.** Two concurrent appends to one project's log cannot both commit the same `seq`.
+   The losing request gets `409` and retries on the new head.
+3. **Uniqueness:** `(project_id, seq)` for log entries, `(env_id, secret_id, version)` for records,
+   `(env_id, name_hmac)` for the latest record of each live secret, the user handle, and every token, device-code and
+   user-code hash. A violated constraint maps to `409` (or to a new random value, for server-generated codes).
+4. **Durability** of a commit before the server answers.
+5. **Read-your-writes** for a client that reads after its own write.
+
+Every backend passes the same conformance test suite.
+
+Backends in this repo:
+
+| Backend | Cargo feature | `database` URL | Notes |
+|---|---|---|---|
+| SQLite (default) | `sqlite` | `sqlite:///path/to/secrets.db` | Bundled through `rusqlite`; one file. |
+| PostgreSQL | `postgres` | `postgres://…` (libpq-style URL, no password in it) | Through `tokio-postgres`, TLS through rustls. PostgreSQL 15 or later. |
+
+A release binary includes both. The server refuses to start if the URL scheme names a backend it was built without.
+
+**SQLite:**
+
+- Pragmas: `journal_mode=WAL`, `synchronous=FULL`, `foreign_keys=ON`, `busy_timeout=5000`.
+- The server does not run `wal_checkpoint(TRUNCATE)` or `VACUUM` on its own, so a replication tool can manage
+  checkpoints.
+- One writer connection behind a single task, which serializes appends; a pool of read connections (default 4). All
+  SQLite calls run on blocking threads.
+- Backups: any tool that copies a SQLite WAL database consistently. Litestream is one such tool.
+
+**PostgreSQL:**
+
+- A connection pool (default 8). Log appends lock the project row (`SELECT … FOR UPDATE`) and run at
+  `READ COMMITTED`; the uniqueness constraints are the final guard.
+- The server needs a database it owns (it creates its tables in the `secrets` schema).
+- Backups are the operator's job (for example `pg_dump`, or WAL archiving).
+
+**Both:**
+
+- Migrations are embedded per backend and run at startup in a transaction. The schema version is stored in the
+  database (`PRAGMA user_version` for SQLite, a `schema_version` table for PostgreSQL).
+- Backups and dumps contain no plaintext secrets and no credentials (see [§3](#3-threat-model)).
 
 ### 14.3 Limits and abuse controls
 
@@ -1171,6 +1212,10 @@ The server needs no secret key material: tokens and device codes are stored as S
 DPoP verification use public keys. The only sensitive files are the database (metadata) and the bootstrap links it
 prints. A deployment needs no KMS or secret store for the server.
 
+The one exception is a PostgreSQL password. Prefer authentication without one (a Unix socket with `peer`
+authentication, or a client certificate). With password authentication, put the password in a file named by
+`database_password_file` (mode `0600`), never in the `database` URL or the environment.
+
 ### 14.6 Process hardening (recommended systemd settings)
 
 `User=` a dedicated user, `NoNewPrivileges=yes`, `ProtectSystem=strict`, `ReadWritePaths=/var/lib/secrets`,
@@ -1188,8 +1233,14 @@ prints. A deployment needs no KMS or secret store for the server.
 ```
 Cargo.toml                 # workspace
 crates/
-  core/                    # secrets-core: crypto, encodings, log validation, DPoP, API types (no I/O)
-  server/                  # secrets-server
+  core/                    # secrets-core: crypto, encodings, log validation, DPoP (no I/O)
+  api/                     # secrets-api: HTTP request and response types shared by server, CLI and web (no I/O)
+  server-app/              # application layer: use cases and the ports they need (Store, Clock, Rng, …); no I/O
+  store-tests/             # conformance test suite that every Store adapter runs
+  store-sqlite/            # Store adapter: SQLite
+  store-postgres/          # Store adapter: PostgreSQL
+  server-http/             # HTTP adapter: routes, extractors, DPoP and auth middleware, error mapping
+  server/                  # secrets-server: composition root (config, wiring, listeners, binary)
   cli/                     # secrets (CLI)
   web/                     # Leptos web app (wasm32)
   test-vectors/            # generator and checker for docs/test-vectors/
@@ -1200,12 +1251,18 @@ deploy/                    # sample systemd unit, sample config, sample Litestre
 xtask/                     # build helpers (web bundle, release packaging)
 ```
 
+The server follows a ports-and-adapters (hexagonal) layout. Dependencies point inward only:
+`server` → `server-http`, `store-*` → `server-app` → `core`. The application layer defines the ports as traits, and
+the adapters implement them. Use cases are generic over the ports (static dispatch), so tests run them against
+in-memory fakes without HTTP or a database.
+
 ### 15.2 Toolchain and dependencies
 
 - Stable Rust, MSRV pinned in `rust-toolchain.toml` and `Cargo.toml` (`rust-version`).
 - `#![forbid(unsafe_code)]` in `core`, `cli` and `web`; `server` allows `unsafe` only through dependencies.
-- Planned dependencies: `axum`, `tokio`, `tower`, `tower-http`, `rusqlite` (bundled), `webauthn-rs`, `serde`,
-  `serde_json`, `serde_jcs`, `tracing`, `clap`, `reqwest` (rustls only), `keyring`, `leptos`, crypto crates from
+- Planned dependencies: `axum`, `tokio`, `tower`, `tower-http`, `rusqlite` (bundled), `tokio-postgres`, `rustls`,
+  `webauthn-rs`, `serde`,
+  `serde_json`, `tracing`, `clap`, `reqwest` (rustls only), `keyring`, `leptos`, crypto crates from
   [§5.1](#51-primitives). Any new dependency needs a reason in the PR.
 - `cargo-deny` checks licenses (permissive only: MIT, Apache-2.0, BSD, ISC, Zlib, Unicode, CC0, BSL-1.0, CDLA-Permissive-2.0), advisories and duplicate versions.
 
@@ -1246,7 +1303,7 @@ test vector check, and an end-to-end test (server + CLI + headless browser for t
 |---|---|---|
 | **M0 Spec** | This document, reviewed. | The maintainers approve it. |
 | **M1 Core** | `secrets-core` with all formats, log validation, DPoP; test vectors. | Test vectors pass on native and WASM. |
-| **M2 Server** | Storage, OAuth device grant, JWT bearer, DPoP, projects, log, secrets, audit. WebAuthn signup and login. | API integration tests pass. |
+| **M2 Server** | Storage (SQLite and PostgreSQL), OAuth device grant, JWT bearer, DPoP, projects, log, secrets, audit. WebAuthn signup and login. | API integration tests pass; both storage backends pass the conformance suite. |
 | **M3 CLI** | login, init, ls/get/set/rm/history, import, export (all formats, merge), run, device enroll/export, approve, share, rotate. | End-to-end test: two users, one machine device, removal with rotation. |
 | **M4 Web app** | Signup, login, recovery, projects, sharing, approvals, rotation, account. | Headless end-to-end test passes; CSP has no violations. |
 | **M5 Admin** | Admin panel, bootstrap, invites, disable/reset, quotas, metrics. | Manual test on a staging instance. |
