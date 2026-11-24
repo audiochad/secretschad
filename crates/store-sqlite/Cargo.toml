@@ -1,0 +1,23 @@
+[package]
+name = "secrets-store-sqlite"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[dependencies]
+secrets-core.workspace = true
+secrets-server-app.workspace = true
+rusqlite.workspace = true
+serde.workspace = true
+serde_json = { workspace = true, features = ["std"] }
+tokio = { workspace = true, features = ["rt"] }
+
+[dev-dependencies]
+secrets-store-tests.workspace = true
+tokio = { workspace = true, features = ["rt"] }
+
+[lints]
+workspace = true

@@ -9,6 +9,7 @@ Read `docs/spec.md` first. The spec is the contract; change it in the same PR as
   over the ports. Pure policy functions in `policy`. No I/O.
 - `crates/store-tests`: the `Store` conformance suite (`conformance!` macro), the in-memory reference `MemStore`, and
   shared test fixtures.
+- `crates/store-sqlite`: `Store` adapter for SQLite (`rusqlite`, bundled).
 - `crates/server`: `secrets-server`, the composition root.
 - `crates/cli`: the `secrets` CLI.
 - `crates/web`: the web app (Leptos CSR). Visual design is not decided yet; do not add styles.
