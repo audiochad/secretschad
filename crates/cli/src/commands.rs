@@ -4,8 +4,8 @@ use std::path::Path;
 use std::time::Duration;
 
 use secrets_api::{AuditEventDto, EnvRefDto};
-use secrets_client::plan::{self, Opened, Owner, Trigger};
-use secrets_client::{Api, DeviceCredential, DeviceParams, EnvKeys, Identity, Pins, Poll, Project, Secret, Session};
+use secrets_client::plan::{self, Owner, Trigger};
+use secrets_client::{Api, DeviceCredential, DeviceParams, Identity, Pins, Poll, Secret, Session, Workspace};
 use secrets_core::fingerprint::Fingerprint;
 use secrets_core::id::{Device, Env, Id, Project as ProjectKind};
 use secrets_core::log::{Access, EnvStatus, Role};
@@ -118,19 +118,10 @@ struct Client<'a> {
     store: &'a Store,
 }
 
-struct Open {
-    project: Project,
-    keys: EnvKeys,
-}
+type Open = Workspace;
 
-impl Open {
-    const fn parts(&self) -> Opened<'_> {
-        Opened { project: &self.project, env_keys: &self.keys }
-    }
-
-    fn env(&self, name: &str) -> Result<Id<Env>> {
-        self.project.env_by_name(name).ok_or_else(|| Failure::new(5, format!("no environment {name}")))
-    }
+fn find_env(open: &Open, name: &str) -> Result<Id<Env>> {
+    open.project.env_by_name(name).ok_or_else(|| Failure::new(5, format!("no environment {name}")))
 }
 
 impl Client<'_> {
@@ -181,26 +172,12 @@ impl Client<'_> {
         existing: &[Secret],
         changes: &[(&str, Option<&str>)],
     ) -> Result<()> {
-        let req = plan::write(
-            &mut self.api.rng(),
-            &SystemClock,
-            &self.session.identity,
-            open.parts(),
-            env,
-            existing,
-            changes,
-        )?;
-        Ok(self.api.write(&open.project, env, &req).await?)
+        Ok(self.api.set(open, &self.session.identity, env, existing, changes).await?)
     }
 
     async fn rotate(&mut self, open: &Open, trigger: Trigger<'_>) -> Result<()> {
-        let mut latest = Vec::new();
-        for env in plan::affected(&open.project, trigger) {
-            latest.extend(self.secrets(open, &env).await?);
-        }
-        let owner = Owner::of(&self.session.identity)?;
-        let req = plan::rotate(&mut self.api.rng(), &SystemClock, owner, &open.project, trigger, &latest)?;
-        self.api.append(&open.project, &req).await?;
+        let latest = self.api.rotate(open, &self.session.identity, trigger, &mut self.pins).await?;
+        self.save()?;
         let names: Vec<&str> = latest.iter().filter(|s| s.value.is_some()).map(|s| s.name.as_str()).collect();
         say("Keys rotated. Rotating keys does not change secret values: someone who could read them may have copies.");
         if !names.is_empty() {
@@ -394,9 +371,7 @@ async fn share<F: Fn(&str) -> Option<String>>(ctx: &Ctx<'_, F>, handle: &str, ro
         RoleArg::Writer => Role::Writer,
         RoleArg::Reader => Role::Reader,
     };
-    let owner = Owner::of(&c.session.identity)?;
-    let req = plan::add_member(&mut c.api.rng(), &SystemClock, owner, open.parts(), &user.user.user_id, &keys, role)?;
-    c.api.append(&open.project, &req).await?;
+    c.api.share(&open, &c.session.identity, &user.user.user_id, &keys, role).await?;
     c.pins.set_user(&user.user.user_id, fpr);
     c.save()
 }
@@ -515,7 +490,7 @@ async fn import<F: Fn(&str) -> Option<String>>(
     };
     let mut c = ctx.connect().await?;
     let open = c.open(&ctx.project_name()?).await?;
-    let env = open.env(&ctx.env_name()?)?;
+    let env = find_env(&open, &ctx.env_name()?)?;
     let existing = c.secrets(&open, &env).await?;
     let mut changes = Vec::new();
     let mut skipped = Vec::new();
@@ -540,7 +515,7 @@ async fn import<F: Fn(&str) -> Option<String>>(
 async fn init<F: Fn(&str) -> Option<String>>(ctx: &Ctx<'_, F>) -> Result<()> {
     let mut c = ctx.connect().await?;
     let open = c.open(&ctx.project_name()?).await?;
-    let env = open.env(&ctx.env_name()?)?;
+    let env = find_env(&open, &ctx.env_name()?)?;
     let file =
         ProjectFile { host: ctx.host()?, project: open.project.state.project().to_string(), env: env.to_string() };
     let path = Path::new(PROJECT_FILE);
@@ -554,7 +529,7 @@ async fn init<F: Fn(&str) -> Option<String>>(ctx: &Ctx<'_, F>) -> Result<()> {
 async fn secret_command<F: Fn(&str) -> Option<String>>(ctx: &Ctx<'_, F>) -> Result<u8> {
     let mut c = ctx.connect().await?;
     let open = c.open(&ctx.project_name()?).await?;
-    let env = open.env(&ctx.env_name()?)?;
+    let env = find_env(&open, &ctx.env_name()?)?;
     let list = c.secrets(&open, &env).await?;
     let find = |name: &str| list.iter().find(|s| s.name.as_str() == name && s.value.is_some());
     let missing = |name: &str| Failure::new(5, format!("no secret {name}"));
@@ -619,7 +594,7 @@ async fn owner_command<F: Fn(&str) -> Option<String>>(ctx: &Ctx<'_, F>) -> Resul
             let envs: Vec<Id<Env>> = if *all {
                 open.project.state.envs().iter().filter(|e| e.status != EnvStatus::Deleted).map(|e| e.id).collect()
             } else {
-                vec![open.env(&ctx.env_name()?)?]
+                vec![find_env(&open, &ctx.env_name()?)?]
             };
             for env in envs {
                 let open = c.load(open.project.state.project()).await?;
@@ -629,14 +604,12 @@ async fn owner_command<F: Fn(&str) -> Option<String>>(ctx: &Ctx<'_, F>) -> Resul
         }
         Command::Device(DeviceCommand::Revoke { device }) => {
             let device = Id::<Device>::parse(device).map_err(|_| Failure::new(2, "not a device ID"))?;
-            let env = open.env(&ctx.env_name()?)?;
+            let env = find_env(&open, &ctx.env_name()?)?;
             ctx.confirm("Remove this device's grant and rotate the environment?")?;
             c.rotate(&open, Trigger::RevokeGrant(&device, &env)).await
         }
         Command::Env(EnvCommand::Create { name }) => {
-            let owner = Owner::of(&c.session.identity)?;
-            let (env, req) = plan::create_env(&mut c.api.rng(), &SystemClock, owner, &open.project, name)?;
-            c.api.append(&open.project, &req).await?;
+            let env = c.api.create_env(&open, &c.session.identity, name).await?;
             print(&format!("{env}\n"))
         }
         Command::Env(EnvCommand::Ls) => {

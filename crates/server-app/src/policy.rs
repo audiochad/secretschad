@@ -1,3 +1,5 @@
+use std::collections::BTreeSet;
+
 use secrets_core::fingerprint::Fingerprint;
 use secrets_core::id::{Env, Id, Project, User};
 use secrets_core::keys::{PublicKeys, Purpose, Signature};
@@ -32,6 +34,14 @@ pub fn can_write(state: &ProjectState, who: &Principal, env: &Id<Env>) -> bool {
                 state.grants().iter().any(|g| g.device == *d && g.env == *env && g.access == Access::ReadWrite)
             }
         }
+}
+
+pub fn people(entries: &[SignedEntry]) -> BTreeSet<Id<User>> {
+    let added = entries.iter().filter_map(|e| match &e.entry.body {
+        EntryBody::MemberAdd { user_id, .. } => Some(*user_id),
+        _ => None,
+    });
+    entries.iter().map(|e| e.entry.author).chain(added).collect()
 }
 
 pub fn pinned_fingerprints<'a>(entries: impl IntoIterator<Item = &'a SignedEntry>) -> Vec<Fingerprint> {

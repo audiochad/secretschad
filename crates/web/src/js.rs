@@ -10,6 +10,10 @@ pub fn path(target: &JsValue, keys: &[&str]) -> Option<JsValue> {
     keys.iter().try_fold(target.clone(), |v, k| get(&v, k))
 }
 
+pub fn global(keys: &[&str]) -> Option<JsValue> {
+    path(&js_sys::global(), keys)
+}
+
 pub fn object(entries: &[(&str, JsValue)]) -> JsValue {
     let o = Object::new();
     for (k, v) in entries {
@@ -30,8 +34,13 @@ pub fn bytes(value: &JsValue) -> Vec<u8> {
     Uint8Array::new(value).to_vec()
 }
 
-pub async fn call(target: &JsValue, method: &str, arg: &JsValue) -> Option<JsValue> {
-    let f: Function = get(target, method)?.dyn_into().ok()?;
-    let promise: Promise = f.call1(target, arg).ok()?.dyn_into().ok()?;
-    JsFuture::from(promise).await.ok().filter(|v| !v.is_null() && !v.is_undefined())
+pub fn error_name(error: &JsValue) -> String {
+    get(error, "name").and_then(|n| n.as_string()).unwrap_or_default()
+}
+
+pub async fn call(target: &JsValue, method: &str, arg: &JsValue) -> Result<JsValue, JsValue> {
+    let missing = || JsValue::UNDEFINED;
+    let f: Function = get(target, method).and_then(|f| f.dyn_into().ok()).ok_or_else(missing)?;
+    let promise: Promise = f.call1(target, arg)?.dyn_into().map_err(|_| missing())?;
+    JsFuture::from(promise).await
 }

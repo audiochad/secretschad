@@ -103,6 +103,7 @@ fn web(args: &[String]) -> Result<(), String> {
         ("index.html", &index),
         ("boot.js", &read("crates/web/boot.js")?),
         ("theme.js", &read("crates/web/theme.js")?),
+        ("vault.js", &read("crates/web/vault.js")?),
         ("config.json", &config),
         ("_headers", &headers),
         (".well-known/secrets-server", &discovery),

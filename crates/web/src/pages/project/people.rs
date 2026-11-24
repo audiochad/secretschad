@@ -1,0 +1,174 @@
+use leptos::prelude::*;
+use secrets_client::plan::Trigger;
+use secrets_core::fingerprint::Fingerprint;
+use secrets_core::id::{Id, User};
+use secrets_core::keys::PublicKeys;
+use secrets_core::log::{EntryBody, Role};
+
+use super::{Loaded, Page, parse_role, role_name};
+use crate::login::Login;
+use crate::ui::{Act, Confirm, Field};
+
+#[derive(Clone, PartialEq, Eq)]
+struct Row {
+    user: Id<User>,
+    name: String,
+    role: Role,
+    fpr: String,
+    me: bool,
+}
+
+#[derive(Clone)]
+struct Found {
+    user: Id<User>,
+    handle: String,
+    display: String,
+    keys: PublicKeys,
+    fpr: Fingerprint,
+    changed: bool,
+}
+
+fn rows(d: &Loaded) -> Vec<Row> {
+    let members = d.ws.project.state.members().iter();
+    members
+        .map(|m| Row {
+            user: m.user,
+            name: d.person(&m.user),
+            role: m.role,
+            fpr: m.fpr.to_string(),
+            me: m.user == d.me,
+        })
+        .collect()
+}
+
+#[component]
+pub fn People(page: Page) -> impl IntoView {
+    let ctx = page.ctx;
+    let set_role = move |user: Id<User>, role: Role| {
+        page.change(
+            async move |l: &mut Login, d: &Loaded| {
+                l.api.change(&d.ws, &l.identity, EntryBody::MemberRole { user_id: user, role }).await
+            },
+            || (),
+        );
+    };
+    let remove = move |user: Id<User>| {
+        page.change(
+            async move |l: &mut Login, d: &Loaded| {
+                l.api.rotate(&d.ws, &l.identity, Trigger::RemoveMember(&user), &mut l.pins).await.map(|_| ())
+            },
+            || (),
+        );
+    };
+    view! {
+        <ul class="rows" id="people">
+            <For each=move || page.with(rows).unwrap_or_default() key=|r| (r.user, role_name(r.role), r.fpr.clone()) let:row>
+                <li>
+                    <span><strong>{row.name.clone()}</strong> {row.me.then_some(" (you)")}</span>
+                    <code>{row.fpr.clone()}</code>
+                    <span class="actions">
+                        <Show
+                            when=move || page.owner() && !row.me
+                            fallback=move || view! { <span class="badge">{role_name(row.role)}</span> }
+                        >
+                            <select
+                                class="small"
+                                aria-label="Role"
+                                disabled=move || ctx.is_busy()
+                                on:change=move |e| set_role(row.user, parse_role(&event_target_value(&e)))
+                            >
+                                {[Role::Owner, Role::Writer, Role::Reader]
+                                    .into_iter()
+                                    .map(|r| view! { <option selected={r == row.role}>{role_name(r)}</option> })
+                                    .collect_view()}
+                            </select>
+                            <Confirm
+                                class="small coral remove-member"
+                                label="Remove"
+                                sure="Remove and rotate?"
+                                on=move || remove(row.user)
+                            />
+                        </Show>
+                    </span>
+                </li>
+            </For>
+        </ul>
+        <Show when=move || page.owner()>
+            <Share page />
+        </Show>
+    }
+}
+
+#[component]
+fn Share(page: Page) -> impl IntoView {
+    let ctx = page.ctx;
+    let handle = RwSignal::new(String::new());
+    let role = RwSignal::new("writer".to_owned());
+    let found = RwSignal::new(None::<Found>);
+    let look = move || {
+        let handle = handle.get_untracked().trim().trim_start_matches('@').to_lowercase();
+        ctx.run(
+            async move |l: &mut Login| {
+                let (user, keys) = l.api.user(&handle).await?;
+                let (fpr, user) = (keys.fingerprint(), user.user);
+                let changed = l.pins.user(&user.user_id).is_some_and(|p| p != fpr);
+                Ok(Found { user: user.user_id, handle: user.handle, display: user.display_name, keys, fpr, changed })
+            },
+            move |f| found.set(Some(f)),
+        );
+    };
+    let share = move || {
+        let Some(f) = found.get_untracked() else { return };
+        let role = parse_role(&role.get_untracked());
+        page.change(
+            async move |l: &mut Login, d: &Loaded| {
+                l.api.share(&d.ws, &l.identity, &f.user, &f.keys, role).await?;
+                l.pins.set_user(&f.user, f.fpr);
+                Ok(())
+            },
+            move || {
+                found.set(None);
+                handle.set(String::new());
+            },
+        );
+    };
+    view! {
+            <div class="panel">
+                <h3>"Share this project"</h3>
+                <p class="soft">"The person needs an account here. You share every environment."</p>
+                <Field label="Handle" id="share-handle" value=handle hint="jane" />
+                <label>
+                    "Role"
+                    <select id="share-role" on:change=move |e| role.set(event_target_value(&e))>
+                        <option>"owner"</option>
+                        <option selected=true>"writer"</option>
+                        <option>"reader"</option>
+                    </select>
+                </label>
+                <Act id="share-look" label="Find this person" on=look />
+                {move || {
+                    found
+                        .get()
+                        .map(|f| {
+                            view! {
+                                <dl class="facts">
+                                    <dt>"Person"</dt>
+                                    <dd>"@" {f.handle} " (" {f.display} ")"</dd>
+                                    <dt>"Fingerprint"</dt>
+                                    <dd><code id="share-fingerprint">{f.fpr.to_string()}</code></dd>
+                                </dl>
+                                {f.changed
+                                    .then(|| {
+                                        view! { <p class="warn">"The identity key of this person CHANGED since you last saw it."</p> }
+                                    })}
+                                <p class="soft">"Compare the fingerprint with them over another channel. If it differs, do not share."</p>
+                                <div class="actions">
+                                    <Act id="share" class="lime" label="It matches. Share" on=share />
+                                    <button type="button" class="plain" on:click=move |_| found.set(None)>"Cancel"</button>
+                                </div>
+                            }
+                        })
+                }}
+            </div>
+    }
+}

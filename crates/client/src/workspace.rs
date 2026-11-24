@@ -1,0 +1,135 @@
+use secrets_api::{LogResponse, RecordsResponse};
+use secrets_core::id::{Env, Id, Project as ProjectKind, Secret as SecretKind, User};
+use secrets_core::keys::PublicKeys;
+use secrets_core::log::{EntryBody, Role, SignedEntry};
+use secrets_core::ports::Clock;
+use secrets_core::record::{Record, check_successor};
+use zeroize::Zeroizing;
+
+use crate::api::{Api, Call};
+use crate::plan::{self, Opened, Owner, Trigger};
+use crate::ports::{Entropy, Http};
+use crate::{EnvKeys, Error, Identity, Pins, Project, Secret};
+
+pub struct Workspace {
+    pub project: Project,
+    pub keys: EnvKeys,
+}
+
+impl Workspace {
+    pub const fn parts(&self) -> Opened<'_> {
+        Opened { project: &self.project, env_keys: &self.keys }
+    }
+
+    pub fn history(&self, current: &Record, records: Vec<Record>) -> Result<Vec<Version>, Error> {
+        let broken = Error::Integrity("the history of a secret is not complete");
+        if records.last().is_none_or(|r| r != current) || records.first().is_none_or(|r| r.body.version != 1) {
+            return Err(broken);
+        }
+        for pair in records.windows(2) {
+            if let [prev, next] = pair {
+                check_successor(prev, next).map_err(|_| broken.clone())?;
+            }
+        }
+        records
+            .into_iter()
+            .map(|record| match self.project.open(&self.keys, &record) {
+                Ok(s) => Ok(Version { record, value: s.value, readable: true }),
+                Err(Error::NotFound(_)) => Ok(Version { record, value: None, readable: false }),
+                Err(e) => Err(e),
+            })
+            .collect()
+    }
+}
+
+pub struct Version {
+    pub record: Record,
+    pub value: Option<Zeroizing<String>>,
+    pub readable: bool,
+}
+
+impl<H: Http, C: Clock, E: Entropy> Api<H, C, E> {
+    pub async fn open(
+        &mut self,
+        id: &Id<ProjectKind>,
+        identity: &Identity,
+        pins: &mut Pins,
+    ) -> Result<Workspace, Error> {
+        let project = self.project(id, pins).await?;
+        let keys = self.env_keys(&project, identity).await?;
+        Ok(Workspace { project, keys })
+    }
+
+    pub async fn log(&mut self, project: &Project) -> Result<Vec<SignedEntry>, Error> {
+        let id = project.state.project();
+        let log: LogResponse<'static> = self.fetch(Call::get(&format!("/v1/projects/{id}/log"))).await?;
+        Project::verify(id, &log.entries, project.keys.clone(), Some(project.state.head()))?;
+        Ok(log.entries.into_owned())
+    }
+
+    pub async fn history(
+        &mut self,
+        ws: &Workspace,
+        env: &Id<Env>,
+        secret: &Id<SecretKind>,
+        current: &Record,
+    ) -> Result<Vec<Version>, Error> {
+        let path = format!("/v1/projects/{}/envs/{env}/secrets/{secret}/versions", ws.project.state.project());
+        let records: RecordsResponse<'static> = self.fetch(Call::get(&path)).await?;
+        ws.history(current, records.records.into_owned())
+    }
+
+    pub async fn set(
+        &mut self,
+        ws: &Workspace,
+        identity: &Identity,
+        env: &Id<Env>,
+        existing: &[Secret],
+        changes: &[(&str, Option<&str>)],
+    ) -> Result<(), Error> {
+        let req = plan::write(&mut self.rng(), &self.clock, identity, ws.parts(), env, existing, changes)?;
+        self.write(&ws.project, env, &req).await
+    }
+
+    pub async fn change(&mut self, ws: &Workspace, identity: &Identity, body: EntryBody) -> Result<(), Error> {
+        let req = plan::change(&self.clock, Owner::of(identity)?, &ws.project, body)?;
+        self.append(&ws.project, &req).await
+    }
+
+    pub async fn create_env(&mut self, ws: &Workspace, identity: &Identity, name: &str) -> Result<Id<Env>, Error> {
+        let owner = Owner::of(identity)?;
+        let (env, req) = plan::create_env(&mut self.rng(), &self.clock, owner, &ws.project, name)?;
+        self.append(&ws.project, &req).await?;
+        Ok(env)
+    }
+
+    pub async fn share(
+        &mut self,
+        ws: &Workspace,
+        identity: &Identity,
+        user: &Id<User>,
+        keys: &PublicKeys,
+        role: Role,
+    ) -> Result<(), Error> {
+        let owner = Owner::of(identity)?;
+        let req = plan::add_member(&mut self.rng(), &self.clock, owner, ws.parts(), user, keys, role)?;
+        self.append(&ws.project, &req).await
+    }
+
+    pub async fn rotate(
+        &mut self,
+        ws: &Workspace,
+        identity: &Identity,
+        trigger: Trigger<'_>,
+        pins: &mut Pins,
+    ) -> Result<Vec<Secret>, Error> {
+        let mut latest = Vec::new();
+        for env in plan::affected(&ws.project, trigger) {
+            latest.extend(self.secrets(&ws.project, &env, &ws.keys, pins).await?);
+        }
+        let owner = Owner::of(identity)?;
+        let req = plan::rotate(&mut self.rng(), &self.clock, owner, &ws.project, trigger, &latest)?;
+        self.append(&ws.project, &req).await?;
+        Ok(latest)
+    }
+}

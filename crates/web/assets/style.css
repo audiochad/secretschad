@@ -121,7 +121,9 @@ a {
   color: var(--dot);
   font-weight: 400;
 }
-button {
+button,
+.button {
+  display: inline-block;
   padding: 0.85rem 1.25rem;
   border: 2px solid var(--edge);
   border-radius: 0;
@@ -130,7 +132,13 @@ button {
   font: 600 0.95rem/1.2 "Geist Mono", ui-monospace, monospace;
   cursor: pointer;
   box-shadow: 4px 4px 0 var(--edge);
+  text-decoration: none;
+  white-space: nowrap;
   transition: translate 80ms, box-shadow 80ms;
+}
+button:disabled {
+  opacity: 0.55;
+  cursor: progress;
 }
 button:hover {
   translate: 1px 1px;
@@ -181,7 +189,9 @@ label {
   font-weight: 600;
   font-size: 0.95rem;
 }
-input {
+input,
+textarea,
+select {
   width: 100%;
   padding: 0.85rem 1rem;
   border: 2px solid var(--line);
@@ -319,6 +329,184 @@ code {
   padding: 0.85rem 0;
   border-top: 2px dashed var(--dash);
 }
+header nav {
+  display: flex;
+  align-items: center;
+  gap: 1.25rem;
+  font-weight: 600;
+}
+header nav a {
+  max-width: 10rem;
+  overflow: hidden;
+  text-decoration: none;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+header nav a:hover {
+  text-decoration: underline;
+}
+h3 {
+  margin: 0;
+  font-size: 1.05rem;
+  font-weight: 700;
+}
+select {
+  padding-right: 2.5rem;
+  appearance: none;
+  background: linear-gradient(45deg, transparent 50%, var(--text) 50%) right 1.2rem center / 0.4rem 0.4rem no-repeat,
+    linear-gradient(-45deg, transparent 50%, var(--text) 50%) right 0.8rem center / 0.4rem 0.4rem no-repeat, var(--field);
+}
+select.small {
+  width: auto;
+  padding: 0.45rem 2.25rem 0.45rem 0.8rem;
+  font-size: 0.8rem;
+}
+textarea {
+  resize: vertical;
+}
+.head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 1rem;
+}
+.head > div {
+  display: grid;
+  gap: 1.1rem;
+}
+.actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0.75rem;
+}
+.panel {
+  display: grid;
+  justify-items: start;
+  gap: 1.1rem;
+  padding: 1.25rem;
+  border: 2px dashed var(--dash);
+}
+.panel > label,
+.panel > .head,
+.panel > .rows,
+.panel > .facts,
+.panel > .copyable {
+  width: 100%;
+}
+.copyable button {
+  flex: none;
+}
+.copyable {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 1rem;
+}
+.tabs,
+.envs {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.6rem;
+}
+.tabs {
+  gap: 0.35rem 1.5rem;
+  border-bottom: 2px solid var(--line);
+}
+.tab {
+  padding: 0.5rem 0;
+  color: var(--soft);
+  font-weight: 600;
+  text-decoration: none;
+}
+.tab[aria-current="page"] {
+  border-bottom: 5px solid var(--coral);
+  color: var(--text);
+}
+.env {
+  background: var(--card);
+  color: var(--text);
+}
+.env[aria-pressed="true"] {
+  background: var(--lime);
+  color: var(--ink);
+}
+.badge {
+  padding: 0.3rem 0.6rem;
+  border: 2px solid var(--edge);
+  background: var(--lime);
+  color: var(--ink);
+  font-size: 0.8rem;
+  font-weight: 600;
+}
+.tiles {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(min(100%, 18rem), 1fr));
+  gap: 1.25rem;
+}
+.tiles:empty {
+  display: none;
+}
+.tile {
+  display: grid;
+  gap: 0.4rem;
+  padding: 1.25rem;
+  border: 2px solid var(--edge);
+  background: var(--field);
+  box-shadow: 4px 4px 0 var(--edge);
+  text-decoration: none;
+}
+.tile strong {
+  font-size: 1.15rem;
+}
+.tile:hover {
+  background: var(--lime);
+  color: var(--ink);
+}
+.tile:hover .soft {
+  color: inherit;
+}
+.secrets {
+  display: grid;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+.secrets:empty {
+  display: none;
+}
+.secrets li {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto;
+  gap: 0.75rem 1.5rem;
+  padding: 1rem 0;
+  border-top: 2px dashed var(--dash);
+}
+.secrets .name {
+  display: grid;
+}
+.secrets .name .soft {
+  font-size: 0.8rem;
+}
+.secrets .value {
+  grid-row: 2;
+  grid-column: 1 / -1;
+  color: var(--soft);
+}
+.value {
+  white-space: pre-wrap;
+}
+.value.shown {
+  padding: 0.6rem 0.8rem;
+  border: 2px solid var(--line);
+  background: var(--field);
+  color: var(--text);
+}
+.notice,
+.tap {
+  margin-top: 1.5rem;
+}
 .revoked {
   padding: 0.3rem 0.6rem;
   border: 2px solid var(--dash);
@@ -327,6 +515,17 @@ code {
   font-weight: 600;
 }
 @media (max-width: 48rem) {
+  .brand {
+    font-size: 1.75rem;
+    white-space: nowrap;
+  }
+  header nav {
+    gap: 0.85rem;
+    font-size: 0.85rem;
+  }
+  header nav a {
+    max-width: 5.5rem;
+  }
   .split {
     grid-template-columns: minmax(0, 1fr);
   }
@@ -341,6 +540,7 @@ code {
   }
   .rows li,
   .row,
+  .secrets li,
   .facts {
     grid-template-columns: minmax(0, 1fr);
   }

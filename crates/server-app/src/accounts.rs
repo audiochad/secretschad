@@ -18,6 +18,7 @@ use crate::app::{App, Change};
 use crate::audit::{Actor, AuditAction, AuditEvent};
 use crate::auth::{Caller, token_hash};
 use crate::error::AppError;
+use crate::policy;
 use crate::ports::{
     AccessToken, AccountStore, Commit, Conflict, DeviceStore, IdentityReplacement, KeyStore, NewUser, PasskeyRecord,
     Ports, Principal, ProjectStore, ReplayGuard, Session, StoreError, TokenStore, UserRecord, Wrap,
@@ -436,6 +437,16 @@ impl<P: Ports> App<P> {
             Principal::User(u) => Ok(u),
             Principal::Device(_) => Err(AppError::Forbidden),
         }
+    }
+
+    pub async fn project_people(&self, caller: &Caller, project: &Id<Project>) -> Result<Vec<UserRecord>, AppError> {
+        Self::caller_user(caller)?;
+        let loaded = self.load(project, &caller.principal).await?;
+        let mut out = Vec::new();
+        for id in policy::people(&loaded.entries) {
+            out.extend(self.store.user(&id).await?);
+        }
+        Ok(out)
     }
 
     pub async fn me(&self, caller: &Caller) -> Result<UserRecord, AppError> {

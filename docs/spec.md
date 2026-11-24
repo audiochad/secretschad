@@ -249,7 +249,7 @@ No other algorithms are allowed in protocol version 1. A new algorithm needs a n
 |---|---|---|
 | **Identity key** (per user) | Ed25519 signing key + X25519 encryption key | Wrapped on the server (see [§5.4](#54-identity-key-protection)); unwrapped in the web app memory and in user devices. |
 | **Device key** (per device) | Ed25519 signing key (also the DPoP key) + X25519 encryption key | On the device only: OS keyring, a `0600` file, or a CI secret. Never sent anywhere. |
-| **Browser DPoP key** (per browser session) | Ed25519, WebCrypto, non-extractable | Browser IndexedDB, deleted at logout or expiry. |
+| **Browser DPoP key** (per browser session) | Ed25519 | WASM memory, and encrypted in IndexedDB ([§7.3](#73-people-passkeys-webauthn)), deleted at logout or expiry. |
 | **Environment key (EK)** | 32 random bytes, one per (environment, epoch) | Wrapped to each recipient with HPKE. |
 | **Recovery key** (per user) | 32 random bytes | Shown once to the user (to store in a password manager or on paper). |
 
@@ -500,7 +500,7 @@ The server rejects an invalid entry. A client that sees an invalid log stops wit
 
 | Client | How it gets an access token | Token binding |
 |---|---|---|
-| Web app | Passkey login → browser session | DPoP, browser Ed25519 key (non-extractable WebCrypto) |
+| Web app | Passkey login → browser session | DPoP, browser Ed25519 key |
 | User device (CLI on a laptop) | Device grant once; then JWT bearer assertions | DPoP, device Ed25519 key |
 | Machine device (server, CI) | Device grant once; then JWT bearer assertions | DPoP, device Ed25519 key |
 
@@ -564,13 +564,15 @@ The server implements RFC 9449 with these choices:
 - **Envelope key IDs:** a passkey envelope uses `kid` = base64url of the credential ID; the recovery envelope uses
   `kid` = `recovery` ([§5.4](#54-identity-key-protection)).
 - **Login response:** the session token, the user, and the `credential_id`, `prf_salt` and envelope of the passkey that
-  signed. A web app that does not know the salt yet evaluates PRF with a second local `get` after login.
+  signed. The web app remembers the salt of the last login in the browser and evaluates PRF with it during the login
+  assertion, so a known browser needs one passkey prompt. If the salt is not known or differs, it evaluates PRF with a
+  second local `get`, started by a new user gesture: some browsers refuse a second `get` without one.
 - **Browser session lifetime:** access token 15 minutes, renewable with `POST /v1/session/renew` (the current token in
   `Authorization` and a DPoP proof over it; the token may already be expired) for up to 1 hour idle and 12 hours
   absolute. After that, the user logs in again with a passkey.
-- **Keeping the identity key across page reloads:** the web app stores the identity private key in IndexedDB
-  encrypted with a non-extractable WebCrypto AES-GCM key, for the life of the browser session, and MUST delete both at
-  logout or expiry.
+- **Keeping the identity key across page reloads:** the web app stores the identity private key, the browser DPoP key
+  and the session token in IndexedDB, encrypted with a non-extractable WebCrypto AES-GCM key, for the life of the
+  browser session. It MUST delete them at logout, and when it finds that the session ended.
 - **More passkeys:** a logged-in user can add passkeys (each with its own PRF envelope) and remove them, as long as one
   passkey remains.
 - **Recovery:** a user with the recovery key logs in with any new passkey: the server issues a one-time
@@ -944,6 +946,7 @@ Projects:
 | `GET /v1/projects/{p}/log?after_seq=` | Project log |
 | `POST /v1/projects/{p}/log` | Append entries, with the EK wraps and re-encrypted records they need, in one transaction (member add/remove/role, env create/rename/delete, device grant/ungrant, rotate) |
 | `GET /v1/projects/{p}/keys` | Every public key set the log pins (members, past members, devices), to verify the log |
+| `GET /v1/projects/{p}/people` | User ID, handle and display name of members and past members (users only). Names only: the log pins the keys |
 | `GET /v1/projects/{p}/wraps?env=` | EK wraps for the caller |
 | `GET /v1/projects/{p}/devices` | Machine devices with grants (owners) |
 | `GET /v1/projects/{p}/audit?cursor=` | Audit log (owners) |

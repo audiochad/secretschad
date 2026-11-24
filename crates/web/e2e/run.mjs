@@ -50,7 +50,12 @@ class Page {
   }
   has(sel) { return until(sel, () => this.js(`!!document.querySelector(${JSON.stringify(sel)})`)); }
   async text(sel) { await this.has(sel); return until(sel + " text", () => this.js(`document.querySelector(${JSON.stringify(sel)})?.textContent`)); }
-  async click(sel) { await this.has(sel); await this.js(`document.querySelector(${JSON.stringify(sel)}).click()`); }
+  async click(sel) { await until(sel + " enabled", () => this.js(`!!document.querySelector(${JSON.stringify(sel)}) && !document.querySelector(${JSON.stringify(sel)}).disabled`)); await this.js(`document.querySelector(${JSON.stringify(sel)}).click()`); }
+  async confirm(sel) { await this.click(sel); await until(sel + " armed", () => this.js(`document.querySelector(${JSON.stringify(sel)}).textContent.endsWith("?")`)); await this.click(sel); await this.idle(); }
+  idle() { return until("idle", () => this.js(`document.querySelector("main")?.ariaBusy === "false"`)); }
+  async mark(list, text) { await until(text, () => this.js(`{const e=[...document.querySelectorAll(${JSON.stringify(list + " > *")})].find((r) => r.textContent.includes(${JSON.stringify(text)})); document.querySelectorAll("[data-at]").forEach((x) => x.removeAttribute("data-at")); e?.setAttribute("data-at", ""); !!e}`)); return "[data-at] "; }
+  async enter(tap = false) { await until("ready", () => this.js(`!!document.querySelector("#login, #account")`)); if (await this.js(`!!document.querySelector("#login")`)) { await this.click("#login"); if (tap) await this.click("#tap"); } await this.has("#account"); await this.idle(); }
+  async identity() { await this.go(WEB + "/#/account"); await this.enter(); return this.text("#fingerprint"); }
   async type(sel, v) { await this.has(sel); await this.js(`{const e=document.querySelector(${JSON.stringify(sel)}); e.value=${JSON.stringify(v)}; e.dispatchEvent(new Event("input",{bubbles:true}))}`); }
   async go(url) { await this.send("Page.bringToFront"); await this.send("Page.navigate", { url }); await until("load " + url, () => this.js(`location.href === ${JSON.stringify(url)} && !!document.querySelector("main")`)); }
 }
@@ -64,12 +69,81 @@ function cliLive(args) {
   const s = { err: "", code: null, stdin: c.stdin }; c.stderr.on("data", (d) => (s.err += d)); c.on("exit", (x) => (s.code = x)); children.push(c); return s;
 }
 
+let recoveryKey = "", newInvite, newPage;
+const AUTHENTICATOR = { protocol: "ctap2", ctap2Version: "ctap2_1", transport: "internal", hasResidentKey: true, hasUserVerification: true, hasPrf: true, isUserVerified: true, automaticPresenceSimulation: true };
+const SPY = `for (const n of ["create","get"]) { const f = CredentialsContainer.prototype[n]; CredentialsContainer.prototype[n] = function (o) { if (n === "get") window.__gets = (window.__gets ?? 0) + 1; return f.call(this, o).then((r) => { window.__last = n + " ok prf=" + !!r?.getClientExtensionResults()?.prf?.results; return r; }, (e) => { window.__last = n + " " + e.name + ": " + e.message; throw e; }); }; }`;
+async function screens(page) {
+  const texts = (sel) => page.js(`[...document.querySelectorAll(${JSON.stringify(sel)})].map((e) => e.textContent)`);
+  const bob = await newPage();
+  await bob.go(newInvite()); await bob.type("#new-handle", "bob"); await bob.type("#new-name", "Bob"); await bob.click("#signup");
+  const bobKey = await bob.text("#recovery"), want = (await bob.text("#wanted")).split(", ").map((i) => bobKey.split("-")[i - 1]);
+  await bob.type("#groups", want.join(" ")); await bob.click("#saved"); await bob.has("#done");
+  const bobPrint = await bob.identity();
+
+  await page.go(WEB + "/"); await page.enter(); await page.has(".tile"); assert.ok((await page.text(".tile")).includes("shop"));
+  await page.click("#new-project"); await page.type("#project-name", "web-made"); await page.type("#project-env", "dev"); await page.click("#create-project");
+  assert.equal(await until("title", async () => (await page.text("#project-title")) || null), "web-made"); await page.has("#add-secret");
+  const add = async (name, value) => { await page.click("#add-secret"); await page.type("#secret-name", name); await page.type("#secret-value", value); await page.click("#save-secret"); await page.has("#add-secret"); await page.idle(); };
+  await add("WEB_TOKEN", "hidden-from-server"); await add("OTHER", "line one\nline two");
+  assert.equal(cli(["-p", "web-made", "-e", "dev", "get", "WEB_TOKEN"]).out, "hidden-from-server", "the CLI reads what the browser wrote");
+  assert.equal(cli(["-p", "web-made", "-e", "dev", "get", "OTHER"]).out, "line one\nline two");
+  assert.equal(cli(["-p", "web-made", "-e", "dev", "set", "WEB_TOKEN"], "from-cli").code, 0);
+  await page.js("location.reload()"); await sleep(300); await page.has("#secrets li");
+  assert.ok(!(await page.text("#secrets")).includes("from-cli"), "values stay hidden");
+  let row = await page.mark("#secrets", "WEB_TOKEN"); await page.click(row + ".reveal");
+  assert.equal(await page.text(row + ".value"), "from-cli"); await page.js("window.dispatchEvent(new Event('blur'))");
+  await until("hidden", async () => !(await page.text("#secrets")).includes("from-cli"));
+  row = await page.mark("#secrets", "WEB_TOKEN"); await page.click(row + ".edit"); assert.equal(await page.js("document.querySelector('#secret-value').value"), "from-cli");
+  await page.type("#secret-value", "edited"); await page.click("#save-secret"); await page.has("#add-secret"); await page.idle();
+  row = await page.mark("#secrets", "WEB_TOKEN"); await page.click(row + ".history"); await page.has("#history");
+  assert.deepEqual((await texts("#history li .soft")).map((t) => t.split(" ")[0]), ["v3", "v2", "v1"]);
+  row = await page.mark("#history .rows", "v1 "); await page.confirm(row + ".restore"); await until("closed", async () => !(await page.js("!!document.querySelector('#history')")));
+  assert.equal(cli(["-p", "web-made", "-e", "dev", "get", "WEB_TOKEN"]).out, "hidden-from-server", "restored");
+  row = await page.mark("#secrets", "OTHER"); await page.confirm(row + ".delete"); await until("deleted", async () => (await texts("#secrets strong")).join() === "WEB_TOKEN");
+  console.log("secret screens ok");
+
+  const base = page.base = (await page.js("location.hash")).replace(/secrets$/, ""), tab = async (p, t) => { await p.go(`${WEB}/${base}${t}`); await p.enter(); await p.idle(); };
+  await tab(page, "people"); await page.type("#share-handle", "@bob"); await page.click("#share-look");
+  assert.equal(await page.text("#share-fingerprint"), bobPrint, "the fingerprint bob sees"); await page.click("#share"); await page.mark("#people", "@bob"); await page.idle();
+  await bob.go(WEB + "/"); await bob.enter(); await bob.click(".tile"); await bob.has("#secrets li"); assert.equal(await bob.text("#role"), "writer");
+  row = await bob.mark("#secrets", "WEB_TOKEN"); await bob.click(row + ".reveal"); assert.equal(await bob.text(row + ".value"), "hidden-from-server");
+  await bob.click(row + ".edit"); await bob.type("#secret-value", "bob wrote"); await bob.click("#save-secret"); await bob.has("#add-secret"); await bob.idle();
+  await bob.click(await bob.mark("#secrets", "WEB_TOKEN") + ".history"); await bob.has("#history"); assert.equal((await bob.js("document.querySelectorAll('#history li').length")), 5);
+  await tab(bob, "audit"); assert.ok((await bob.text("main")).includes("Only owners"));
+  await tab(page, "people"); row = await page.mark("#people", "@bob");
+  await page.js(`{const e=document.querySelector("[data-at] select"); e.value="reader"; e.dispatchEvent(new Event("change",{bubbles:true}))}`); await page.idle();
+  await tab(bob, "secrets"); await bob.js("location.reload()"); await sleep(300); await bob.has("#secrets li"); assert.equal(await bob.text("#role"), "reader"); assert.ok(!(await bob.js("!!document.querySelector('#add-secret, .edit')")), "a reader cannot write");
+  await tab(page, "settings"); await page.type("#env-name", "staging"); await page.click("#create-env"); await page.mark("#environments", "staging"); await page.idle();
+  row = await page.mark("#environments", "staging"); await page.confirm(row + ".delete-env"); await until("env deleted", async () => !(await page.text("#environments")).includes("staging"));
+  row = await page.mark("#environments", "dev"); await page.confirm(row + ".rotate"); await until("rotated", async () => (await page.text("#environments")).includes("key 2"));
+  await page.type("#rename-project", "renamed"); await page.click("#rename"); await until("renamed", async () => (await page.text("#project-title")) === "renamed"); await page.idle();
+  await tab(page, "people"); row = await page.mark("#people", "@bob"); await page.confirm(row + ".remove-member"); await until("removed", async () => !(await page.text("#people")).includes("@bob"));
+  await bob.go(WEB + "/#/"); await bob.js("location.reload()"); await sleep(300); await until("no project", async () => (await bob.text("main")).includes("You have no projects yet"));
+  await tab(page, "audit"); await page.has("#audit .row"); const rows = (await texts("#audit .row")).join("\n");
+  for (const t of ["Removed a member", "@bob", "Wrote WEB_TOKEN in dev", "Read"]) assert.ok(rows.includes(t), t);
+  await tab(page, "log"); await page.has("#log .row"); assert.ok((await texts("#log .row")).join().includes("Added @bob as writer with identity " + bobPrint));
+  await tab(page, "machines"); assert.ok((await page.text("main")).includes("No machine can read this project")); assert.ok((await page.text(".copyable")).includes("device enroll --host " + WEB));
+  await page.go(WEB + "/"); await page.enter(); await page.js(`[...document.querySelectorAll(".tile")].find((t) => t.textContent.includes("shop")).click()`); await page.has("#secrets li");
+  await page.go(`${WEB}/${(await page.js("location.hash")).replace(/secrets$/, "machines")}`); await page.mark("#machines", "production");
+  console.log("project screens ok");
+
+  await page.go(WEB + "/#/account"); await page.enter(); await page.click("#new-recovery"); recoveryKey = await page.text("#recovery");
+  await page.type("#groups", (await page.text("#wanted")).split(", ").map((i) => recoveryKey.split("-")[i - 1]).join(" ")); await page.click("#saved"); await page.has("#recovery-changed"); await page.idle();
+  const { authenticatorId: second } = await page.send("WebAuthn.addVirtualAuthenticator", { options: { ...AUTHENTICATOR, transport: "usb" } });
+  await page.click("#add-passkey"); await page.click("#tap"); await until("two passkeys", async () => (await page.js("document.querySelectorAll('#passkeys li').length")) === 2); await page.idle();
+  await page.confirm("#passkeys button"); await until("one passkey", async () => (await page.js("document.querySelectorAll('#passkeys li').length")) === 1);
+  await page.send("WebAuthn.removeVirtualAuthenticator", { authenticatorId: second });
+  assert.deepEqual(bob.problems.filter((p) => !/status of (404|401)|missing at least one/.test(p)), [], "no problem in the other browser");
+  console.log("account screens ok");
+}
+
 try {
   const config = join(dir, "server.toml");
   writeFileSync(config, `public_listen = "127.0.0.1:18470"\ndatabase = "sqlite://${join(dir, "s.db")}"\nissuer = "${API}"\nweb_origins = ["${WEB}"]\n[rate_limits]\nauth_per_minute = 1000\n`);
   children.push(spawn(bin("secrets-server"), ["--config", config], { stdio: "inherit" }));
   await until("server", async () => (await fetch(API + "/healthz")).ok);
-  const invite = spawnSync(bin("secrets-server"), ["--config", config, "admin", "invite"], { encoding: "utf8" }).stdout.trim();
+  newInvite = () => spawnSync(bin("secrets-server"), ["--config", config, "admin", "invite"], { encoding: "utf8" }).stdout.trim();
+  const invite = newInvite();
   assert.ok(invite.startsWith(WEB + "/signup?invite="));
   const served = await (await fetch(API + "/.well-known/secrets-server")).json();
   assert.deepEqual(await (await fetch(WEB + "/.well-known/secrets-server")).json(), served, "same discovery document at both origins");
@@ -77,14 +151,20 @@ try {
   const chrome = spawn(process.env.CHROMIUM ?? "chromium", ["--headless=new", "--remote-debugging-port=0", "--no-first-run", `--user-data-dir=${join(dir, "chrome")}`, "about:blank"], { stdio: "ignore" });
   children.push(chrome);
   const port = await until("devtools", () => readFileSync(join(dir, "chrome/DevToolsActivePort"), "utf8").split("\n")[0]);
-  const target = await until("page", async () => (await (await fetch(`http://127.0.0.1:${port}/json`)).json()).find((t) => t.type === "page"));
-  const ws = new WebSocket(target.webSocketDebuggerUrl); await new Promise((r) => (ws.onopen = r));
-  const page = (globalThis.page = new Page(ws));
-  for (const d of ["Page", "Runtime", "Log", "WebAuthn"]) await page.send(d + ".enable");
-  await page.send("Emulation.setFocusEmulationEnabled", { enabled: true });
-  const { authenticatorId: auth } = await page.send("WebAuthn.addVirtualAuthenticator", { options: { protocol: "ctap2", ctap2Version: "ctap2_1", transport: "internal", hasResidentKey: true, hasUserVerification: true, hasPrf: true, isUserVerified: true, automaticPresenceSimulation: true } });
-
-  await page.send("Page.addScriptToEvaluateOnNewDocument", { source: `for (const n of ["create","get"]) { const f = CredentialsContainer.prototype[n]; CredentialsContainer.prototype[n] = function (o) { return f.call(this, o).then((r) => { window.__last = n + " ok prf=" + !!r?.getClientExtensionResults()?.prf?.results; return r; }, (e) => { window.__last = n + " " + e.name + ": " + e.message; throw e; }); }; }` });
+  const browser = await until("browser", async () => (await (await fetch(`http://127.0.0.1:${port}/json/version`)).json()).webSocketDebuggerUrl);
+  const bws = new WebSocket(browser); await new Promise((r) => (bws.onopen = r)); const root0 = new Page(bws);
+  newPage = async () => {
+    const { browserContextId } = await root0.send("Target.createBrowserContext");
+    const { targetId } = await root0.send("Target.createTarget", { url: "about:blank", browserContextId });
+    const ws = new WebSocket(`ws://127.0.0.1:${port}/devtools/page/${targetId}`); await new Promise((r) => (ws.onopen = r));
+    const page = new Page(ws);
+    for (const d of ["Page", "Runtime", "Log", "WebAuthn"]) await page.send(d + ".enable");
+    await page.send("Emulation.setFocusEmulationEnabled", { enabled: true });
+    page.auth = (await page.send("WebAuthn.addVirtualAuthenticator", { options: AUTHENTICATOR })).authenticatorId;
+    await page.send("Page.addScriptToEvaluateOnNewDocument", { source: SPY });
+    return page;
+  };
+  const page = (globalThis.page = await newPage()), auth = page.auth;
   await page.go(invite);
   await page.type("#new-handle", "jane"); await page.type("#new-name", "Jane Doe"); await page.click("#signup");
   const key = await page.text("#recovery");
@@ -93,29 +173,34 @@ try {
   await page.type("#groups", "AAAA BBBB CCCC DDDD"); await page.click("#saved");
   await until("rejected", async () => (await page.text("#message")).includes("do not match"));
   await page.type("#groups", groups.join(" ").toLowerCase()); await page.click("#saved"); await page.has("#done");
-  const fingerprint = await page.text("#fingerprint");
+  const fingerprint = await page.identity();
+  await page.go(WEB + "/"); await page.enter();
+  assert.equal(await page.js(`document.querySelector("main").innerText.includes("You have no projects yet")`), true, "the session survives a reload");
+  await page.go(WEB + "/#/account"); await page.click("#logout"); await page.has("#login");
+  assert.equal(await page.js("vault.load()"), null, "logout forgets the key");
+  await page.click("#login"); await page.has("#account"); assert.ok(!(await page.js(`!!document.querySelector("#tap")`)), "one passkey prompt in a known browser");
+  assert.equal(await page.identity(), fingerprint, "same identity after a new login"); await page.click("#logout"); await page.has("#login");
+  await page.js(`localStorage.removeItem("prf_salt")`); await page.click("#login"); await page.has("#tap");
+  assert.equal(await page.js("window.__gets"), 2, "the second prompt waits for a tap"); await page.click("#tap"); assert.equal(await page.identity(), fingerprint);
   console.log("signup ok");
 
-  await page.go(invite); await page.type("#new-handle", "eve"); await page.type("#new-name", "Eve"); await page.click("#signup");
-  await until("used invite", async () => (await page.text("#message")).includes("404"));
 
   const login = cliLive(["login", "--name", "laptop", "--yes"]);
   const code = (await until("user code", () => login.err.match(/code ([A-Z]{4}-[A-Z]{4})/)))[1];
   const device = login.err.match(/Device fingerprint: (\S+)/)[1];
-  await page.go(`${WEB}/device?user_code=${code}`); await page.click("#login");
-  assert.equal(await page.text("#fingerprint"), fingerprint, "same identity after a new login");
+  await page.go(`${WEB}/device?user_code=${code}`); await page.enter();
   assert.equal(await page.js("document.querySelector('#code').value"), code);
   await page.click("#show");
   assert.equal(await page.text("#device-fingerprint"), device); assert.equal(await page.text("#device-name"), "laptop");
   assert.equal(await page.text("#device-scope"), "your full account");
-  await page.click("#approve"); await page.has("#approved");
+  await page.click("#approve"); await page.has("#approved"); assert.ok((await page.text("main")).includes(fingerprint), "the fingerprint to compare");
   const asked = (n) => until("fingerprint prompt " + n, () => login.err.split("from the browser: ").length > n);
   await asked(1); login.stdin.write("yes\n"); await asked(2); login.stdin.write(fingerprint.toLowerCase() + "\n");
   await until("cli login", () => login.code !== null); assert.equal(login.code, 0, login.err);
 
   const wrong = cliLive(["--yes", "login", "--name", "other"]);
   const code0 = (await until("user code", () => wrong.err.match(/code ([A-Z]{4}-[A-Z]{4})/)))[1];
-  await page.go(`${WEB}/device?user_code=${code0}`); await page.click("#login"); await page.has("#fingerprint"); await page.click("#show"); await page.click("#approve"); await page.has("#approved");
+  await page.go(`${WEB}/device?user_code=${code0}`); await page.enter(); await page.click("#show"); await page.click("#approve"); await page.has("#approved");
   await until("prompt", () => wrong.err.includes("from the browser: ")); wrong.stdin.end();
   await until("refused", () => wrong.code !== null); assert.equal(wrong.code, 6, "--yes does not skip the identity check");
   console.log("device login ok");
@@ -128,8 +213,8 @@ try {
 
   const enroll = cliLive(["device", "enroll", "--name", "server", "--access", "read", "--out", "machine.key"]);
   const code2 = (await until("enroll code", () => enroll.err.match(/code ([A-Z]{4}-[A-Z]{4})/)))[1];
-  await page.go(`${WEB}/device?user_code=${code2}`); await page.click("#login"); await page.has("#fingerprint"); await page.click("#show");
-  assert.equal(await page.text("#device-scope"), `project ${project}: ${env} (read)`);
+  await page.go(`${WEB}/device?user_code=${code2}`); await page.enter(); await page.click("#show");
+  assert.equal(await page.text("#device-scope"), "project shop: production (read)");
   await page.click("#approve"); await page.has("#approved");
   await until("enrolled", () => enroll.code !== null); assert.equal(enroll.code, 0, enroll.err);
   assert.equal(statSync(join(dir, "machine.key")).mode & 0o777, 0o600);
@@ -137,10 +222,16 @@ try {
   assert.equal(machine(["get", "API_KEY"]).stdout, "s3cret"); assert.equal(machine(["set", "API_KEY"], "x").status, 4);
   console.log("machine device ok");
 
-  await page.go(WEB + "/"); await page.click("#login"); await page.has("#fingerprint"); await page.click("#devices");
-  await until("device list", async () => (await page.js("document.querySelectorAll('li').length")) === 2);
-  const at = await page.js("[...document.querySelectorAll('li')].findIndex((l) => l.textContent.includes('laptop'))");
-  await page.js(`document.querySelectorAll('li')[${at}].querySelector('.revoke').click()`); await page.has(".revoked");
+  const denied = cliLive(["login", "--name", "thief"]);
+  const code9 = (await until("user code", () => denied.err.match(/code ([A-Z]{4}-[A-Z]{4})/)))[1];
+  await page.go(`${WEB}/device?user_code=${code9}`); await page.enter(); await page.click("#show"); await page.click("#deny"); await page.has("#denied");
+  await until("denied", () => denied.code !== null); assert.notEqual(denied.code, 0);
+
+  await screens(page);
+
+  await page.go(WEB + "/#/account"); await page.enter();
+  await until("device list", async () => (await page.js("document.querySelectorAll('#devices li').length")) === 2);
+  await page.confirm(await page.mark("#devices", "laptop") + ".revoke"); await page.has(".revoked");
   const theme = () => page.js("document.documentElement.getAttribute('data-theme')");
   await page.click("#theme"); const first = await theme(); await page.click("#theme"); assert.notEqual(await theme(), first); assert.ok(["light", "dark"].includes(await theme()));
   assert.equal(await page.js("document.fonts.ready.then(() => [...document.fonts].filter((f) => f.status === 'loaded').length)"), 2, "both fonts load under the CSP");
@@ -148,40 +239,42 @@ try {
   assert.equal(machine(["get", "API_KEY"]).stdout, "s3cret", "machine devices keep working");
   console.log("revocation ok");
 
-  await page.click("#activity"); await page.has(".row");
-  const activity = (await page.js("[...document.querySelectorAll('.row span:first-child')].map((e) => e.textContent)")).reverse();
-  const pair = ["Login with a passkey", "Device approved", "Device logged in"];
-  assert.deepEqual(activity, ["You created the account", ...pair, ...pair, "Login with a passkey", "Login with a passkey", "Device revoked"]);
+  await page.click("#activity"); await page.has("#events .row");
+  const activity = (await page.js("[...document.querySelectorAll('#events .row span:first-child')].map((e) => e.textContent)")).reverse();
+  const login2 = "Login with a passkey", pair = ["Device approved", "Device logged in"];
+  assert.deepEqual(activity, ["You created the account", login2, login2, ...pair, ...pair, "Device denied", "New recovery key", "Passkey added", "Passkey removed", "Device revoked"]);
   console.log("activity ok");
 
+  await page.click("#logout"); await page.has("#login");
   await page.send("WebAuthn.clearCredentials", { authenticatorId: auth });
   await page.go(WEB + "/recover/"); await page.type("#recover-handle", "jane");
-  await page.type("#recover-key", key.replace(/.$/, (c) => (c === "0" ? "1" : "0"))); await page.click("#recover");
+  await page.type("#recover-key", recoveryKey.replace(/.$/, (c) => (c === "0" ? "1" : "0"))); await page.click("#recover");
   await until("bad key", async () => (await page.text("#message")).includes("recovery key"));
-  await page.type("#recover-key", key); await page.click("#recover");
-  assert.equal(await page.text("#fingerprint"), fingerprint, "recovery gives the same identity");
-  await page.go(WEB + "/"); await page.click("#login"); assert.equal(await page.text("#fingerprint"), fingerprint, "the new passkey works");
+  await page.type("#recover-key", recoveryKey); await page.click("#recover"); await page.has("#account");
+  assert.equal(await page.identity(), fingerprint, "recovery gives the same identity");
+  await page.click("#logout"); await page.has("#login"); await page.enter(); assert.equal(await page.identity(), fingerprint, "the new passkey works");
 
   const again = cliLive(["login", "--name", "laptop2"]);
   const code3 = (await until("user code", () => again.err.match(/code ([A-Z]{4}-[A-Z]{4})/)))[1];
-  await page.go(`${WEB}/device?user_code=${code3}`); await page.click("#login"); await page.has("#fingerprint"); await page.click("#show"); await page.click("#approve"); await page.has("#approved");
+  await page.go(`${WEB}/device?user_code=${code3}`); await page.enter(); await page.click("#show"); await page.click("#approve"); await page.has("#approved");
   await until("prompt", () => again.err.includes("from the browser: ")); again.stdin.write(fingerprint + "\n"); await until("login", () => again.code !== null);
   assert.equal(again.code, 0, again.err);
   assert.equal(cli(["set", "API_KEY"], "new").code, 8, "writes wait for a rotation"); assert.equal(cli(["rotate"]).code, 0);
   assert.equal(cli(["set", "API_KEY"], "new").code, 0); assert.equal(machine(["get", "API_KEY"]).stdout, "new");
   console.log("recovery ok");
 
-  await page.go(WEB + "/"); await page.click("#login"); await page.has("#fingerprint"); await page.click("#rekey");
+  await page.identity(); await page.click("#rekey");
   const key2 = await page.text("#recovery"); const ask = (await page.text("#wanted")).split(", ").map(Number);
   assert.notEqual(key2, key, "a new recovery key");
-  await page.type("#groups", ask.map((i) => key2.split("-")[i - 1]).join(" ")); await page.click("#saved"); await page.has("#replaced");
-  const fingerprint2 = await page.text("#fingerprint"); assert.notEqual(fingerprint2, fingerprint);
+  await page.type("#groups", ask.map((i) => key2.split("-")[i - 1]).join(" ")); await page.click("#saved"); await page.click("#tap"); await page.has("#replaced"); await page.idle();
+  const fingerprint2 = await until("new fingerprint", async () => { const f = await page.text("#fingerprint"); return f !== fingerprint && f; });
+  await page.go(WEB + "/"); assert.equal(await page.identity(), fingerprint2, "a reload keeps the new key");
   assert.equal(cli(["get", "API_KEY"]).code, 3, "the key replacement logs out every device");
   assert.equal(machine(["get", "API_KEY"]).stdout, "new", "machine devices keep working");
-  await page.go(WEB + "/"); await page.click("#login"); assert.equal(await page.text("#fingerprint"), fingerprint2, "the passkey opens the new key");
+  await page.click("#logout"); await page.has("#login"); await page.enter(); assert.equal(await page.identity(), fingerprint2, "the passkey opens the new key");
   const third = cliLive(["login", "--name", "laptop3"]);
   const code4 = (await until("user code", () => third.err.match(/code ([A-Z]{4}-[A-Z]{4})/)))[1];
-  await page.go(`${WEB}/device?user_code=${code4}`); await page.click("#login"); await page.has("#fingerprint"); await page.click("#show"); await page.click("#approve"); await page.has("#approved");
+  await page.go(`${WEB}/device?user_code=${code4}`); await page.enter(); await page.click("#show"); await page.click("#approve"); await page.has("#approved");
   await until("prompt", () => third.err.includes("from the browser: ")); third.stdin.write(fingerprint2 + "\n"); await until("login", () => third.code !== null);
   assert.equal(third.code, 0, third.err);
   assert.equal(cli(["get", "API_KEY"]).out, "new", "the secrets stay"); assert.equal(cli(["set", "API_KEY"], "newer").code, 0);

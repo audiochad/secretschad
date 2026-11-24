@@ -89,6 +89,7 @@ pub fn router_with<P: Ports, W: LogSink>(app: Arc<App<P>>, options: HttpOptions,
         .route("/v1/projects", get(routes::projects::<P>).post(routes::create_project::<P>).layer(bulk))
         .route("/v1/projects/{p}/log", get(routes::log::<P>).post(routes::append_log::<P>).layer(bulk))
         .route("/v1/projects/{p}/keys", get(routes::project_keys::<P>))
+        .route("/v1/projects/{p}/people", get(accounts::project_people::<P>))
         .route("/v1/projects/{p}/audit", get(routes::audit::<P>))
         .route("/v1/projects/{p}/pending", get(oauth::pending::<P>))
         .route("/v1/projects/{p}/wraps", get(routes::wraps::<P>))

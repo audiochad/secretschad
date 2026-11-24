@@ -256,6 +256,11 @@ pub struct UserDto {
 }
 
 #[derive(Clone, PartialEq, Eq, Debug, Serialize, Deserialize)]
+pub struct PeopleResponse {
+    pub people: Vec<UserDto>,
+}
+
+#[derive(Clone, PartialEq, Eq, Debug, Serialize, Deserialize)]
 pub struct SessionResponse {
     pub access_token: String,
     pub token_type: String,

@@ -1,4 +1,4 @@
-use secrets_api::{Discovery, OAuthErrorResponse, PROTOCOL_VERSION, Problem, TokenResponse};
+use secrets_api::{Discovery, OAuthErrorResponse, PROTOCOL_VERSION, Problem, RenewResponse, TokenResponse};
 use secrets_core::id::{Device, Id};
 use secrets_core::jose::{DpopRequest, bearer_assertion, dpop_proof};
 use secrets_core::keys::SigningKey;
@@ -141,6 +141,18 @@ impl<H: Http, C: Clock, E: Entropy> Api<H, C, E> {
         self.device = Some(device);
     }
 
+    pub fn session_key(&self) -> Zeroizing<[u8; 32]> {
+        self.key.seed()
+    }
+
+    pub fn session_token(&self) -> Option<(&str, UnixTime)> {
+        self.token.as_ref().map(|t| (t.value.as_str(), t.expires))
+    }
+
+    pub fn resume(&mut self, token: String, expires: UnixTime) {
+        self.token = Some(Token { value: Zeroizing::new(token), expires });
+    }
+
     pub fn set_token(&mut self, value: String, expires_in: u64) {
         let expires = UnixTime(self.clock.now().0.saturating_add(expires_in));
         self.token = Some(Token { value: Zeroizing::new(value), expires });
@@ -204,7 +216,27 @@ impl<H: Http, C: Clock, E: Entropy> Api<H, C, E> {
         Err(Error::Status { status: res.status, code: problem_code(&res).unwrap_or_default() })
     }
 
+    async fn renew_session(&mut self) -> Result<(), Error> {
+        let token = self.token.as_ref().map(|t| t.value.clone()).ok_or(Error::OAuth("not_logged_in".into()))?;
+        let res = self.attempt(Call::post("/v1/session/renew"), Some(&token), None, &[]).await?;
+        match res.status {
+            200 => {
+                let new: RenewResponse = serde_json::from_slice(&res.body).map_err(|_| Error::Response)?;
+                self.set_token(new.access_token, new.expires_in);
+                Ok(())
+            }
+            401 | 403 => {
+                self.token = None;
+                Err(Error::LoggedOut)
+            }
+            status => Err(Error::Status { status, code: problem_code(&res).unwrap_or_default() }),
+        }
+    }
+
     pub async fn renew(&mut self) -> Result<(), Error> {
+        if self.device.is_none() {
+            return self.renew_session().await;
+        }
         let device = self.device.ok_or(Error::OAuth("not_logged_in".into()))?;
         let url = format!("{}/oauth/token", self.issuer);
         let assertion = bearer_assertion(&mut EntropyRng(&self.entropy), &self.clock, &self.key, &device, &url)?;
@@ -229,7 +261,7 @@ impl<H: Http, C: Clock, E: Entropy> Api<H, C, E> {
         let content_type = json.then_some("application/json");
         let token = self.current_token().await?;
         let mut res = self.attempt(call, Some(&token), content_type, body).await?;
-        if res.status == 401 && self.device.is_some() {
+        if res.status == 401 {
             self.renew().await?;
             let token = self.current_token().await?;
             res = self.attempt(call, Some(&token), content_type, body).await?;
@@ -246,6 +278,10 @@ impl<H: Http, C: Clock, E: Entropy> Api<H, C, E> {
     pub async fn fetch<T: DeserializeOwned>(&mut self, call: Call<'_>) -> Result<T, Error> {
         let res = self.authorized(call, &[], false).await?;
         serde_json::from_slice(&res.body).map_err(|_| Error::Response)
+    }
+
+    pub async fn discard(&mut self, call: Call<'_>) -> Result<(), Error> {
+        self.authorized(call, &[], false).await.map(|_| ())
     }
 
     pub async fn submit<B: Serialize>(&mut self, call: Call<'_>, body: &B) -> Result<(), Error> {

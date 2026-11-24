@@ -5,8 +5,8 @@ use axum::extract::{Path, State};
 use axum::http::header::AUTHORIZATION;
 use axum::http::{HeaderMap, StatusCode};
 use secrets_api::{
-    AddPasskeyRequest, CeremonyDto, CredentialDto, LoginFinishRequest, PasskeyDto, PasskeysResponse, PublicKeysDto,
-    RecoveryEnvelopeRequest, RecoveryFinishRequest, RecoveryStartRequest, RecoveryStartResponse,
+    AddPasskeyRequest, CeremonyDto, CredentialDto, LoginFinishRequest, PasskeyDto, PasskeysResponse, PeopleResponse,
+    PublicKeysDto, RecoveryEnvelopeRequest, RecoveryFinishRequest, RecoveryStartRequest, RecoveryStartResponse,
     RegistrationOptionsDto, RenewResponse, ReplaceIdentityRequest, SessionResponse, SignupFinishRequest,
     SignupStartRequest, UserDto, UserKeysResponse,
 };
@@ -21,7 +21,7 @@ use secrets_server_app::{
 use crate::Fail;
 use crate::error::ApiError;
 use crate::extract::{Authed, Body, Ip, dpop_header};
-use crate::routes::to_wrap;
+use crate::routes::{id, to_wrap};
 
 type St<P> = State<Arc<App<P>>>;
 type Result<T> = core::result::Result<T, ApiError>;
@@ -159,6 +159,16 @@ pub async fn renew<P: Ports>(State(s): St<P>, headers: HeaderMap) -> Result<Json
 pub async fn logout<P: Ports>(State(s): St<P>, Authed(caller): Authed) -> Result<StatusCode> {
     s.logout(&caller).await.map_err(|e| s.fail(e))?;
     Ok(StatusCode::NO_CONTENT)
+}
+
+pub async fn project_people<P: Ports>(
+    State(s): St<P>,
+    Authed(caller): Authed,
+    Path(project): Path<String>,
+) -> Result<Json<PeopleResponse>> {
+    let project = id(&s, &project)?;
+    let people = s.project_people(&caller, &project).await.map_err(|e| s.fail(e))?;
+    Ok(Json(PeopleResponse { people: people.into_iter().map(user).collect() }))
 }
 
 pub async fn me<P: Ports>(State(s): St<P>, Authed(caller): Authed) -> Result<Json<UserDto>> {

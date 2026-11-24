@@ -2406,6 +2406,8 @@ dependencies = [
 name = "secrets-web"
 version = "0.0.0"
 dependencies = [
+ "futures-channel",
+ "futures-util",
  "getrandom 0.4.3",
  "js-sys",
  "leptos",

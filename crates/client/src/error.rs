@@ -8,6 +8,8 @@ pub enum Error {
     Protocol,
     #[error("server error {status}: {code}")]
     Status { status: u16, code: String },
+    #[error("your session ended: log in again")]
+    LoggedOut,
     #[error("login failed: {0}")]
     OAuth(String),
     #[error("not found: {0}")]

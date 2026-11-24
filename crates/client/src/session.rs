@@ -1,7 +1,7 @@
 use secrets_api::{
     AppendLogRequest, ApproveRequest, AuditResponse, DeviceAuthorizationResponse, DeviceDto, DeviceRequestView,
-    DevicesResponse, EnvRefDto, MeKeysResponse, ProjectsResponse, RotationsResponse, TokenResponse, UserKeysResponse,
-    WriteRecordsRequest,
+    DevicesResponse, EnvRefDto, MeKeysResponse, PeopleResponse, ProjectsResponse, RotationsResponse, TokenResponse,
+    UserDto, UserKeysResponse, WriteRecordsRequest,
 };
 use secrets_core::encoding::{b64_decode, b64_encode};
 use secrets_core::envelope::{open_identity_on_device, seal_identity_to_device};
@@ -203,6 +203,11 @@ impl<H: Http, C: Clock, E: Entropy> Api<H, C, E> {
         Ok(list.projects.into_owned())
     }
 
+    pub async fn people(&mut self, project: &Id<ProjectKind>) -> Result<Vec<UserDto>, Error> {
+        let list: PeopleResponse = self.fetch(Call::get(&format!("/v1/projects/{project}/people"))).await?;
+        Ok(list.people)
+    }
+
     pub async fn user(&mut self, handle: &str) -> Result<(UserKeysResponse, PublicKeys), Error> {
         let user: UserKeysResponse = self.fetch(Call::get(&format!("/v1/users/{}", segment(handle)?))).await?;
         let keys = PublicKeys::try_from(&user.keys)?;
@@ -260,6 +265,10 @@ impl<H: Http, C: Clock, E: Entropy> Api<H, C, E> {
             &ApproveRequest::User { envelope },
         )
         .await
+    }
+
+    pub async fn deny_device(&mut self, user_code: &str) -> Result<(), Error> {
+        self.discard(Call::post(&format!("/v1/device_requests/{}/deny", segment(user_code)?))).await
     }
 
     pub async fn approve_machine_device(&mut self, user_code: &str, request: AppendLogRequest) -> Result<(), Error> {
