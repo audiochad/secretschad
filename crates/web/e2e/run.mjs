@@ -56,11 +56,11 @@ class Page {
 }
 
 function cli(args, input = "") {
-  const r = spawnSync(bin("secrets"), args, { input, encoding: "utf8", cwd: dir, env: { PATH: process.env.PATH, XDG_CONFIG_HOME: join(dir, "cfg"), SECRETS_HOST: WEB } });
+  const r = spawnSync(bin("secrets-chad"), args, { input, encoding: "utf8", cwd: dir, env: { PATH: process.env.PATH, XDG_CONFIG_HOME: join(dir, "cfg"), SECRETS_HOST: WEB } });
   return { code: r.status, out: r.stdout, err: r.stderr };
 }
 function cliLive(args) {
-  const c = spawn(bin("secrets"), args, { cwd: dir, env: { PATH: process.env.PATH, XDG_CONFIG_HOME: join(dir, "cfg"), SECRETS_HOST: WEB } });
+  const c = spawn(bin("secrets-chad"), args, { cwd: dir, env: { PATH: process.env.PATH, XDG_CONFIG_HOME: join(dir, "cfg"), SECRETS_HOST: WEB } });
   const s = { err: "", code: null }; c.stderr.on("data", (d) => (s.err += d)); c.on("exit", (x) => (s.code = x)); children.push(c); return s;
 }
 
@@ -124,7 +124,7 @@ try {
   await page.click("#approve"); await page.has("#approved");
   await until("enrolled", () => enroll.code !== null); assert.equal(enroll.code, 0, enroll.err);
   assert.equal(statSync(join(dir, "machine.key")).mode & 0o777, 0o600);
-  const machine = (args, input) => spawnSync(bin("secrets"), args, { input: input ?? "", encoding: "utf8", cwd: dir, env: { PATH: process.env.PATH, XDG_CONFIG_HOME: join(dir, "m"), SECRETS_DEVICE: readFileSync(join(dir, "machine.key"), "utf8") } });
+  const machine = (args, input) => spawnSync(bin("secrets-chad"), args, { input: input ?? "", encoding: "utf8", cwd: dir, env: { PATH: process.env.PATH, XDG_CONFIG_HOME: join(dir, "m"), SECRETS_DEVICE: readFileSync(join(dir, "machine.key"), "utf8") } });
   assert.equal(machine(["get", "API_KEY"]).stdout, "s3cret"); assert.equal(machine(["set", "API_KEY"], "x").status, 4);
   console.log("machine device ok");
 

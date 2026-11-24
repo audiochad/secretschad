@@ -16,7 +16,7 @@ fn main() -> ExitCode {
     match adapters::block_on(commands::run(cli, &|k| std::env::var(k).ok())) {
         Ok(code) => ExitCode::from(code),
         Err(e) => {
-            writeln!(std::io::stderr(), "secrets: {e}").ok();
+            writeln!(std::io::stderr(), "secrets-chad: {e}").ok();
             ExitCode::from(e.code)
         }
     }

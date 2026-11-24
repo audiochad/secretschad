@@ -62,12 +62,12 @@ impl<F: Fn(&str) -> Option<String>> Ctx<'_, F> {
 
     fn project_name(&self) -> Result<String> {
         self.pick(self.cli.project.as_ref(), "SECRETS_PROJECT", &self.file.project)
-            .ok_or_else(|| Failure::new(2, "no project: use --project, SECRETS_PROJECT, or `secrets init`"))
+            .ok_or_else(|| Failure::new(2, "no project: use --project, SECRETS_PROJECT, or `secrets-chad init`"))
     }
 
     fn env_name(&self) -> Result<String> {
         self.pick(self.cli.env.as_ref(), "SECRETS_ENV", &self.file.env)
-            .ok_or_else(|| Failure::new(2, "no environment: use --env, SECRETS_ENV, or `secrets init`"))
+            .ok_or_else(|| Failure::new(2, "no environment: use --env, SECRETS_ENV, or `secrets-chad init`"))
     }
 
     fn credential(&self) -> Result<DeviceCredential> {
@@ -75,7 +75,7 @@ impl<F: Fn(&str) -> Option<String>> Ctx<'_, F> {
             return Ok(DeviceCredential::decode(&Zeroizing::new(text))?);
         }
         let host = self.host()?;
-        let missing = || Failure::new(3, format!("not logged in to {host}: run `secrets login --host {host}`"));
+        let missing = || Failure::new(3, format!("not logged in to {host}: run `secrets-chad login --host {host}`"));
         let entry = self.store.config()?.hosts.get(&host).cloned().ok_or_else(missing)?;
         let text = self.store.device(&entry.device)?.ok_or_else(missing)?;
         let credential = DeviceCredential::decode(&text)?;
@@ -250,7 +250,7 @@ fn announce(pending: &secrets_client::PendingLogin) {
 }
 
 fn client_info() -> String {
-    format!("secrets/{} {}-{}", env!("CARGO_PKG_VERSION"), std::env::consts::OS, std::env::consts::ARCH)
+    format!("secrets-chad/{} {}-{}", env!("CARGO_PKG_VERSION"), std::env::consts::OS, std::env::consts::ARCH)
 }
 
 async fn begin(host: &str, scope: &str, name: &str) -> Result<(CliApi, secrets_client::PendingLogin)> {

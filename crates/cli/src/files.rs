@@ -90,7 +90,7 @@ impl Store {
         if !root.is_absolute() {
             return Err(Failure::new(1, "cannot find the configuration directory (set HOME or XDG_CONFIG_HOME)"));
         }
-        Ok(Self { root: root.join("secrets") })
+        Ok(Self { root: root.join("secrets-chad") })
     }
 
     fn ensure(&self, sub: &str) -> Result<PathBuf> {

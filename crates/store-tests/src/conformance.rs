@@ -358,7 +358,7 @@ fn device_request(n: u8) -> DeviceRequest {
         scope: Scope::User,
         name: "laptop".into(),
         fpr: device_keys().public().fingerprint(),
-        client_info: "secrets/0.1.0 linux-x86_64".into(),
+        client_info: "secrets-chad/0.1.0 linux-x86_64".into(),
         created: 100,
         expires: 700,
     }

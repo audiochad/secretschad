@@ -48,7 +48,7 @@ impl Flow {
             device_sig_key: &sig,
             device_enc_key: &enc,
             dpop_jkt: &jkt,
-            client_info: "secrets/0.1.0 linux-x86_64",
+            client_info: "secrets-chad/0.1.0 linux-x86_64",
         };
         block_on(self.m.app.authorize_device(req, &proof_for(&self.device.sig)))
     }

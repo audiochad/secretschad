@@ -1,12 +1,10 @@
 # secrets: specification
 
-- **Status:** draft 1, 2026-11-23. Nothing is built yet.
+- **Status:** draft 1, 2026-11-23. The implementation is in progress.
 - **Audience:** implementers of this repo, reviewers, and anyone who wants to write a compatible client or server.
-- **Working name:** the product has no name yet (see the "Choose a name" issue). This document uses `secrets` as a placeholder for the CLI binary
-  (`secrets`), the server binary (`secrets-server`), environment variables (`SECRETS_*`), the project file
-  (`.secrets.toml`), the well-known path (`/.well-known/secrets-server`) and domain-separation strings
-  (`secrets/v1/...`). All of them change together when the name is chosen. Domain-separation strings MUST be final
-  before the first release, because they are part of the cryptographic format.
+- **Names:** the project is `secrets` and the CLI is `secrets-chad`. The protocol uses `secrets` in the server binary
+  (`secrets-server`), environment variables (`SECRETS_*`), the project file (`.secrets.toml`), the well-known path
+  (`/.well-known/secrets-server`) and the domain-separation strings (`secrets/v1/...`).
 
 The key words MUST, MUST NOT, SHOULD, SHOULD NOT and MAY are used as described in RFC 2119 and RFC 8174.
 
@@ -135,7 +133,7 @@ The key words MUST, MUST NOT, SHOULD, SHOULD NOT and MAY are used as described i
 ```
 ┌──────────────┐  HTTPS (DPoP)   ┌─────────────────────────┐
 │ CLI          │────────────────▶│ secrets-server          │
-│ (secrets)    │                 │  public listener        │──▶ storage: SQLite or PostgreSQL ──▶ backups
+│(secrets-chad)│                 │  public listener        │──▶ storage: SQLite or PostgreSQL ──▶ backups
 └──────────────┘                 │  admin listener         │
 ┌──────────────┐  HTTPS (DPoP)   │                         │
 │ Web app      │────────────────▶│                         │
@@ -154,7 +152,7 @@ The key words MUST, MUST NOT, SHOULD, SHOULD NOT and MAY are used as described i
   [§14.2](#142-storage). It
   stores ciphertext, public keys and signed records, and validates signatures and rules. It never needs a private key
   of any user, device or environment, and it has no secret configuration of its own (see [§14.5](#145-server-secrets)).
-- **`secrets`** (Rust binary, the CLI): login, device enrollment, read/write, export, run, owner actions.
+- **`secrets-chad`** (Rust binary, the CLI): login, device enrollment, read/write, export, run, owner actions.
 - **Web app** (Leptos, client-side rendered, compiled to WASM): login, projects, sharing, approvals, rotation. A static
   bundle. It runs all cryptography locally through `secrets-core`.
 - **Admin panel**: served by the server on the admin listener only. Server-rendered HTML; it holds no keys.
@@ -587,7 +585,7 @@ and machine devices.
 | `device_sig_key` | Ed25519 public key, base64url |
 | `device_enc_key` | X25519 public key, base64url |
 | `dpop_jkt` | JWK thumbprint of `device_sig_key` (as in RFC 9449 §10) |
-| `client_info` | CLI name, version, OS and architecture, for example `secrets/0.1.0 linux-aarch64` |
+| `client_info` | CLI name, version, OS and architecture, for example `secrets-chad/0.1.0 linux-aarch64` |
 
 The request MUST carry a DPoP proof made with `device_sig_key`; the server checks it matches `dpop_jkt`. This proves
 the requester holds the key it asks to register.
@@ -695,7 +693,7 @@ assertion=<JWT>
 | Client | Storage |
 |---|---|
 | CLI on a desktop OS | OS keyring (macOS Keychain, Windows Credential Manager, Secret Service on Linux) through the `keyring` crate. Keyed by `issuer` + `device_id`. |
-| CLI on a server (no keyring) | A file, default `$XDG_CONFIG_HOME/secrets/devices/<issuer-hash>.key`, mode `0600`, owner-only directory `0700`. The CLI refuses a file with looser permissions. |
+| CLI on a server (no keyring) | A file, default `$XDG_CONFIG_HOME/secrets-chad/devices/<issuer-hash>.key`, mode `0600`, owner-only directory `0700`. The CLI refuses a file with looser permissions. |
 | CI | A single environment variable `SECRETS_DEVICE` holding an exported device credential (see [§11.7](#117-device-commands)). |
 
 A **device credential** export is `sdc1_` followed by base64url of the JCS JSON
@@ -804,7 +802,7 @@ copied values. The UI lists the secrets the removed party could read, so owners 
 
 ### 9.5 Rotation
 
-An owner can rotate an environment at any time (`secrets rotate`, or the web app). This is the same procedure as in
+An owner can rotate an environment at any time (`secrets-chad rotate`, or the web app). This is the same procedure as in
 [§9.4](#94-removal-and-mandatory-rotation) with `reason: "manual"`.
 
 ### 9.6 Account reset
@@ -938,7 +936,7 @@ Retention: 365 days by default.
 
 ## 11. CLI
 
-Working binary name: `secrets`. Rust, single static binary per platform.
+Binary name: `secrets-chad`. Rust, single static binary per platform.
 
 ### 11.1 Host resolution
 
@@ -947,14 +945,14 @@ The CLI resolves the server in this order (first match wins):
 1. `--host <host>` flag.
 2. `SECRETS_HOST` environment variable.
 3. `host` in the nearest `.secrets.toml` (searched from the current directory up to the filesystem root).
-4. The default host in the user config (`$XDG_CONFIG_HOME/secrets/config.toml`), set by the first `login`.
+4. The default host in the user config (`$XDG_CONFIG_HOME/secrets-chad/config.toml`), set by the first `login`.
 
 There is no built-in default host. With no host, the CLI fails with a message that names the four options. The CLI
 can hold logins to several hosts at once.
 
 ### 11.2 Project file
 
-`secrets init` writes `.secrets.toml` in the current directory. It contains no secret and is safe to commit:
+`secrets-chad init` writes `.secrets.toml` in the current directory. It contains no secret and is safe to commit:
 
 ```toml
 host = "secrets.example.com"
@@ -971,29 +969,29 @@ project. The environment variables `SECRETS_PROJECT` and
 
 | Command | Does |
 |---|---|
-| `secrets login [--host H] [--name N] [--no-browser]` | Device grant with `scope=user` ([§7.4](#74-cli-and-machines-device-authorization-grant-rfc-8628)). Stores the device key in the keyring. |
-| `secrets logout [--host H]` | Revokes this user device (with the rotation it requires, see [§9.4](#94-removal-and-mandatory-rotation)) and deletes local keys. `--local` deletes local keys only. |
-| `secrets whoami` | Host, user, device, fingerprints. |
-| `secrets fingerprint [@handle]` | Show own or another user's identity fingerprint, and whether it is pinned. |
+| `secrets-chad login [--host H] [--name N] [--no-browser]` | Device grant with `scope=user` ([§7.4](#74-cli-and-machines-device-authorization-grant-rfc-8628)). Stores the device key in the keyring. |
+| `secrets-chad logout [--host H]` | Revokes this user device (with the rotation it requires, see [§9.4](#94-removal-and-mandatory-rotation)) and deletes local keys. `--local` deletes local keys only. |
+| `secrets-chad whoami` | Host, user, device, fingerprints. |
+| `secrets-chad fingerprint [@handle]` | Show own or another user's identity fingerprint, and whether it is pinned. |
 
 ### 11.4 Secret commands
 
 | Command | Does |
 |---|---|
-| `secrets init` | Choose a project and environment interactively; write `.secrets.toml`. |
-| `secrets ls` | Names, versions, last writer, time. |
-| `secrets get NAME` | Print the value to stdout (no trailing newline added when stdout is not a TTY). |
-| `secrets set NAME` | Read the value from a hidden prompt, or from stdin when stdin is not a TTY. `secrets set NAME=VALUE` is refused (values in argv leak to shell history and `ps`), unless `--allow-argv`. |
-| `secrets rm NAME` | Delete (tombstone). |
-| `secrets history NAME` | Versions, writers, times. `--show` decrypts. |
-| `secrets import FILE [--format env\|json] [--overwrite]` | Write all keys from a file in one atomic request. Without `--overwrite`, existing names are skipped and listed. |
-| `secrets export ...` | See [§11.5](#115-export). |
-| `secrets run [--] CMD ARGS...` | See [§11.6](#116-run). |
+| `secrets-chad init` | Choose a project and environment interactively; write `.secrets.toml`. |
+| `secrets-chad ls` | Names, versions, last writer, time. |
+| `secrets-chad get NAME` | Print the value to stdout (no trailing newline added when stdout is not a TTY). |
+| `secrets-chad set NAME` | Read the value from a hidden prompt, or from stdin when stdin is not a TTY. `secrets-chad set NAME=VALUE` is refused (values in argv leak to shell history and `ps`), unless `--allow-argv`. |
+| `secrets-chad rm NAME` | Delete (tombstone). |
+| `secrets-chad history NAME` | Versions, writers, times. `--show` decrypts. |
+| `secrets-chad import FILE [--format env\|json] [--overwrite]` | Write all keys from a file in one atomic request. Without `--overwrite`, existing names are skipped and listed. |
+| `secrets-chad export ...` | See [§11.5](#115-export). |
+| `secrets-chad run [--] CMD ARGS...` | See [§11.6](#116-run). |
 
 ### 11.5 Export
 
 ```
-secrets export [--project P] [--env E] --format env|json|docker [--out FILE] [--merge] [--only NAME,...] [--prefix PFX]
+secrets-chad export [--project P] [--env E] --format env|json|docker [--out FILE] [--merge] [--only NAME,...] [--prefix PFX]
 ```
 
 - Without `--out`, export writes to stdout.
@@ -1005,7 +1003,7 @@ secrets export [--project P] [--env E] --format env|json|docker [--out FILE] [--
   - replaces the value of every key that is also in the export, in place (same line position);
   - keeps every other key, comment and blank line as it is;
   - appends exported keys that are not in the file at the end, after a comment line
-    `# added by secrets <ISO-8601 time>`;
+    `# added by secrets-chad <ISO-8601 time>`;
   - for JSON, the file must contain one object; keys keep their order, new keys are appended, other values are kept.
   - If the file does not exist, `--merge` behaves like a plain write.
 - Exit status is non-zero, and the file is untouched, if any record fails verification ([§5.7](#57-verification-rules-for-clients)).
@@ -1027,13 +1025,13 @@ export fails if a value contains a newline.
 Example deploy step:
 
 ```sh
-SECRETS_DEVICE="$DEPLOY_DEVICE" secrets export --host secrets.example.com \
+SECRETS_DEVICE="$DEPLOY_DEVICE" secrets-chad export --host secrets.example.com \
   --project shop --env prod --format env --out /opt/apps/shop/.env --merge
 ```
 
 ### 11.6 Run
 
-`secrets run [--project P] [--env E] [--only …] [--prefix …] [--no-override] -- CMD ARGS...`
+`secrets-chad run [--project P] [--env E] [--only …] [--prefix …] [--no-override] -- CMD ARGS...`
 
 - Fetches and verifies the environment, sets the variables, and replaces itself with `CMD` (`execvp` on Unix; spawn and
   forward exit code and signals on Windows). No plaintext touches the disk.
@@ -1043,11 +1041,11 @@ SECRETS_DEVICE="$DEPLOY_DEVICE" secrets export --host secrets.example.com \
 
 | Command | Does |
 |---|---|
-| `secrets device enroll --project P --env E[,E2] [--access read\|read-write] --name N` | Machine device grant. Prints the user code and fingerprint, then waits for an owner to approve. Stores the device key in a file (or the keyring with `--keyring`). |
-| `secrets device export` | Print the current machine device credential as `sdc1_…` for a CI secret. Asks for confirmation; refuses when stdout is a TTY unless `--yes`. |
-| `secrets device ls` | Own user devices, and (owners) machine devices of the current project. |
-| `secrets device revoke ID` | Revoke, with the rotation it requires. |
-| `secrets device grant ID --env E [--access …]` | Owner: add a grant to an existing machine device. |
+| `secrets-chad device enroll --project P --env E[,E2] [--access read\|read-write] --name N` | Machine device grant. Prints the user code and fingerprint, then waits for an owner to approve. Stores the device key in a file (or the keyring with `--keyring`). |
+| `secrets-chad device export` | Print the current machine device credential as `sdc1_…` for a CI secret. Asks for confirmation; refuses when stdout is a TTY unless `--yes`. |
+| `secrets-chad device ls` | Own user devices, and (owners) machine devices of the current project. |
+| `secrets-chad device revoke ID` | Revoke, with the rotation it requires. |
+| `secrets-chad device grant ID --env E [--access …]` | Owner: add a grant to an existing machine device. |
 
 When `SECRETS_DEVICE` is set, the CLI uses that credential and ignores the keyring and device files.
 
@@ -1055,14 +1053,14 @@ When `SECRETS_DEVICE` is set, the CLI uses that credential and ignores the keyri
 
 | Command | Does |
 |---|---|
-| `secrets project create NAME` / `ls` / `rename` | Projects. |
-| `secrets env create NAME` / `ls` / `rename` / `rm` | Environments. |
-| `secrets share @handle --role owner\|writer\|reader` | Add a member ([§9.2](#92-share-a-project-with-a-user)). |
-| `secrets unshare @handle` | Remove a member, with rotation. |
-| `secrets approve [USER_CODE]` | Approve a device request from the terminal (same checks and display as the web app). |
-| `secrets rotate [--env E \| --all]` | Rotate keys, and complete pending required rotations. |
-| `secrets audit` | Project audit log. |
-| `secrets verify` | Fetch and verify the whole project log and every latest record; print the result. |
+| `secrets-chad project create NAME` / `ls` / `rename` | Projects. |
+| `secrets-chad env create NAME` / `ls` / `rename` / `rm` | Environments. |
+| `secrets-chad share @handle --role owner\|writer\|reader` | Add a member ([§9.2](#92-share-a-project-with-a-user)). |
+| `secrets-chad unshare @handle` | Remove a member, with rotation. |
+| `secrets-chad approve [USER_CODE]` | Approve a device request from the terminal (same checks and display as the web app). |
+| `secrets-chad rotate [--env E \| --all]` | Rotate keys, and complete pending required rotations. |
+| `secrets-chad audit` | Project audit log. |
+| `secrets-chad verify` | Fetch and verify the whole project log and every latest record; print the result. |
 
 ### 11.9 Output and exit codes
 
@@ -1076,7 +1074,7 @@ When `SECRETS_DEVICE` is set, the CLI uses that credential and ignores the keyri
 
 ### 11.10 Local state
 
-`$XDG_CONFIG_HOME/secrets/` (on macOS `~/Library/Application Support/secrets/`, on Windows `%APPDATA%\secrets\`):
+`$XDG_CONFIG_HOME/secrets-chad/` (on macOS `~/Library/Application Support/secrets-chad/`, on Windows `%APPDATA%\secrets-chad\`):
 
 - `config.toml`: default host, per-host issuer and device ID.
 - `state/<issuer-hash>/pins.json`: pinned user fingerprints, verified log heads, highest seen secret versions.

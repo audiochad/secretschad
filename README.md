@@ -1,4 +1,4 @@
-# secrets (working name)
+# secrets
 
 A small, self-hostable, end-to-end encrypted secrets manager for projects and the people and machines that run them.
 
@@ -16,8 +16,7 @@ A small, self-hostable, end-to-end encrypted secrets manager for projects and th
 
 Early development: the spec is written and the workspace is being built. Read [`docs/spec.md`](docs/spec.md); reviews and issues are welcome.
 
-The product and CLI names are not chosen. The spec uses `secrets` as a working name everywhere (binary, environment
-variables, file names, well-known path); all of these change together when the name is chosen.
+The project is `secrets` and the CLI is `secrets-chad`.
 
 ## Development
 

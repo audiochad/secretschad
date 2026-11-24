@@ -5,7 +5,7 @@ use clap::{Args, Parser, Subcommand, ValueEnum};
 use crate::export::Format;
 
 #[derive(Parser)]
-#[command(name = "secrets", version, about = "End-to-end encrypted secrets")]
+#[command(name = "secrets-chad", version, about = "End-to-end encrypted secrets")]
 pub struct Cli {
     /// Server host
     #[arg(long, global = true)]

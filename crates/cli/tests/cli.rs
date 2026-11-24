@@ -141,7 +141,7 @@ impl World {
 
     fn run(&self, device: &str, args: &[&str], stdin: &str) -> Output {
         let config = self.dir.join(format!("config-{}", device.len() + usize::from(device.as_bytes()[30])));
-        let mut child = Command::new(env!("CARGO_BIN_EXE_secrets"))
+        let mut child = Command::new(env!("CARGO_BIN_EXE_secrets-chad"))
             .args(args)
             .current_dir(&self.dir)
             .env_clear()
@@ -202,7 +202,9 @@ fn everyday_use() {
     std::fs::write(&target, "# mine\nDB_URL=old # note\nKEEP=1\n").unwrap();
     w.ok(&jane, &["export", "--format", "env", "--out", ".env", "--merge"], "");
     let merged = std::fs::read_to_string(&target).unwrap();
-    assert!(merged.starts_with("# mine\nDB_URL=\"postgres://u:p\\$@h/\\\"x\\\"\" # note\nKEEP=1\n# added by secrets "));
+    assert!(
+        merged.starts_with("# mine\nDB_URL=\"postgres://u:p\\$@h/\\\"x\\\"\" # note\nKEEP=1\n# added by secrets-chad ")
+    );
     assert_eq!(mode(&target), 0o600);
     std::fs::write(&target, "broken line\n").unwrap();
     assert_eq!(w.code(&jane, &["export", "--format", "env", "--out", ".env", "--merge"], ""), 1);

@@ -138,7 +138,7 @@ pub fn merge(existing: &str, pairs: &[(&str, &str)], time: &str) -> Result<Strin
         if !out.is_empty() && !out.ends_with('\n') {
             out.push('\n');
         }
-        writeln!(out, "# added by secrets {time}").ok();
+        writeln!(out, "# added by secrets-chad {time}").ok();
         out.push_str(&render(&new));
     }
     Ok(out)
@@ -193,10 +193,10 @@ mod tests {
         let got = merge(old, &[("A", "new"), ("B", "q\"$"), ("Z", "9")], "T").unwrap();
         assert_eq!(
             got,
-            "# top\nA=\"new\" # one\nKEEP='x'\n\nexport B=\"q\\\"\\$\"\n# end\n# added by secrets T\nZ=\"9\"\n"
+            "# top\nA=\"new\" # one\nKEEP='x'\n\nexport B=\"q\\\"\\$\"\n# end\n# added by secrets-chad T\nZ=\"9\"\n"
         );
-        assert_eq!(merge("", &[("A", "1")], "T").unwrap(), "# added by secrets T\nA=\"1\"\n");
-        assert_eq!(merge("X=1", &[("A", "1")], "T").unwrap(), "X=1\n# added by secrets T\nA=\"1\"\n");
+        assert_eq!(merge("", &[("A", "1")], "T").unwrap(), "# added by secrets-chad T\nA=\"1\"\n");
+        assert_eq!(merge("X=1", &[("A", "1")], "T").unwrap(), "X=1\n# added by secrets-chad T\nA=\"1\"\n");
         assert_eq!(merge("X=1\n", &[("X", "1")], "T").unwrap(), "X=\"1\"\n");
         assert_eq!(merge("A=1\nbad", &[], "T"), Err(2));
     }
