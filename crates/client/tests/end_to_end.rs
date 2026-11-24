@@ -501,7 +501,7 @@ fn signup_and_login_with_a_passkey() {
                 SigningKey::from_seed(&[n; 32]),
             )
         };
-        let invite = w.app.create_invite().await.unwrap();
+        let invite = w.app.host_invite(false).await.unwrap();
         let mut browser = api(70);
         let options = browser.signup_start(&invite, "jane", "Jane Doe").await.unwrap();
         let created = passkey.create(&options.challenge);
@@ -512,7 +512,7 @@ fn signup_and_login_with_a_passkey() {
             attestation_object: created.attestation_object,
             prf: zeroize::Zeroizing::new(prf),
         };
-        let account = NewAccount::build(&w.random, &options, &created, [9; 32]).unwrap();
+        let account = NewAccount::build(&w.random, &options, &created).unwrap();
         let session = browser.signup_finish(&account).await.unwrap();
         let me = unlock(&session, &prf).unwrap();
         assert_eq!(me.keys().public(), account.keys.public());
@@ -529,7 +529,6 @@ fn signup_and_login_with_a_passkey() {
             signature: got.signature,
         };
         let session = later.login_finish(&ceremony.ceremony, signed).await.unwrap();
-        assert_eq!(session.prf_salt, [9; 32]);
         assert!(matches!(unlock(&session, &[8; 32]), Err(Error::Integrity(_))));
         let identity = unlock(&session, &prf).unwrap();
         let mut user = User { api: later, identity, pins: Pins::default() };
@@ -675,10 +674,10 @@ fn recovery_with_the_recovery_key() {
                 SigningKey::from_seed(&[n; 32]),
             )
         };
-        let invite = w.app.create_invite().await.unwrap();
+        let invite = w.app.host_invite(false).await.unwrap();
         let mut first = api(70);
         let options = first.signup_start(&invite, "jane", "Jane Doe").await.unwrap();
-        let account = NewAccount::build(&w.random, &options, &passkey(5, &options.challenge), [9; 32]).unwrap();
+        let account = NewAccount::build(&w.random, &options, &passkey(5, &options.challenge)).unwrap();
         let key = account.recovery.display().as_str().to_owned();
         let me = unlock(&first.signup_finish(&account).await.unwrap(), &[5; 32]).unwrap();
         let new = first.create_project(&me, "shop", "production").await.unwrap();
@@ -691,7 +690,7 @@ fn recovery_with_the_recovery_key() {
         assert!(matches!(Recovery::open(&start, "nonsense"), Err(Error::Invalid(_))));
         let recovery = Recovery::open(&start, &key.to_lowercase()).unwrap();
         let fresh = passkey(6, &start.registration.challenge);
-        let request = recovery.finish(&w.random, &start, &fresh, [8; 32]).unwrap();
+        let request = recovery.finish(&w.random, &start, &fresh).unwrap();
         let session = later.recovery_finish(&request).await.unwrap();
         assert!(later.recovery_finish(&request).await.is_err(), "one use");
         let identity = unlock(&session, &[6; 32]).unwrap();
@@ -715,7 +714,7 @@ impl Account {
         let soft = secrets_webauthn::testing::SoftAuthenticator::new(n, "secrets.example.com", WEB).unwrap();
         let key = SigningKey::from_seed(&[n; 32]);
         let mut api = Api::new(w.wire.clone(), Arc::clone(&w.clock), w.random.clone(), ISSUER.into(), key);
-        let invite = w.app.create_invite().await.unwrap();
+        let invite = w.app.host_invite(false).await.unwrap();
         let options = api.signup_start(&invite, handle, "Jane Doe").await.unwrap();
         let made = soft.create(&options.challenge);
         let passkey = CreatedPasskey {
@@ -724,7 +723,7 @@ impl Account {
             attestation_object: made.attestation_object,
             prf: zeroize::Zeroizing::new([n; 32]),
         };
-        let account = NewAccount::build(&w.random, &options, &passkey, [9; 32]).unwrap();
+        let account = NewAccount::build(&w.random, &options, &passkey).unwrap();
         let recovery = account.recovery.display().as_str().to_owned();
         let identity = unlock(&api.signup_finish(&account).await.unwrap(), &[n; 32]).unwrap();
         Self { user: User { api, identity, pins: Pins::default() }, soft, recovery, prf: [n; 32] }
@@ -1187,8 +1186,8 @@ fn passkeys_and_the_recovery_key_change() {
         let mut other = options.clone();
         other.user_id = Person::new(9).id;
         let u = &mut jane.user;
-        assert!(matches!(u.api.add_passkey(&u.identity, &other, &passkey, [5; 32]).await, Err(Error::Integrity(_))));
-        u.api.add_passkey(&u.identity, &options, &passkey, [5; 32]).await.unwrap();
+        assert!(matches!(u.api.add_passkey(&u.identity, &other, &passkey).await, Err(Error::Integrity(_))));
+        u.api.add_passkey(&u.identity, &options, &passkey).await.unwrap();
         let ids = |list: Vec<secrets_api::PasskeyDto>| list.into_iter().map(|p| p.credential_id).collect::<Vec<_>>();
         assert_eq!(ids(u.api.passkeys().await.unwrap()).len(), 2);
         let old = std::mem::replace(&mut jane.soft, soft);

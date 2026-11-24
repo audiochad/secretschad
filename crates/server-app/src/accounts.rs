@@ -28,7 +28,6 @@ pub const CEREMONY_TTL_SECS: u64 = 300;
 pub const SESSION_TOKEN_TTL_SECS: u64 = 900;
 pub const SESSION_IDLE_SECS: u64 = 3600;
 pub const SESSION_MAX_SECS: u64 = 43_200;
-pub const INVITE_TTL_SECS: u64 = 7 * 24 * 3600;
 
 #[derive(Clone, PartialEq, Eq, Debug, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
@@ -87,7 +86,6 @@ pub struct NewCredential<'a> {
     pub credential_id: &'a [u8],
     pub client_data_json: &'a [u8],
     pub attestation_object: &'a [u8],
-    pub prf_salt: [u8; 32],
     pub envelope: IdentityEnvelope,
 }
 
@@ -123,7 +121,6 @@ pub struct SessionGrant {
     pub expires_in: u64,
     pub user: UserRecord,
     pub credential_id: Vec<u8>,
-    pub prf_salt: [u8; 32],
     pub envelope: IdentityEnvelope,
 }
 
@@ -203,7 +200,6 @@ impl<P: Ports> App<P> {
             user,
             public_key: reg.public_key,
             sign_count: reg.sign_count,
-            prf_salt: credential.prf_salt,
             envelope: credential.envelope,
             created: self.clock.now(),
         }
@@ -225,7 +221,6 @@ impl<P: Ports> App<P> {
             expires_in: SESSION_TOKEN_TTL_SECS,
             user,
             credential_id: passkey.credential_id.clone(),
-            prf_salt: passkey.prf_salt,
             envelope: passkey.envelope,
         })
     }
@@ -250,20 +245,6 @@ impl<P: Ports> App<P> {
         Err(AppError::Backend)
     }
 
-    pub async fn create_invite(&self) -> Result<String, AppError> {
-        let token = b64_encode(&self.random_bytes::<32>());
-        let expires = UnixTime(self.clock.now().0 + INVITE_TTL_SECS);
-        self.store.create_invite(&token_hash(&token), expires).await?;
-        Ok(token)
-    }
-
-    pub async fn check_invite(&self, invite: &str) -> Result<(), AppError> {
-        match self.store.invite_expiry(&token_hash(invite)).await? {
-            Some(expires) if expires > self.clock.now() => Ok(()),
-            _ => Err(AppError::NotFound),
-        }
-    }
-
     pub async fn signup_start(
         &self,
         invite: &str,
@@ -273,7 +254,7 @@ impl<P: Ports> App<P> {
         if !valid_handle(handle) || !valid_display_name(display_name) {
             return Err(AppError::Invalid(secrets_core::Error::InvalidName));
         }
-        self.check_invite(invite).await?;
+        self.open_invite(&token_hash(invite)).await?;
         if self.store.user_by_handle(handle).await?.is_some() {
             return Err(AppError::Conflict(Conflict::Duplicate));
         }
@@ -307,6 +288,7 @@ impl<P: Ports> App<P> {
             return Err(AppError::Invalid(secrets_core::Error::Integrity));
         };
         let reg = self.check_credential(&state.challenge, credential)?;
+        let admin = self.open_invite(&invite).await?.admin;
         let record = UserRecord {
             id: user,
             handle,
@@ -314,6 +296,7 @@ impl<P: Ports> App<P> {
             fpr: keys.fingerprint(),
             created: self.clock.now(),
             disabled: false,
+            admin,
         };
         let passkey = self.passkey_record(user, reg, credential);
         self.store.put_keys(keys).await?;

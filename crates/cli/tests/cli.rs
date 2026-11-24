@@ -13,8 +13,9 @@ use secrets_core::log::EntryBody;
 use secrets_core::ports::{Clock, UnixTime};
 use secrets_core::testing::SeqRng;
 use secrets_server_app::{
-    AccountStore, App, Commit, DeviceOwner, DeviceRecord, DeviceRequest, DeviceStore, KeyStore, MemoryAuditBuffer,
-    MemoryReplayGuard, NewUser, PasskeyRecord, Ports, ProjectStore, Random, Scope, Settings, UserRecord,
+    AccountStore, App, Commit, DeviceOwner, DeviceRecord, DeviceRequest, DeviceStore, InviteRecord, KeyStore,
+    MemoryAuditBuffer, MemoryReplayGuard, NewUser, PasskeyRecord, Ports, ProjectStore, Random, Scope, Settings,
+    UserRecord,
 };
 use secrets_server_http::{HttpOptions, NoLog, RateLimits, router_with};
 use secrets_store_tests::MemStore;
@@ -108,17 +109,18 @@ impl World {
                 fpr: person.public().fingerprint(),
                 created: UnixTime(1),
                 disabled: false,
+                admin: false,
             };
             let passkey = PasskeyRecord {
                 credential_id: vec![n],
                 user: person.id,
                 public_key: vec![],
                 sign_count: 0,
-                prf_salt: [0; 32],
                 envelope: env,
                 created: UnixTime(1),
             };
-            s.create_invite(&[n; 32], UnixTime(u64::MAX / 4)).await.unwrap();
+            let invite = InviteRecord { hash: [n; 32], admin: false, expires: UnixTime(u64::MAX / 4) };
+            s.create_invite(&invite, &[]).await.unwrap();
             s.create_user(NewUser { user: &user, passkey: &passkey, recovery: &env, invite: &[n; 32], audit: &[] })
                 .await
                 .unwrap();

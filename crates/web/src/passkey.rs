@@ -1,6 +1,6 @@
 use secrets_api::RegistrationOptionsDto;
 use secrets_client::Error;
-use secrets_client::accounts::{CreatedPasskey, SignedPasskey};
+use secrets_client::accounts::{CreatedPasskey, PRF_INPUT, SignedPasskey};
 use wasm_bindgen::JsValue;
 use zeroize::Zeroizing;
 
@@ -24,8 +24,8 @@ fn explain(error: &JsValue) -> Error {
     }
 }
 
-fn prf_extension(salt: &[u8; 32]) -> JsValue {
-    object(&[("prf", object(&[("eval", object(&[("first", buffer(salt))]))]))])
+fn prf_extension() -> JsValue {
+    object(&[("prf", object(&[("eval", object(&[("first", buffer(PRF_INPUT))]))]))])
 }
 
 fn prf_output(credential: &JsValue) -> Option<Prf> {
@@ -77,7 +77,7 @@ fn made(credential: &JsValue) -> Option<Made> {
     })
 }
 
-pub async fn create(options: &RegistrationOptionsDto, salt: &[u8; 32], known: &[Vec<u8>]) -> Result<Made, Error> {
+pub async fn create(options: &RegistrationOptionsDto, known: &[Vec<u8>]) -> Result<Made, Error> {
     let params: Vec<JsValue> = options
         .pub_key_cred_params
         .iter()
@@ -106,16 +106,17 @@ pub async fn create(options: &RegistrationOptionsDto, salt: &[u8; 32], known: &[
                 ("userVerification", "required".into()),
             ]),
         ),
-        ("extensions", prf_extension(salt)),
+        ("extensions", prf_extension()),
     ]);
     made(&ask("create", public_key).await?).ok_or(FAILED)
 }
 
-async fn assert(challenge: &[u8; 32], salt: Option<&[u8; 32]>, only: Option<&[u8]>) -> Result<JsValue, Error> {
-    let mut options = vec![("challenge", buffer(challenge)), ("userVerification", "required".into())];
-    if let Some(salt) = salt {
-        options.push(("extensions", prf_extension(salt)));
-    }
+async fn assert(challenge: &[u8; 32], only: Option<&[u8]>) -> Result<JsValue, Error> {
+    let mut options = vec![
+        ("challenge", buffer(challenge)),
+        ("userVerification", "required".into()),
+        ("extensions", prf_extension()),
+    ];
     if let Some(id) = only {
         options.push(("allowCredentials", array(&[descriptor(id)])));
     }
@@ -133,17 +134,13 @@ fn signed(credential: &JsValue) -> Option<SignedPasskey> {
     })
 }
 
-pub async fn sign(
-    challenge: &[u8; 32],
-    salt: Option<&[u8; 32]>,
-    only: Option<&[u8]>,
-) -> Result<(SignedPasskey, Option<Prf>), Error> {
-    let credential = assert(challenge, salt, only).await?;
+pub async fn sign(challenge: &[u8; 32], only: Option<&[u8]>) -> Result<(SignedPasskey, Option<Prf>), Error> {
+    let credential = assert(challenge, only).await?;
     Ok((signed(&credential).ok_or(FAILED)?, prf_output(&credential)))
 }
 
-pub async fn evaluate(id: &[u8], salt: &[u8; 32]) -> Result<Prf, Error> {
+pub async fn evaluate(id: &[u8]) -> Result<Prf, Error> {
     let mut challenge = [0; 32];
     getrandom::fill(&mut challenge).map_err(|_| FAILED)?;
-    prf_output(&assert(&challenge, Some(salt), Some(id)).await?).ok_or(NO_PRF)
+    prf_output(&assert(&challenge, Some(id)).await?).ok_or(NO_PRF)
 }

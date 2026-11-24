@@ -56,6 +56,8 @@ actions! {
     DeviceDeny => "device_deny",
     DeviceLogin => "device_login",
     DeviceRevoke => "device_revoke",
+    InviteCreate => "invite_create",
+    InviteCancel => "invite_cancel",
 }
 
 impl AuditAction {

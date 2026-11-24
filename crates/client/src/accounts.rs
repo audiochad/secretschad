@@ -1,8 +1,9 @@
 use rand_core::CryptoRng;
 use secrets_api::{
-    AddPasskeyRequest, CeremonyDto, CredentialDto, LoginFinishRequest, PasskeyDto, PasskeysResponse, ProjectRekeyDto,
-    PublicKeysDto, RecoveryEnvelopeRequest, RecoveryFinishRequest, RecoveryStartRequest, RecoveryStartResponse,
-    RegistrationOptionsDto, ReplaceIdentityRequest, SessionResponse, SignupFinishRequest, SignupStartRequest,
+    AddPasskeyRequest, CeremonyDto, CredentialDto, InviteDto, InvitesResponse, LoginFinishRequest, MeResponse,
+    NewInviteResponse, PasskeyDto, PasskeysResponse, ProjectRekeyDto, PublicKeysDto, RecoveryEnvelopeRequest,
+    RecoveryFinishRequest, RecoveryStartRequest, RecoveryStartResponse, RegistrationOptionsDto, ReplaceIdentityRequest,
+    SessionResponse, SignupFinishRequest, SignupStartRequest,
 };
 use secrets_core::encoding::b64_encode;
 use secrets_core::envelope::{UnlockMethod, open_identity, seal_identity};
@@ -54,7 +55,6 @@ fn credential<R: CryptoRng>(
     user: &Id<User>,
     keys: &KeyPair,
     passkey: &CreatedPasskey,
-    prf_salt: [u8; 32],
 ) -> Result<CredentialDto, Error> {
     let kid = b64_encode(&passkey.id);
     let envelope = seal_identity(rng, &passkey.prf, user, &kid, UnlockMethod::Prf, keys)?;
@@ -62,10 +62,11 @@ fn credential<R: CryptoRng>(
         id: passkey.id.clone(),
         client_data_json: passkey.client_data_json.clone(),
         attestation_object: passkey.attestation_object.clone(),
-        prf_salt,
         envelope,
     })
 }
+
+pub const PRF_INPUT: &[u8] = b"secrets/v1/passkey-prf";
 
 pub struct NewAccount {
     pub keys: KeyPair,
@@ -78,13 +79,12 @@ impl NewAccount {
         entropy: &E,
         options: &RegistrationOptionsDto,
         passkey: &CreatedPasskey,
-        prf_salt: [u8; 32],
     ) -> Result<Self, Error> {
         let mut rng = crate::EntropyRng(entropy);
         let keys = KeyPair::generate(&mut rng);
         let recovery = RecoveryKey::generate(&mut rng);
         let user = &options.user_id;
-        let credential = credential(&mut rng, user, &keys, passkey, prf_salt)?;
+        let credential = credential(&mut rng, user, &keys, passkey)?;
         let recovery_envelope =
             seal_identity(&mut rng, recovery.as_bytes(), user, RECOVERY_KID, UnlockMethod::Recovery, &keys)?;
         let request = SignupFinishRequest {
@@ -121,11 +121,10 @@ impl Recovery {
         entropy: &E,
         start: &RecoveryStartResponse,
         passkey: &CreatedPasskey,
-        prf_salt: [u8; 32],
     ) -> Result<RecoveryFinishRequest, Error> {
         let options = &start.registration;
         let mut rng = crate::EntropyRng(entropy);
-        let credential = credential(&mut rng, &options.user_id, &self.keys, passkey, prf_salt)?;
+        let credential = credential(&mut rng, &options.user_id, &self.keys, passkey)?;
         let challenge = b64_encode(&options.challenge);
         let proof = RecoveryProof { challenge: &challenge, user_id: options.user_id };
         let signature = self.keys.sig.sign(Purpose::RecoveryProof, &proof)?.0;
@@ -189,6 +188,23 @@ impl<H: Http, C: Clock, E: Entropy> Api<H, C, E> {
         Ok(session)
     }
 
+    pub async fn me(&mut self) -> Result<MeResponse, Error> {
+        self.fetch(Call::get("/v1/me")).await
+    }
+
+    pub async fn create_invite(&mut self) -> Result<NewInviteResponse, Error> {
+        self.fetch(Call::post("/v1/invites")).await
+    }
+
+    pub async fn invites(&mut self) -> Result<Vec<InviteDto>, Error> {
+        let list: InvitesResponse = self.fetch(Call::get("/v1/invites")).await?;
+        Ok(list.invites)
+    }
+
+    pub async fn cancel_invite(&mut self, id: &[u8; 32]) -> Result<(), Error> {
+        self.discard(Call::delete(&format!("/v1/invites/{}", b64_encode(id)))).await
+    }
+
     pub async fn passkeys(&mut self) -> Result<Vec<PasskeyDto>, Error> {
         let list: PasskeysResponse = self.fetch(Call::get("/v1/me/passkeys")).await?;
         Ok(list.passkeys)
@@ -203,13 +219,12 @@ impl<H: Http, C: Clock, E: Entropy> Api<H, C, E> {
         identity: &Identity,
         options: &RegistrationOptionsDto,
         passkey: &CreatedPasskey,
-        prf_salt: [u8; 32],
     ) -> Result<(), Error> {
         let owner = Owner::of(identity)?;
         if options.user_id != *owner.id {
             return Err(Error::Integrity("the server answered for another account"));
         }
-        let credential = credential(&mut self.rng(), owner.id, owner.keys, passkey, prf_salt)?;
+        let credential = credential(&mut self.rng(), owner.id, owner.keys, passkey)?;
         let body = AddPasskeyRequest { ceremony: options.ceremony.clone(), credential };
         self.submit(Call::post("/v1/me/passkeys"), &body).await
     }

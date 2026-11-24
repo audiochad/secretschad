@@ -74,7 +74,7 @@ The key words MUST, MUST NOT, SHOULD, SHOULD NOT and MAY are used as described i
 |---|---|
 | **Instance** | One deployment of the server, with its own users. |
 | **User** | A person with an account on an instance. Logs in with passkeys. |
-| **Instance admin** | A user flag that allows instance management through the admin panel only. Not a project role. |
+| **Instance admin** | A flag on a user account that allows invites and instance management through the admin panel. Not a project role. |
 | **Project** | A named container of environments, owned by one or more users. |
 | **Environment** | A named set of secrets inside a project, for example `dev` or `prod`. Each environment has its own key. |
 | **Secret** | A named value (UTF-8 text) in an environment, with a version history. |
@@ -271,8 +271,10 @@ ciphertext = XChaCha20-Poly1305(wrapping_key, nonce, identity_priv, aad = AAD("s
 Unlock methods:
 
 1. **Passkey PRF.** `unlock_secret` is the output of the WebAuthn `prf` extension (`hmac-secret` on CTAP2
-   authenticators), evaluated with a per-credential random 32-byte `prf_salt` stored on the server. One envelope per
-   registered passkey.
+   authenticators), evaluated with the fixed input `secrets/v1/passkey-prf` (22 ASCII bytes). Each credential has its
+   own PRF secret, so the output is different for each passkey, and the random envelope salt makes each wrapping key
+   different. A fixed input lets any browser get the PRF output in the login assertion. One envelope per registered
+   passkey.
    - The web app MUST NOT send PRF output to the server. (It appears in `clientExtensionResults`, which the client
      controls; the web app strips it before it sends the assertion.)
    - Registration requires an authenticator that supports PRF. If the authenticator does not return PRF output, the
@@ -535,15 +537,16 @@ The server implements RFC 9449 with these choices:
 - **Signup** is by invite only (see [§13](#13-instance-admin)). Flow:
   1. The user opens the invite link in the web app and chooses a display name and a handle (unique, `^[a-z0-9_-]{3,32}$`).
   2. The web app creates a passkey with `residentKey: required`, `userVerification: required`, and the `prf`
-     extension. If the create response has no PRF output, it runs one `get` to evaluate PRF.
+     extension. If the create response has no PRF output, it runs one `get` to evaluate PRF, started by a new user
+     gesture: some browsers refuse a second passkey prompt without one.
   3. The web app generates the identity key and the recovery key, builds two envelopes (passkey PRF, recovery key),
      and sends the public keys and the envelopes with the attestation. Attestation format `none` is accepted.
   4. The web app shows the recovery key once and asks the user to confirm that they saved it (by typing 4 random
      groups of it).
 - **Login:**
   1. The web app creates a browser DPoP key, then asks for a discoverable-credential assertion with
-     `userVerification: required` and PRF evaluation for each allowed credential's `prf_salt` (via
-     `evalByCredential` when credentials are known, else after a first assertion that identifies the user).
+     `userVerification: required` and PRF evaluation (`prf.eval`) with the fixed input of
+     [§5.4](#54-identity-key-protection). One prompt signs and gives the PRF output.
   2. The server verifies the assertion and returns a **browser session**: an access token bound to the browser DPoP
      key, the user's envelope for that credential, and the user's public data.
   3. The web app unwraps the identity key in memory.
@@ -563,16 +566,19 @@ The server implements RFC 9449 with these choices:
   expiry, valid 5 minutes) that the client sends back to `…/finish`. Each challenge is accepted once.
 - **Envelope key IDs:** a passkey envelope uses `kid` = base64url of the credential ID; the recovery envelope uses
   `kid` = `recovery` ([§5.4](#54-identity-key-protection)).
-- **Login response:** the session token, the user, and the `credential_id`, `prf_salt` and envelope of the passkey that
-  signed. The web app remembers the salt of the last login in the browser and evaluates PRF with it during the login
-  assertion, so a known browser needs one passkey prompt. If the salt is not known or differs, it evaluates PRF with a
-  second local `get`, started by a new user gesture: some browsers refuse a second `get` without one.
+- **Login response:** the session token, the user, and the `credential_id` and envelope of the passkey that signed.
 - **Browser session lifetime:** access token 15 minutes, renewable with `POST /v1/session/renew` (the current token in
   `Authorization` and a DPoP proof over it; the token may already be expired) for up to 1 hour idle and 12 hours
   absolute. After that, the user logs in again with a passkey.
 - **Keeping the identity key across page reloads:** the web app stores the identity private key, the browser DPoP key
   and the session token in IndexedDB, encrypted with a non-extractable WebCrypto AES-GCM key, for the life of the
   browser session. It MUST delete them at logout, and when it finds that the session ended.
+  The encryption protects a copy of the browser profile that does not include the non-extractable key. It does not
+  protect against a script that runs on the web origin: such a script can read the stored keys and use them until the
+  session ends (the token and the DPoP key), and later (the identity key). A non-extractable WebCrypto DPoP key would
+  not change this, because the same script can read the identity key, which is worth more. The defence against such
+  a script is the CSP and the absence of third-party code ([§12.2](#122-security-requirements)). After a suspected
+  compromise, the user replaces the identity key ([§9.6](#96-account-reset)).
 - **More passkeys:** a logged-in user can add passkeys (each with its own PRF envelope) and remove them, as long as one
   passkey remains.
 - **Recovery:** a user with the recovery key logs in with any new passkey: the server issues a one-time
@@ -736,8 +742,9 @@ A **device credential** export is `sdc1_` followed by base64url of the JCS JSON
 
 ### 8.2 Instance admin
 
-The admin flag gives access to the admin panel only (see [§13](#13-instance-admin)). It gives no project rights. The
-admin panel has no API to read key material, envelopes or secret records, and the public API ignores the admin flag.
+The admin flag is a property of a normal user account. It gives access to the admin panel and to invites
+(see [§13](#13-instance-admin)). It gives no project rights. The admin panel has no API to read key material, envelopes
+or secret records, and the public API uses the admin flag for invites only.
 
 ### 8.3 Quotas (defaults, configurable per instance and per user by the admin)
 
@@ -915,12 +922,13 @@ Accounts and sessions:
 | Method and path | Purpose |
 |---|---|
 | `GET /v1/invites/{token}` | Check an invite |
+| `GET/POST /v1/invites`, `DELETE /v1/invites/{id}` | List, create and cancel invites (users with the admin flag). `id` is the base64url SHA-256 of the token |
 | `POST /v1/signup/start`, `POST /v1/signup/finish` | WebAuthn registration + identity key upload |
 | `POST /v1/login/start`, `POST /v1/login/finish` | WebAuthn assertion → browser session |
 | `POST /v1/recovery/start`, `POST /v1/recovery/finish` | Recovery-key login ([§7.3](#73-people-passkeys-webauthn)) |
 | `POST /v1/session/renew` | Renew a browser session token |
 | `POST /v1/logout` | End the browser session |
-| `GET /v1/me` | Profile, roles, quotas |
+| `GET /v1/me` | Profile and admin flag |
 | `GET /v1/me/keys` | Identity public keys, and for the caller: its envelope (user device) or its EK wraps (machine device) |
 | `GET/POST/DELETE /v1/me/passkeys[/{id}]` | Manage passkeys and their envelopes |
 | `GET /v1/me/audit?cursor=` | Own account activity ([§10.3](#103-audit-log)) |
@@ -981,7 +989,7 @@ written secret). It does not record the user agent: a client can send any text t
   full, the server answers reads with `503`: it does not serve what it cannot record.
 - **Account:** one row per account action, in the same transaction as the action: `signup`, `login` (passkey), `recovery`,
   `recovery_key_set`, `passkey_add`, `passkey_remove`, `identity_replace`, `device_approve`, `device_deny`, `device_login`
-  (the approved device collects its first token) and `device_revoke`. Approve, deny and revoke rows name the target
+  (the approved device collects its first token), `device_revoke`, `invite_create` and `invite_cancel`. Approve, deny and revoke rows name the target
   device. These rows belong to no project. Refused attempts, token refreshes and logouts get no row. A machine device's
   approval is the `device_grant` row of its project.
 - **Retention:** rows 365 days, IP addresses 30 days, by default (`[audit]` in the server config). `ip_days = 0` stores no
@@ -1160,7 +1168,7 @@ rendering, no third-party scripts, fonts or analytics.
    history), members (share by handle, change role, remove), machine devices (grants, revoke), audit log, pending
    rotations, project log viewer with fingerprints.
 4. **Device approval** at `/device` ([§7.4](#74-cli-and-machines-device-authorization-grant-rfc-8628)).
-5. **Account**: passkeys, recovery key replace, own devices, own fingerprint, account reset.
+5. **Account**: passkeys, recovery key replace, own devices, own fingerprint, account reset. For a user with the admin flag: invites.
 
 ### 12.2 Security requirements
 
@@ -1208,14 +1216,15 @@ serves.
 register the first admin passkey and link it to a user handle. It also prints a user invite link for that person.
 `secrets-server admin add-admin <handle>` does the same for another admin.
 
-Until the admin panel exists, `secrets-server [--config PATH] admin invite` creates a user invite (valid 7 days, single
-use) and prints the signup link `<web origin>/signup?invite=<token>`.
+Until the admin panel exists, `secrets-server [--config PATH] admin invite [--admin]` creates an invite (valid 7 days,
+single use) and prints the signup link `<web origin>/signup?invite=<token>`. With `--admin`, the account it creates has
+the admin flag. Only this command creates such invites.
 
 ### 13.3 Admin actions
 
 | Action | Notes |
 |---|---|
-| Create invite links (single use, 7 days by default) | Optional note for the admin. |
+| Create, list and cancel invite links (single use, 7 days) | Also in the web app, for a logged-in user with the admin flag. The server stores a hash of the token, so it shows a link once. An invite from the web app never gives the admin flag. A signup that started stops when its invite is cancelled. |
 | List users (handle, display name, created, last seen, project and device counts) | No project names. |
 | Disable / enable a user | Disable revokes tokens and devices at once and marks affected environments `rotation_required` ([§9.4](#94-removal-and-mandatory-rotation)). |
 | Delete a user | Only when the user is in no project, or after a 30-day disable. |

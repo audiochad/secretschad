@@ -1,7 +1,6 @@
 use std::time::Duration;
 
 use js_sys::JsString;
-use secrets_core::encoding::{b64_decode_array, b64_encode};
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use wasm_bindgen::{JsCast, JsValue};
@@ -46,16 +45,6 @@ pub fn write_local<T: Serialize>(key: &str, value: &T) {
     }
 }
 
-const SALT: &str = "prf_salt";
-
-pub fn known_salt() -> Option<[u8; 32]> {
-    read_local::<String>(SALT).and_then(|s| b64_decode_array(&s).ok())
-}
-
-pub fn remember_salt(salt: &[u8; 32]) {
-    write_local(SALT, &b64_encode(salt));
-}
-
 #[derive(Serialize, Deserialize)]
 pub struct Stored {
     pub issuer: String,
@@ -66,8 +55,6 @@ pub struct Stored {
     pub user: secrets_core::id::Id<secrets_core::id::User>,
     #[serde(with = "secrets_core::serde_b64")]
     pub credential_id: Vec<u8>,
-    #[serde(with = "secrets_core::serde_b64::array")]
-    pub prf_salt: [u8; 32],
     #[serde(with = "secrets_core::serde_b64::array")]
     pub identity: [u8; 64],
     #[serde(with = "secrets_core::serde_b64::array")]

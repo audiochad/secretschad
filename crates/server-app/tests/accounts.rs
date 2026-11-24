@@ -47,7 +47,6 @@ fn credential<'a>(
         credential_id: &key.credential_id,
         client_data_json: &created.client_data_json,
         attestation_object: &created.attestation_object,
-        prf_salt: [n; 32],
         envelope: envelope(n),
     }
 }
@@ -55,9 +54,13 @@ fn credential<'a>(
 const IP: Option<std::net::IpAddr> = Some(std::net::IpAddr::V4(std::net::Ipv4Addr::new(203, 0, 113, 7)));
 
 fn signup() -> Account {
+    signup_as(false)
+}
+
+fn signup_as(admin: bool) -> Account {
     let m = mem_app();
     let person = Person::new(1);
-    let invite = block_on(m.app.create_invite()).unwrap();
+    let invite = block_on(m.app.host_invite(admin)).unwrap();
     let opts = block_on(m.app.signup_start(&invite, "jane", "Jane Doe")).unwrap();
     assert_eq!((opts.rp_id.as_str(), opts.user_name.as_str()), (RP_ID, "jane"));
     let key = authenticator(5);
@@ -96,7 +99,7 @@ fn login_as(a: &Account, count: u32, user_handle: &[u8]) -> Result<SessionGrant,
 fn signup_then_login() {
     let a = signup();
     assert_eq!(a.grant.user.handle, "jane");
-    assert_eq!((a.grant.prf_salt, a.grant.envelope), ([2; 32], envelope(2)));
+    assert_eq!(a.grant.envelope, envelope(2));
     let token = block_on(a.m.store.access_token(&token_hash(&a.grant.access_token))).unwrap().unwrap();
     assert_eq!(token.principal, Principal::User(a.grant.user.id));
     assert!(token.session.is_some() && token.device.is_none());
@@ -114,14 +117,14 @@ fn signup_then_login() {
 #[test]
 fn signup_rules() {
     let m = mem_app();
-    let invite = block_on(m.app.create_invite()).unwrap();
+    let invite = block_on(m.app.host_invite(false)).unwrap();
     for bad in ["ab", "Jane", "jane doe", &"a".repeat(33)] {
         assert!(block_on(m.app.signup_start(&invite, bad, "Jane")).is_err(), "{bad}");
     }
     assert!(block_on(m.app.signup_start(&invite, "jane", "")).is_err());
     assert_eq!(block_on(m.app.signup_start("nope", "jane", "Jane")).err(), Some(AppError::NotFound));
     let a = signup();
-    let invite = block_on(a.m.app.create_invite()).unwrap();
+    let invite = block_on(a.m.app.host_invite(false)).unwrap();
     assert_eq!(
         block_on(a.m.app.signup_start(&invite, "jane", "Other")).err(),
         Some(AppError::Conflict(secrets_server_app::Conflict::Duplicate))
@@ -283,7 +286,7 @@ fn login_requires_the_user_handle_of_the_credential() {
 #[test]
 fn the_registration_counter_is_the_starting_point() {
     let m = mem_app();
-    let invite = block_on(m.app.create_invite()).unwrap();
+    let invite = block_on(m.app.host_invite(false)).unwrap();
     let opts = block_on(m.app.signup_start(&invite, "jane", "Jane Doe")).unwrap();
     let key = authenticator(5);
     let created = key.create_counted(&opts.ceremony.challenge, 40);
@@ -301,12 +304,79 @@ fn the_registration_counter_is_the_starting_point() {
 #[test]
 fn invites_last_exactly_seven_days() {
     let m = mem_app();
-    let invite = block_on(m.app.create_invite()).unwrap();
+    let invite = block_on(m.app.host_invite(false)).unwrap();
     m.clock.set(NOW + 604_800 - 1);
     assert!(block_on(m.app.signup_start(&invite, "jane", "Jane")).is_ok());
     m.clock.set(NOW + 604_800);
     assert_eq!(block_on(m.app.check_invite(&invite)), Err(AppError::NotFound));
     assert_eq!(block_on(m.app.signup_start(&invite, "jane", "Jane")).err(), Some(AppError::NotFound));
+}
+
+fn session_of(a: &Account) -> Caller {
+    let token = block_on(a.m.store.access_token(&token_hash(&a.grant.access_token))).unwrap().unwrap();
+    Caller { principal: token.principal, device: None, session: token.session, ip: IP }
+}
+
+#[test]
+fn admins_create_list_and_cancel_invites() {
+    let a = signup_as(true);
+    assert!(a.grant.user.admin);
+    let admin = session_of(&a);
+    let first = block_on(a.m.app.create_invite(&admin)).unwrap();
+    assert_eq!(first.expires, UnixTime(NOW + 604_800));
+    a.m.clock.set(NOW + 1);
+    let second = block_on(a.m.app.create_invite(&admin)).unwrap();
+    assert_ne!(first.token, second.token);
+    let list = block_on(a.m.app.invites(&admin)).unwrap();
+    let want = |i: &secrets_server_app::NewInvite| (token_hash(&i.token), false, i.expires);
+    assert_eq!(
+        list.iter().map(|i| (i.hash, i.admin, i.expires)).collect::<Vec<_>>(),
+        [want(&first), want(&second)],
+        "an invite from the web app never makes an admin"
+    );
+
+    assert_eq!(block_on(a.m.app.check_invite(&first.token)), Ok(()));
+    block_on(a.m.app.cancel_invite(&admin, &list[0].hash)).unwrap();
+    assert_eq!(block_on(a.m.app.check_invite(&first.token)), Err(AppError::NotFound));
+    assert_eq!(block_on(a.m.app.cancel_invite(&admin, &list[0].hash)), Err(AppError::NotFound));
+    a.m.clock.set(NOW + 604_801);
+    assert_eq!(block_on(a.m.app.invites(&admin)), Ok(vec![]), "expired");
+    let rows = block_on(a.m.app.account_audit_page(&admin, None)).unwrap();
+    let mut actions: Vec<_> = rows.iter().map(|r| r.1.action.as_str()).collect();
+    actions.reverse();
+    assert_eq!(actions, ["signup", "invite_create", "invite_create", "invite_cancel"]);
+}
+
+#[test]
+fn other_users_and_machines_cannot_invite() {
+    let a = signup();
+    assert!(!a.grant.user.admin);
+    let user = session_of(&a);
+    let machine = Caller { principal: Principal::Device(secrets_core::id::Id::from_bytes([9; 16])), ..user };
+    let open = block_on(a.m.app.host_invite(false)).unwrap();
+    for caller in [&user, &machine] {
+        assert_eq!(block_on(a.m.app.create_invite(caller)).err(), Some(AppError::Forbidden));
+        assert_eq!(block_on(a.m.app.invites(caller)).err(), Some(AppError::Forbidden));
+        assert_eq!(block_on(a.m.app.cancel_invite(caller, &token_hash(&open))), Err(AppError::Forbidden));
+    }
+    assert_eq!(block_on(a.m.app.check_invite(&open)), Ok(()));
+}
+
+#[test]
+fn a_cancelled_invite_ends_a_signup_that_started() {
+    let a = signup_as(true);
+    let admin = session_of(&a);
+    let invite = block_on(a.m.app.create_invite(&admin)).unwrap();
+    let opts = block_on(a.m.app.signup_start(&invite.token, "bob", "Bob")).unwrap();
+    block_on(a.m.app.cancel_invite(&admin, &token_hash(&invite.token))).unwrap();
+    let key = authenticator(6);
+    let created = key.create(&opts.ceremony.challenge);
+    let cred = credential(&key, &created, 2);
+    let proof = proof_for(&browser());
+    let keys = Person::new(2).public();
+    let done = block_on(a.m.app.signup_finish(&opts.ceremony.token, &cred, &keys, &envelope(3), &proof, IP));
+    assert_eq!(done.err(), Some(AppError::NotFound));
+    assert_eq!(block_on(a.m.app.user_by_handle("bob")).err(), Some(AppError::NotFound));
 }
 
 #[test]

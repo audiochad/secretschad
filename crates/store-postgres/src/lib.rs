@@ -12,8 +12,9 @@ use secrets_core::record::{HASH_LEN, Record};
 use secrets_core::wrap::Sealed;
 use secrets_server_app::{
     AccessToken, AccountStore, AuditAction, AuditEvent, AuditScope, AuditStore, Code, Commit, Conflict, DeviceOwner,
-    DeviceRecord, DeviceRequest, DeviceStore, Health, IdentityReplacement, KeyStore, NewUser, PasskeyRecord, Principal,
-    ProjectStore, RequestStatus, Session, StoreError, StoredRequest, TokenStore, UserRecord, Wrap,
+    DeviceRecord, DeviceRequest, DeviceStore, Health, IdentityReplacement, InviteRecord, KeyStore, NewUser,
+    PasskeyRecord, Principal, ProjectStore, RequestStatus, Session, StoreError, StoredRequest, TokenStore, UserRecord,
+    Wrap,
 };
 use tokio::sync::{Mutex, MutexGuard};
 use tokio_postgres::config::{Host, SslMode};
@@ -31,6 +32,7 @@ const SCHEMA: &[&str] = &[
     include_str!("schema_v5.sql"),
     include_str!("schema_v6.sql"),
     include_str!("schema_v7.sql"),
+    include_str!("schema_v8.sql"),
 ];
 const MIGRATION_LOCK: i64 = 0x7365_6372_6574_7301;
 const KIND_USER: i16 = 0;
@@ -836,9 +838,9 @@ impl DeviceStore for PostgresStore {
     }
 }
 
-const USER_COLUMNS: &str = "SELECT id, handle, display_name, fpr, created, disabled FROM users";
-const PASSKEY_COLUMNS: &str =
-    "SELECT credential_id, owner, public_key, sign_count, prf_salt, envelope, created FROM passkeys";
+const USER_COLUMNS: &str = "SELECT id, handle, display_name, fpr, created, disabled, admin FROM users";
+const PASSKEY_COLUMNS: &str = "SELECT credential_id, owner, public_key, sign_count, envelope, created FROM passkeys";
+const INVITE_COLUMNS: &str = "SELECT hash, admin, expires FROM invites";
 
 fn user_from(r: &Row) -> Result<UserRecord, StoreError> {
     Ok(UserRecord {
@@ -848,6 +850,15 @@ fn user_from(r: &Row) -> Result<UserRecord, StoreError> {
         fpr: Fingerprint::from_bytes(array(r, 3)?),
         created: UnixTime(unsigned(r.try_get(4).map_err(backend)?)?),
         disabled: r.try_get(5).map_err(backend)?,
+        admin: r.try_get(6).map_err(backend)?,
+    })
+}
+
+fn invite_from(r: &Row) -> Result<InviteRecord, StoreError> {
+    Ok(InviteRecord {
+        hash: array(r, 0)?,
+        admin: r.try_get(1).map_err(backend)?,
+        expires: UnixTime(unsigned(r.try_get(2).map_err(backend)?)?),
     })
 }
 
@@ -857,9 +868,8 @@ fn passkey_from(r: &Row) -> Result<PasskeyRecord, StoreError> {
         user: id(r, 1)?,
         public_key: r.try_get(2).map_err(backend)?,
         sign_count: u32::try_from(r.try_get::<_, i64>(3).map_err(backend)?).map_err(backend)?,
-        prf_salt: array(r, 4)?,
-        envelope: serde_json::from_str(r.try_get::<_, &str>(5).map_err(backend)?).map_err(backend)?,
-        created: UnixTime(unsigned(r.try_get(6).map_err(backend)?)?),
+        envelope: serde_json::from_str(r.try_get::<_, &str>(4).map_err(backend)?).map_err(backend)?,
+        created: UnixTime(unsigned(r.try_get(5).map_err(backend)?)?),
     })
 }
 
@@ -867,13 +877,12 @@ async fn insert_passkey(client: &impl tokio_postgres::GenericClient, p: &Passkey
     let envelope = serde_json::to_string(&p.envelope).map_err(backend)?;
     client
         .execute(
-            "INSERT INTO passkeys (credential_id, owner, public_key, sign_count, prf_salt, envelope, created) VALUES ($1, $2, $3, $4, $5, $6, $7)",
+            "INSERT INTO passkeys (credential_id, owner, public_key, sign_count, envelope, created) VALUES ($1, $2, $3, $4, $5, $6)",
             &[
                 &p.credential_id,
                 &p.user.as_bytes().as_slice(),
                 &p.public_key,
                 &i64::from(p.sign_count),
-                &p.prf_salt.as_slice(),
                 &envelope,
                 &big(p.created.0)?,
             ],
@@ -990,22 +999,43 @@ impl AccountStore for PostgresStore {
         tx.commit().await.map_err(on_unique(Conflict::Head))
     }
 
-    async fn create_invite(&self, hash: &[u8; 32], expires: UnixTime) -> Result<(), StoreError> {
-        let client = self.client().await?;
-        client
-            .execute("INSERT INTO invites (hash, expires) VALUES ($1, $2)", &[&hash.as_slice(), &big(expires.0)?])
-            .await
-            .map(|_| ())
-            .map_err(on_unique(Conflict::Duplicate))
+    async fn create_invite(&self, invite: &InviteRecord, audit: &[AuditEvent]) -> Result<(), StoreError> {
+        let mut client = self.client().await?;
+        let tx = client.transaction().await.map_err(backend)?;
+        tx.execute(
+            "INSERT INTO invites (hash, admin, expires) VALUES ($1, $2, $3)",
+            &[&invite.hash.as_slice(), &invite.admin, &big(invite.expires.0)?],
+        )
+        .await
+        .map_err(on_unique(Conflict::Duplicate))?;
+        insert_audit(&tx, audit).await?;
+        tx.commit().await.map_err(backend)
     }
 
-    async fn invite_expiry(&self, hash: &[u8; 32]) -> Result<Option<UnixTime>, StoreError> {
+    async fn invite(&self, hash: &[u8; 32]) -> Result<Option<InviteRecord>, StoreError> {
         let client = self.client().await?;
         let row = client
-            .query_opt("SELECT expires FROM invites WHERE hash = $1", &[&hash.as_slice()])
+            .query_opt(&format!("{INVITE_COLUMNS} WHERE hash = $1"), &[&hash.as_slice()])
             .await
             .map_err(backend)?;
-        row.map(|r| Ok(UnixTime(unsigned(r.try_get(0).map_err(backend)?)?))).transpose()
+        row.as_ref().map(invite_from).transpose()
+    }
+
+    async fn invites(&self, now: UnixTime) -> Result<Vec<InviteRecord>, StoreError> {
+        let client = self.client().await?;
+        let sql = format!("{INVITE_COLUMNS} WHERE expires > $1 ORDER BY expires, hash");
+        let rows = client.query(&sql, &[&big(now.0)?]).await.map_err(backend)?;
+        rows.iter().map(invite_from).collect()
+    }
+
+    async fn delete_invite(&self, hash: &[u8; 32], audit: &[AuditEvent]) -> Result<(), StoreError> {
+        let mut client = self.client().await?;
+        let tx = client.transaction().await.map_err(backend)?;
+        if tx.execute("DELETE FROM invites WHERE hash = $1", &[&hash.as_slice()]).await.map_err(backend)? != 1 {
+            return Err(StoreError::Conflict(Conflict::State));
+        }
+        insert_audit(&tx, audit).await?;
+        tx.commit().await.map_err(backend)
     }
 
     async fn create_user(&self, new: NewUser<'_>) -> Result<(), StoreError> {
@@ -1017,7 +1047,7 @@ impl AccountStore for PostgresStore {
             return Err(StoreError::Conflict(Conflict::State));
         }
         tx.execute(
-            "INSERT INTO users (id, handle, display_name, fpr, created, disabled, recovery) VALUES ($1, $2, $3, $4, $5, $6, $7)",
+            "INSERT INTO users (id, handle, display_name, fpr, created, disabled, admin, recovery) VALUES ($1, $2, $3, $4, $5, $6, $7, $8)",
             &[
                 &u.id.as_bytes().as_slice(),
                 &u.handle,
@@ -1025,6 +1055,7 @@ impl AccountStore for PostgresStore {
                 &u.fpr.as_bytes().as_slice(),
                 &big(u.created.0)?,
                 &u.disabled,
+                &u.admin,
                 &recovery,
             ],
         )

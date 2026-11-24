@@ -374,7 +374,7 @@ async fn json_post(w: &World, path: &str, body: &Value, key: Option<&SigningKey>
 #[tokio::test]
 async fn passkey_accounts_over_http() {
     let w = world().await;
-    let invite = w.app.create_invite().await.unwrap();
+    let invite = w.app.host_invite(true).await.unwrap();
     let r = w.send(Request::get(format!("/v1/invites/{invite}")).body(Body::empty()).unwrap()).await;
     assert_eq!(r.status, StatusCode::NO_CONTENT);
     let r = json_post(
@@ -403,7 +403,6 @@ async fn passkey_accounts_over_http() {
             "id": b64(&authenticator.credential_id),
             "client_data_json": b64(&created.client_data_json),
             "attestation_object": b64(&created.attestation_object),
-            "prf_salt": b64(&[9; 32]),
             "envelope": env,
         },
         "identity": { "sig_pub": b64(identity.sig.as_bytes()), "enc_pub": b64(&identity.enc.0) },
@@ -418,6 +417,22 @@ async fn passkey_accounts_over_http() {
         Client { token: r.body["access_token"].as_str().unwrap().to_owned(), key: SigningKey::from_seed(&[70; 32]) };
     let r = w.call(&session, Method::GET, "/v1/me", None, None).await;
     assert_eq!((r.status, r.body["display_name"].as_str()), (StatusCode::OK, Some("Jane Doe")));
+    assert_eq!(r.body["admin"], true);
+    let r = w.call(&session, Method::POST, "/v1/invites", None, None).await;
+    assert_eq!(r.status, StatusCode::CREATED);
+    let token = r.body["token"].as_str().unwrap().to_owned();
+    let r = w.call(&session, Method::GET, "/v1/invites", None, None).await;
+    let path = format!("/v1/invites/{}", r.body["invites"][0]["id"].as_str().unwrap());
+    assert_eq!((r.status, &r.body["invites"][0]["admin"]), (StatusCode::OK, &json!(false)));
+    assert!(!r.body.to_string().contains(&token), "the list does not show the link");
+    let open = || Request::get(format!("/v1/invites/{token}")).body(Body::empty()).unwrap();
+    assert_eq!(w.send(open()).await.status, StatusCode::NO_CONTENT);
+    let anonymous = Request::delete(&path).body(Body::empty()).unwrap();
+    assert_eq!(w.send(anonymous).await.status, StatusCode::UNAUTHORIZED);
+    assert_eq!(w.call(&session, Method::DELETE, &path, None, None).await.status, StatusCode::NO_CONTENT);
+    assert_eq!(w.call(&session, Method::DELETE, &path, None, None).await.status, StatusCode::NOT_FOUND);
+    assert_eq!(w.call(&session, Method::DELETE, "/v1/invites/x", None, None).await.status, StatusCode::NOT_FOUND);
+    assert_eq!(w.send(open()).await.status, StatusCode::NOT_FOUND);
     let r = w.call(&session, Method::GET, "/v1/users/jane", None, None).await;
     assert_eq!(r.body["fingerprint"], identity.fingerprint().display().as_str());
 
@@ -436,7 +451,7 @@ async fn passkey_accounts_over_http() {
     });
     let r = json_post(&w, "/v1/login/finish", &login, Some(&browser), None).await;
     assert_eq!(r.status, StatusCode::OK);
-    assert_eq!(r.body["prf_salt"], b64(&[9; 32]));
+    assert!(r.body.get("prf_salt").is_none());
     let token = r.body["access_token"].as_str().unwrap().to_owned();
 
     let r = json_post(&w, "/v1/session/renew", &json!({}), Some(&browser), Some(&token)).await;

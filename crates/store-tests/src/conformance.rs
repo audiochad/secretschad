@@ -5,8 +5,8 @@ use secrets_core::record::{Record, Writer};
 use secrets_core::wrap::Sealed;
 use secrets_server_app::{
     AccessChange, AccessToken, AuditAction, AuditEvent, AuditScope, Code, Commit, Conflict, DeviceOwner, DeviceRecord,
-    DeviceRequest, IdentityReplacement, MachineApproval, NewUser, PasskeyRecord, Principal, RequestStatus, Scope,
-    Session, Store, StoreError, UserRecord,
+    DeviceRequest, IdentityReplacement, InviteRecord, MachineApproval, NewUser, PasskeyRecord, Principal,
+    RequestStatus, Scope, Session, Store, StoreError, UserRecord,
 };
 
 use crate::fixtures::{
@@ -558,6 +558,7 @@ fn user_record(n: u8, handle: &str) -> UserRecord {
         fpr: Person::new(n).public().fingerprint(),
         created: UnixTime(100),
         disabled: false,
+        admin: false,
     }
 }
 
@@ -567,29 +568,72 @@ fn passkey(user: &UserRecord, cred: &[u8]) -> PasskeyRecord {
         user: user.id,
         public_key: vec![1, 2, 3],
         sign_count: 0,
-        prf_salt: [4; 32],
         envelope: envelope(5),
         created: UnixTime(100),
     }
 }
 
+const fn invite(n: u8) -> InviteRecord {
+    InviteRecord { hash: [n; 32], admin: false, expires: UnixTime(1000) }
+}
+
+pub async fn invites<S: Store>(store: S) {
+    let jane = UserRecord { admin: true, ..user_record(1, "jane") };
+    let event = |n: u64, action| AuditEvent {
+        time: UnixTime(n),
+        actor: Some(jane_principal(&jane)),
+        device: None,
+        ip: None,
+        action,
+        project: None,
+        env: None,
+        secret: None,
+        number: None,
+        target: None,
+    };
+    let (created, cancelled) = (event(1, AuditAction::InviteCreate), event(2, AuditAction::InviteCancel));
+    let admin = InviteRecord { admin: true, ..invite(3) };
+    let late = InviteRecord { expires: UnixTime(2000), ..invite(1) };
+    store.create_invite(&late, &[]).await.unwrap();
+    store.create_invite(&admin, &[]).await.unwrap();
+    store.create_invite(&invite(2), &[created]).await.unwrap();
+    let again = store.create_invite(&admin, &[cancelled]).await;
+    assert_eq!(again, Err(StoreError::Conflict(Conflict::Duplicate)));
+    assert_eq!(store.invite(&[3; 32]).await.unwrap(), Some(admin));
+    assert_eq!(store.invites(UnixTime(999)).await.unwrap(), vec![invite(2), admin, late]);
+    assert_eq!(store.invites(UnixTime(1000)).await.unwrap(), vec![late]);
+    assert_eq!(store.invites(UnixTime(2000)).await.unwrap(), vec![]);
+    store.delete_invite(&[2; 32], &[cancelled]).await.unwrap();
+    let gone = store.delete_invite(&[2; 32], &[created]).await;
+    assert_eq!(gone, Err(StoreError::Conflict(Conflict::State)));
+    assert_eq!(store.invites(UnixTime(0)).await.unwrap(), vec![admin, late]);
+    let rows = store.audit(AuditScope::Account(jane.id), None, 50).await.unwrap();
+    assert_eq!(rows.into_iter().map(|(_, e)| e).collect::<Vec<_>>(), vec![cancelled, created]);
+
+    let key = passkey(&jane, b"cred-a");
+    let new = NewUser { user: &jane, passkey: &key, recovery: &envelope(6), invite: &[3; 32], audit: &[] };
+    store.create_user(new).await.unwrap();
+    assert_eq!(store.user(&jane.id).await.unwrap(), Some(jane.clone()));
+    assert_eq!(store.user_by_handle("jane").await.unwrap(), Some(jane));
+}
+
 pub async fn accounts<S: Store>(store: S) {
-    store.create_invite(&[1; 32], UnixTime(1000)).await.unwrap();
-    store.create_invite(&[2; 32], UnixTime(1000)).await.unwrap();
-    assert_eq!(store.create_invite(&[1; 32], UnixTime(1000)).await, Err(StoreError::Conflict(Conflict::Duplicate)));
-    assert_eq!(store.invite_expiry(&[1; 32]).await.unwrap(), Some(UnixTime(1000)));
-    assert_eq!(store.invite_expiry(&[9; 32]).await.unwrap(), None);
+    store.create_invite(&invite(1), &[]).await.unwrap();
+    store.create_invite(&invite(2), &[]).await.unwrap();
+    assert_eq!(store.create_invite(&invite(1), &[]).await, Err(StoreError::Conflict(Conflict::Duplicate)));
+    assert_eq!(store.invite(&[1; 32]).await.unwrap(), Some(invite(1)));
+    assert_eq!(store.invite(&[9; 32]).await.unwrap(), None);
     let jane = user_record(1, "jane");
     let key_a = passkey(&jane, b"cred-a");
     let new = NewUser { user: &jane, passkey: &key_a, recovery: &envelope(6), invite: &[1; 32], audit: &[] };
     store.create_user(new).await.unwrap();
-    assert_eq!(store.invite_expiry(&[1; 32]).await.unwrap(), None);
+    assert_eq!(store.invite(&[1; 32]).await.unwrap(), None);
     assert_eq!(store.create_user(new).await, Err(StoreError::Conflict(Conflict::State)));
     let clash = user_record(2, "jane");
     let key_c = passkey(&clash, b"cred-c");
     let dup = NewUser { user: &clash, passkey: &key_c, recovery: &envelope(6), invite: &[2; 32], audit: &[] };
     assert_eq!(store.create_user(dup).await, Err(StoreError::Conflict(Conflict::Duplicate)));
-    assert_eq!(store.invite_expiry(&[2; 32]).await.unwrap(), Some(UnixTime(1000)));
+    assert_eq!(store.invite(&[2; 32]).await.unwrap(), Some(invite(2)));
     assert_eq!(store.user(&jane.id).await.unwrap(), Some(jane.clone()));
     assert_eq!(store.user_by_handle("jane").await.unwrap(), Some(jane.clone()));
     assert_eq!(store.user_by_handle("nobody").await.unwrap(), None);
@@ -694,7 +738,7 @@ pub async fn identity_replacement<S: Store>(store: S) {
     let (key_a, key_b) = (passkey(&jane, b"cred-a"), passkey(&jane, b"cred-b"));
     let key_bob = passkey(&bob, b"cred-bob");
     for (n, user, key) in [(1, &jane, &key_a), (2, &bob, &key_bob)] {
-        store.create_invite(&[n; 32], UnixTime(1000)).await.unwrap();
+        store.create_invite(&invite(n), &[]).await.unwrap();
         store
             .create_user(NewUser { user, passkey: key, recovery: &envelope(6), invite: &[n; 32], audit: &[] })
             .await
@@ -891,9 +935,9 @@ pub async fn account_audit_rows<S: Store>(store: S) {
     let e = at(1, AuditAction::Signup);
     let new = NewUser { user: &jane, passkey: &key_a, recovery: &envelope(6), invite: &[1; 32], audit: &e };
     refused!(store.create_user(NewUser { audit: &refusal, ..new }));
-    store.create_invite(&[1; 32], UnixTime(1000)).await.unwrap();
+    store.create_invite(&invite(1), &[]).await.unwrap();
     stored!(e, store.create_user(new));
-    store.create_invite(&[1; 32], UnixTime(1000)).await.unwrap();
+    store.create_invite(&invite(1), &[]).await.unwrap();
     refused!(store.create_user(NewUser { audit: &refusal, ..new }));
 
     let session = Session { id: [3; 16], user: jane.id, jkt: [4; 32], created: UnixTime(1), renewed: UnixTime(1) };
@@ -977,6 +1021,7 @@ macro_rules! conformance {
             accounts,
             revocation,
             identity_replacement,
+            invites,
             account_audit_rows,
             audit_rows
         );

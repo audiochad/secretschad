@@ -1,14 +1,14 @@
 use leptos::prelude::*;
-use secrets_api::{AuditEventDto, DeviceDto, PasskeyDto};
+use secrets_api::{AuditEventDto, DeviceDto, InviteDto, PasskeyDto};
 use secrets_client::accounts::NewIdentity;
 use secrets_core::encoding::b64_encode;
 
-use crate::browser::local_time;
+use crate::browser::{local_time, location};
 use crate::ctx::Ctx;
 use crate::login::Login;
 use crate::net::BrowserEntropy;
 use crate::pages::entry::SaveKey;
-use crate::ui::{Act, Confirm};
+use crate::ui::{Act, Confirm, Copyable};
 
 #[component]
 pub fn Account() -> impl IntoView {
@@ -31,6 +31,7 @@ pub fn Account() -> impl IntoView {
         <Passkeys />
         <RecoveryCard />
         <Devices />
+        <Invites />
         <Activity />
         <ReplaceKey />
     }
@@ -214,6 +215,65 @@ fn Devices() -> impl IntoView {
     }
 }
 
+#[component]
+fn Invites() -> impl IntoView {
+    let ctx = expect_context::<Ctx>();
+    let admin = RwSignal::new(false);
+    let list = RwSignal::new(Vec::<InviteDto>::new());
+    let link = RwSignal::new(None::<String>);
+    let load = move || {
+        ctx.run(
+            async |l: &mut Login| {
+                let admin = l.api.me().await?.admin;
+                Ok((admin, if admin { l.api.invites().await? } else { Vec::new() }))
+            },
+            move |(is_admin, found)| {
+                admin.try_set(is_admin);
+                list.try_set(found);
+            },
+        );
+    };
+    load();
+    let create = move || {
+        ctx.run(
+            async |l: &mut Login| l.api.create_invite().await,
+            move |invite| {
+                let origin = location().map_or_default(|(origin, _, _)| origin);
+                link.set(Some(format!("{origin}/signup?invite={}", invite.token)));
+                load();
+            },
+        );
+    };
+    let cancel = move |id: [u8; 32]| {
+        link.set(None);
+        ctx.run(async move |l: &mut Login| l.api.cancel_invite(&id).await, move |()| load());
+    };
+    view! {
+        <Show when=move || admin.get()>
+            <section class="card wide" id="invites-card">
+                <p class="eyebrow">"Invites"</p>
+                <h2>"Let someone in."</h2>
+                <p class="soft">"An invite link creates one account and works for 7 days. It gives no access to your projects. Send it to one person, over a channel you trust."</p>
+                <Act id="invite" label="Create an invite link" on=create />
+                {move || link.get().map(|text| view! {
+                    <p id="invite-link"><Copyable text /></p>
+                    <p class="soft">"This page shows the link once."</p>
+                })}
+                <ul class="rows" id="invites">
+                    <For each=move || list.get() key=|i| i.id let:i>
+                        <li>
+                            <span>"Open until " {local_time(i.expires)}</span>
+                            <code>{b64_encode(&i.id).chars().take(12).collect::<String>()}</code>
+                            {i.admin.then(|| view! { <span class="badge">"admin"</span> })}
+                            <Confirm class="small plain" label="Cancel invite" sure="Really cancel?" on=move || cancel(i.id) />
+                        </li>
+                    </For>
+                </ul>
+            </section>
+        </Show>
+    }
+}
+
 fn describe(e: &AuditEventDto) -> String {
     let text = match e.action.as_str() {
         "signup" => "You created the account",
@@ -227,6 +287,8 @@ fn describe(e: &AuditEventDto) -> String {
         "device_deny" => "Device denied",
         "device_login" => "Device logged in",
         "device_revoke" => "Device revoked",
+        "invite_create" => "Invite created",
+        "invite_cancel" => "Invite cancelled",
         other => other,
     };
     text.into()

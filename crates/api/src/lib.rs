@@ -213,8 +213,6 @@ pub struct CredentialDto {
     pub client_data_json: Vec<u8>,
     #[serde(with = "secrets_core::serde_b64")]
     pub attestation_object: Vec<u8>,
-    #[serde(with = "secrets_core::serde_b64::array")]
-    pub prf_salt: [u8; 32],
     pub envelope: IdentityEnvelope,
 }
 
@@ -256,6 +254,32 @@ pub struct UserDto {
 }
 
 #[derive(Clone, PartialEq, Eq, Debug, Serialize, Deserialize)]
+pub struct MeResponse {
+    #[serde(flatten)]
+    pub user: UserDto,
+    pub admin: bool,
+}
+
+#[derive(Clone, PartialEq, Eq, Debug, Serialize, Deserialize)]
+pub struct NewInviteResponse {
+    pub token: String,
+    pub expires: u64,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Serialize, Deserialize)]
+pub struct InviteDto {
+    #[serde(with = "secrets_core::serde_b64::array")]
+    pub id: [u8; 32],
+    pub admin: bool,
+    pub expires: u64,
+}
+
+#[derive(Clone, PartialEq, Eq, Debug, Serialize, Deserialize)]
+pub struct InvitesResponse {
+    pub invites: Vec<InviteDto>,
+}
+
+#[derive(Clone, PartialEq, Eq, Debug, Serialize, Deserialize)]
 pub struct PeopleResponse {
     pub people: Vec<UserDto>,
 }
@@ -268,8 +292,6 @@ pub struct SessionResponse {
     pub user: UserDto,
     #[serde(with = "secrets_core::serde_b64")]
     pub credential_id: Vec<u8>,
-    #[serde(with = "secrets_core::serde_b64::array")]
-    pub prf_salt: [u8; 32],
     pub envelope: IdentityEnvelope,
 }
 

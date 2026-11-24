@@ -69,16 +69,26 @@ function cliLive(args) {
   const s = { err: "", code: null, stdin: c.stdin }; c.stderr.on("data", (d) => (s.err += d)); c.on("exit", (x) => (s.code = x)); children.push(c); return s;
 }
 
-let recoveryKey = "", newInvite, newPage;
+let recoveryKey = "", newPage;
 const AUTHENTICATOR = { protocol: "ctap2", ctap2Version: "ctap2_1", transport: "internal", hasResidentKey: true, hasUserVerification: true, hasPrf: true, isUserVerified: true, automaticPresenceSimulation: true };
 const SPY = `for (const n of ["create","get"]) { const f = CredentialsContainer.prototype[n]; CredentialsContainer.prototype[n] = function (o) { if (n === "get") window.__gets = (window.__gets ?? 0) + 1; return f.call(this, o).then((r) => { window.__last = n + " ok prf=" + !!r?.getClientExtensionResults()?.prf?.results; return r; }, (e) => { window.__last = n + " " + e.name + ": " + e.message; throw e; }); }; }`;
 async function screens(page) {
   const texts = (sel) => page.js(`[...document.querySelectorAll(${JSON.stringify(sel)})].map((e) => e.textContent)`);
   const bob = await newPage();
-  await bob.go(newInvite()); await bob.type("#new-handle", "bob"); await bob.type("#new-name", "Bob"); await bob.click("#signup");
+  await page.go(WEB + "/#/account"); await page.enter(); await page.click("#invite"); const link = await page.text("#invite-link code"); await page.mark("#invites", "Open until"); await page.idle();
+  assert.ok(link.startsWith(WEB + "/signup?invite=")); await page.click("#invite");
+  await until("second link", async () => (await page.js("document.querySelectorAll('#invites li').length")) === 2 && (await page.text("#invite-link code")) !== link); await page.idle();
+  const cancelled = await page.text("#invite-link code");
+  for (const [l, works] of [[link, true], [cancelled, true]]) assert.equal((await fetch(`${API}/v1/invites/${l.split("=")[1]}`)).ok, works);
+  await page.confirm("#invites li:last-child button"); await until("one invite", async () => (await page.js("document.querySelectorAll('#invites li').length")) === 1); await page.idle();
+  const open = await Promise.all([link, cancelled].map(async (l) => [l, (await fetch(`${API}/v1/invites/${l.split("=")[1]}`)).ok]));
+  assert.equal(open.filter(([, ok]) => ok).length, 1, "one link stays open");
+  await bob.go(open.find(([, ok]) => ok)[0]); await bob.type("#new-handle", "bob"); await bob.type("#new-name", "Bob"); await bob.click("#signup");
   const bobKey = await bob.text("#recovery"), want = (await bob.text("#wanted")).split(", ").map((i) => bobKey.split("-")[i - 1]);
   await bob.type("#groups", want.join(" ")); await bob.click("#saved"); await bob.has("#done");
   const bobPrint = await bob.identity();
+  await bob.go(WEB + "/#/account"); await bob.enter(); await bob.has("#passkeys li"); await bob.idle(); assert.ok(!(await bob.js("!!document.querySelector('#invites-card')")), "only admins invite");
+  console.log("invites ok");
 
   await page.go(WEB + "/"); await page.enter(); await page.has(".tile"); assert.ok((await page.text(".tile")).includes("shop"));
   await page.click("#new-project"); await page.type("#project-name", "web-made"); await page.type("#project-env", "dev"); await page.click("#create-project");
@@ -142,7 +152,7 @@ try {
   writeFileSync(config, `public_listen = "127.0.0.1:18470"\ndatabase = "sqlite://${join(dir, "s.db")}"\nissuer = "${API}"\nweb_origins = ["${WEB}"]\n[rate_limits]\nauth_per_minute = 1000\n`);
   children.push(spawn(bin("secrets-server"), ["--config", config], { stdio: "inherit" }));
   await until("server", async () => (await fetch(API + "/healthz")).ok);
-  newInvite = () => spawnSync(bin("secrets-server"), ["--config", config, "admin", "invite"], { encoding: "utf8" }).stdout.trim();
+  const newInvite = () => spawnSync(bin("secrets-server"), ["--config", config, "admin", "invite", "--admin"], { encoding: "utf8" }).stdout.trim();
   const invite = newInvite();
   assert.ok(invite.startsWith(WEB + "/signup?invite="));
   const served = await (await fetch(API + "/.well-known/secrets-server")).json();
@@ -178,10 +188,10 @@ try {
   assert.equal(await page.js(`document.querySelector("main").innerText.includes("You have no projects yet")`), true, "the session survives a reload");
   await page.go(WEB + "/#/account"); await page.click("#logout"); await page.has("#login");
   assert.equal(await page.js("vault.load()"), null, "logout forgets the key");
-  await page.click("#login"); await page.has("#account"); assert.ok(!(await page.js(`!!document.querySelector("#tap")`)), "one passkey prompt in a known browser");
+  await page.click("#login"); await page.has("#account"); assert.ok(!(await page.js(`!!document.querySelector("#tap")`)), "one passkey prompt");
   assert.equal(await page.identity(), fingerprint, "same identity after a new login"); await page.click("#logout"); await page.has("#login");
-  await page.js(`localStorage.removeItem("prf_salt")`); await page.click("#login"); await page.has("#tap");
-  assert.equal(await page.js("window.__gets"), 2, "the second prompt waits for a tap"); await page.click("#tap"); assert.equal(await page.identity(), fingerprint);
+  await page.js("localStorage.clear()"); const gets = (await page.js("window.__gets")) ?? 0; await page.click("#login"); await page.has("#account"); assert.equal(await page.identity(), fingerprint);
+  assert.equal(await page.js("window.__gets"), gets + 1, "one prompt in a new browser");
   console.log("signup ok");
 
 
@@ -242,7 +252,7 @@ try {
   await page.click("#activity"); await page.has("#events .row");
   const activity = (await page.js("[...document.querySelectorAll('#events .row span:first-child')].map((e) => e.textContent)")).reverse();
   const login2 = "Login with a passkey", pair = ["Device approved", "Device logged in"];
-  assert.deepEqual(activity, ["You created the account", login2, login2, ...pair, ...pair, "Device denied", "New recovery key", "Passkey added", "Passkey removed", "Device revoked"]);
+  assert.deepEqual(activity, ["You created the account", login2, login2, ...pair, ...pair, "Device denied", "Invite created", "Invite created", "Invite cancelled", "New recovery key", "Passkey added", "Passkey removed", "Device revoked"]);
   console.log("activity ok");
 
   await page.click("#logout"); await page.has("#login");

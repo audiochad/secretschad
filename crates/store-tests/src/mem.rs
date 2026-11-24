@@ -14,8 +14,8 @@ use secrets_core::record::{HASH_LEN, Record};
 use secrets_core::wrap::Sealed;
 use secrets_server_app::{
     AccessToken, AccountStore, AuditEvent, AuditScope, AuditStore, Code, Commit, Conflict, DeviceOwner, DeviceRecord,
-    DeviceRequest, DeviceStore, Health, IdentityReplacement, KeyStore, NewUser, PasskeyRecord, Principal, ProjectStore,
-    RequestStatus, Session, StoreError, StoredRequest, TokenStore, UserRecord, Wrap,
+    DeviceRequest, DeviceStore, Health, IdentityReplacement, InviteRecord, KeyStore, NewUser, PasskeyRecord, Principal,
+    ProjectStore, RequestStatus, Session, StoreError, StoredRequest, TokenStore, UserRecord, Wrap,
 };
 
 type SecretKey = (Id<Project>, Id<Env>, Id<Secret>);
@@ -34,7 +34,7 @@ struct Inner {
     envelopes: HashMap<Id<Device>, Sealed<64>>,
     access: HashSet<(Id<Project>, Principal)>,
     flags: HashSet<(Id<Project>, Id<Env>)>,
-    invites: HashMap<[u8; 32], UnixTime>,
+    invites: HashMap<[u8; 32], InviteRecord>,
     users: HashMap<Id<User>, UserRecord>,
     passkeys: Vec<PasskeyRecord>,
     recovery: HashMap<Id<User>, IdentityEnvelope>,
@@ -471,16 +471,33 @@ impl AccountStore for MemStore {
         Ok(())
     }
 
-    async fn create_invite(&self, hash: &[u8; 32], expires: UnixTime) -> Result<(), StoreError> {
+    async fn create_invite(&self, invite: &InviteRecord, audit: &[AuditEvent]) -> Result<(), StoreError> {
         let mut g = self.inner.lock().map_err(|_| StoreError::Backend)?;
-        if g.invites.insert(*hash, expires).is_some() {
+        if g.invites.contains_key(&invite.hash) {
             return Err(StoreError::Conflict(Conflict::Duplicate));
         }
+        g.invites.insert(invite.hash, *invite);
+        g.append_audit(audit);
         Ok(())
     }
 
-    async fn invite_expiry(&self, hash: &[u8; 32]) -> Result<Option<UnixTime>, StoreError> {
+    async fn invite(&self, hash: &[u8; 32]) -> Result<Option<InviteRecord>, StoreError> {
         self.read(|i| i.invites.get(hash).copied())
+    }
+
+    async fn invites(&self, now: UnixTime) -> Result<Vec<InviteRecord>, StoreError> {
+        let mut open: Vec<_> = self.read(|i| i.invites.values().filter(|v| v.expires > now).copied().collect())?;
+        open.sort_unstable_by_key(|v| (v.expires, v.hash));
+        Ok(open)
+    }
+
+    async fn delete_invite(&self, hash: &[u8; 32], audit: &[AuditEvent]) -> Result<(), StoreError> {
+        let mut g = self.inner.lock().map_err(|_| StoreError::Backend)?;
+        if g.invites.remove(hash).is_none() {
+            return Err(StoreError::Conflict(Conflict::State));
+        }
+        g.append_audit(audit);
+        Ok(())
     }
 
     async fn create_user(&self, new: NewUser<'_>) -> Result<(), StoreError> {

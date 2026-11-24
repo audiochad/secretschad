@@ -15,8 +15,9 @@ use secrets_core::record::{HASH_LEN, Record};
 use secrets_core::wrap::Sealed;
 use secrets_server_app::{
     AccessToken, AccountStore, AuditAction, AuditEvent, AuditScope, AuditStore, Code, Commit, Conflict, DeviceOwner,
-    DeviceRecord, DeviceRequest, DeviceStore, Health, IdentityReplacement, KeyStore, NewUser, PasskeyRecord, Principal,
-    ProjectStore, RequestStatus, Session, StoreError, StoredRequest, TokenStore, UserRecord, Wrap,
+    DeviceRecord, DeviceRequest, DeviceStore, Health, IdentityReplacement, InviteRecord, KeyStore, NewUser,
+    PasskeyRecord, Principal, ProjectStore, RequestStatus, Session, StoreError, StoredRequest, TokenStore, UserRecord,
+    Wrap,
 };
 
 const SCHEMA: &[&str] = &[
@@ -27,6 +28,7 @@ const SCHEMA: &[&str] = &[
     include_str!("schema_v5.sql"),
     include_str!("schema_v6.sql"),
     include_str!("schema_v7.sql"),
+    include_str!("schema_v8.sql"),
 ];
 const KIND_USER: i64 = 0;
 const KIND_DEVICE: i64 = 1;
@@ -175,8 +177,9 @@ fn is_constraint(e: &rusqlite::Error) -> bool {
 
 type WrapRow = (Vec<u8>, u32, i64, [u8; 16], Vec<u8>);
 type TokenRow = (i64, [u8; 16], [u8; 32], i64, Option<[u8; 16]>, Option<[u8; 16]>);
-type UserRow = ([u8; 16], String, String, [u8; 20], i64, bool);
-type PasskeyRow = (Vec<u8>, [u8; 16], Vec<u8>, u32, [u8; 32], String, i64);
+type UserRow = ([u8; 16], String, String, [u8; 20], i64, bool, bool);
+type InviteRow = ([u8; 32], bool, i64);
+type PasskeyRow = (Vec<u8>, [u8; 16], Vec<u8>, u32, String, i64);
 type SessionRow = ([u8; 16], [u8; 16], [u8; 32], i64, i64);
 type RequestRow = (String, i64, Option<[u8; 16]>, Option<i64>);
 type DeviceRow = ([u8; 16], i64, [u8; 16], String, [u8; 20], i64, bool);
@@ -890,7 +893,7 @@ fn unix(t: i64) -> Result<UnixTime, StoreError> {
 }
 
 fn user_from(row: UserRow) -> Result<UserRecord, StoreError> {
-    let (id, handle, display_name, fpr, created, disabled) = row;
+    let (id, handle, display_name, fpr, created, disabled, admin) = row;
     Ok(UserRecord {
         id: Id::from_bytes(id),
         handle,
@@ -898,39 +901,47 @@ fn user_from(row: UserRow) -> Result<UserRecord, StoreError> {
         fpr: Fingerprint::from_bytes(fpr),
         created: unix(created)?,
         disabled,
+        admin,
     })
 }
 
+fn invite_from((hash, admin, expires): InviteRow) -> Result<InviteRecord, StoreError> {
+    Ok(InviteRecord { hash, admin, expires: unix(expires)? })
+}
+
 fn passkey_from(row: PasskeyRow) -> Result<PasskeyRecord, StoreError> {
-    let (credential_id, user, public_key, sign_count, prf_salt, envelope, created) = row;
+    let (credential_id, user, public_key, sign_count, envelope, created) = row;
     Ok(PasskeyRecord {
         credential_id,
         user: Id::from_bytes(user),
         public_key,
         sign_count,
-        prf_salt,
         envelope: from_json(&envelope)?,
         created: unix(created)?,
     })
 }
 
-const USER_COLUMNS: &str = "SELECT id, handle, display_name, fpr, created, disabled FROM users";
-const PASSKEY_COLUMNS: &str =
-    "SELECT credential_id, user, public_key, sign_count, prf_salt, envelope, created FROM passkeys";
+const USER_COLUMNS: &str = "SELECT id, handle, display_name, fpr, created, disabled, admin FROM users";
+const PASSKEY_COLUMNS: &str = "SELECT credential_id, user, public_key, sign_count, envelope, created FROM passkeys";
+const INVITE_COLUMNS: &str = "SELECT hash, admin, expires FROM invites";
 
 fn user_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<UserRow> {
-    Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?))
+    Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?, r.get(6)?))
+}
+
+fn invite_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<InviteRow> {
+    Ok((r.get(0)?, r.get(1)?, r.get(2)?))
 }
 
 fn passkey_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<PasskeyRow> {
-    Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?, r.get(6)?))
+    Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?))
 }
 
 fn insert_passkey(tx: &Transaction<'_>, p: &PasskeyRecord) -> Result<(), StoreError> {
     let envelope = to_json(&p.envelope)?;
     match tx.execute(
-        "INSERT INTO passkeys (credential_id, user, public_key, sign_count, prf_salt, envelope, created) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
-        params![p.credential_id, blob(&p.user), p.public_key, p.sign_count, p.prf_salt, envelope, seq(p.created.0)?],
+        "INSERT INTO passkeys (credential_id, user, public_key, sign_count, envelope, created) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+        params![p.credential_id, blob(&p.user), p.public_key, p.sign_count, envelope, seq(p.created.0)?],
     ) {
         Err(e) if is_constraint(&e) => Err(StoreError::Conflict(Conflict::Duplicate)),
         other => other.map(|_| ()).map_err(backend),
@@ -1060,25 +1071,47 @@ impl AccountStore for SqliteStore {
         .await
     }
 
-    async fn create_invite(&self, hash: &[u8; 32], expires: UnixTime) -> Result<(), StoreError> {
-        let (hash, expires) = (*hash, seq(expires.0)?);
+    async fn create_invite(&self, invite: &InviteRecord, audit: &[AuditEvent]) -> Result<(), StoreError> {
+        let (hash, admin, expires, audit) = (invite.hash, invite.admin, seq(invite.expires.0)?, audit.to_vec());
         self.write(move |tx| {
-            match tx.execute("INSERT INTO invites (hash, expires) VALUES (?1, ?2)", params![hash, expires]) {
-                Err(e) if is_constraint(&e) => Err(StoreError::Conflict(Conflict::Duplicate)),
-                other => other.map(|_| ()).map_err(backend),
-            }
+            let sql = "INSERT INTO invites (hash, admin, expires) VALUES (?1, ?2, ?3)";
+            match tx.execute(sql, params![hash, admin, expires]) {
+                Err(e) if is_constraint(&e) => return Err(StoreError::Conflict(Conflict::Duplicate)),
+                other => other.map_err(backend)?,
+            };
+            insert_audit(tx, &audit)
         })
         .await
     }
 
-    async fn invite_expiry(&self, hash: &[u8; 32]) -> Result<Option<UnixTime>, StoreError> {
+    async fn invite(&self, hash: &[u8; 32]) -> Result<Option<InviteRecord>, StoreError> {
         let hash = *hash;
         self.read(move |c| {
-            let row: Option<i64> = c
-                .query_row("SELECT expires FROM invites WHERE hash = ?1", [hash], |r| r.get(0))
-                .optional()
-                .map_err(backend)?;
-            row.map(unix).transpose()
+            let sql = format!("{INVITE_COLUMNS} WHERE hash = ?1");
+            let row = c.query_row(&sql, [hash], invite_row).optional().map_err(backend)?;
+            row.map(invite_from).transpose()
+        })
+        .await
+    }
+
+    async fn invites(&self, now: UnixTime) -> Result<Vec<InviteRecord>, StoreError> {
+        let now = seq(now.0)?;
+        self.read(move |c| {
+            let mut stmt =
+                c.prepare(&format!("{INVITE_COLUMNS} WHERE expires > ?1 ORDER BY expires, hash")).map_err(backend)?;
+            let rows = stmt.query_map([now], invite_row).map_err(backend)?;
+            rows.map(|r| r.map_err(backend).and_then(invite_from)).collect()
+        })
+        .await
+    }
+
+    async fn delete_invite(&self, hash: &[u8; 32], audit: &[AuditEvent]) -> Result<(), StoreError> {
+        let (hash, audit) = (*hash, audit.to_vec());
+        self.write(move |tx| {
+            if tx.execute("DELETE FROM invites WHERE hash = ?1", [hash]).map_err(backend)? != 1 {
+                return Err(StoreError::Conflict(Conflict::State));
+            }
+            insert_audit(tx, &audit)
         })
         .await
     }
@@ -1091,8 +1124,8 @@ impl AccountStore for SqliteStore {
                 return Err(StoreError::Conflict(Conflict::State));
             }
             match tx.execute(
-                "INSERT INTO users (id, handle, display_name, fpr, created, disabled, recovery) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
-                params![blob(&user.id), user.handle, user.display_name, user.fpr.as_bytes(), seq(user.created.0)?, user.disabled, recovery],
+                "INSERT INTO users (id, handle, display_name, fpr, created, disabled, admin, recovery) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+                params![blob(&user.id), user.handle, user.display_name, user.fpr.as_bytes(), seq(user.created.0)?, user.disabled, user.admin, recovery],
             ) {
                 Err(e) if is_constraint(&e) => return Err(StoreError::Conflict(Conflict::Duplicate)),
                 other => other.map_err(backend)?,
@@ -1292,7 +1325,7 @@ mod tests {
         let conn = rusqlite::Connection::open(&path).unwrap();
         let mode: String = conn.pragma_query_value(None, "journal_mode", |r| r.get(0)).unwrap();
         let version: i64 = conn.pragma_query_value(None, "user_version", |r| r.get(0)).unwrap();
-        assert_eq!((mode.as_str(), version), ("wal", 7));
+        assert_eq!((mode.as_str(), version), ("wal", 8));
         drop((store, conn));
         std::fs::remove_dir_all(&dir).unwrap();
     }

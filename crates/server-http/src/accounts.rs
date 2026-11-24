@@ -5,12 +5,12 @@ use axum::extract::{Path, State};
 use axum::http::header::AUTHORIZATION;
 use axum::http::{HeaderMap, StatusCode};
 use secrets_api::{
-    AddPasskeyRequest, CeremonyDto, CredentialDto, LoginFinishRequest, PasskeyDto, PasskeysResponse, PeopleResponse,
-    PublicKeysDto, RecoveryEnvelopeRequest, RecoveryFinishRequest, RecoveryStartRequest, RecoveryStartResponse,
-    RegistrationOptionsDto, RenewResponse, ReplaceIdentityRequest, SessionResponse, SignupFinishRequest,
-    SignupStartRequest, UserDto, UserKeysResponse,
+    AddPasskeyRequest, CeremonyDto, CredentialDto, InviteDto, InvitesResponse, LoginFinishRequest, MeResponse,
+    NewInviteResponse, PasskeyDto, PasskeysResponse, PeopleResponse, PublicKeysDto, RecoveryEnvelopeRequest,
+    RecoveryFinishRequest, RecoveryStartRequest, RecoveryStartResponse, RegistrationOptionsDto, RenewResponse,
+    ReplaceIdentityRequest, SessionResponse, SignupFinishRequest, SignupStartRequest, UserDto, UserKeysResponse,
 };
-use secrets_core::encoding::b64_decode;
+use secrets_core::encoding::{b64_decode, b64_decode_array};
 use secrets_core::jose::DpopProof;
 use secrets_core::keys::PublicKeys;
 use secrets_server_app::{
@@ -56,7 +56,6 @@ fn session(g: SessionGrant) -> Json<SessionResponse> {
         expires_in: g.expires_in,
         user: user(g.user),
         credential_id: g.credential_id,
-        prf_salt: g.prf_salt,
         envelope: g.envelope,
     })
 }
@@ -66,7 +65,6 @@ fn credential(c: &CredentialDto) -> NewCredential<'_> {
         credential_id: &c.id,
         client_data_json: &c.client_data_json,
         attestation_object: &c.attestation_object,
-        prf_salt: c.prf_salt,
         envelope: c.envelope,
     }
 }
@@ -171,8 +169,34 @@ pub async fn project_people<P: Ports>(
     Ok(Json(PeopleResponse { people: people.into_iter().map(user).collect() }))
 }
 
-pub async fn me<P: Ports>(State(s): St<P>, Authed(caller): Authed) -> Result<Json<UserDto>> {
-    s.me(&caller).await.map(|u| Json(user(u))).map_err(|e| s.fail(e))
+pub async fn me<P: Ports>(State(s): St<P>, Authed(caller): Authed) -> Result<Json<MeResponse>> {
+    let me = s.me(&caller).await.map_err(|e| s.fail(e))?;
+    let admin = me.admin;
+    Ok(Json(MeResponse { user: user(me), admin }))
+}
+
+pub async fn create_invite<P: Ports>(
+    State(s): St<P>,
+    Authed(caller): Authed,
+) -> Result<(StatusCode, Json<NewInviteResponse>)> {
+    let invite = s.create_invite(&caller).await.map_err(|e| s.fail(e))?;
+    Ok((StatusCode::CREATED, Json(NewInviteResponse { token: invite.token, expires: invite.expires.0 })))
+}
+
+pub async fn invites<P: Ports>(State(s): St<P>, Authed(caller): Authed) -> Result<Json<InvitesResponse>> {
+    let list = s.invites(&caller).await.map_err(|e| s.fail(e))?;
+    let invites = list.into_iter().map(|i| InviteDto { id: i.hash, admin: i.admin, expires: i.expires.0 }).collect();
+    Ok(Json(InvitesResponse { invites }))
+}
+
+pub async fn cancel_invite<P: Ports>(
+    State(s): St<P>,
+    Authed(caller): Authed,
+    Path(id): Path<String>,
+) -> Result<StatusCode> {
+    let hash = b64_decode_array(&id).map_err(|_| s.fail(AppError::NotFound))?;
+    s.cancel_invite(&caller, &hash).await.map_err(|e| s.fail(e))?;
+    Ok(StatusCode::NO_CONTENT)
 }
 
 pub async fn passkeys<P: Ports>(State(s): St<P>, Authed(caller): Authed) -> Result<Json<PasskeysResponse>> {

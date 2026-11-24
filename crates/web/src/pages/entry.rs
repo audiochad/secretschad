@@ -35,7 +35,7 @@ pub fn LogIn(on_device: bool) -> impl IntoView {
     let ctx = expect_context::<Ctx>();
     let log_in = move || {
         ctx.task(async move {
-            let login = login::sign_in(ctx).await?;
+            let login = login::sign_in().await?;
             ctx.enter(login).await;
             Ok(())
         });

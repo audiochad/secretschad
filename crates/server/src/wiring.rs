@@ -159,7 +159,7 @@ fn read_secret_file(path: &str) -> Result<Vec<u8>, StartError> {
 
 pub enum Task {
     Serve(TcpListener, std::pin::Pin<Box<dyn Future<Output = ()> + Send>>),
-    Invite,
+    Invite { admin: bool },
 }
 
 async fn run_task<S: Store + Clone + 'static>(
@@ -169,8 +169,8 @@ async fn run_task<S: Store + Clone + 'static>(
 ) -> Result<Option<String>, StartError> {
     match task {
         Task::Serve(listener, shutdown) => serve(store, config, listener, shutdown).await.map(|()| None),
-        Task::Invite => {
-            let token = app(store, config)?.create_invite().await.map_err(|_| StartError::Database)?;
+        Task::Invite { admin } => {
+            let token = app(store, config)?.host_invite(admin).await.map_err(|_| StartError::Database)?;
             let web = config.web_origins.first().map_or("", String::as_str);
             Ok(Some(format!("{web}/signup?invite={token}")))
         }

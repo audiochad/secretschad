@@ -304,6 +304,14 @@ pub struct UserRecord {
     pub fpr: Fingerprint,
     pub created: UnixTime,
     pub disabled: bool,
+    pub admin: bool,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct InviteRecord {
+    pub hash: [u8; 32],
+    pub admin: bool,
+    pub expires: UnixTime,
 }
 
 #[derive(Clone, PartialEq, Eq, Debug)]
@@ -312,7 +320,6 @@ pub struct PasskeyRecord {
     pub user: Id<User>,
     pub public_key: Vec<u8>,
     pub sign_count: u32,
-    pub prf_salt: [u8; 32],
     pub envelope: IdentityEnvelope,
     pub created: UnixTime,
 }
@@ -354,9 +361,21 @@ pub trait AccountStore: Send + Sync {
         new: IdentityReplacement<'_>,
     ) -> impl Future<Output = Result<(), StoreError>> + Send;
 
-    fn create_invite(&self, hash: &[u8; 32], expires: UnixTime) -> impl Future<Output = Result<(), StoreError>> + Send;
+    fn create_invite(
+        &self,
+        invite: &InviteRecord,
+        audit: &[AuditEvent],
+    ) -> impl Future<Output = Result<(), StoreError>> + Send;
 
-    fn invite_expiry(&self, hash: &[u8; 32]) -> impl Future<Output = Result<Option<UnixTime>, StoreError>> + Send;
+    fn invite(&self, hash: &[u8; 32]) -> impl Future<Output = Result<Option<InviteRecord>, StoreError>> + Send;
+
+    fn invites(&self, now: UnixTime) -> impl Future<Output = Result<Vec<InviteRecord>, StoreError>> + Send;
+
+    fn delete_invite(
+        &self,
+        hash: &[u8; 32],
+        audit: &[AuditEvent],
+    ) -> impl Future<Output = Result<(), StoreError>> + Send;
 
     fn create_user(&self, new: NewUser<'_>) -> impl Future<Output = Result<(), StoreError>> + Send;
 
@@ -642,12 +661,28 @@ impl<T: AccountStore + ?Sized> AccountStore for Arc<T> {
         (**self).replace_identity(commits, new)
     }
 
-    fn create_invite(&self, hash: &[u8; 32], expires: UnixTime) -> impl Future<Output = Result<(), StoreError>> + Send {
-        (**self).create_invite(hash, expires)
+    fn create_invite(
+        &self,
+        invite: &InviteRecord,
+        audit: &[AuditEvent],
+    ) -> impl Future<Output = Result<(), StoreError>> + Send {
+        (**self).create_invite(invite, audit)
     }
 
-    fn invite_expiry(&self, hash: &[u8; 32]) -> impl Future<Output = Result<Option<UnixTime>, StoreError>> + Send {
-        (**self).invite_expiry(hash)
+    fn invite(&self, hash: &[u8; 32]) -> impl Future<Output = Result<Option<InviteRecord>, StoreError>> + Send {
+        (**self).invite(hash)
+    }
+
+    fn invites(&self, now: UnixTime) -> impl Future<Output = Result<Vec<InviteRecord>, StoreError>> + Send {
+        (**self).invites(now)
+    }
+
+    fn delete_invite(
+        &self,
+        hash: &[u8; 32],
+        audit: &[AuditEvent],
+    ) -> impl Future<Output = Result<(), StoreError>> + Send {
+        (**self).delete_invite(hash, audit)
     }
 
     fn create_user(&self, new: NewUser<'_>) -> impl Future<Output = Result<(), StoreError>> + Send {
