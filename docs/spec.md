@@ -1114,7 +1114,8 @@ rendering, no third-party scripts, fonts or analytics.
   connect-src <api origin>; manifest-src 'self'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'`.
   The build MUST NOT use inline scripts (Trunk's loader is emitted as a file, not inline).
 - Headers: `Strict-Transport-Security`, `X-Content-Type-Options: nosniff`, `Referrer-Policy: no-referrer`,
-  `Cross-Origin-Opener-Policy: same-origin`, `Permissions-Policy` denying everything not used. Static hosts set these
+  `Cross-Origin-Opener-Policy: same-origin`, `Permissions-Policy` denying everything not used, and
+  `Cache-Control: public, no-cache, no-transform`, so that a CDN does not change the page. Static hosts set these
   from the `_headers` file shipped in the bundle.
 - Subresource Integrity on every script and stylesheet the HTML references.
 - Revealed values are hidden again after 30 seconds and on tab blur. Copy-to-clipboard clears the clipboard after 30
