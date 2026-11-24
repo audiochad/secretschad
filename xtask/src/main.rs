@@ -71,7 +71,8 @@ fn web(args: &[String]) -> Result<(), String> {
     std::fs::remove_dir_all(dist).ok();
     let wasm = format!("target/{WASM_TARGET}/release-wasm/secrets-web.wasm");
     let ok = Command::new("wasm-bindgen")
-        .args(["--target", "web", "--no-typescript", "--out-dir", "target/web", &wasm])
+        .args(["--target", "web", "--no-typescript", "--remove-name-section", "--remove-producers-section"])
+        .args(["--out-dir", "target/web", &wasm])
         .status()
         .is_ok_and(|s| s.success());
     if !ok {
