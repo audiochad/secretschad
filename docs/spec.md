@@ -833,10 +833,12 @@ When a user's identity key must change (lost all unlock methods, or a user devic
   | 404 | `not_found` | Also returned for projects the caller cannot see, so existence does not leak |
   | 409 | `log_changed` | The log changed during the request; retry |
   | 409 | `version_conflict` | `version` is not latest + 1 |
+  | 409 | `request_not_pending` | The device request was already decided |
   | 409 | `name_exists` | A secret with this `name_hmac` exists (`secret_id` field) |
   | 412 | `log_head_mismatch` | `If-Match` does not match the log head (`head` field) |
   | 413 | `payload_too_large` | Body over the limit |
   | 428 | `precondition_required` | `If-Match` missing on a log write |
+  | 429 | `rate_limited` | Too many requests; see `Retry-After` |
   | 503 | `unavailable` | Storage is unavailable |
 
 - Every response carries a fresh `DPoP-Nonce`.
@@ -1168,8 +1170,12 @@ rp_id         = "secrets.example.com"   # default: host of the first web origin;
 admin_origin  = "https://secrets-admin.internal.example.com"
 admin_rp_id   = "secrets-admin.internal.example.com"
 
-client_ip_header = "X-Real-IP"          # trusted only from the proxy; omit to use the socket address
+client_ip_header = "X-Real-IP"          # one address, set by the proxy (not a list); omit to use the socket address
 serve_web_bundle = ""                   # path to a web bundle to serve from the public listener (self-hosting option)
+
+[rate_limits]                           # see §14.3
+auth_per_minute   = 20
+writes_per_minute = 600
 
 [request_log]                           # see §14.4
 enabled = false
@@ -1218,6 +1224,9 @@ A release binary includes both. The server refuses to start if the URL scheme na
 
 - A connection pool (default 8). Log appends lock the project row (`SELECT … FOR UPDATE`) and run at
   `READ COMMITTED`; the uniqueness constraints are the final guard.
+- TLS: for a host that is not a Unix socket or loopback, the default (`sslmode=prefer`) becomes `require`, with the
+  certificate checked against the bundled Mozilla roots. It never falls back to plaintext. `sslmode=disable` turns
+  TLS off explicitly. Private certificate authorities are not supported yet.
 - The server needs a database it owns (it creates its tables in the `secrets` schema).
 - Backups are the operator's job (for example `pg_dump`, or WAL archiving).
 
@@ -1230,8 +1239,10 @@ A release binary includes both. The server refuses to start if the URL scheme na
 ### 14.3 Limits and abuse controls
 
 - Request body limits as in [§8.3](#83-quotas-defaults-configurable-per-instance-and-per-user-by-the-admin).
-- Per-IP and per-account rate limits (token bucket, in memory) on login, signup, recovery, device authorization, user
-  code entry, token requests and writes. Defaults in the config.
+- Per-IP rate limits (token bucket, in memory): `rate_limits.auth_per_minute` (default 20) for login, signup, recovery,
+  invites, device authorization, user code entry and token requests, and `rate_limits.writes_per_minute` (default 600)
+  for other writes. Over the limit: `429 rate_limited` with `Retry-After`. Per-account limits apply on top for user code
+  entry and recovery.
 - Timeouts: 10 s per request, 60 s idle keep-alive.
 
 ### 14.4 Logging and metrics

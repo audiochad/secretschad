@@ -17,6 +17,7 @@ pub enum Failure {
     PayloadTooLarge,
     UnsupportedMediaType,
     PreconditionRequired,
+    RateLimited,
 }
 
 impl From<AppError> for Failure {
@@ -107,6 +108,7 @@ fn describe(f: Failure) -> Shape {
         Failure::UnsupportedMediaType => {
             shape(StatusCode::UNSUPPORTED_MEDIA_TYPE, "unsupported_media_type", "Expected application/json")
         }
+        Failure::RateLimited => shape(StatusCode::TOO_MANY_REQUESTS, "rate_limited", "Too many requests"),
         Failure::PreconditionRequired => {
             shape(StatusCode::PRECONDITION_REQUIRED, "precondition_required", "If-Match: \"log:<seq>\" is required")
         }

@@ -15,8 +15,10 @@ use secrets_server_app::{
     TokenStore, UserRecord, Wrap,
 };
 use tokio::sync::{Mutex, MutexGuard};
+use tokio_postgres::config::{Host, SslMode};
 use tokio_postgres::error::SqlState;
 use tokio_postgres::{Client, Config, NoTls, Row, Transaction};
+use tokio_postgres_rustls::MakeRustlsConnect;
 
 pub use tokio_postgres::Config as PostgresConfig;
 
@@ -60,6 +62,36 @@ fn valid_schema(name: &str) -> bool {
         && b.iter().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || *c == b'_')
 }
 
+fn is_local(host: &Host) -> bool {
+    match host {
+        Host::Tcp(name) => name == "localhost" || name.parse::<std::net::IpAddr>().is_ok_and(|ip| ip.is_loopback()),
+        #[cfg(unix)]
+        Host::Unix(_) => true,
+    }
+}
+
+fn effective_ssl_mode(config: &Config) -> SslMode {
+    let local =
+        config.get_hosts().iter().all(is_local) && config.get_hostaddrs().iter().all(std::net::IpAddr::is_loopback);
+    match config.get_ssl_mode() {
+        SslMode::Prefer if local => SslMode::Disable,
+        SslMode::Prefer => SslMode::Require,
+        explicit => explicit,
+    }
+}
+
+async fn open(config: &Config) -> Result<Client, StoreError> {
+    if config.get_ssl_mode() == SslMode::Disable {
+        let (client, connection) = config.connect(NoTls).await.map_err(backend)?;
+        tokio::spawn(async move { connection.await.is_ok() });
+        Ok(client)
+    } else {
+        let (client, connection) = config.connect(MakeRustlsConnect::with_webpki_roots()).await.map_err(backend)?;
+        tokio::spawn(async move { connection.await.is_ok() });
+        Ok(client)
+    }
+}
+
 async fn migrate(client: &mut Client, schema: &str) -> Result<(), StoreError> {
     let tx = client.transaction().await.map_err(backend)?;
     tx.execute("SELECT pg_advisory_xact_lock($1)", &[&MIGRATION_LOCK]).await.map_err(backend)?;
@@ -88,10 +120,11 @@ impl PostgresStore {
         if !valid_schema(schema) {
             return Err(StoreError::Backend);
         }
+        let mut config = config.clone();
+        config.ssl_mode(effective_ssl_mode(&config));
         let mut clients = Vec::with_capacity(pool.max(1));
         for i in 0..pool.max(1) {
-            let (mut client, connection) = config.connect(NoTls).await.map_err(backend)?;
-            tokio::spawn(async move { connection.await.is_ok() });
+            let mut client = open(&config).await?;
             if i == 0 {
                 migrate(&mut client, schema).await?;
             }
@@ -930,6 +963,32 @@ mod tests {
     }
 
     secrets_store_tests::conformance!(store().await, block_on);
+
+    #[test]
+    fn remote_hosts_require_tls_unless_disabled() {
+        use tokio_postgres::config::SslMode;
+        let mode = |url: &str| super::effective_ssl_mode(&url.parse().unwrap());
+        assert_eq!(mode("postgres://u@db.example.com/s"), SslMode::Require);
+        assert_eq!(mode("postgres://u@203.0.113.5/s"), SslMode::Require);
+        assert_eq!(mode("postgres://u@db.example.com/s?sslmode=disable"), SslMode::Disable);
+        assert_eq!(mode("postgres://u@localhost,db.example.com/s"), SslMode::Require);
+        assert_eq!(mode("postgres://u@localhost/s"), SslMode::Disable);
+        assert_eq!(mode("postgres://u@127.0.0.1/s"), SslMode::Disable);
+        assert_eq!(mode("postgres://u@localhost/s?sslmode=require"), SslMode::Require);
+        assert_eq!(mode("postgres:///s?host=/run/postgresql"), SslMode::Disable);
+        assert_eq!(mode("postgres:///s?hostaddr=203.0.113.5"), SslMode::Require);
+        assert_eq!(mode("postgres://u@localhost/s?hostaddr=203.0.113.5"), SslMode::Require);
+    }
+
+    #[test]
+    fn required_tls_never_falls_back_to_plaintext() {
+        block_on(async {
+            let mut config: super::Config = std::env::var("SECRETS_TEST_PG").unwrap().parse().unwrap();
+            config.ssl_mode(tokio_postgres::config::SslMode::Require);
+            let opened = super::PostgresStore::connect(&config, "tls_test", 1).await;
+            assert_eq!(opened.err(), Some(secrets_server_app::StoreError::Backend));
+        });
+    }
 
     #[test]
     fn schema_names_are_validated() {

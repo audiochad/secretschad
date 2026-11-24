@@ -443,3 +443,84 @@ async fn passkey_accounts_over_http() {
     assert_eq!(w.call(&renewed, Method::POST, "/v1/logout", None, None).await.status, StatusCode::NO_CONTENT);
     assert_eq!(w.call(&renewed, Method::GET, "/v1/me", None, None).await.status, StatusCode::UNAUTHORIZED);
 }
+
+#[derive(Clone, Default)]
+struct Lines(Arc<std::sync::Mutex<Vec<String>>>);
+
+impl secrets_server_http::LogSink for Lines {
+    fn write_line(&self, line: &str) {
+        self.0.lock().unwrap().push(line.to_owned());
+    }
+}
+
+#[tokio::test]
+async fn cors_request_log_and_rate_limits() {
+    use secrets_server_http::{HttpOptions, LogField, LogFormat, RateLimits, RequestLogConfig, router_with};
+    let w = world().await;
+    let lines = Lines::default();
+    let options = HttpOptions {
+        request_log: Some(RequestLogConfig {
+            format: LogFormat::Logfmt,
+            fields: vec![LogField::Method, LogField::Route, LogField::Status, LogField::Actor, LogField::ClientIp],
+        }),
+        client_ip_header: Some(axum::http::HeaderName::from_static("x-real-ip")),
+        rate_limits: RateLimits { auth_per_minute: 2, writes_per_minute: 100 },
+    };
+    let routes = router_with(Arc::clone(&w.app), options, lines.clone());
+    let send = |req: Request<Body>| tower::ServiceExt::oneshot(routes.clone(), req);
+
+    let preflight = Request::builder()
+        .method(Method::OPTIONS)
+        .uri("/v1/projects")
+        .header("origin", "https://secrets.example.com")
+        .header("access-control-request-method", "POST")
+        .header("access-control-request-headers", "dpop, authorization")
+        .body(Body::empty())
+        .unwrap();
+    let res = send(preflight).await.unwrap();
+    assert_eq!(res.headers()["access-control-allow-origin"], "https://secrets.example.com");
+    assert!(res.headers().get("access-control-allow-credentials").is_none());
+    let evil = Request::builder()
+        .method(Method::OPTIONS)
+        .uri("/v1/projects")
+        .header("origin", "https://evil.example.com")
+        .header("access-control-request-method", "POST")
+        .body(Body::empty())
+        .unwrap();
+    assert!(send(evil).await.unwrap().headers().get("access-control-allow-origin").is_none());
+    let simple = Request::get("/healthz").header("origin", "https://secrets.example.com").body(Body::empty()).unwrap();
+    let res = send(simple).await.unwrap();
+    let exposed = res.headers()["access-control-expose-headers"].to_str().unwrap().to_ascii_lowercase();
+    assert!(exposed.contains("dpop-nonce"));
+    assert_eq!(res.headers()["x-request-id"].len(), 22);
+
+    let path = format!("/v1/projects/{PROJECT}/log");
+    let nonce = w.app.nonce();
+    let req = Request::get(&path)
+        .header("authorization", "DPoP sat_owner")
+        .header("x-real-ip", "203.0.113.9")
+        .header("dpop", w.proof(&w.as_owner, &Method::GET, &path, Some(&nonce)))
+        .body(Body::empty())
+        .unwrap();
+    assert_eq!(send(req).await.unwrap().status(), StatusCode::NOT_FOUND);
+    let logged = lines.0.lock().unwrap().clone();
+    let last = logged.last().unwrap();
+    assert_eq!(
+        last,
+        &format!("method=GET route=/v1/projects/{{p}}/log status=404 actor={} client_ip=203.0.113.9", w.owner.id)
+    );
+    assert!(!last.contains(&PROJECT.to_string()));
+
+    let login = || Request::post("/v1/login/start").header("x-real-ip", "203.0.113.10").body(Body::empty()).unwrap();
+    assert_eq!(send(login()).await.unwrap().status(), StatusCode::OK);
+    assert_eq!(send(login()).await.unwrap().status(), StatusCode::OK);
+    let limited = send(login()).await.unwrap();
+    assert_eq!(limited.status(), StatusCode::TOO_MANY_REQUESTS);
+    assert_eq!(limited.headers()["retry-after"], "60");
+    assert_eq!(limited.headers()["cache-control"], "no-store");
+    assert_eq!(limited.headers()["x-request-id"].len(), 22);
+    let last = lines.0.lock().unwrap().last().cloned().unwrap();
+    assert_eq!(last, "method=POST route=/v1/login/start status=429 actor=- client_ip=203.0.113.10");
+    let other_ip = Request::post("/v1/login/start").header("x-real-ip", "203.0.113.11").body(Body::empty()).unwrap();
+    assert_eq!(send(other_ip).await.unwrap().status(), StatusCode::OK);
+}

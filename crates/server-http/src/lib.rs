@@ -2,6 +2,7 @@ mod accounts;
 mod error;
 mod extract;
 mod oauth;
+mod ops;
 mod routes;
 
 use std::sync::Arc;
@@ -9,13 +10,15 @@ use std::time::Duration;
 
 use axum::Router;
 use axum::extract::DefaultBodyLimit;
-use axum::http::{HeaderValue, StatusCode, header};
+use axum::http::{HeaderName, HeaderValue, Method, StatusCode, header};
 use axum::routing::{delete, get, post, put};
 use secrets_server_app::{App, Ports};
+use tower_http::cors::{AllowOrigin, CorsLayer};
 use tower_http::set_header::SetResponseHeaderLayer;
 use tower_http::timeout::TimeoutLayer;
 
 pub use error::{ApiError, Failure};
+pub use ops::{HttpOptions, LogField, LogFormat, LogSink, NoLog, RateLimits, RequestLogConfig};
 
 pub const SMALL_BODY: usize = 128 * 1024;
 pub const BULK_BODY: usize = 1024 * 1024;
@@ -32,6 +35,26 @@ impl<P: Ports> Fail for App<P> {
 }
 
 pub fn router<P: Ports>(app: Arc<App<P>>) -> Router {
+    router_with(app, HttpOptions::default(), NoLog)
+}
+
+fn cors(origins: &[Box<str>]) -> CorsLayer {
+    let allowed: Vec<HeaderValue> = origins.iter().filter_map(|o| HeaderValue::from_str(o).ok()).collect();
+    CorsLayer::new()
+        .allow_origin(AllowOrigin::list(allowed))
+        .allow_methods([Method::GET, Method::POST, Method::PUT, Method::DELETE])
+        .allow_headers([header::AUTHORIZATION, header::CONTENT_TYPE, header::IF_MATCH, HeaderName::from_static("dpop")])
+        .expose_headers([
+            HeaderName::from_static("dpop-nonce"),
+            header::WWW_AUTHENTICATE,
+            HeaderName::from_static("x-request-id"),
+        ])
+        .max_age(Duration::from_secs(600))
+}
+
+pub fn router_with<P: Ports, W: LogSink>(app: Arc<App<P>>, options: HttpOptions, sink: W) -> Router {
+    let ops = Arc::new(ops::Ops::new(Arc::clone(&app), options, sink));
+    let cors = cors(&app.settings().web_origins);
     let bulk = DefaultBodyLimit::max(BULK_BODY);
     Router::new()
         .route("/.well-known/secrets-server", get(routes::discovery::<P>))
@@ -71,7 +94,9 @@ pub fn router<P: Ports>(app: Arc<App<P>>) -> Router {
         .fallback(routes::not_found::<P>)
         .layer(axum::middleware::from_fn_with_state(Arc::clone(&app), routes::nonce_header::<P>))
         .layer(DefaultBodyLimit::max(SMALL_BODY))
-        .layer(SetResponseHeaderLayer::overriding(header::CACHE_CONTROL, HeaderValue::from_static("no-store")))
+        .layer(axum::middleware::from_fn_with_state(ops, ops::middleware::<P, W>))
         .layer(TimeoutLayer::with_status_code(StatusCode::REQUEST_TIMEOUT, REQUEST_TIMEOUT))
+        .layer(cors)
+        .layer(SetResponseHeaderLayer::overriding(header::CACHE_CONTROL, HeaderValue::from_static("no-store")))
         .with_state(app)
 }

@@ -14,7 +14,7 @@ secrets-server-app.workspace = true
 axum.workspace = true
 serde.workspace = true
 serde_json = { workspace = true, features = ["std"] }
-tower-http = { workspace = true, features = ["set-header", "timeout"] }
+tower-http = { workspace = true, features = ["cors", "set-header", "timeout"] }
 
 [dev-dependencies]
 secrets-webauthn = { workspace = true, features = ["testing"] }

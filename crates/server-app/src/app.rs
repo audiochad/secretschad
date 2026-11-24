@@ -50,6 +50,10 @@ impl<P: Ports> App<P> {
         &self.clock
     }
 
+    pub fn random_fill(&self, buf: &mut [u8]) {
+        self.random.fill(buf);
+    }
+
     pub(crate) fn random_bytes<const N: usize>(&self) -> [u8; N] {
         let mut out = [0u8; N];
         self.random.fill(&mut out);

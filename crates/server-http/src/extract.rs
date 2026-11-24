@@ -20,7 +20,15 @@ impl<P: Ports> FromRequestParts<Arc<App<P>>> for Authed {
         let dpop = dpop_header(&parts.headers).map_err(|e| s.fail(e))?;
         let authorization = parts.headers.get(AUTHORIZATION).and_then(|v| v.to_str().ok());
         let req = AuthRequest { method: parts.method.as_str(), path: parts.uri.path(), authorization, dpop };
-        s.authenticate(req).await.map(Authed).map_err(|e| s.fail(e))
+        let caller = s.authenticate(req).await.map_err(|e| s.fail(e))?;
+        if let Some(slot) = parts.extensions.get::<crate::ops::ActorSlot>() {
+            let actor = match caller.principal {
+                secrets_server_app::Principal::User(u) => u.encode().as_str().to_owned(),
+                secrets_server_app::Principal::Device(d) => d.encode().as_str().to_owned(),
+            };
+            slot.0.set(actor).ok();
+        }
+        Ok(Authed(caller))
     }
 }
 

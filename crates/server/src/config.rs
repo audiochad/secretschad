@@ -19,6 +19,60 @@ pub struct Config {
     pub web_origins: Vec<String>,
     #[serde(default)]
     pub rp_id: String,
+    #[serde(default)]
+    pub client_ip_header: String,
+    #[serde(default)]
+    pub request_log: RequestLog,
+    #[serde(default)]
+    pub rate_limits: RateLimits,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RequestLog {
+    #[serde(default)]
+    pub enabled: bool,
+    #[serde(default = "default_format")]
+    pub format: String,
+    #[serde(default = "default_fields")]
+    pub fields: Vec<String>,
+}
+
+impl Default for RequestLog {
+    fn default() -> Self {
+        Self { enabled: false, format: default_format(), fields: default_fields() }
+    }
+}
+
+fn default_format() -> String {
+    "json".into()
+}
+
+fn default_fields() -> Vec<String> {
+    ["time", "method", "route", "status", "duration_ms", "actor"].into_iter().map(String::from).collect()
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RateLimits {
+    #[serde(default = "default_auth_limit")]
+    pub auth_per_minute: u32,
+    #[serde(default = "default_write_limit")]
+    pub writes_per_minute: u32,
+}
+
+impl Default for RateLimits {
+    fn default() -> Self {
+        Self { auth_per_minute: default_auth_limit(), writes_per_minute: default_write_limit() }
+    }
+}
+
+const fn default_auth_limit() -> u32 {
+    20
+}
+
+const fn default_write_limit() -> u32 {
+    600
 }
 
 fn default_listen() -> SocketAddr {
@@ -37,6 +91,10 @@ pub enum ConfigError {
     Issuer,
     #[error("web_origins must list at least one https:// origin (http:// for localhost only)")]
     WebOrigins,
+    #[error("request_log.format must be json or logfmt, and request_log.fields must come from the fixed set")]
+    RequestLog,
+    #[error("rate limits must be at least 1 per minute")]
+    RateLimits,
     #[error("rp_id must be the web origins' host or a parent domain of it")]
     RpId,
     #[error("database must start with sqlite:// or postgres://")]
@@ -45,7 +103,8 @@ pub enum ConfigError {
     NotBuilt(&'static str),
 }
 
-const KEYS: &[&str] = &["public_listen", "database", "database_password_file", "issuer", "web_origins", "rp_id"];
+const KEYS: &[&str] =
+    &["public_listen", "database", "database_password_file", "issuer", "web_origins", "rp_id", "client_ip_header"];
 
 pub fn load(text: &str, env: impl Fn(&str) -> Option<String>) -> Result<Config, ConfigError> {
     let mut table: toml::Table = text.parse().map_err(|e: toml::de::Error| ConfigError::Parse(e.message().into()))?;
@@ -75,6 +134,25 @@ pub fn load(text: &str, env: impl Fn(&str) -> Option<String>) -> Result<Config, 
     }
     if !config.web_origins.iter().all(|o| host_matches(host(o), &config.rp_id)) {
         return Err(ConfigError::RpId);
+    }
+    let log = &config.request_log;
+    let known = [
+        "time",
+        "method",
+        "route",
+        "status",
+        "duration_ms",
+        "actor",
+        "client_ip",
+        "request_id",
+        "bytes_in",
+        "bytes_out",
+    ];
+    if !["json", "logfmt"].contains(&log.format.as_str()) || !log.fields.iter().all(|f| known.contains(&f.as_str())) {
+        return Err(ConfigError::RequestLog);
+    }
+    if config.rate_limits.auth_per_minute == 0 || config.rate_limits.writes_per_minute == 0 {
+        return Err(ConfigError::RateLimits);
     }
     Ok(config)
 }
@@ -151,6 +229,26 @@ mod tests {
         assert_eq!(c.issuer, "https://secrets-api.example.com");
         assert_eq!(c.database_password_file, "");
         assert_eq!(c.rp_id, "secrets.example.com");
+    }
+
+    #[test]
+    fn request_log_and_limits() {
+        let c = load(MINIMAL, no_env).unwrap();
+        assert!(!c.request_log.enabled);
+        assert_eq!(c.rate_limits, RateLimits { auth_per_minute: 20, writes_per_minute: 600 });
+        let on = load(
+            &format!("{MINIMAL}\n[request_log]\nenabled = true\nformat = \"logfmt\"\nfields = [\"route\", \"status\"]"),
+            no_env,
+        )
+        .unwrap();
+        assert_eq!((on.request_log.enabled, on.request_log.fields.len()), (true, 2));
+        let bad = load(&format!("{MINIMAL}\n[request_log]\nfields = [\"query\"]"), no_env);
+        assert_eq!(bad.err(), Some(ConfigError::RequestLog));
+        let bad = load(&format!("{MINIMAL}\n[request_log]\nformat = \"xml\""), no_env);
+        assert_eq!(bad.err(), Some(ConfigError::RequestLog));
+        let bad = load(&format!("{MINIMAL}\n[rate_limits]\nauth_per_minute = 0"), no_env);
+        assert_eq!(bad.err(), Some(ConfigError::RateLimits));
+        assert!(matches!(load(&format!("{MINIMAL}\n[request_log]\nlevel = 1"), no_env), Err(ConfigError::Parse(_))));
     }
 
     #[test]

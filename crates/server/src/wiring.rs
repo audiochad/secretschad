@@ -3,7 +3,7 @@ use std::sync::Arc;
 
 use secrets_core::ports::{Clock, UnixTime};
 use secrets_server_app::{App, MemoryReplayGuard, Ports, Random, Settings, Store};
-use secrets_server_http::router;
+use secrets_server_http::{HttpOptions, LogField, LogFormat, LogSink, RateLimits, RequestLogConfig, router_with};
 use tokio::net::TcpListener;
 
 use crate::config::{Config, ConfigError, Database};
@@ -14,6 +14,34 @@ pub struct SystemClock;
 impl Clock for SystemClock {
     fn now(&self) -> UnixTime {
         UnixTime(std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs()))
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default)]
+pub struct StdoutSink;
+
+impl LogSink for StdoutSink {
+    fn write_line(&self, line: &str) {
+        use std::io::Write;
+        let mut out = std::io::stdout().lock();
+        writeln!(out, "{line}").ok();
+    }
+}
+
+fn http_options(config: &Config) -> HttpOptions {
+    let log = &config.request_log;
+    HttpOptions {
+        request_log: log.enabled.then(|| RequestLogConfig {
+            format: if log.format == "logfmt" { LogFormat::Logfmt } else { LogFormat::Json },
+            fields: log.fields.iter().filter_map(|f| LogField::parse(f)).collect(),
+        }),
+        client_ip_header: (!config.client_ip_header.is_empty())
+            .then(|| axum::http::HeaderName::try_from(config.client_ip_header.as_str()).ok())
+            .flatten(),
+        rate_limits: RateLimits {
+            auth_per_minute: config.rate_limits.auth_per_minute,
+            writes_per_minute: config.rate_limits.writes_per_minute,
+        },
     }
 }
 
@@ -75,8 +103,11 @@ async fn serve<S: Store + Clone + 'static>(
     listener: TcpListener,
     shutdown: impl Future<Output = ()> + Send + 'static,
 ) -> Result<(), StartError> {
-    let routes = router(app(store, config)?);
-    axum::serve(listener, routes).with_graceful_shutdown(shutdown).await.map_err(|_| StartError::Serve)
+    let routes = router_with(app(store, config)?, http_options(config), StdoutSink);
+    axum::serve(listener, routes.into_make_service_with_connect_info::<std::net::SocketAddr>())
+        .with_graceful_shutdown(shutdown)
+        .await
+        .map_err(|_| StartError::Serve)
 }
 
 #[cfg(feature = "postgres")]
