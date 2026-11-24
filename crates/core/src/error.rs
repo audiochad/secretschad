@@ -26,4 +26,28 @@ pub enum Error {
     ValueTooLong,
     #[error("integrity check failed")]
     Integrity,
+    #[error("invalid project log: {0}")]
+    Log(#[from] LogError),
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug, thiserror::Error)]
+pub enum LogError {
+    #[error("broken chain")]
+    Chain,
+    #[error("wrong project")]
+    Project,
+    #[error("unknown key")]
+    UnknownKey,
+    #[error("author is not a member")]
+    NotMember,
+    #[error("author lacks the required role")]
+    Forbidden,
+    #[error("project must keep an owner")]
+    LastOwner,
+    #[error("entry inconsistent with state")]
+    Inconsistent,
+    #[error("rotation pending")]
+    PendingRotation,
+    #[error("fork or rollback")]
+    Rollback,
 }

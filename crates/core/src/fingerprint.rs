@@ -5,7 +5,7 @@ use sha2::{Digest, Sha256};
 use crate::id::digit_char;
 
 const DOMAIN: &[u8] = b"secrets/v1/fpr";
-const LEN: usize = 20;
+pub const LEN: usize = 20;
 const GROUPS: usize = 8;
 const GROUP_LEN: usize = 4;
 const DISPLAY_LEN: usize = GROUPS * GROUP_LEN + GROUPS - 1;
@@ -19,6 +19,11 @@ impl Fingerprint {
         let mut out = [0u8; LEN];
         out.copy_from_slice(digest.get(..LEN).unwrap_or(&[0; LEN]));
         Self(out)
+    }
+
+    #[inline]
+    pub const fn from_bytes(bytes: [u8; LEN]) -> Self {
+        Self(bytes)
     }
 
     #[inline]
@@ -55,6 +60,18 @@ impl FingerprintBuf {
 impl fmt::Display for Fingerprint {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str(self.display().as_str())
+    }
+}
+
+impl serde::Serialize for Fingerprint {
+    fn serialize<S: serde::Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+        crate::serde_b64::array::serialize(&self.0, s)
+    }
+}
+
+impl<'de> serde::Deserialize<'de> for Fingerprint {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        crate::serde_b64::array::deserialize(d).map(Self)
     }
 }
 

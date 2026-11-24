@@ -2,15 +2,22 @@ use secrets_core::encoding::{aad, b64_encode};
 use secrets_core::envelope::{EnvKey, EnvKeyRef, UnlockMethod, seal_identity, seal_identity_to_device, wrap_env_key};
 use secrets_core::fingerprint::Fingerprint;
 use secrets_core::id::{Device, Env, Id, Project, Secret, User};
-use secrets_core::keys::{KeyPair, Purpose};
+use secrets_core::keys::{KeyPair, PublicKeys, Purpose};
+use secrets_core::log::{Access, EntryBody, Head, RotateReason, Rotation, SignedEntry, replay, sign_entry};
 use secrets_core::ports::{FixedClock, UnixTime};
 use secrets_core::record::{EnvSubkeys, RecordContext, Writer, seal_record};
+use secrets_core::{Error, LogError};
 use serde_json::{Value, json};
 
 pub type Builder = fn() -> Value;
 
-pub const FILES: &[(&str, Builder)] =
-    &[("encoding.json", encoding), ("signing.json", signing), ("envelopes.json", envelopes), ("records.json", records)];
+pub const FILES: &[(&str, Builder)] = &[
+    ("encoding.json", encoding),
+    ("signing.json", signing),
+    ("envelopes.json", envelopes),
+    ("records.json", records),
+    ("log.json", log),
+];
 
 fn seq<const N: usize>(start: u8) -> [u8; N] {
     core::array::from_fn(|i| start.wrapping_add(u8::try_from(i % 256).unwrap_or(0)))
@@ -208,6 +215,116 @@ pub fn records() -> Value {
             { "record": second, "value": null, "hash_b64": second.hash().map_or_default(|h| b64_encode(&h)) },
         ],
     })
+}
+
+struct LogBuilder {
+    project: Id<Project>,
+    clock: FixedClock,
+    entries: Vec<SignedEntry>,
+}
+
+impl LogBuilder {
+    fn head(&self) -> Option<Head> {
+        self.entries.last().and_then(|e| e.head().ok())
+    }
+
+    fn signed(&self, by: &KeyPair, author: Id<User>, body: EntryBody) -> Option<SignedEntry> {
+        sign_entry(&self.clock, &by.sig, &author, &self.project, self.head(), body).ok()
+    }
+
+    fn push(&mut self, by: &KeyPair, author: Id<User>, body: EntryBody) -> Option<()> {
+        let e = self.signed(by, author, body)?;
+        self.entries.push(e);
+        Some(())
+    }
+}
+
+fn error_name(e: Error) -> &'static str {
+    match e {
+        Error::BadSignature => "bad_signature",
+        Error::Log(LogError::Chain) => "chain",
+        Error::Log(LogError::Forbidden) => "forbidden",
+        Error::Log(LogError::PendingRotation) => "pending_rotation",
+        Error::Log(LogError::Inconsistent) => "inconsistent",
+        _ => "other",
+    }
+}
+
+fn hashes(entries: &[SignedEntry]) -> Vec<String> {
+    entries.iter().map(|e| e.hash().map_or_default(|h| b64_encode(&h))).collect()
+}
+
+pub fn log() -> Value {
+    build_log().unwrap_or(Value::Null)
+}
+
+fn build_log() -> Option<Value> {
+    let owner = KeyPair::from_secret_bytes(&seq::<64>(0x40));
+    let writer = KeyPair::from_secret_bytes(&seq::<64>(0x80));
+    let device = KeyPair::from_secret_bytes(&seq::<64>(0xa0)).public();
+    let (a, b): (Id<User>, Id<User>) = (Id::from_bytes(seq::<16>(1)), Id::from_bytes(seq::<16>(2)));
+    let dev: Id<Device> = Id::from_bytes(seq::<16>(6));
+    let (prod, staging): (Id<Env>, Id<Env>) = (Id::from_bytes(seq::<16>(4)), Id::from_bytes(seq::<16>(7)));
+    let mut log = LogBuilder {
+        project: Id::from_bytes(seq::<16>(3)),
+        clock: FixedClock(UnixTime(1_795_464_840)),
+        entries: Vec::new(),
+    };
+    let fpr = |k: &KeyPair| k.public().fingerprint();
+    let rotate = |env_id, epoch, reason| EntryBody::Rotate { env_id, epoch, reason };
+    log.push(&owner, a, EntryBody::Genesis { project_name: "app".into(), user_id: a, identity_fpr: fpr(&owner) })?;
+    log.push(&owner, a, EntryBody::EnvCreate { env_id: prod, env_name: "production".into() })?;
+    log.push(&owner, a, rotate(prod, 1, RotateReason::Create))?;
+    log.push(
+        &owner,
+        a,
+        EntryBody::MemberAdd { user_id: b, identity_fpr: fpr(&writer), role: secrets_core::log::Role::Writer },
+    )?;
+    let forbidden = log.signed(&writer, b, EntryBody::ProjectRename { project_name: "mine".into() })?;
+    let mut bad_sig = log.entries.clone();
+    if let Some(last) = bad_sig.last_mut() {
+        last.sig[0] ^= 1;
+    }
+    log.push(
+        &owner,
+        a,
+        EntryBody::DeviceGrant { device_id: dev, device_fpr: device.fingerprint(), env_id: prod, access: Access::Read },
+    )?;
+    log.push(&owner, a, EntryBody::EnvCreate { env_id: staging, env_name: "staging".into() })?;
+    log.push(&owner, a, rotate(staging, 1, RotateReason::Create))?;
+    let rotations = vec![Rotation { env_id: prod, epoch: 2 }, Rotation { env_id: staging, epoch: 2 }];
+    log.push(&owner, a, EntryBody::MemberRemove { user_id: b, rotations })?;
+    let pending = log.entries.clone();
+    log.push(&owner, a, rotate(prod, 2, RotateReason::Removal))?;
+    log.push(&owner, a, rotate(staging, 2, RotateReason::Removal))?;
+
+    let keys: Vec<PublicKeys> = vec![owner.public(), writer.public(), device];
+    let state = replay(&log.entries, keys.as_slice()).ok()?;
+    let mut forbidden_log = log.entries.get(..4)?.to_vec();
+    forbidden_log.push(forbidden);
+    let invalid: Vec<Value> = [("bad_signature", bad_sig), ("forbidden", forbidden_log), ("pending_rotation", pending)]
+        .into_iter()
+        .map(|(name, entries)| {
+            let error = replay(&entries, keys.as_slice()).err().map_or("none", error_name);
+            json!({ "name": name, "error": error, "entries": entries })
+        })
+        .collect();
+    let key_json: Vec<Value> = keys
+        .iter()
+        .map(|k| json!({ "sig_pub_b64": b64_encode(k.sig.as_bytes()), "enc_pub_b64": b64_encode(&k.enc.0), "fingerprint_b64": b64_encode(k.fingerprint().as_bytes()) }))
+        .collect();
+    Some(json!({
+        "keys": key_json,
+        "entries": log.entries,
+        "entry_hashes_b64": hashes(&log.entries),
+        "final": {
+            "project_name": state.name(),
+            "members": state.members().iter().map(|m| json!({ "user_id": m.user, "role": m.role })).collect::<Vec<_>>(),
+            "envs": state.envs().iter().map(|e| json!({ "env_id": e.id, "name": e.name, "epoch": e.epoch })).collect::<Vec<_>>(),
+            "grants": state.grants().iter().map(|g| json!({ "device_id": g.device, "env_id": g.env, "access": g.access })).collect::<Vec<_>>(),
+        },
+        "invalid": invalid,
+    }))
 }
 
 pub fn render(value: &Value) -> String {

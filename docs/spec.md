@@ -365,7 +365,10 @@ A client that reads a secret record MUST check, before it uses the value:
 1. The signature is valid for the writer's key.
 2. The writer had write access to the environment at the time of the record, according to the verified project log
    (an `owner` or `writer` member, or a machine device with a `read-write` grant). The record's `log_seq` field
-   (the log head the writer saw) fixes "at the time".
+   (the log head the writer saw) fixes "at the time". In the state after entry `log_seq`:
+   - the writer's pinned fingerprint matches the key that signed the record,
+   - the environment exists, its current epoch equals the record's `epoch`, and no rotation is pending or required
+     for it (a removal entry or a leave makes an environment read-only until its `rotate` entry).
 3. `prev_record_hash` matches the previous version the client has, if it has one.
 4. The version is not lower than a version the client cached before (rollback detection).
 5. Decryption of the name and the value with the AADs above succeeds.
@@ -411,17 +414,30 @@ Entry types and bodies:
 | `genesis` | `project_name`, creator `user_id`, creator `identity_fpr` | Any user (creates the project) |
 | `member_add` | `user_id`, `identity_fpr`, `role` | Owner |
 | `member_role` | `user_id`, `role` | Owner (an owner may not demote the last owner) |
-| `member_remove` | `user_id`, `rotations` (see below) | Owner; or the member itself (leave), except the last owner |
+| `member_remove` | `user_id`, `rotations` (see below) | Owner (another member); or the member itself (leave). Never the last owner. |
 | `env_create` | `env_id`, `env_name` | Owner |
 | `env_rename` | `env_id`, `env_name` | Owner |
 | `env_delete` | `env_id` | Owner |
 | `device_grant` | `device_id`, `device_fpr`, `env_id`, `access` (`read` / `read-write`) | Owner |
 | `device_ungrant` | `device_id`, `env_id`, `rotations` | Owner |
-| `rotate` | `env_id`, `epoch`, `reason` | Owner |
+| `rotate` | `env_id`, `epoch`, `reason` (`create` / `manual` / `removal`) | Owner |
 | `project_rename` | `project_name` | Owner |
 
-`rotations` lists `{env_id, epoch}` for each environment the removed party could read. A removal entry is valid only if
-those rotation epochs are committed in the same request (see [§9.4](#94-removal-and-mandatory-rotation)).
+Field encodings: fingerprints (`identity_fpr`, `device_fpr`) are the 20 fingerprint bytes in base64url; `prev_hash` is
+base64url; `project_name` and `env_name` match `^[a-z0-9][a-z0-9_-]{0,63}$`; `created_at` is whole-second UTC
+(`YYYY-MM-DDTHH:MM:SSZ`). The entry hash is `SHA-256(JCS(entry including sig))`.
+
+`rotations` lists `{env_id, epoch}` for each environment the removed party could read, in the order the environments
+were created, each with the epoch after the current one:
+
+- An owner removes another member: every environment that is not deleted.
+- `device_ungrant`: that environment.
+- A member leaves: `rotations` is empty. The leaving member cannot rotate for the others, so every environment becomes
+  `rotation_required` until an owner appends a `manual` rotation for it (see [§9.4](#94-removal-and-mandatory-rotation)).
+
+A removal entry with non-empty `rotations` must be followed directly, in the same request, by one `rotate` entry per
+listed rotation, in the same order, with `reason: "removal"`, by the same author. An `env_create` must be followed
+directly by its `rotate` entry with `epoch: 1` and `reason: "create"`. No other entry may come between them.
 
 ### 6.2 Validation
 
@@ -432,6 +448,14 @@ The server and every client validate the log from `genesis`:
 3. The author had the required role in the state after entry `seq - 1`.
 4. The body is consistent with that state (no duplicate member, no grant on a deleted environment, epochs increase by
    1, a project always has at least one owner).
+   - Environment IDs are never reused, and names are unique among environments that are not deleted.
+   - A device's grants in one project all pin the same `device_fpr`.
+   - A rename or role change must change something. `env_delete` ends every grant on that environment.
+5. The rotation rules in [§6.1](#61-entries) hold. A log (or a batch of new entries) that ends while rotations are
+   still due is invalid.
+
+A removed member's old entries stay valid: the client verifies each entry with the key whose fingerprint was pinned at
+the time, which it fetches with `GET /v1/projects/{p}/keys` and checks against the fingerprint.
 
 The server rejects an invalid entry. A client that sees an invalid log stops with an integrity error.
 
@@ -708,10 +732,11 @@ Affected environments:
 
 The server enforces this: it rejects a removal entry without the matching rotation.
 
-**Removals the owner cannot do at once.** Two cases have no owner client at hand:
+**Removals the owner cannot do at once.** Three cases have no owner client at hand:
 
 - The instance admin disables a user or deletes a machine device.
 - A user revokes one of their own devices, but they are not the owner of every project the user is a member of.
+- A member leaves a project (a `member_remove` they author, with empty `rotations`).
 
 In those cases the server cuts access at once: it revokes tokens and refuses new ones. It then marks every affected
 environment `rotation_required`, and the web app and CLI show this to the owners until an owner completes the
@@ -804,6 +829,7 @@ Projects:
 | `POST /v1/projects` | Create (genesis + first environment + EK wrap) |
 | `GET /v1/projects/{p}/log?after_seq=` | Project log |
 | `POST /v1/projects/{p}/log` | Append entries, with the EK wraps and re-encrypted records they need, in one transaction (member add/remove/role, env create/rename/delete, device grant/ungrant, rotate) |
+| `GET /v1/projects/{p}/keys` | Every public key set the log pins (members, past members, devices), to verify the log |
 | `GET /v1/projects/{p}/wraps?env=` | EK wraps for the caller |
 | `GET /v1/projects/{p}/devices` | Machine devices with grants (owners) |
 | `GET /v1/projects/{p}/audit?cursor=` | Audit log (owners) |
