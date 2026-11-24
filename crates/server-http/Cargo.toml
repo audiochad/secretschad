@@ -1,0 +1,27 @@
+[package]
+name = "secrets-server-http"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[dependencies]
+secrets-api.workspace = true
+secrets-core.workspace = true
+secrets-server-app.workspace = true
+axum.workspace = true
+serde.workspace = true
+serde_json = { workspace = true, features = ["std"] }
+tower-http = { workspace = true, features = ["set-header", "timeout"] }
+
+[dev-dependencies]
+secrets-core = { workspace = true, features = ["testing"] }
+secrets-store-tests.workspace = true
+http-body-util.workspace = true
+tokio = { workspace = true, features = ["rt", "macros"] }
+tower = { workspace = true, features = ["util"] }
+
+[lints]
+workspace = true

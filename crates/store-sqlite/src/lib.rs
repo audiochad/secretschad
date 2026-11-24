@@ -7,11 +7,14 @@ use secrets_core::fingerprint::Fingerprint;
 use secrets_core::id::{Device, Env, Id, IdKind, Project, Secret, User};
 use secrets_core::keys::{EncryptionPublic, PublicKeys, VerifyingKey};
 use secrets_core::log::SignedEntry;
+use secrets_core::ports::UnixTime;
 use secrets_core::record::{HASH_LEN, Record};
 use secrets_core::wrap::Sealed;
-use secrets_server_app::{Commit, Conflict, KeyStore, Principal, ProjectStore, StoreError, Wrap};
+use secrets_server_app::{
+    AccessToken, Commit, Conflict, Health, KeyStore, Principal, ProjectStore, StoreError, TokenStore, Wrap,
+};
 
-const SCHEMA: &[&str] = &[include_str!("schema_v1.sql")];
+const SCHEMA: &[&str] = &[include_str!("schema_v1.sql"), include_str!("schema_v2.sql")];
 const KIND_USER: i64 = 0;
 const KIND_DEVICE: i64 = 1;
 
@@ -452,6 +455,51 @@ impl ProjectStore for SqliteStore {
     }
 }
 
+impl Health for SqliteStore {
+    async fn ping(&self) -> Result<(), StoreError> {
+        self.read(|c| c.query_row("SELECT 1", [], |_| Ok(())).map_err(backend)).await
+    }
+}
+
+impl TokenStore for SqliteStore {
+    async fn access_token(&self, hash: &[u8; 32]) -> Result<Option<AccessToken>, StoreError> {
+        let hash = *hash;
+        self.read(move |c| {
+            let row: Option<(i64, [u8; 16], [u8; 32], i64)> = c
+                .prepare_cached("SELECT kind, principal, jkt, expires FROM access_tokens WHERE hash = ?1")
+                .map_err(backend)?
+                .query_row([hash], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))
+                .optional()
+                .map_err(backend)?;
+            row.map(|(kind, who, jkt, expires)| {
+                Ok(AccessToken {
+                    principal: principal_from(kind, who)?,
+                    jkt,
+                    expires: UnixTime(u64::try_from(expires).map_err(backend)?),
+                })
+            })
+            .transpose()
+        })
+        .await
+    }
+
+    async fn put_access_token(&self, hash: &[u8; 32], token: &AccessToken) -> Result<(), StoreError> {
+        let (hash, token) = (*hash, *token);
+        let expires = seq(token.expires.0)?;
+        self.write(move |tx| {
+            let (kind, who) = principal_parts(&token.principal);
+            match tx.execute(
+                "INSERT INTO access_tokens (hash, kind, principal, jkt, expires) VALUES (?1, ?2, ?3, ?4, ?5)",
+                params![hash, kind, who, token.jkt, expires],
+            ) {
+                Err(e) if is_constraint(&e) => Err(StoreError::Conflict(Conflict::Duplicate)),
+                other => other.map(|_| ()).map_err(backend),
+            }
+        })
+        .await
+    }
+}
+
 #[cfg(test)]
 #[allow(clippy::unwrap_used)]
 mod tests {
@@ -485,7 +533,7 @@ mod tests {
         let conn = rusqlite::Connection::open(&path).unwrap();
         let mode: String = conn.pragma_query_value(None, "journal_mode", |r| r.get(0)).unwrap();
         let version: i64 = conn.pragma_query_value(None, "user_version", |r| r.get(0)).unwrap();
-        assert_eq!((mode.as_str(), version), ("wal", 1));
+        assert_eq!((mode.as_str(), version), ("wal", 2));
         drop((store, conn));
         std::fs::remove_dir_all(&dir).unwrap();
     }

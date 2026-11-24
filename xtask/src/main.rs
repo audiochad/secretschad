@@ -27,6 +27,7 @@ struct Package {
     wasm: bool,
     macos: bool,
     postgres: bool,
+    feature_checks: Vec<String>,
     inputs: Vec<PathBuf>,
 }
 
@@ -119,6 +120,20 @@ fn check_native(packages: &[Package], name: &str) -> Result<(), String> {
         return Ok(());
     }
     cargo(&["clippy", "-p", name, "--all-targets", "--", "-D", "warnings"])?;
+    for features in &p.feature_checks {
+        cargo(&[
+            "clippy",
+            "-p",
+            name,
+            "--all-targets",
+            "--no-default-features",
+            "--features",
+            features,
+            "--",
+            "-D",
+            "warnings",
+        ])?;
+    }
     cargo(&["nextest", "run", "-p", name, "--no-tests=pass"])?;
     if p.has_lib {
         cargo(&["test", "-p", name, "--doc"])?;
@@ -213,6 +228,7 @@ fn package(p: &Value, root: &Path) -> Package {
         wasm: x["wasm"].as_bool().unwrap_or(false),
         macos: x["macos"].as_bool().unwrap_or(false),
         postgres: items(&x["services"]).iter().any(|s| s == "postgres"),
+        feature_checks: items(&x["feature_checks"]).iter().filter_map(Value::as_str).map(String::from).collect(),
         inputs: items(&x["inputs"]).iter().filter_map(Value::as_str).map(PathBuf::from).collect(),
     }
 }
@@ -244,6 +260,7 @@ mod tests {
             wasm: false,
             macos: false,
             postgres: false,
+            feature_checks: Vec::new(),
             inputs: inputs.iter().map(PathBuf::from).collect(),
         }
     }

@@ -7,5 +7,26 @@ license.workspace = true
 repository.workspace = true
 publish.workspace = true
 
+[package.metadata.xtask]
+feature_checks = ["sqlite", "postgres"]
+
+[features]
+default = ["sqlite", "postgres"]
+sqlite = ["dep:secrets-store-sqlite"]
+postgres = ["dep:secrets-store-postgres"]
+
+[dependencies]
+secrets-core.workspace = true
+secrets-server-app.workspace = true
+secrets-server-http.workspace = true
+secrets-store-sqlite = { workspace = true, optional = true }
+secrets-store-postgres = { workspace = true, optional = true }
+axum.workspace = true
+getrandom.workspace = true
+serde.workspace = true
+thiserror = { workspace = true, features = ["std"] }
+tokio = { workspace = true, features = ["rt-multi-thread", "net", "signal", "io-util"] }
+toml.workspace = true
+
 [lints]
 workspace = true

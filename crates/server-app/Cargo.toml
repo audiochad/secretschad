@@ -9,9 +9,12 @@ publish.workspace = true
 
 [dependencies]
 secrets-core.workspace = true
+sha2.workspace = true
+zeroize.workspace = true
 thiserror.workspace = true
 
 [dev-dependencies]
+secrets-core = { workspace = true, features = ["testing"] }
 secrets-store-tests.workspace = true
 
 [lints]

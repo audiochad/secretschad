@@ -1,4 +1,5 @@
 use secrets_core::id::{Env, Id, Project, Secret};
+use secrets_core::keys::PublicKeys;
 use secrets_core::log::{Head, ProjectState, SignedEntry, replay};
 use secrets_core::record::{HASH_LEN, Record};
 
@@ -68,12 +69,16 @@ impl<S: Store> App<S> {
         &self,
         who: &Principal,
         project: &Id<Project>,
+        expected_seq: u64,
         entries: &[SignedEntry],
         wraps: &[Wrap],
         records: &[Record],
     ) -> Result<Head, AppError> {
         let Principal::User(user) = who else { return Err(AppError::Forbidden) };
         let loaded = self.load(project, who).await?;
+        if loaded.state.head().seq != expected_seq {
+            return Err(AppError::Precondition(loaded.state.head().seq));
+        }
         if entries.is_empty() || entries.iter().any(|e| e.entry.author != *user) {
             return Err(AppError::Forbidden);
         }
@@ -123,6 +128,11 @@ impl<S: Store> App<S> {
         }
         let commit = Commit { project, expected_seq: loaded.state.head().seq, entries: &[], wraps: &[], records };
         Ok(self.store.commit(commit).await?)
+    }
+
+    pub async fn project_keys(&self, who: &Principal, project: &Id<Project>) -> Result<Vec<PublicKeys>, AppError> {
+        let loaded = self.load(project, who).await?;
+        Ok(self.store.keys(&policy::pinned_fingerprints(&loaded.entries)).await?)
     }
 
     pub async fn log(

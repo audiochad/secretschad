@@ -5,16 +5,19 @@ use secrets_core::fingerprint::Fingerprint;
 use secrets_core::id::{Device, Env, Id, IdKind, Project, Secret, User};
 use secrets_core::keys::{EncryptionPublic, PublicKeys, VerifyingKey};
 use secrets_core::log::SignedEntry;
+use secrets_core::ports::UnixTime;
 use secrets_core::record::{HASH_LEN, Record};
 use secrets_core::wrap::Sealed;
-use secrets_server_app::{Commit, Conflict, KeyStore, Principal, ProjectStore, StoreError, Wrap};
+use secrets_server_app::{
+    AccessToken, Commit, Conflict, Health, KeyStore, Principal, ProjectStore, StoreError, TokenStore, Wrap,
+};
 use tokio::sync::{Mutex, MutexGuard};
 use tokio_postgres::error::SqlState;
 use tokio_postgres::{Client, Config, NoTls, Row, Transaction};
 
 pub use tokio_postgres::Config as PostgresConfig;
 
-const SCHEMA: &[&str] = &[include_str!("schema_v1.sql")];
+const SCHEMA: &[&str] = &[include_str!("schema_v1.sql"), include_str!("schema_v2.sql")];
 const MIGRATION_LOCK: i64 = 0x7365_6372_6574_7301;
 const KIND_USER: i16 = 0;
 const KIND_DEVICE: i16 = 1;
@@ -382,6 +385,43 @@ impl ProjectStore for PostgresStore {
         let tx = client.transaction().await.map_err(backend)?;
         apply(&tx, &commit, &entries, &records).await?;
         tx.commit().await.map_err(on_unique(Conflict::Head))
+    }
+}
+
+impl Health for PostgresStore {
+    async fn ping(&self) -> Result<(), StoreError> {
+        self.client().await?.execute("SELECT 1", &[]).await.map(|_| ()).map_err(backend)
+    }
+}
+
+impl TokenStore for PostgresStore {
+    async fn access_token(&self, hash: &[u8; 32]) -> Result<Option<AccessToken>, StoreError> {
+        let client = self.client().await?;
+        let row = client
+            .query_opt("SELECT kind, principal, jkt, expires FROM access_tokens WHERE hash = $1", &[&hash.as_slice()])
+            .await
+            .map_err(backend)?;
+        row.map(|r| {
+            Ok(AccessToken {
+                principal: principal(&r, 0, 1)?,
+                jkt: array(&r, 2)?,
+                expires: UnixTime(unsigned(r.try_get(3).map_err(backend)?)?),
+            })
+        })
+        .transpose()
+    }
+
+    async fn put_access_token(&self, hash: &[u8; 32], token: &AccessToken) -> Result<(), StoreError> {
+        let (kind, who) = principal_parts(&token.principal);
+        let client = self.client().await?;
+        client
+            .execute(
+                "INSERT INTO access_tokens (hash, kind, principal, jkt, expires) VALUES ($1, $2, $3, $4, $5)",
+                &[&hash.as_slice(), &kind, &who, &token.jkt.as_slice(), &big(token.expires.0)?],
+            )
+            .await
+            .map(|_| ())
+            .map_err(on_unique(Conflict::Duplicate))
     }
 }
 

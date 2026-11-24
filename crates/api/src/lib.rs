@@ -1,0 +1,160 @@
+use std::borrow::Cow;
+
+use secrets_core::id::{Env, Id, Secret};
+use secrets_core::keys::{EncryptionPublic, PublicKeys, VerifyingKey};
+use secrets_core::log::SignedEntry;
+use secrets_core::record::{HASH_LEN, Record, Writer};
+use secrets_core::wrap::Sealed;
+use serde::{Deserialize, Serialize};
+
+pub const PROTOCOL_VERSION: &str = "1";
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Serialize, Deserialize)]
+pub struct WrapDto {
+    pub env_id: Id<Env>,
+    pub epoch: u32,
+    pub recipient: Writer,
+    pub sealed: Sealed<32>,
+}
+
+#[derive(Clone, PartialEq, Eq, Debug, Serialize, Deserialize)]
+pub struct CreateProjectRequest {
+    pub entries: Vec<SignedEntry>,
+    pub wraps: Vec<WrapDto>,
+}
+
+#[derive(Clone, PartialEq, Eq, Debug, Serialize, Deserialize)]
+pub struct AppendLogRequest {
+    pub entries: Vec<SignedEntry>,
+    #[serde(default)]
+    pub wraps: Vec<WrapDto>,
+    #[serde(default)]
+    pub records: Vec<Record>,
+}
+
+#[derive(Clone, PartialEq, Eq, Debug, Serialize, Deserialize)]
+pub struct WriteRecordsRequest {
+    pub records: Vec<Record>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Serialize, Deserialize)]
+pub struct HeadResponse {
+    pub seq: u64,
+    #[serde(with = "secrets_core::serde_b64::array")]
+    pub hash: [u8; HASH_LEN],
+}
+
+#[derive(Clone, PartialEq, Eq, Debug, Serialize, Deserialize)]
+pub struct LogResponse<'a> {
+    pub entries: Cow<'a, [SignedEntry]>,
+}
+
+#[derive(Clone, PartialEq, Eq, Debug, Serialize, Deserialize)]
+pub struct WrapsResponse<'a> {
+    pub wraps: Cow<'a, [WrapDto]>,
+}
+
+#[derive(Clone, PartialEq, Eq, Debug, Serialize, Deserialize)]
+pub struct RecordsResponse<'a> {
+    pub records: Cow<'a, [Record]>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Serialize, Deserialize)]
+pub struct PublicKeysDto {
+    #[serde(with = "secrets_core::serde_b64::array")]
+    pub sig_pub: [u8; 32],
+    #[serde(with = "secrets_core::serde_b64::array")]
+    pub enc_pub: [u8; 32],
+}
+
+impl From<&PublicKeys> for PublicKeysDto {
+    fn from(k: &PublicKeys) -> Self {
+        Self { sig_pub: k.sig.to_bytes(), enc_pub: k.enc.0 }
+    }
+}
+
+impl TryFrom<&PublicKeysDto> for PublicKeys {
+    type Error = secrets_core::Error;
+
+    fn try_from(k: &PublicKeysDto) -> Result<Self, Self::Error> {
+        Ok(Self { sig: VerifyingKey::from_bytes(&k.sig_pub)?, enc: EncryptionPublic(k.enc_pub) })
+    }
+}
+
+#[derive(Clone, PartialEq, Eq, Debug, Serialize, Deserialize)]
+pub struct KeysResponse<'a> {
+    pub keys: Cow<'a, [PublicKeysDto]>,
+}
+
+#[derive(Clone, PartialEq, Eq, Debug, Serialize, Deserialize)]
+pub struct Discovery<'a> {
+    pub issuer: Cow<'a, str>,
+    pub api_base: Cow<'a, str>,
+    pub web_app: Cow<'a, str>,
+    pub device_authorization_endpoint: Cow<'a, str>,
+    pub token_endpoint: Cow<'a, str>,
+    pub verification_uri: Cow<'a, str>,
+    pub protocol_versions: Cow<'a, [Cow<'a, str>]>,
+    pub dpop_signing_alg_values_supported: Cow<'a, [Cow<'a, str>]>,
+    pub server_version: Cow<'a, str>,
+}
+
+#[derive(Clone, PartialEq, Eq, Debug, Serialize, Deserialize)]
+pub struct Problem<'a> {
+    #[serde(rename = "type")]
+    pub kind: Cow<'a, str>,
+    pub title: Cow<'a, str>,
+    pub status: u16,
+    pub code: Cow<'a, str>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub head: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub secret_id: Option<Id<Secret>>,
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn wrap_dto_json_shape() {
+        let w = WrapDto {
+            env_id: Id::from_bytes([1; 16]),
+            epoch: 2,
+            recipient: Writer::Device(Id::from_bytes([3; 16])),
+            sealed: Sealed { enc: [4; 32], ciphertext: [5; 32], tag: [6; 16] },
+        };
+        let v = serde_json::to_value(w).unwrap();
+        assert_eq!(v["recipient"]["kind"], "device");
+        assert_eq!(v["epoch"], 2);
+        assert_eq!(v["sealed"].as_str().unwrap().len(), 107);
+        assert_eq!(serde_json::from_value::<WrapDto>(v).unwrap(), w);
+    }
+
+    #[test]
+    fn sealed_rejects_wrong_length() {
+        let v = serde_json::json!({ "env_id": Id::<Env>::from_bytes([1; 16]), "epoch": 1,
+            "recipient": { "kind": "user", "id": "usr_00000000000000000000000000" }, "sealed": "AAAA" });
+        assert!(serde_json::from_value::<WrapDto>(v).is_err());
+    }
+
+    #[test]
+    fn problem_omits_empty_fields() {
+        let p = Problem {
+            kind: "t".into(),
+            title: "x".into(),
+            status: 409,
+            code: "conflict".into(),
+            head: None,
+            secret_id: None,
+        };
+        assert_eq!(serde_json::to_string(&p).unwrap(), r#"{"type":"t","title":"x","status":409,"code":"conflict"}"#);
+    }
+
+    #[test]
+    fn append_request_defaults() {
+        let r: AppendLogRequest = serde_json::from_str(r#"{"entries":[]}"#).unwrap();
+        assert!(r.wraps.is_empty() && r.records.is_empty());
+    }
+}

@@ -50,7 +50,7 @@ impl World {
 
     fn append(&self, by: &Person, bodies: Vec<EntryBody>, wraps: &[Wrap], records: &[Record]) -> Result<(), AppError> {
         let entries = self.next(by, bodies);
-        block_on(self.app.append_log(&by.principal(), &PROJECT, &entries, wraps, records)).map(|_| ())
+        block_on(self.app.append_log(&by.principal(), &PROJECT, self.head(), &entries, wraps, records)).map(|_| ())
     }
 
     fn add(&self, who: &Person, role: Role) {
@@ -296,5 +296,12 @@ fn machine_devices_use_their_grants() {
     let as_user = record(&dev, Writer::User(w.owner.id), &RecordSpec { secret: secret(2), name: "OTHER", ..spec });
     assert_eq!(w.write(&dev_p, &[as_user]), Err(AppError::Forbidden));
     assert_eq!(block_on(w.app.latest_records(&dev_p, &PROJECT, &ENV)).unwrap(), vec![by_device]);
-    assert_eq!(block_on(w.app.append_log(&dev_p, &PROJECT, &[], &[], &[])), Err(AppError::Forbidden));
+    assert_eq!(block_on(w.app.append_log(&dev_p, &PROJECT, w.head(), &[], &[], &[])), Err(AppError::Forbidden));
+    let stale = w.next(&w.owner, vec![EntryBody::ProjectRename { project_name: "x".into() }]);
+    assert_eq!(
+        block_on(w.app.append_log(&w.owner.principal(), &PROJECT, w.head() - 1, &stale, &[], &[])),
+        Err(AppError::Precondition(w.head()))
+    );
+    let keys = block_on(w.app.project_keys(&dev_p, &PROJECT)).unwrap();
+    assert_eq!(keys.len(), 2);
 }

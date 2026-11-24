@@ -5,6 +5,7 @@ Read `docs/spec.md` first. The spec is the contract; change it in the same PR as
 ## Layout
 
 - `crates/core`: `secrets-core`. All cryptography, encodings and validation. `no_std` + `alloc`, no I/O.
+- `crates/api`: `secrets-api`, the JSON wire types shared by server, CLI and web.
 - `crates/server-app`: the server's application layer. Use cases (`App`) and the ports they need (`Store`, …), generic
   over the ports. Pure policy functions in `policy`. No I/O.
 - `crates/store-tests`: the `Store` conformance suite (`conformance!` macro), the in-memory reference `MemStore`, and
@@ -12,7 +13,10 @@ Read `docs/spec.md` first. The spec is the contract; change it in the same PR as
 - `crates/store-sqlite`: `Store` adapter for SQLite (`rusqlite`, bundled).
 - `crates/store-postgres`: `Store` adapter for PostgreSQL (`tokio-postgres`). Its tests run when `SECRETS_TEST_PG`
   holds a connection URL to a disposable database (CI starts one), and skip otherwise.
-- `crates/server`: `secrets-server`, the composition root.
+- `crates/server-http`: the HTTP adapter (axum): routes, DPoP extractor, problem+json errors. Generic over a `Ports`
+  bundle; tests drive the router in memory with real DPoP proofs.
+- `crates/server`: `secrets-server`, the composition root: config (file + `SECRETS_SERVER_*`), backend choice, real
+  clock and randomness, listener, graceful shutdown. Cargo features `sqlite` and `postgres` (both on by default).
 - `crates/cli`: the `secrets` CLI.
 - `crates/web`: the web app (Leptos CSR). Visual design is not decided yet; do not add styles.
 - `crates/test-vectors`: generates and checks `docs/test-vectors/`.

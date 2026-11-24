@@ -47,6 +47,19 @@ impl<const N: usize> Sealed<N> {
     }
 }
 
+impl<const N: usize> serde::Serialize for Sealed<N> {
+    fn serialize<S: serde::Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+        crate::serde_b64::serialize(&self.to_vec(), s)
+    }
+}
+
+impl<'de, const N: usize> serde::Deserialize<'de> for Sealed<N> {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        let bytes = crate::serde_b64::deserialize(d)?;
+        Self::from_slice(&bytes).map_err(|_| <D::Error as serde::de::Error>::custom("invalid sealed length"))
+    }
+}
+
 pub fn seal<R: CryptoRng, const N: usize>(
     rng: &mut R,
     recipient: &EncryptionPublic,

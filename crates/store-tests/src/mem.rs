@@ -8,7 +8,9 @@ use secrets_core::id::{Env, Id, Project, Secret};
 use secrets_core::keys::PublicKeys;
 use secrets_core::log::SignedEntry;
 use secrets_core::record::{HASH_LEN, Record};
-use secrets_server_app::{Commit, Conflict, KeyStore, Principal, ProjectStore, StoreError, Wrap};
+use secrets_server_app::{
+    AccessToken, Commit, Conflict, Health, KeyStore, Principal, ProjectStore, StoreError, TokenStore, Wrap,
+};
 
 type SecretKey = (Id<Project>, Id<Env>, Id<Secret>);
 type NameKey = (Id<Project>, Id<Env>, [u8; HASH_LEN]);
@@ -20,6 +22,7 @@ struct Inner {
     wraps: Vec<(Id<Project>, Wrap)>,
     records: HashMap<SecretKey, Vec<Record>>,
     names: HashMap<NameKey, Id<Secret>>,
+    tokens: HashMap<[u8; 32], AccessToken>,
 }
 
 #[derive(Default)]
@@ -181,5 +184,26 @@ impl ProjectStore for MemStore {
         }
         *g = next;
         Ok(())
+    }
+}
+
+impl TokenStore for MemStore {
+    async fn access_token(&self, hash: &[u8; 32]) -> Result<Option<AccessToken>, StoreError> {
+        self.read(|i| i.tokens.get(hash).copied())
+    }
+
+    async fn put_access_token(&self, hash: &[u8; 32], token: &AccessToken) -> Result<(), StoreError> {
+        let mut g = self.inner.lock().map_err(|_| StoreError::Backend)?;
+        if g.tokens.contains_key(hash) {
+            return Err(StoreError::Conflict(Conflict::Duplicate));
+        }
+        g.tokens.insert(*hash, *token);
+        Ok(())
+    }
+}
+
+impl Health for MemStore {
+    async fn ping(&self) -> Result<(), StoreError> {
+        self.read(|_| ())
     }
 }

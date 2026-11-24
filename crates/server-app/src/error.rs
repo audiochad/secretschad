@@ -14,6 +14,8 @@ pub enum AppError {
     Records,
     #[error("conflict")]
     Conflict(Conflict),
+    #[error("log head is {0}")]
+    Precondition(u64),
     #[error("storage backend failed")]
     Backend,
 }

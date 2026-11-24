@@ -790,7 +790,27 @@ When a user's identity key must change (lost all unlock methods, or a user devic
   `code` field (for example `integrity_error`, `rotation_required`, `quota_exceeded`). OAuth endpoints use the
   RFC 6749 error format.
 - Writes that change the project log carry the client's expected log head: `If-Match: "log:<seq>"`. A mismatch returns
-  `412` with the current head; the client refetches and retries.
+  `412` with the current head (`head` field); the client refetches and retries. A missing `If-Match` returns `428`.
+- Error codes:
+
+  | Status | `code` | Meaning |
+  |---|---|---|
+  | 400 | `invalid_request` | Malformed JSON, query or header |
+  | 400 | `integrity_error` | A signature, log rule or record check failed |
+  | 400 | `wraps_mismatch` | Key wraps missing for a recipient, or given for someone who is not one |
+  | 400 | `records_mismatch` | A rotation did not re-encrypt exactly the latest record of every secret |
+  | 401 | `unauthorized`, `invalid_token`, `invalid_dpop_proof`, `use_dpop_nonce` | With a `WWW-Authenticate: DPoP …` challenge |
+  | 403 | `forbidden` | Authenticated, but the role or grant does not allow it |
+  | 404 | `not_found` | Also returned for projects the caller cannot see, so existence does not leak |
+  | 409 | `log_changed` | The log changed during the request; retry |
+  | 409 | `version_conflict` | `version` is not latest + 1 |
+  | 409 | `name_exists` | A secret with this `name_hmac` exists (`secret_id` field) |
+  | 412 | `log_head_mismatch` | `If-Match` does not match the log head (`head` field) |
+  | 413 | `payload_too_large` | Body over the limit |
+  | 428 | `precondition_required` | `If-Match` missing on a log write |
+  | 503 | `unavailable` | Storage is unavailable |
+
+- Every response carries a fresh `DPoP-Nonce`.
 - Lists are paginated with `?limit=` (max 500) and an opaque `?cursor=`.
 - Every response has `Cache-Control: no-store`.
 - CORS: the API allows the configured web origin(s) only, without credentials (there are no cookies), with the

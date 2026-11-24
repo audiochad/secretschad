@@ -1,7 +1,8 @@
 use secrets_core::id::{Id, Project};
 use secrets_core::log::{EntryBody, RotateReason};
+use secrets_core::ports::UnixTime;
 use secrets_core::record::{Record, Writer};
-use secrets_server_app::{Commit, Conflict, Principal, Store, StoreError};
+use secrets_server_app::{AccessToken, Commit, Conflict, Principal, Store, StoreError};
 
 use crate::fixtures::{
     DEVICE, ENV, ENV2, PROJECT, Person, RecordSpec, chain, device_keys, new_project, record, secret, wrap,
@@ -36,6 +37,7 @@ async fn write<S: Store>(store: &S, project: &Id<Project>, seq: u64, records: &[
 }
 
 pub async fn empty_store<S: Store>(store: S) {
+    assert_eq!(store.ping().await, Ok(()));
     assert_eq!(store.log_entries(&PROJECT).await.unwrap(), vec![]);
     assert_eq!(store.keys(&[Person::new(1).public().fingerprint()]).await.unwrap(), vec![]);
     assert_eq!(store.latest_records(&PROJECT, &ENV).await.unwrap(), vec![]);
@@ -263,6 +265,18 @@ pub async fn concurrent_commits_one_wins<S: Store>(store: S) {
     assert_eq!(store.log_entries(&PROJECT).await.unwrap().len(), 4);
 }
 
+pub async fn access_tokens<S: Store>(store: S) {
+    let token = AccessToken { principal: Principal::Device(DEVICE), jkt: [7; 32], expires: UnixTime(1_800_000_000) };
+    let user_token = AccessToken { principal: Person::new(1).principal(), ..token };
+    assert_eq!(store.access_token(&[1; 32]).await.unwrap(), None);
+    store.put_access_token(&[1; 32], &token).await.unwrap();
+    store.put_access_token(&[2; 32], &user_token).await.unwrap();
+    assert_eq!(store.access_token(&[1; 32]).await.unwrap(), Some(token));
+    assert_eq!(store.access_token(&[2; 32]).await.unwrap(), Some(user_token));
+    assert_eq!(store.put_access_token(&[1; 32], &user_token).await, Err(StoreError::Conflict(Conflict::Duplicate)));
+    assert_eq!(store.access_token(&[1; 32]).await.unwrap(), Some(token));
+}
+
 #[macro_export]
 macro_rules! conformance {
     ($make:expr, $block_on:path) => {
@@ -278,7 +292,8 @@ macro_rules! conformance {
             rotation_commit_moves_every_secret,
             wraps_filter_by_recipient_and_env,
             projects_are_isolated,
-            concurrent_commits_one_wins
+            concurrent_commits_one_wins,
+            access_tokens
         );
     };
     (@each $make:expr, $block_on:path; $($name:ident),*) => {
