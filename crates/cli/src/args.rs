@@ -177,9 +177,14 @@ pub enum Command {
     },
     /// Show where a person approves a device
     Approve { user_code: String },
-    /// Manage machine devices
+    /// Manage machines: servers and CI jobs, each with its own key
+    #[command(subcommand)]
+    Machine(MachineCommand),
+    /// Manage your own devices
     #[command(subcommand)]
     Device(DeviceCommand),
+    /// Check this computer: server, login, project and the GitHub CLI
+    Doctor,
     /// Show who read and changed a project (owners)
     Audit {
         #[arg(long, default_value_t = 50)]
@@ -206,10 +211,9 @@ pub enum EnvCommand {
 }
 
 #[derive(Subcommand)]
-pub enum DeviceCommand {
-    /// Enroll this machine and print its credential after approval. Without a project, the approver chooses one
-    Enroll {
-        #[arg(long)]
+pub enum MachineCommand {
+    /// Make a key for a machine and wait for an owner to approve it. Without a project, the approver chooses one
+    Create {
         name: String,
         /// Only with a project [default: read]
         #[arg(long)]
@@ -217,12 +221,29 @@ pub enum DeviceCommand {
         /// Do not open a browser
         #[arg(long)]
         no_browser: bool,
-        /// Write the credential to this file instead of stdout
-        #[arg(long)]
+        /// Write the key to this file instead of stdout
+        #[arg(long, conflicts_with = "github")]
         out: Option<PathBuf>,
+        /// Store the key as the secret `SECRETS_DEVICE` of a GitHub repository [default: the one of this folder]
+        #[arg(long, value_name = "OWNER/REPO", num_args = 0..=1, require_equals = true, default_missing_value = "")]
+        github: Option<String>,
+        /// Store it in this GitHub environment
+        #[arg(long, value_name = "NAME", conflicts_with = "out")]
+        github_env: Option<String>,
     },
+    /// List the machines of a project (owners)
+    Ls,
+    /// Revoke a machine, and rotate: in one environment with --env, or in the whole project
+    Revoke {
+        /// A name or an ID
+        machine: String,
+    },
+}
+
+#[derive(Subcommand)]
+pub enum DeviceCommand {
     /// List your own devices
     Ls,
-    /// Revoke one of your devices, or a machine device's grant, and rotate
+    /// Revoke one of your devices, and rotate
     Revoke { device: String },
 }

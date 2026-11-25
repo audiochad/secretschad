@@ -64,8 +64,8 @@ function cli(args, input = "") {
   const r = spawnSync(bin("secrets-chad"), args, { input, encoding: "utf8", cwd: dir, env: { PATH: process.env.PATH, XDG_CONFIG_HOME: join(dir, "cfg"), SECRETS_HOST: WEB } });
   return { code: r.status, out: r.stdout, err: r.stderr };
 }
-function cliLive(args, cwd = dir) {
-  const c = spawn(bin("secrets-chad"), args, { cwd, env: { PATH: process.env.PATH, XDG_CONFIG_HOME: join(dir, "cfg"), SECRETS_HOST: WEB } });
+function cliLive(args, cwd = dir, env = {}) {
+  const c = spawn(bin("secrets-chad"), args, { cwd, env: { PATH: process.env.PATH, XDG_CONFIG_HOME: join(dir, "cfg"), SECRETS_HOST: WEB, ...env } });
   const s = { err: "", out: "", code: null, stdin: c.stdin }; c.stderr.on("data", (d) => (s.err += d)); c.stdout.on("data", (d) => (s.out += d)); c.on("exit", (x) => (s.code = x)); children.push(c); return s;
 }
 
@@ -142,7 +142,7 @@ async function screens(page) {
   await tab(page, "people"); await page.mark("#people", "@bob");
   await page.js(`{const e=document.querySelector("[data-at] select"); e.value="owner"; e.dispatchEvent(new Event("change",{bubbles:true}))}`); await page.idle();
   const enrolled = async (who, name) => {
-    const at = mkdtempSync(join(tmpdir(), "secrets-e2e-machine-")), run = cliLive(["device", "enroll", "--name", name, "--out", "m.key"], at);
+    const at = mkdtempSync(join(tmpdir(), "secrets-e2e-machine-")), run = cliLive(["machine", "create", name, "--out", "m.key"], at);
     const code = (await until(name + " code", () => run.err.match(/code ([A-Z]{4}-[A-Z]{4})/)))[1];
     await who.go(`${WEB}/device?user_code=${code}`); await who.enter(); await who.click("#show"); await who.has("#choose");
     await who.js(`{const e=document.querySelector("#device-project"); e.value=[...e.options].find((o) => o.textContent === "renamed").value; e.dispatchEvent(new Event("change",{bubbles:true}))}`);
@@ -167,7 +167,7 @@ async function screens(page) {
   await tab(page, "machines"); await page.mark("#machines", "shared-ci"); assert.ok((await page.text("[data-at]")).includes("Approved by @bob no longer an owner"), await page.text("[data-at]"));
   await page.mark("#machines", "janes-server"); assert.ok(!(await page.text("[data-at]")).includes("no longer")); assert.ok(!(await page.text("#machines")).includes("bobs-server"));
   for (const m of ["shared-ci", "janes-server"]) { await page.confirm((await page.mark("#machines", m)) + ".revoke-machine"); await until(m + " revoked", () => page.js(`!document.querySelector("#machines").textContent.includes(${JSON.stringify(m)})`)); }
-  assert.ok((await page.text("main")).includes("No machine can read this project")); assert.ok((await page.text(".copyable")).includes("device enroll --host " + WEB));
+  assert.ok((await page.text("main")).includes("No machine can read this project")); assert.ok((await page.text(".copyable")).includes("machine create my-server --host " + WEB));
   await page.go(WEB + "/"); await page.enter(); await page.js(`[...document.querySelectorAll(".tile")].find((t) => t.textContent.includes("shop")).click()`); await page.has("#secrets li");
   await page.go(`${WEB}/${(await page.js("location.hash")).replace(/secrets$/, "machines")}`); await page.mark("#machines", "production");
   console.log("project screens ok");
@@ -256,7 +256,7 @@ try {
   assert.equal(cli(["set", "API_KEY"], "s3cret").code, 0);
   assert.equal(cli(["get", "API_KEY"]).out, "s3cret");
 
-  const enroll = cliLive(["device", "enroll", "--name", "server", "-e", "shop/production", "--access", "read", "--out", "machine.key"]);
+  const enroll = cliLive(["machine", "create", "server", "-e", "shop/production", "--access", "read", "--out", "machine.key"]);
   const code2 = (await until("enroll code", () => enroll.err.match(/code ([A-Z]{4}-[A-Z]{4})/)))[1];
   await page.go(`${WEB}/device?user_code=${code2}`); await page.enter(); await page.click("#show");
   assert.equal(await page.text("#device-scope"), "project shop: production (read)");
@@ -269,7 +269,24 @@ try {
   console.log("machine device ok");
 
   const bare = mkdtempSync(join(tmpdir(), "secrets-e2e-bare-"));
-  const open = cliLive(["device", "enroll", "--name", "anywhere", "--out", "open.key"], bare);
+  const ghDir = mkdtempSync(join(tmpdir(), "secrets-e2e-gh-")), ghEnv = { PATH: `${ghDir}:${process.env.PATH}` };
+  writeFileSync(join(ghDir, "gh"), `#!/bin/sh\necho "$*" >> ${ghDir}/log\n[ "$1" = repo ] && echo jane/shop\n[ "$1 $2" = "secret set" ] && cat > ${ghDir}/key\nexit 0\n`, { mode: 0o755 });
+  const ci = cliLive(["--yes", "machine", "create", "github-deploy", "-e", "shop/production", "--github", "--github-env", "prod"], dir, ghEnv);
+  const code6 = (await until("ci code", () => ci.err.match(/code ([A-Z]{4}-[A-Z]{4})/)))[1];
+  await page.go(`${WEB}/device?user_code=${code6}`); await page.enter(); await page.click("#show"); await page.click("#approve"); await page.has("#approved");
+  await until("stored", () => ci.code !== null); assert.equal(ci.code, 0, ci.err);
+  const ghKey = readFileSync(join(ghDir, "key"), "utf8"), ghLog = readFileSync(join(ghDir, "log"), "utf8");
+  assert.ok(ghKey.startsWith("sdc1_") && !(ci.out + ci.err + ghLog).includes(ghKey.slice(5, 40)), "the key goes to gh only");
+  assert.ok(ghLog.includes("secret set SECRETS_DEVICE --repo jane/shop --env prod"), ghLog);
+  assert.ok(ci.out.includes("secrets-chad -e shop/production run -- ") && ci.out.includes("environment: prod"), ci.out);
+  const runner = (args) => spawnSync(bin("secrets-chad"), args, { encoding: "utf8", cwd: ghDir, env: { PATH: process.env.PATH, XDG_CONFIG_HOME: join(ghDir, "c"), SECRETS_DEVICE: ghKey } });
+  assert.equal(runner(["-e", "shop/production", "run", "--", "sh", "-c", "printf %s \"$API_KEY\""]).stdout, "s3cret");
+  const listed = cli(["machine", "ls"]); assert.ok(listed.out.includes("github-deploy\tproduction (read)\tdev_"), listed.out);
+  const ended = cli(["--yes", "machine", "revoke", "github-deploy"]); assert.equal(ended.code, 0, ended.err); assert.notEqual(runner(["-e", "shop/production", "get", "API_KEY"]).status, 0);
+  assert.ok(!cli(["machine", "ls"]).out.includes("github-deploy")); rmSync(ghDir, { recursive: true });
+  console.log("machine for github ok");
+
+  const open = cliLive(["machine", "create", "anywhere", "--out", "open.key"], bare);
   const code5 = (await until("open code", () => open.err.match(/code ([A-Z]{4}-[A-Z]{4})/)))[1];
   await page.go(`${WEB}/device?user_code=${code5}`); await page.enter(); await page.click("#show");
   assert.equal(await page.text("#device-scope"), "environments that you choose");
@@ -307,7 +324,7 @@ try {
   await page.click("#activity"); await page.has("#events .row");
   const activity = (await page.js("[...document.querySelectorAll('#events .row span:first-child')].map((e) => e.textContent)")).reverse();
   const login2 = "Login with a passkey", pair = ["Device approved", "Device logged in"];
-  const out = "Log out"; assert.deepEqual(activity, ["You created the account", out, login2, out, login2, ...pair, ...pair, ...pair, ...pair, "Device denied", "Invite created", "Invite created", "Invite cancelled", ...pair, "New recovery key", "Passkey added", "Passkey removed", "Device revoked"]);
+  const out = "Log out"; assert.deepEqual(activity, ["You created the account", out, login2, out, login2, ...pair, ...pair, ...pair, ...pair, ...pair, "Device denied", "Invite created", "Invite created", "Invite cancelled", ...pair, "New recovery key", "Passkey added", "Passkey removed", "Device revoked"]);
   console.log("activity ok");
 
   await page.click("#logout"); await page.has("#login");

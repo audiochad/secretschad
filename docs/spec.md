@@ -737,7 +737,7 @@ assertion=<JWT>
 |---|---|
 | CLI on a desktop OS (**planned**; today: as on a server) | OS keyring (macOS Keychain, Windows Credential Manager, Secret Service on Linux) through the `keyring` crate. Keyed by `issuer` + `device_id`. |
 | CLI on a server (no keyring) | A file, default `$XDG_CONFIG_HOME/secrets-chad/devices/<device-id>.key`, mode `0600`, owner-only directory `0700`. The CLI refuses a file with looser permissions. |
-| CI | A single environment variable `SECRETS_DEVICE` holding an exported device credential (see [§11.7](#117-device-commands)). |
+| CI | A single environment variable `SECRETS_DEVICE` holding an exported device credential (see [§11.7](#117-machine-and-device-commands)). |
 
 A **device credential** export is `sdc1_` followed by base64url of the JCS JSON
 `{issuer, device_id, sig_priv, enc_priv}`. It is a secret; the CLI warns before printing it.
@@ -1141,17 +1141,28 @@ SECRETS_DEVICE="$DEPLOY_DEVICE" secrets-chad export --host secrets.example.com \
   forward exit code and signals on Windows). No plaintext touches the disk.
 - By default secret values override variables already in the environment. `--no-override` keeps existing variables.
 
-### 11.7 Device commands
+### 11.7 Machine and device commands
 
 | Command | Does |
 |---|---|
-| `secrets-chad device enroll [--env P/E[,E2]] [--access read\|read-write] [--no-browser] [--out FILE] --name N` | Machine device grant. With names, the CLI looks them up, and needs a login. With IDs (also from `.secrets.toml`), it needs none. With neither, the approver chooses. Prints the user code and fingerprint, waits for an owner to approve, then prints what the machine can use. Stores the credential in `--out`, or prints it (in the keyring with `--keyring`: **planned**). |
+| `secrets-chad machine create NAME [--env P/E[,E2]] [--access read\|read-write] [--no-browser] [--github[=OWNER/REPO] [--github-env NAME] \| --out FILE]` | Machine device grant. With names, the CLI looks them up, and needs a login. With IDs (also from `.secrets.toml`), it needs none. With neither, the approver chooses. Prints the user code and fingerprint, waits for an owner to approve, then prints what the machine can use. Stores the credential in `--out`, gives it to GitHub, or prints it (in the keyring: **planned**). |
 | `secrets-chad device export` (**planned**) | Print the current machine device credential as `sdc1_…` for a CI secret. Asks for confirmation; refuses when stdout is a TTY unless `--yes`. |
-| `secrets-chad device ls` | Own user devices (machine devices of the current project: **planned**). |
-| `secrets-chad device revoke ID` | Revoke, with the rotation it requires. |
-| `secrets-chad device grant ID --env E [--access …]` (**planned**) | Owner: add a grant to an existing machine device. |
+| `secrets-chad device ls` / `revoke ID` | Own user devices; revoke one, with the rotation it requires. |
+| `secrets-chad machine ls` / `revoke NAME\|ID` | Owner: machine devices of the project; revoke one in the environment of `--env`, or in the whole project, with rotation. |
+| `secrets-chad machine grant ID --env E [--access …]` (**planned**) | Owner: add a grant to an existing machine device. |
 
 When `SECRETS_DEVICE` is set, the CLI uses that credential and ignores the device files.
+
+`machine create --github` uses the GitHub CLI `gh` (installed and logged in by the person):
+
+1. Before it asks the server for anything, it checks that `gh` can store secrets in the repository and, with
+   `--github-env`, in that GitHub environment. It names the repository, says if `SECRETS_DEVICE` exists there, and asks.
+2. After the approval, it gives the credential to `gh secret set SECRETS_DEVICE` on standard input. The credential is in no
+   argument, file or output. If `gh` fails, the key is gone, and the CLI says how to revoke the machine.
+3. It prints the lines for the workflow.
+
+`secrets-chad doctor` checks the server, the login, the chosen project with its log, and `gh`. Exit code `1` if one of the
+first three fails. A missing `gh` is a note, because only `--github` needs it.
 
 ### 11.8 Owner commands
 
@@ -1196,7 +1207,7 @@ No local cache of secret values or EKs.
 A coding agent runs commands and reads their output, so a value that a command prints is in the agent's context, and often
 at a third party. The CLI detects an agent by `SECRETS_AGENT` (`1` or `0`), or by variables that known agents set. Then:
 
-- `get`, `export` to stdout and `device enroll` without `--out` are refused with exit code 9.
+- `get`, `export` to stdout and `machine create` without `--out` or `--github` are refused with exit code 9.
 - `run` replaces each value in the output of the command with `[NAME]`: the value, each of its lines, and its JSON and
   base64 forms, from 6 characters on, also across write boundaries. `--mask` does the same for a person. The exit code is
   the command's.

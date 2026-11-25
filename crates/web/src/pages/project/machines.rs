@@ -46,7 +46,7 @@ pub fn Machines(page: Page) -> impl IntoView {
         );
     };
     let host = crate::browser::location().map_or_default(|l| l.0);
-    let command = format!("secrets-chad device enroll --host {host} --name my-server --out machine.key");
+    let command = format!("secrets-chad machine create my-server --host {host} --out machine.key");
     view! {
         <Show when=move || page.with(|d| d.ws.project.state.grants().is_empty()).unwrap_or(false)>
             <p class="soft">"No machine can read this project."</p>
@@ -73,7 +73,7 @@ pub fn Machines(page: Page) -> impl IntoView {
             </For>
         </ul>
         <div class="panel">
-            <h3>"Enroll a machine"</h3>
+            <h3>"Add a machine"</h3>
             <p class="soft">
                 "Run the command on the machine. It shows a link and a code. An owner opens the link, chooses the project and its environments, and approves."
             </p>

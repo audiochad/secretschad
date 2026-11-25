@@ -48,16 +48,20 @@ In code, read the environment variable. Do not add a library for this. Do not pr
 
 ## Servers and CI
 
-Every machine gets its own device with read access to one environment. A person approves it in the browser. Run it in the
+Every machine gets its own key with read access to one environment. A person approves it in the browser. Run it in the
 project, or give `-e myapp/prod`. On a machine without a login, give neither: the person chooses when they approve.
 
 ```sh
-secrets-chad device enroll --name ci --access read --out ci.key     # prints a link and a fingerprint
+secrets-chad --yes machine create deploy -e myapp/prod --github     # GitHub Actions: stores SECRETS_DEVICE with gh
+secrets-chad machine create server1 --out machine.key               # anything else
 ```
 
-`ci.key` is a credential: put it where the machine reads `SECRETS_DEVICE`, and never into the repository or your context.
+Ask the person before `--github`: it writes a secret to their repository. It prints the lines for the workflow. A `.key` file
+is a credential: put it where the machine reads `SECRETS_DEVICE`, and never into the repository or your context.
 
 ## When something fails
+
+`secrets-chad doctor` checks the server, the login, the project and `gh`.
 
 | Exit code | Meaning | Do |
 |---|---|---|

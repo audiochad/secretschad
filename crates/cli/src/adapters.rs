@@ -76,6 +76,30 @@ impl crate::show::Opener for SystemBrowser {
     }
 }
 
+/// The GitHub CLI. `GH_DEBUG` would show what it sends.
+pub struct SystemGh;
+
+impl crate::github::Gh for SystemGh {
+    fn run(&self, args: &[&str], input: &str) -> Option<crate::github::Ran> {
+        use std::io::Write as _;
+        use std::process::Stdio;
+        let mut child = std::process::Command::new("gh")
+            .args(args)
+            .env_remove("SECRETS_DEVICE")
+            .env_remove("GH_DEBUG")
+            .env("GH_PROMPT_DISABLED", "1")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()
+            .ok()?;
+        let written = child.stdin.take().is_some_and(|mut pipe| pipe.write_all(input.as_bytes()).is_ok());
+        let done = child.wait_with_output().ok()?;
+        let ok = done.status.success() && (written || input.is_empty());
+        Some(crate::github::Ran { ok, out: String::from_utf8_lossy(&done.stdout).into_owned() })
+    }
+}
+
 pub fn block_on<F: Future>(future: F) -> F::Output {
     let mut future = std::pin::pin!(future);
     let mut cx = std::task::Context::from_waker(std::task::Waker::noop());

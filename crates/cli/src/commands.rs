@@ -14,13 +14,17 @@ use secrets_core::record::{Writer, validate_name};
 use secrets_core::time::rfc3339;
 use zeroize::Zeroizing;
 
-use crate::adapters::{Net, OsEntropy, SystemBrowser, SystemClock};
+use crate::adapters::{Net, OsEntropy, SystemBrowser, SystemClock, SystemGh};
 use crate::agent;
-use crate::args::{AccessArg, Cli, Command, DeviceCommand, EnvCommand, Kind, ProjectCommand, RoleArg, Select};
+use crate::args::{
+    AccessArg, Cli, Command, DeviceCommand, EnvCommand, Kind, MachineCommand, ProjectCommand, RoleArg, Select,
+};
+use crate::doctor;
 use crate::dotenv;
 use crate::error::Failure;
 use crate::export::{self, Format};
 use crate::files::{self, HostConfig, PROJECT_FILE, ProjectFile, Store};
+use crate::github;
 use crate::machines;
 use crate::show::{self, Screen};
 use crate::target::{self, Conflict, Level};
@@ -391,7 +395,7 @@ async fn wanted<F: Fn(&str) -> Option<String>>(
     Ok((*open.project.state.project(), envs))
 }
 
-async fn enroll_scope<F: Fn(&str) -> Option<String>>(ctx: &Ctx<'_, F>, access: Option<AccessArg>) -> Result<String> {
+async fn machine_scope<F: Fn(&str) -> Option<String>>(ctx: &Ctx<'_, F>, access: Option<AccessArg>) -> Result<String> {
     let half = || Failure::new(2, "give a project and an environment (--env PROJECT/ENV), or neither");
     let (project, envs) = match (ctx.pick(target::project)?, ctx.pick(target::env)?) {
         (Some(project), Some(envs)) => wanted(ctx, &project, &envs).await?,
@@ -412,8 +416,8 @@ async fn enroll_scope<F: Fn(&str) -> Option<String>>(ctx: &Ctx<'_, F>, access: O
     Ok(items.join(" "))
 }
 
-/// What the approver gave to this machine. The project log is verified.
-async fn given(api: &mut CliApi, device: &Id<Device>) -> Result<Vec<String>> {
+/// What the approver gave to this machine: `project/environment` and the access. The project log is verified.
+async fn given(api: &mut CliApi, device: &Id<Device>) -> Result<Vec<(String, &'static str)>> {
     let mut pins = Pins::default();
     let mut out = Vec::new();
     for id in api.project_ids().await? {
@@ -421,41 +425,138 @@ async fn given(api: &mut CliApi, device: &Id<Device>) -> Result<Vec<String>> {
         for grant in project.state.grants().iter().filter(|g| g.device == *device) {
             let env = project.state.env(&grant.env).map_or("", |e| e.name.as_str());
             let access = if grant.access == Access::Read { "read" } else { "read and write" };
-            out.push(format!("{}/{env} ({access})", project.state.name()));
+            out.push((format!("{}/{env}", project.state.name()), access));
         }
     }
     Ok(out)
 }
 
-async fn enroll<F: Fn(&str) -> Option<String>>(
+/// Where the key of a new machine goes.
+enum Keep<'a> {
+    File(&'a Path),
+    GitHub(github::Place),
+    Stdout,
+}
+
+fn keep<'a, F: Fn(&str) -> Option<String>>(
+    ctx: &Ctx<'_, F>,
+    out: Option<&'a Path>,
+    github: Option<&str>,
+    env: Option<&str>,
+) -> Result<Keep<'a>> {
+    if github.is_none() && env.is_some() {
+        return Err(Failure::new(2, "--github-env needs --github"));
+    }
+    if let Some(repo) = github {
+        let place = github::find(&SystemGh, repo, env)?;
+        let secret = github::SECRET;
+        ctx.confirm(&if place.taken {
+            format!("Replace {secret} in {place}? The machine of the old key keeps its access until you revoke it.")
+        } else {
+            format!("Store the key as {secret} in {place}?")
+        })?;
+        return Ok(Keep::GitHub(place));
+    }
+    match out {
+        Some(path) => Ok(Keep::File(path)),
+        None if ctx.agent() => Err(agent::refuse("printing a machine key", "Use --github or --out FILE.")),
+        None if std::io::stdout().is_terminal() && !ctx.cli.yes => {
+            Err(Failure::new(2, "this prints a key: use --github, --out FILE, a pipe, or --yes"))
+        }
+        None => Ok(Keep::Stdout),
+    }
+}
+
+async fn create_machine<F: Fn(&str) -> Option<String>>(
     ctx: &Ctx<'_, F>,
     name: &str,
     access: Option<AccessArg>,
     no_browser: bool,
-    out: Option<&Path>,
+    keep: Keep<'_>,
 ) -> Result<()> {
-    if out.is_none() && ctx.agent() {
-        return Err(agent::refuse("printing a device credential", "Use --out FILE."));
-    }
-    if out.is_none() && std::io::stdout().is_terminal() && !ctx.cli.yes {
-        return Err(Failure::new(2, "this prints a credential: use --out FILE, a pipe, or --yes"));
-    }
-    let scope = enroll_scope(ctx, access).await?;
+    let scope = machine_scope(ctx, access).await?;
     let started = begin(&ctx.host()?, &scope, name).await?;
     announce(&started, ctx.screen(no_browser));
     let Started { mut api, pending, .. } = started;
     let device = wait(&mut api, &pending).await?;
     let text = api.credential(pending, device).encode()?;
-    match out {
-        Some(path) => files::write_private(path, text.as_bytes())?,
-        None => print(&format!("{}\n", *text))?,
+    match &keep {
+        Keep::File(path) => files::write_private(path, text.as_bytes())?,
+        Keep::Stdout => print(&format!("{}\n", *text))?,
+        Keep::GitHub(place) if github::store(&SystemGh, place, &text) => {
+            say(&format!("Stored as {} in {place}.", github::SECRET));
+        }
+        Keep::GitHub(place) => {
+            return Err(Failure::new(
+                1,
+                format!(
+                    "gh did not store the key in {place}. The machine has access, and its key is gone: revoke it with \
+                     `secrets-chad machine revoke {device}`"
+                ),
+            ));
+        }
     }
-    say(&format!("Enrolled device {device}."));
+    say(&format!("Machine {name} is {device}."));
     match given(&mut api, &device).await {
-        Ok(list) => say(&format!("It can use: {}", list.join(", "))),
-        Err(e) => say(&format!("The credential is stored, but it did not work yet: {e}")),
+        Ok(list) => {
+            let text: Vec<String> = list.iter().map(|(path, access)| format!("{path} ({access})")).collect();
+            say(&format!("It can use: {}", text.join(", ")));
+            if let (Keep::GitHub(place), Some((path, _))) = (&keep, list.first()) {
+                say("In the job of the workflow:\n");
+                print(&github::workflow(place, path, env!("CARGO_PKG_VERSION")))?;
+            }
+        }
+        Err(e) => say(&format!("The key is stored, but it did not work yet: {e}")),
     }
     Ok(())
+}
+
+async fn doctor<F: Fn(&str) -> Option<String>>(ctx: &Ctx<'_, F>) -> Result<u8> {
+    use doctor::Level::{Bad, Good, Note};
+    use doctor::line;
+    let mut lines = vec![line(Good, "version", env!("CARGO_PKG_VERSION"))];
+    let host = ctx.host().or_else(|e| ctx.credential().map(|c| c.issuer).map_err(|_| e));
+    let found = match &host {
+        Ok(host) => secrets_client::discover(&Net::new(), host).await.map_err(Failure::from),
+        Err(e) => Err(Failure::new(e.code, e.message.clone())),
+    };
+    let client = match found {
+        Ok(doc) => {
+            lines.push(line(Good, "server", format!("{} answers", doc.issuer)));
+            match ctx.connect().await {
+                Ok(c) => {
+                    let who =
+                        if matches!(c.session.identity, Identity::User { .. }) { "a person" } else { "a machine" };
+                    let name = clean(&c.session.device_name);
+                    lines.push(line(Good, "login", format!("{who}, on {name} ({})", c.session.device)));
+                    Some(c)
+                }
+                Err(e) => {
+                    lines.push(line(Bad, "login", e.message));
+                    None
+                }
+            }
+        }
+        Err(e) => {
+            lines.push(line(Bad, "server", e.message));
+            None
+        }
+    };
+    lines.extend(match (client, ctx.pick(target::project), ctx.pick(target::env)) {
+        (_, Err(e), _) | (_, _, Err(e)) => Some(line(Bad, "project", e.message)),
+        (_, Ok(None), _) => Some(line(Note, "project", "none chosen: --env PROJECT/ENV, or `secrets-chad init`")),
+        (None, ..) => None,
+        (Some(mut c), Ok(Some(project)), Ok(env)) => Some(match c.open(&project).await {
+            Err(e) => line(Bad, "project", e.message),
+            Ok(open) => match env.map(|e| find_env(&open, &e)).transpose() {
+                Err(e) => line(Bad, "project", e.message),
+                Ok(_) => line(Good, "project", format!("{}, the log is valid", open.project.state.name())),
+            },
+        }),
+    });
+    lines.push(doctor::gh(&github::state(&SystemGh)));
+    print(&doctor::render(&lines))?;
+    Ok(doctor::code(&lines))
 }
 
 async fn web_app<F: Fn(&str) -> Option<String>>(ctx: &Ctx<'_, F>) -> Result<String> {
@@ -833,6 +934,46 @@ async fn secret_command<F: Fn(&str) -> Option<String>>(ctx: &Ctx<'_, F>) -> Resu
     Ok(0)
 }
 
+async fn list_machines(c: &mut Client<'_>, open: &Open) -> Result<()> {
+    let state = &open.project.state;
+    for m in secrets_client::machines(state, &c.api.machines(state.project()).await?) {
+        let envs = m.grants.iter().map(|(e, access)| {
+            let name = state.env(e).map_or("", |e| e.name.as_str());
+            format!("{name} ({})", if *access == Access::Read { "read" } else { "read and write" })
+        });
+        let envs: Vec<String> = envs.collect();
+        print(&format!("{}\t{}\t{}\t{}\n", clean(&m.name), envs.join(", "), m.device, m.fpr))?;
+    }
+    Ok(())
+}
+
+async fn revoke_machine<F: Fn(&str) -> Option<String>>(
+    ctx: &Ctx<'_, F>,
+    c: &mut Client<'_>,
+    open: &Open,
+    machine: &String,
+) -> Result<()> {
+    let id = *open.project.state.project();
+    let all = secrets_client::machines(&open.project.state, &c.api.machines(&id).await?);
+    let wanted = std::slice::from_ref(machine);
+    let found = machines::find(wanted, &all)
+        .map_err(|m| Failure::new(5, format!("no machine {m}, or several have this name: use the ID")))?;
+    let m = found.first().and_then(|d| all.iter().find(|m| m.device == *d));
+    let m = m.ok_or_else(|| Failure::new(5, "no such machine"))?;
+    let only = ctx.cli.env.is_some().then(|| ctx.env_name().and_then(|e| find_env(open, &e))).transpose()?;
+    let envs: Vec<Id<Env>> = m.grants.iter().map(|g| g.0).filter(|e| only.is_none_or(|o| o == *e)).collect();
+    let names: Vec<&str> = envs.iter().filter_map(|e| open.project.state.env(e)).map(|e| e.name.as_str()).collect();
+    if envs.is_empty() {
+        return Err(Failure::new(5, "this machine has no access there"));
+    }
+    ctx.confirm(&format!("Revoke {} in {}, and rotate?", clean(&m.name), names.join(", ")))?;
+    for env in &envs {
+        let open = c.load(&id).await?;
+        c.rotate(&open, Trigger::RevokeGrant(&m.device, env)).await?;
+    }
+    Ok(())
+}
+
 async fn owner_command<F: Fn(&str) -> Option<String>>(ctx: &Ctx<'_, F>) -> Result<()> {
     let mut c = ctx.connect().await?;
     let open = c.open(&ctx.project_name()?).await?;
@@ -870,12 +1011,8 @@ async fn owner_command<F: Fn(&str) -> Option<String>>(ctx: &Ctx<'_, F>) -> Resul
             }
             Ok(())
         }
-        Command::Device(DeviceCommand::Revoke { device }) => {
-            let device = Id::<Device>::parse(device).map_err(|_| Failure::new(2, "not a device ID"))?;
-            let env = find_env(&open, &ctx.env_name()?)?;
-            ctx.confirm("Remove this device's grant and rotate the environment?")?;
-            c.rotate(&open, Trigger::RevokeGrant(&device, &env)).await
-        }
+        Command::Machine(MachineCommand::Ls) => list_machines(&mut c, &open).await,
+        Command::Machine(MachineCommand::Revoke { machine }) => revoke_machine(ctx, &mut c, &open, machine).await,
         Command::Env(EnvCommand::Create { name }) => {
             let env = c.api.create_env(&open, &c.session.identity, name).await?;
             print(&format!("{env}\n"))
@@ -926,7 +1063,11 @@ async fn own_device<F: Fn(&str) -> Option<String>>(ctx: &Ctx<'_, F>, device: &st
 }
 
 async fn revoke_own<F: Fn(&str) -> Option<String>>(ctx: &Ctx<'_, F>, device: &str) -> Result<()> {
-    let device = Id::<Device>::parse(device).map_err(|_| Failure::new(2, "not a device ID"))?;
+    let id = Id::<Device>::parse(device).map_err(|_| Failure::new(2, "not a device ID"))?;
+    if !own_device(ctx, device).await? {
+        return Err(Failure::new(5, "not one of your devices. For a machine: `secrets-chad machine revoke`"));
+    }
+    let device = id;
     let mut c = ctx.connect().await?;
     if device == c.session.device {
         return Err(Failure::new(2, "this is the device you are using: use `secrets-chad logout`"));
@@ -1043,12 +1184,12 @@ pub async fn run<F: Fn(&str) -> Option<String>>(cli: Cli, env: &F) -> Result<u8>
                 print(&format!("{}\t{name}\t{}{note}\n", d.device_id, d.fingerprint))?;
             }
         }
-        Command::Device(DeviceCommand::Revoke { device }) if own_device(&ctx, device).await? => {
-            revoke_own(&ctx, device).await?;
+        Command::Device(DeviceCommand::Revoke { device }) => revoke_own(&ctx, device).await?,
+        Command::Machine(MachineCommand::Create { name, access, no_browser, out, github, github_env }) => {
+            let keep = keep(&ctx, out.as_deref(), github.as_deref(), github_env.as_deref())?;
+            create_machine(&ctx, name, *access, *no_browser, keep).await?;
         }
-        Command::Device(DeviceCommand::Enroll { name, access, no_browser, out }) => {
-            enroll(&ctx, name, *access, *no_browser, out.as_deref()).await?;
-        }
+        Command::Doctor => return doctor(&ctx).await,
         Command::Import { file, format, overwrite } => import(&ctx, file, *format, *overwrite).await?,
         Command::Ls
         | Command::Get { .. }
@@ -1060,7 +1201,7 @@ pub async fn run<F: Fn(&str) -> Option<String>>(cli: Cli, env: &F) -> Result<u8>
         }
         Command::Unshare { .. }
         | Command::Rotate { .. }
-        | Command::Device(_)
+        | Command::Machine(_)
         | Command::Env(_)
         | Command::Audit { .. }
         | Command::Verify => {

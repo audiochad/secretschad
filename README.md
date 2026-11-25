@@ -31,6 +31,23 @@ yet. Read [`docs/spec.md`](docs/spec.md).
 
 Accounts, passkeys, sessions and devices come from [`auth-chad`](https://github.com/audiochad/auth-chad).
 
+## In GitHub Actions
+
+```sh
+secrets-chad machine create deploy -e shop/prod --github
+```
+
+It makes a key that reads `shop/prod` and nothing else, asks you to approve it, and stores it with `gh` as the secret
+`SECRETS_DEVICE`. Then, in the workflow:
+
+```yaml
+steps:
+  - uses: audiochad/secrets@v0.1.0-alpha.1
+  - run: secrets-chad -e shop/prod run -- ./deploy.sh
+    env:
+      SECRETS_DEVICE: ${{ secrets.SECRETS_DEVICE }}
+```
+
 ## For coding agents
 
 [`skills/secrets-chad/SKILL.md`](skills/secrets-chad/SKILL.md): set up a project, add secrets and run programs with them,

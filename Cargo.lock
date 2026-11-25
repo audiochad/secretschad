@@ -2390,7 +2390,7 @@ dependencies = [
 
 [[package]]
 name = "secrets-api"
-version = "0.0.0"
+version = "0.1.0-alpha.1"
 dependencies = [
  "auth-chad-e2ee",
  "secrets-core",
@@ -2400,7 +2400,7 @@ dependencies = [
 
 [[package]]
 name = "secrets-cli"
-version = "0.0.0"
+version = "0.1.0-alpha.1"
 dependencies = [
  "auth-chad-core",
  "auth-chad-testing",
@@ -2426,7 +2426,7 @@ dependencies = [
 
 [[package]]
 name = "secrets-client"
-version = "0.0.0"
+version = "0.1.0-alpha.1"
 dependencies = [
  "auth-chad-core",
  "auth-chad-dpop",
@@ -2451,7 +2451,7 @@ dependencies = [
 
 [[package]]
 name = "secrets-core"
-version = "0.0.0"
+version = "0.1.0-alpha.1"
 dependencies = [
  "base64 0.23.1",
  "chacha20poly1305",
@@ -2471,7 +2471,7 @@ dependencies = [
 
 [[package]]
 name = "secrets-server"
-version = "0.0.0"
+version = "0.1.0-alpha.1"
 dependencies = [
  "auth-chad-core",
  "axum",
@@ -2489,7 +2489,7 @@ dependencies = [
 
 [[package]]
 name = "secrets-server-app"
-version = "0.0.0"
+version = "0.1.0-alpha.1"
 dependencies = [
  "auth-chad-core",
  "auth-chad-device",
@@ -2510,7 +2510,7 @@ dependencies = [
 
 [[package]]
 name = "secrets-server-http"
-version = "0.0.0"
+version = "0.1.0-alpha.1"
 dependencies = [
  "auth-chad-core",
  "auth-chad-dpop",
@@ -2533,7 +2533,7 @@ dependencies = [
 
 [[package]]
 name = "secrets-store-postgres"
-version = "0.0.0"
+version = "0.1.0-alpha.1"
 dependencies = [
  "auth-chad-core",
  "auth-chad-postgres",
@@ -2549,7 +2549,7 @@ dependencies = [
 
 [[package]]
 name = "secrets-store-sqlite"
-version = "0.0.0"
+version = "0.1.0-alpha.1"
 dependencies = [
  "auth-chad-core",
  "auth-chad-sqlite",
@@ -2564,7 +2564,7 @@ dependencies = [
 
 [[package]]
 name = "secrets-store-tests"
-version = "0.0.0"
+version = "0.1.0-alpha.1"
 dependencies = [
  "auth-chad-core",
  "auth-chad-keys",
@@ -2575,7 +2575,7 @@ dependencies = [
 
 [[package]]
 name = "secrets-test-vectors"
-version = "0.0.0"
+version = "0.1.0-alpha.1"
 dependencies = [
  "auth-chad-core",
  "auth-chad-e2ee",
@@ -2586,7 +2586,7 @@ dependencies = [
 
 [[package]]
 name = "secrets-web"
-version = "0.0.0"
+version = "0.1.0-alpha.1"
 dependencies = [
  "futures-channel",
  "futures-util",
@@ -3736,7 +3736,7 @@ dependencies = [
 
 [[package]]
 name = "xtask"
-version = "0.0.0"
+version = "0.1.0-alpha.1"
 dependencies = [
  "serde_json",
 ]

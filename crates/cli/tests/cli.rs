@@ -411,7 +411,7 @@ fn asked_scope(w: &World, device: &str, args: &[&str]) -> String {
     let name = format!("machine-{}", args.join("-").replace(['/', ','], "-"));
     let name = name.get(..name.len().min(64)).unwrap();
     let mut child = Command::new(env!("CARGO_BIN_EXE_secrets-chad"))
-        .args(["device", "enroll", "--name", name, "--out", "m.key"])
+        .args(["machine", "create", name, "--out", "m.key"])
         .args(args)
         .current_dir(&w.dir)
         .env_clear()
@@ -476,7 +476,7 @@ fn a_machine_asks_for_names_ids_or_nothing() {
     assert_eq!(asked_scope(&w, &jane, &["-e", "shop/production,staging", "--access", "read-write"]), both);
     assert_eq!(asked_scope(&w, "", &[]), "machine");
     let enroll = |device: &str, args: &[&str]| {
-        let all = [&["device", "enroll", "--name", "m", "--out", "m.key"], args].concat();
+        let all = [&["machine", "create", "m", "--out", "m.key"], args].concat();
         w.run(device, &all, "").status.code()
     };
     assert_eq!(enroll("", &["--access", "read"]), Some(2));
@@ -518,4 +518,71 @@ fn check_and_request_name_what_is_missing() {
     assert!(std::fs::read_to_string(&path).unwrap().contains("required"), "init keeps them");
     let approve = w.ok(&jane, &["approve", "BCDF-GHJK"], "");
     assert_eq!(approve.trim(), format!("{}/device?user_code=BCDF-GHJK", w.issuer));
+}
+
+#[cfg(unix)]
+fn fake_gh(w: &World, name: &str, script: &str) -> String {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = w.dir.join(name);
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("gh");
+    std::fs::write(&path, format!("#!/bin/sh\necho \"$*\" >> '{}'\n{script}\n", dir.join("log").display())).unwrap();
+    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+    dir.to_str().unwrap().into()
+}
+
+#[cfg(unix)]
+#[test]
+fn doctor_names_what_is_wrong() {
+    let w = world("doctor");
+    let jane = w.device_for(1, "jane");
+    w.ok(&jane, &["project", "create", "shop/production"], "");
+    let (gh, out) = (fake_gh(&w, "in", "exit 0"), fake_gh(&w, "out", "exit 1"));
+    let doctor = |device: &str, path: &str, args: &[&str]| {
+        let out = w.run_with(device, &[&["doctor"], args].concat(), "", &[("PATH", path)]);
+        (String::from_utf8(out.stdout).unwrap(), out.status.code().unwrap())
+    };
+    let (text, code) = doctor(&jane, &gh, &["-e", "shop/production"]);
+    assert_eq!(code, 0, "{text}");
+    for want in ["ok    server", "ok    login    a person", "ok    project  shop", "ok    gh"] {
+        assert!(text.contains(want), "{want}: {text}");
+    }
+    let (text, code) = doctor(&jane, &out, &[]);
+    assert!(code == 0 && text.contains("note  gh       not logged in") && text.contains("note  project"), "{text}");
+    let (text, code) = doctor(&jane, "/nowhere", &["-e", "shop/nope"]);
+    assert!(code == 1 && text.contains("note  gh       not installed") && text.contains("FAIL  project"), "{text}");
+    let (text, code) = doctor("", &gh, &[]);
+    assert!(code == 1 && text.contains("FAIL  login"), "{text}");
+    let (text, code) = doctor("", &gh, &["--host", "http://127.0.0.1:1"]);
+    assert!(code == 1 && text.contains("FAIL  server"), "{text}");
+}
+
+#[cfg(unix)]
+#[test]
+fn github_is_checked_before_anyone_is_asked() {
+    let w = world("github");
+    let jane = w.device_for(1, "jane");
+    let create = ["machine", "create", "ci", "--github"];
+    let run = |path: &str, args: &[&str]| {
+        let out = w.run_with(&jane, &[&create[..], args].concat(), "", &[("PATH", path)]);
+        (out.status.code().unwrap(), String::from_utf8(out.stderr).unwrap())
+    };
+    let (code, text) = run("/nowhere", &["--yes"]);
+    assert!(code == 2 && text.contains("gh is not installed"), "{text}");
+    assert_eq!(run(&fake_gh(&w, "no", "exit 1"), &["--yes"]).0, 3);
+    let good = fake_gh(&w, "good", "[ \"$1\" = repo ] && echo jane/shop; exit 0");
+    let (code, text) = run(&good, &[]);
+    assert!(code == 2 && text.contains("confirmation"), "{text}");
+    assert_eq!(run(&good, &["--out", "m.key"]).0, 2);
+    assert_eq!(w.code(&jane, &["machine", "create", "ci", "--github-env", "prod", "--out", "m.key"], ""), 2);
+    assert_eq!(w.code(&jane, &["machine", "create", "ci", "--github-env", "prod", "--yes"], ""), 2);
+    assert_eq!(w.code(&jane, &["machine", "create", "ci", "--github=not-a-repo", "--yes"], ""), 2);
+    let log = std::fs::read_to_string(Path::new(&good).join("log")).unwrap();
+    assert!(log.contains("api --silent repos/jane/shop/actions/secrets/public-key") && !log.contains("secret set"));
+    let pending = secrets_store_tests::block_on(async {
+        use auth_chad_core::{Reader, Value};
+        w.store.find_by::<DeviceRequest>("state", Value::Text("pending".into())).await.unwrap().len()
+    });
+    assert_eq!(pending, 0);
+    assert_eq!(w.code(&jane, &["device", "revoke", "dev_00000000000000000000000000", "--yes"], ""), 5);
 }
