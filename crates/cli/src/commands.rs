@@ -5,9 +5,9 @@ use std::time::Duration;
 
 use secrets_api::{AuditEventDto, EnvRefDto};
 use secrets_client::plan::Trigger;
-use secrets_client::{Api, DeviceCredential, DeviceParams, Identity, Pins, Poll, Secret, Session, Workspace};
+use secrets_client::{Api, DeviceCredential, DeviceParams, Identity, Machine, Pins, Poll, Secret, Session, Workspace};
 use secrets_core::fingerprint::Fingerprint;
-use secrets_core::id::{Device, Env, Id, Project as ProjectKind};
+use secrets_core::id::{Device, Env, Id, Project as ProjectKind, User};
 use secrets_core::log::{Access, EnvStatus, Role};
 use secrets_core::ports::{Clock, UnixTime};
 use secrets_core::record::{Writer, validate_name};
@@ -21,6 +21,7 @@ use crate::dotenv;
 use crate::error::Failure;
 use crate::export::{self, Format};
 use crate::files::{self, HostConfig, PROJECT_FILE, ProjectFile, Store};
+use crate::machines;
 use crate::show::{self, Screen};
 use crate::target::{self, Conflict, Level};
 
@@ -134,6 +135,47 @@ impl<F: Fn(&str) -> Option<String>> Ctx<'_, F> {
         let mut line = String::new();
         std::io::stdin().read_line(&mut line).map_err(|_| Failure::new(1, "cannot read the answer"))?;
         if matches!(line.trim(), "y" | "Y" | "yes") { Ok(()) } else { Err(Failure::new(1, "cancelled")) }
+    }
+}
+
+impl<F: Fn(&str) -> Option<String>> Ctx<'_, F> {
+    /// A person chooses the machines that lose access with this member.
+    fn choose_machines(&self, open: &Open, all: &[Machine], user: &Id<User>, handle: &str) -> Result<Vec<Id<Device>>> {
+        let theirs = machines::approved(all, user);
+        if self.cli.yes || self.agent() || !std::io::stdin().is_terminal() {
+            if theirs.is_empty() {
+                return Ok(Vec::new());
+            }
+            let list = theirs.join(", ");
+            return Err(Failure::new(
+                2,
+                format!(
+                    "{handle} approved machines that keep working: {list}. Use --revoke MACHINE, or --keep-machines"
+                ),
+            ));
+        }
+        if all.is_empty() {
+            return Ok(Vec::new());
+        }
+        say("Machines of this project:");
+        let state = &open.project.state;
+        for (n, m) in (1..).zip(all) {
+            let envs: Vec<&str> = m.grants.iter().filter_map(|(e, _)| state.env(e)).map(|e| e.name.as_str()).collect();
+            let note = if m.approved_by(user) { format!(", approved by {handle}") } else { String::new() };
+            say(&format!("  {n}. {} ({}{note}) {}", m.name, envs.join(", "), m.fpr));
+        }
+        let usual = if theirs.is_empty() { "none" } else { &format!("those that {handle} approved") };
+        loop {
+            write!(std::io::stderr(), "Revoke which? Numbers, all or none [{usual}]: ").ok();
+            let mut line = String::new();
+            let read = std::io::stdin().read_line(&mut line);
+            if read.map_err(|_| Failure::new(1, "cannot read the answer"))? == 0 {
+                return Err(Failure::new(1, "cancelled"));
+            }
+            if let Some(chosen) = machines::pick(&line, all, |m| m.approved_by(user)) {
+                return Ok(chosen);
+            }
+        }
     }
 }
 
@@ -795,10 +837,26 @@ async fn owner_command<F: Fn(&str) -> Option<String>>(ctx: &Ctx<'_, F>) -> Resul
     let mut c = ctx.connect().await?;
     let open = c.open(&ctx.project_name()?).await?;
     match &ctx.cli.command {
-        Command::Unshare { handle } => {
+        Command::Unshare { handle, revoke, keep_machines } => {
             let (user, _) = c.api.user(handle.trim_start_matches('@')).await?;
-            ctx.confirm(&format!("Remove {handle} and rotate every environment?"))?;
-            c.rotate(&open, Trigger::RemoveMember(&user.user.user_id)).await
+            let state = &open.project.state;
+            let named = if state.grants().is_empty() { Vec::new() } else { c.api.machines(state.project()).await? };
+            let all = secrets_client::machines(state, &named);
+            let ended = if *keep_machines {
+                Vec::new()
+            } else if revoke.is_empty() {
+                ctx.choose_machines(&open, &all, &user.user.user_id, handle)?
+            } else {
+                machines::find(revoke, &all)
+                    .map_err(|m| Failure::new(5, format!("no machine {m}, or several have this name: use the ID")))?
+            };
+            let too = match ended.len() {
+                0 => String::new(),
+                1 => ", revoke 1 machine".into(),
+                n => format!(", revoke {n} machines"),
+            };
+            ctx.confirm(&format!("Remove {handle}{too} and rotate every environment?"))?;
+            c.rotate(&open, Trigger::RemoveMember(&user.user.user_id, &ended)).await
         }
         Command::Rotate { all } => {
             let envs: Vec<Id<Env>> = if *all {

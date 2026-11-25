@@ -1,9 +1,10 @@
 use leptos::prelude::*;
+use secrets_client::Machine;
 use secrets_client::plan::Trigger;
 use secrets_core::fingerprint::Fingerprint;
-use secrets_core::id::{Id, User};
+use secrets_core::id::{Device, Id, User};
 use secrets_core::keys::PublicKeys;
-use secrets_core::log::{EntryBody, Role};
+use secrets_core::log::{Access, EntryBody, Role};
 
 use super::{Loaded, Page, parse_role, role_name};
 use crate::login::Login;
@@ -52,14 +53,7 @@ pub fn People(page: Page) -> impl IntoView {
             || (),
         );
     };
-    let remove = move |user: Id<User>| {
-        page.change(
-            async move |l: &mut Login, d: &Loaded| {
-                l.api.rotate(&d.ws, &l.identity, Trigger::RemoveMember(&user), &mut l.pins).await.map(|_| ())
-            },
-            || (),
-        );
-    };
+    let removing = RwSignal::new(None::<Id<User>>);
     view! {
         <ul class="rows" id="people">
             <For each=move || page.with(rows).unwrap_or_default() key=|r| (r.user, role_name(r.role), r.fpr.clone()) let:row>
@@ -82,20 +76,124 @@ pub fn People(page: Page) -> impl IntoView {
                                     .map(|r| view! { <option selected={r == row.role}>{role_name(r)}</option> })
                                     .collect_view()}
                             </select>
-                            <Confirm
+                            <Act
                                 class="small coral remove-member"
                                 label="Remove"
-                                sure="Remove and rotate?"
-                                on=move || remove(row.user)
+                                on=move || removing.set(Some(row.user))
                             />
                         </Show>
                     </span>
                 </li>
             </For>
         </ul>
+        {move || removing.get().map(|user| view! { <Removal page user removing /> })}
         <Show when=move || page.owner()>
             <Share page />
         </Show>
+    }
+}
+
+#[derive(Clone, PartialEq, Eq)]
+struct MachineRow {
+    device: Id<Device>,
+    name: String,
+    access: String,
+    by: String,
+    fpr: String,
+}
+
+fn machine_rows(d: &Loaded) -> Vec<MachineRow> {
+    let row = |m: &Machine| MachineRow {
+        device: m.device,
+        name: m.name.clone(),
+        access: m
+            .grants
+            .iter()
+            .map(|(env, access)| {
+                format!("{} ({})", d.env_name(env), if *access == Access::Read { "read" } else { "read and write" })
+            })
+            .collect::<Vec<_>>()
+            .join(", "),
+        by: d.people_of(&m.by),
+        fpr: m.fpr.to_string(),
+    };
+    d.machines.iter().map(row).collect()
+}
+
+#[component]
+fn Removal(page: Page, user: Id<User>, removing: RwSignal<Option<Id<User>>>) -> impl IntoView {
+    let theirs = |d: &Loaded| d.machines.iter().filter(|m| m.approved_by(&user)).map(|m| m.device).collect::<Vec<_>>();
+    let ended = RwSignal::new(page.with(theirs).unwrap_or_default());
+    let who = page.with(|d| d.person(&user)).unwrap_or_default();
+    let rows = page.with(machine_rows).unwrap_or_default();
+    let all: Vec<Id<Device>> = rows.iter().map(|r| r.device).collect();
+    let some = !all.is_empty();
+    let toggle = move |device: Id<Device>, on: bool| {
+        ended.update(|list| {
+            list.retain(|d| *d != device);
+            if on {
+                list.push(device);
+            }
+        });
+    };
+    let remove = move || {
+        let devices = ended.get_untracked();
+        page.change(
+            async move |l: &mut Login, d: &Loaded| {
+                let trigger = Trigger::RemoveMember(&user, &devices);
+                l.api.rotate(&d.ws, &l.identity, trigger, &mut l.pins).await.map(|_| ())
+            },
+            move || {
+                removing.try_set(None);
+            },
+        );
+    };
+    view! {
+        <div class="panel" id="removal">
+            <h3>"Remove " {who}</h3>
+            <p class="soft">"They lose the project on all their browsers and laptops, and every environment gets a new key."</p>
+            {some
+                .then(|| {
+                    view! {
+                        <p class="soft">"Machines do not follow the person. Checked machines lose access too. The others keep it and get the new keys."</p>
+                        <ul class="rows" id="removal-machines">
+                            {rows
+                                .into_iter()
+                                .map(|m| {
+                                    view! {
+                                        <li>
+                                            <label class="check">
+                                                <input
+                                                    type="checkbox"
+                                                    prop:checked=move || ended.with(|list| list.contains(&m.device))
+                                                    on:change=move |e| toggle(m.device, event_target_checked(&e))
+                                                />
+                                                <span>
+                                                    <strong>{m.name}</strong> " " {m.access} <br />
+                                                    <span class="soft">"Approved by " {m.by}</span>
+                                                </span>
+                                            </label>
+                                            <code>{m.fpr}</code>
+                                        </li>
+                                    }
+                                })
+                                .collect_view()}
+                        </ul>
+                        <div class="actions">
+                            <button type="button" id="check-all" class="small plain" on:click=move |_| ended.set(all.clone())>
+                                "Check all"
+                            </button>
+                            <button type="button" id="check-none" class="small plain" on:click=move |_| ended.set(Vec::new())>
+                                "Check none"
+                            </button>
+                        </div>
+                    }
+                })}
+            <div class="actions">
+                <Confirm class="coral" label="Remove" sure="Remove and rotate?" on=remove />
+                <button type="button" id="keep-member" class="plain" on:click=move |_| removing.set(None)>"Cancel"</button>
+            </div>
+        </div>
     }
 }
 

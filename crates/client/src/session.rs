@@ -205,6 +205,12 @@ impl<H: Http, C: Clock, E: Entropy> Api<H, C, E> {
         Ok(list.people)
     }
 
+    /// The machines of a project, for an owner. The server gives the names: only the fingerprints are in the signed log.
+    pub async fn machines(&mut self, project: &Id<ProjectKind>) -> Result<Vec<DeviceDto>, Error> {
+        let list: DevicesResponse = self.fetch(Call::get(&format!("/v1/projects/{project}/devices"))).await?;
+        Ok(list.devices)
+    }
+
     pub async fn user(&mut self, handle: &str) -> Result<(UserKeysResponse, PublicKeys), Error> {
         let user: UserKeysResponse = self.fetch(Call::get(&format!("/v1/users/{}", segment(handle)?))).await?;
         let keys = PublicKeys::try_from(&user.keys)?;

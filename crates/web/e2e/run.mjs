@@ -139,12 +139,35 @@ async function screens(page) {
   row = await page.mark("#environments", "staging"); await page.confirm(row + ".delete-env"); await until("env deleted", async () => !(await page.text("#environments")).includes("staging"));
   row = await page.mark("#environments", "dev"); await page.confirm(row + ".rotate"); await until("rotated", async () => (await page.text("#environments")).includes("key 2"));
   await page.type("#rename-project", "renamed"); await page.click("#rename"); await until("renamed", async () => (await page.text("#project-title")) === "renamed"); await page.idle();
-  await tab(page, "people"); row = await page.mark("#people", "@bob"); await page.confirm(row + ".remove-member"); await until("removed", async () => !(await page.text("#people")).includes("@bob"));
+  await tab(page, "people"); await page.mark("#people", "@bob");
+  await page.js(`{const e=document.querySelector("[data-at] select"); e.value="owner"; e.dispatchEvent(new Event("change",{bubbles:true}))}`); await page.idle();
+  const enrolled = async (who, name) => {
+    const at = mkdtempSync(join(tmpdir(), "secrets-e2e-machine-")), run = cliLive(["device", "enroll", "--name", name, "--out", "m.key"], at);
+    const code = (await until(name + " code", () => run.err.match(/code ([A-Z]{4}-[A-Z]{4})/)))[1];
+    await who.go(`${WEB}/device?user_code=${code}`); await who.enter(); await who.click("#show"); await who.has("#choose");
+    await who.js(`{const e=document.querySelector("#device-project"); e.value=[...e.options].find((o) => o.textContent === "renamed").value; e.dispatchEvent(new Event("change",{bubbles:true}))}`);
+    await who.click("#device-envs li input"); await who.click("#approve"); await who.has("#approved"); await until(name, () => run.code !== null); assert.equal(run.code, 0, run.err);
+    return () => spawnSync(bin("secrets-chad"), ["get", "WEB_TOKEN", "-e", "renamed/dev"], { encoding: "utf8", cwd: at, env: { PATH: process.env.PATH, XDG_CONFIG_HOME: join(at, "c"), SECRETS_DEVICE: readFileSync(join(at, "m.key"), "utf8") } });
+  };
+  const bobs = await enrolled(bob, "bobs-server"), shared = await enrolled(bob, "shared-ci"), janes = await enrolled(page, "janes-server");
+  for (const m of [bobs, shared, janes]) assert.equal(m().stdout, "bob wrote");
+  const refused = cli(["-p", "renamed", "--yes", "unshare", "@bob"]); assert.equal(refused.code, 2, refused.err); assert.ok(refused.err.includes("bobs-server, shared-ci") && !refused.err.includes("janes-server"), refused.err);
+  await tab(page, "people"); row = await page.mark("#people", "@bob"); await page.click(row + ".remove-member"); await page.has("#removal-machines li");
+  const checked = () => page.js(`[...document.querySelectorAll("#removal-machines li")].filter((r) => r.querySelector("input").checked).map((r) => r.querySelector("strong").textContent)`);
+  assert.deepEqual(await checked(), ["bobs-server", "shared-ci"], "the machines that bob approved");
+  await page.click("#check-all"); await until("all", async () => (await checked()).length === 3); await page.click("#check-none"); await until("none", async () => (await checked()).length === 0);
+  await page.click("#keep-member"); await until("panel closed", () => page.js("!document.querySelector('#removal')"));
+  await page.click((await page.mark("#people", "@bob")) + ".remove-member"); await page.click((await page.mark("#removal-machines", "shared-ci")) + "input"); assert.deepEqual(await checked(), ["bobs-server"]);
+  await page.confirm("#removal .coral"); await until("removed", async () => !(await page.text("#people")).includes("@bob")); await until("panel closed", () => page.js("!document.querySelector('#removal')"));
+  assert.notEqual(bobs().status, 0); for (const m of [shared, janes]) assert.equal(m().stdout, "bob wrote", m().stderr);
   await bob.go(WEB + "/#/"); await bob.js("location.reload()"); await sleep(300); await until("no project", async () => (await bob.text("main")).includes("You have no projects yet"));
   await tab(page, "audit"); await page.has("#audit .row"); const rows = (await texts("#audit .row")).join("\n");
   for (const t of ["Removed a member", "@bob", "Wrote WEB_TOKEN in dev", "Read"]) assert.ok(rows.includes(t), t);
   await tab(page, "log"); await page.has("#log .row"); assert.ok((await texts("#log .row")).join().includes("Added @bob as writer with identity " + bobPrint));
-  await tab(page, "machines"); assert.ok((await page.text("main")).includes("No machine can read this project")); assert.ok((await page.text(".copyable")).includes("device enroll --host " + WEB));
+  await tab(page, "machines"); await page.mark("#machines", "shared-ci"); assert.ok((await page.text("[data-at]")).includes("Approved by @bob no longer an owner"), await page.text("[data-at]"));
+  await page.mark("#machines", "janes-server"); assert.ok(!(await page.text("[data-at]")).includes("no longer")); assert.ok(!(await page.text("#machines")).includes("bobs-server"));
+  for (const m of ["shared-ci", "janes-server"]) { await page.confirm((await page.mark("#machines", m)) + ".revoke-machine"); await until(m + " revoked", () => page.js(`!document.querySelector("#machines").textContent.includes(${JSON.stringify(m)})`)); }
+  assert.ok((await page.text("main")).includes("No machine can read this project")); assert.ok((await page.text(".copyable")).includes("device enroll --host " + WEB));
   await page.go(WEB + "/"); await page.enter(); await page.js(`[...document.querySelectorAll(".tile")].find((t) => t.textContent.includes("shop")).click()`); await page.has("#secrets li");
   await page.go(`${WEB}/${(await page.js("location.hash")).replace(/secrets$/, "machines")}`); await page.mark("#machines", "production");
   console.log("project screens ok");
@@ -284,7 +307,7 @@ try {
   await page.click("#activity"); await page.has("#events .row");
   const activity = (await page.js("[...document.querySelectorAll('#events .row span:first-child')].map((e) => e.textContent)")).reverse();
   const login2 = "Login with a passkey", pair = ["Device approved", "Device logged in"];
-  const out = "Log out"; assert.deepEqual(activity, ["You created the account", out, login2, out, login2, ...pair, ...pair, ...pair, ...pair, "Device denied", "Invite created", "Invite created", "Invite cancelled", "New recovery key", "Passkey added", "Passkey removed", "Device revoked"]);
+  const out = "Log out"; assert.deepEqual(activity, ["You created the account", out, login2, out, login2, ...pair, ...pair, ...pair, ...pair, "Device denied", "Invite created", "Invite created", "Invite cancelled", ...pair, "New recovery key", "Passkey added", "Passkey removed", "Device revoked"]);
   console.log("activity ok");
 
   await page.click("#logout"); await page.has("#login");

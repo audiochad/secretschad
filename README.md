@@ -1,6 +1,18 @@
 # secrets
 
-A small, self-hostable, end-to-end encrypted secrets manager for projects and the people and machines that run them.
+> **Programs get their secrets from a server that cannot read them.**
+
+A small, self-hostable secrets manager for projects and the people and machines that run them. Clients encrypt and decrypt.
+The server keeps ciphertext, checks signatures, and cannot give anyone access.
+
+| It is for | It is not for |
+|---|---|
+| Developers and small teams that run their own server | Credentials that the server makes or rotates: it would need admin rights and plaintext |
+| Servers, CI and coding agents that need environment variables | Large files, or a personal password vault |
+| People who do not want to trust the host, its backups or a CDN | High availability of the server, or federation |
+| One role for a person in a whole project | Different roles for a person in each environment |
+
+A purpose that needs the server to read a secret does not belong here.
 
 - **End-to-end encrypted.** Clients encrypt and decrypt. The server, its backups, and any proxy or CDN in front of it
   see only ciphertext.

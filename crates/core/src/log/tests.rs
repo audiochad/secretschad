@@ -109,7 +109,10 @@ impl Log {
             .filter(|e| e.status != EnvStatus::Deleted)
             .map(|e| Rotation { env_id: e.id, epoch: e.epoch + 1 })
             .collect();
-        let mut out = vec![("remove", EntryBody::MemberRemove { user_id: who.id, rotations: rotations.clone() })];
+        let mut out = vec![(
+            "remove",
+            EntryBody::MemberRemove { user_id: who.id, devices: vec![], rotations: rotations.clone() },
+        )];
         out.extend(rotations.into_iter().map(|r| {
             (
                 "rotate",
@@ -253,7 +256,11 @@ fn only_owners_manage_the_project() {
     let attempts = [
         EntryBody::MemberAdd { user_id: p.c.id, identity_fpr: p.c.fpr(), role: Role::Reader },
         EntryBody::MemberRole { user_id: p.a.id, role: Role::Reader },
-        EntryBody::MemberRemove { user_id: p.a.id, rotations: vec![Rotation { env_id: ENV, epoch: 2 }] },
+        EntryBody::MemberRemove {
+            user_id: p.a.id,
+            devices: vec![],
+            rotations: vec![Rotation { env_id: ENV, epoch: 2 }],
+        },
         EntryBody::EnvCreate { env_id: ENV2, env_name: "staging".into() },
         EntryBody::EnvRename { env_id: ENV, env_name: "prod".into() },
         EntryBody::EnvDelete { env_id: ENV },
@@ -298,7 +305,7 @@ fn removal_must_rotate_every_live_env_in_the_same_commit() {
     .unwrap();
     log.add(&p.a, &p.b, Role::Writer).unwrap();
     let full = log.removal(&p.b);
-    let remove = |rotations| EntryBody::MemberRemove { user_id: p.b.id, rotations };
+    let remove = |rotations| EntryBody::MemberRemove { user_id: p.b.id, devices: vec![], rotations };
     let rot = |env_id, epoch| Rotation { env_id, epoch };
 
     assert_eq!(log.commit(&by(&p.a, full[..2].to_vec())), log_err(LogError::PendingRotation));
@@ -342,7 +349,7 @@ fn rotations_in_a_removal_commit_come_from_its_author() {
 fn last_owner_cannot_leave_or_be_removed() {
     let p = people();
     let mut log = Log::new(&p);
-    let leave = |user: &Person| EntryBody::MemberRemove { user_id: user.id, rotations: vec![] };
+    let leave = |user: &Person| EntryBody::MemberRemove { user_id: user.id, devices: vec![], rotations: vec![] };
     assert_eq!(log.commit(&[(&p.a, leave(&p.a))]), log_err(LogError::LastOwner));
     log.add(&p.a, &p.b, Role::Owner).unwrap();
     log.commit(&[(&p.a, leave(&p.a))]).unwrap();
@@ -355,10 +362,13 @@ fn leaving_requires_a_later_rotation() {
     let p = people();
     let mut log = Log::new(&p);
     log.add(&p.a, &p.b, Role::Reader).unwrap();
-    let with_rotation =
-        EntryBody::MemberRemove { user_id: p.b.id, rotations: vec![Rotation { env_id: ENV, epoch: 2 }] };
+    let with_rotation = EntryBody::MemberRemove {
+        user_id: p.b.id,
+        devices: vec![],
+        rotations: vec![Rotation { env_id: ENV, epoch: 2 }],
+    };
     assert_eq!(log.commit(&[(&p.b, with_rotation)]), log_err(LogError::Inconsistent));
-    log.commit(&[(&p.b, EntryBody::MemberRemove { user_id: p.b.id, rotations: vec![] })]).unwrap();
+    log.commit(&[(&p.b, EntryBody::MemberRemove { user_id: p.b.id, devices: vec![], rotations: vec![] })]).unwrap();
     assert_eq!(log.state.env(&ENV).map(|e| e.status), Some(EnvStatus::RotationRequired));
     assert_eq!(
         log.commit(&[(&p.b, EntryBody::ProjectRename { project_name: "x".into() })]),
@@ -556,7 +566,7 @@ fn no_writes_while_rotation_is_required() {
     let p = people();
     let mut log = Log::new(&p);
     log.add(&p.a, &p.b, Role::Reader).unwrap();
-    log.commit(&[(&p.b, EntryBody::MemberRemove { user_id: p.b.id, rotations: vec![] })]).unwrap();
+    log.commit(&[(&p.b, EntryBody::MemberRemove { user_id: p.b.id, devices: vec![], rotations: vec![] })]).unwrap();
     let left = log.state.head().seq;
     let a = Writer::User(p.a.id);
     assert_eq!(log.state.authorize_record(&record(a, ENV, 1, left), &p.a.keys.public()), Err(Error::Integrity));
@@ -699,4 +709,71 @@ fn other_members_replace_their_key_and_wait_for_an_owner() {
     let head = log.state.head().seq;
     assert_eq!(log.state.authorize_record(&record(b, ENV, 2, head), &new.keys.public()), Ok(()));
     assert_eq!(log.state.authorize_record(&record(b, ENV, 2, head), &p.b.keys.public()), Err(Error::Integrity));
+}
+
+#[test]
+fn a_removal_ends_the_machines_that_the_owner_names() {
+    let p = people();
+    let mut log = Log::new(&p);
+    log.commit(&[
+        (&p.a, EntryBody::EnvCreate { env_id: ENV2, env_name: "staging".into() }),
+        (&p.a, EntryBody::Rotate { env_id: ENV2, epoch: 1, reason: RotateReason::Create, key_commitment: [0; 32] }),
+    ])
+    .unwrap();
+    log.add(&p.a, &p.b, Role::Owner).unwrap();
+    let other: Id<Device> = Id::from_bytes([31; 16]);
+    let keys = device_keys();
+    let grant = |device_id, env_id| EntryBody::DeviceGrant {
+        device_id,
+        device_fpr: keys.fingerprint(),
+        env_id,
+        access: Access::ReadWrite,
+    };
+    log.commit(&[(&p.b, grant(DEVICE, ENV)), (&p.b, grant(DEVICE, ENV2)), (&p.a, grant(other, ENV))]).unwrap();
+    let by_whom = |log: &Log| log.state.grants().iter().map(|g| (g.device, g.by)).collect::<Vec<_>>();
+    assert_eq!(by_whom(&log), [(DEVICE, p.b.id), (DEVICE, p.b.id), (other, p.a.id)]);
+    let before = log.state.head().seq;
+
+    let with = |log: &Log, ended: Vec<Id<Device>>| {
+        let mut steps = log.removal(&p.b);
+        if let EntryBody::MemberRemove { devices, .. } = &mut steps[0].1 {
+            *devices = ended;
+        }
+        by(&p.a, steps)
+    };
+    for bad in [vec![DEVICE, DEVICE], vec![Id::from_bytes([32; 16])], vec![other, DEVICE, other]] {
+        assert_eq!(log.commit(&with(&log, bad)), log_err(LogError::Inconsistent));
+    }
+    let leave = EntryBody::MemberRemove { user_id: p.b.id, devices: vec![DEVICE], rotations: vec![] };
+    assert_eq!(log.commit(&[(&p.b, leave)]), log_err(LogError::Inconsistent), "who leaves ends no machine");
+
+    log.commit(&with(&log, vec![DEVICE])).unwrap();
+    assert_eq!(by_whom(&log), [(other, p.a.id)]);
+    let head = log.state.head().seq;
+    let writes = |device, env, epoch, seq| {
+        log.state.authorize_record(&record(Writer::Device(device), env, epoch, seq), &keys).is_ok()
+    };
+    assert!(writes(DEVICE, ENV, 1, before) && writes(DEVICE, ENV2, 1, before), "old records stay valid");
+    assert!(!writes(DEVICE, ENV, 2, head) && !writes(DEVICE, ENV2, 2, head) && writes(other, ENV, 2, head));
+    let back = replay(&log.entries, log.dir.as_slice()).unwrap();
+    assert_eq!((back.head(), back.grants()), (log.state.head(), log.state.grants()));
+
+    log.commit(&[(&p.a, EntryBody::EnvDelete { env_id: ENV2 })]).unwrap();
+    assert_eq!(by_whom(&log), [(other, p.a.id)], "another environment");
+}
+
+#[test]
+fn the_machines_of_a_removal_are_signed() {
+    let p = people();
+    let mut log = Log::new(&p);
+    log.add(&p.a, &p.b, Role::Reader).unwrap();
+    let device_fpr = device_keys().fingerprint();
+    log.commit(&[(&p.a, EntryBody::DeviceGrant { device_id: DEVICE, device_fpr, env_id: ENV, access: Access::Read })])
+        .unwrap();
+    let plain = log.signed(&by(&p.a, log.removal(&p.b)));
+    let mut json = serde_json::to_value(&plain).unwrap();
+    assert!(json[0]["body"].get("devices").is_none());
+    json[0]["body"]["devices"] = serde_json::json!([DEVICE]);
+    let forged: Vec<SignedEntry> = serde_json::from_value(json).unwrap();
+    assert_eq!(log.state.clone().extend(&forged, log.dir.as_slice()), Err(Error::BadSignature));
 }

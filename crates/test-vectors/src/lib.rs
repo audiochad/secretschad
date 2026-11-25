@@ -255,7 +255,8 @@ fn build_log() -> Option<Value> {
     let writer = KeyPair::from_secret_bytes(&seq::<64>(0x80));
     let device = KeyPair::from_secret_bytes(&seq::<64>(0xa0)).public();
     let (a, b): (Id<User>, Id<User>) = (Id::from_bytes(seq::<16>(1)), Id::from_bytes(seq::<16>(2)));
-    let dev: Id<Device> = Id::from_bytes(seq::<16>(6));
+    let kept = KeyPair::from_secret_bytes(&seq::<64>(0xc0)).public();
+    let (dev, kept_dev): (Id<Device>, Id<Device>) = (Id::from_bytes(seq::<16>(6)), Id::from_bytes(seq::<16>(8)));
     let (prod, staging): (Id<Env>, Id<Env>) = (Id::from_bytes(seq::<16>(4)), Id::from_bytes(seq::<16>(7)));
     let nonce = seq::<32>(0xe0);
     let project_id = project_id(&a, &owner.public().fingerprint(), &nonce).ok()?;
@@ -296,13 +297,20 @@ fn build_log() -> Option<Value> {
     )?;
     log.push(&owner, a, EntryBody::EnvCreate { env_id: staging, env_name: "staging".into() })?;
     log.push(&owner, a, rotate(staging, 1, RotateReason::Create))?;
+    let grant = EntryBody::DeviceGrant {
+        device_id: kept_dev,
+        device_fpr: kept.fingerprint(),
+        env_id: staging,
+        access: Access::ReadWrite,
+    };
+    log.push(&owner, a, grant)?;
     let rotations = vec![Rotation { env_id: prod, epoch: 2 }, Rotation { env_id: staging, epoch: 2 }];
-    log.push(&owner, a, EntryBody::MemberRemove { user_id: b, rotations })?;
+    log.push(&owner, a, EntryBody::MemberRemove { user_id: b, devices: vec![dev], rotations })?;
     let pending = log.entries.clone();
     log.push(&owner, a, rotate(prod, 2, RotateReason::Removal))?;
     log.push(&owner, a, rotate(staging, 2, RotateReason::Removal))?;
 
-    let keys: Vec<PublicKeys> = vec![owner.public(), writer.public(), device];
+    let keys: Vec<PublicKeys> = vec![owner.public(), writer.public(), device, kept];
     let state = replay(&log.entries, keys.as_slice()).ok()?;
     let mut forbidden_log = log.entries.get(..4)?.to_vec();
     forbidden_log.push(forbidden);

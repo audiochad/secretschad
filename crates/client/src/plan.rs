@@ -222,14 +222,15 @@ pub fn grant_device<R: CryptoRng, C: Clock>(
 #[derive(Clone, Copy)]
 pub enum Trigger<'a> {
     Manual(&'a Id<Env>),
-    RemoveMember(&'a Id<User>),
+    /// The member, and the machines that lose access with them.
+    RemoveMember(&'a Id<User>, &'a [Id<Device>]),
     RevokeGrant(&'a Id<Device>, &'a Id<Env>),
 }
 
 pub fn affected(project: &Project, trigger: Trigger<'_>) -> Vec<Id<Env>> {
     match trigger {
         Trigger::Manual(env) | Trigger::RevokeGrant(_, env) => vec![*env],
-        Trigger::RemoveMember(_) => {
+        Trigger::RemoveMember(..) => {
             project.state.envs().iter().filter(|e| e.status != EnvStatus::Deleted).map(|e| e.id).collect()
         }
     }
@@ -252,8 +253,9 @@ pub fn rotate<R: CryptoRng, C: Clock>(
     let rotations: Vec<Rotation> = keys.iter().map(|f| Rotation { env_id: f.env, epoch: f.epoch }).collect();
     let (mut bodies, reason) = match trigger {
         Trigger::Manual(_) => (Vec::new(), RotateReason::Manual),
-        Trigger::RemoveMember(user) => {
-            (vec![EntryBody::MemberRemove { user_id: *user, rotations }], RotateReason::Removal)
+        Trigger::RemoveMember(user, devices) => {
+            let devices = devices.to_vec();
+            (vec![EntryBody::MemberRemove { user_id: *user, devices, rotations }], RotateReason::Removal)
         }
         Trigger::RevokeGrant(device, env) => {
             (vec![EntryBody::DeviceUngrant { device_id: *device, env_id: *env, rotations }], RotateReason::Removal)

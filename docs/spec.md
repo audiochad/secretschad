@@ -34,6 +34,12 @@ The key words MUST, MUST NOT, SHOULD, SHOULD NOT and MAY are used as described i
 
 ## 1. Goals and non-goals
 
+### Purpose
+
+**Programs get their secrets from a server that cannot read them.** People share projects, machines get only the
+environments that an owner gave them, and the server can neither read a secret nor give access. A feature that needs the
+server to read a secret does not belong here.
+
 ### Goals
 
 1. **End-to-end encryption.** Only clients (CLI, web app) see plaintext secret values. The server, its database, its
@@ -56,7 +62,8 @@ The key words MUST, MUST NOT, SHOULD, SHOULD NOT and MAY are used as described i
 
 ### Non-goals (v1)
 
-- Dynamic secrets (generated database credentials, cloud STS credentials).
+- Credentials that the server makes or rotates (database users, cloud STS credentials). The server would need admin rights
+  at the other system, and would see each credential. A client can make a value and store it, as any other value.
 - Secret values larger than 64 KiB, or binary files. (Encode them as base64 text if you must.)
 - Hiding project names, environment names, user handles, or the number and sizes of secrets from the server. (Secret
   names and values are encrypted; see [§5.6](#56-secret-names-and-values).)
@@ -427,7 +434,7 @@ Entry types and bodies:
 | `genesis` | `project_name`, creator `user_id`, creator `identity_fpr`, `nonce` (32 random bytes) | Any user (creates the project) |
 | `member_add` | `user_id`, `identity_fpr`, `role` | Owner |
 | `member_role` | `user_id`, `role` | Owner (an owner may not demote the last owner) |
-| `member_remove` | `user_id`, `rotations` (see below) | Owner (another member); or the member itself (leave). Never the last owner. |
+| `member_remove` | `user_id`, `devices` (absent if empty), `rotations` (see below) | Owner (another member); or the member itself (leave). Never the last owner. |
 | `member_rekey` | `user_id`, `identity_fpr`, `rotations` | The member itself, signed with the old identity key ([§9.6](#96-account-reset)) |
 | `env_create` | `env_id`, `env_name` | Owner |
 | `env_rename` | `env_id`, `env_name` | Owner |
@@ -454,6 +461,9 @@ were created, each with the epoch after the current one:
 - `device_ungrant`: that environment.
 - A member leaves: `rotations` is empty. The leaving member cannot rotate for the others, so every environment becomes
   `rotation_required` until an owner appends a `manual` rotation for it (see [§9.4](#94-removal-and-mandatory-rotation)).
+
+`devices` lists the machine devices that lose every grant in this project together with the member, each once, each with a
+grant. A member who leaves lists none. An empty list is absent from the signed JSON.
 
 A removal entry with non-empty `rotations` must be followed directly, in the same request, by one `rotate` entry per
 listed rotation, in the same order, with `reason: "removal"`, by the same author. An `env_create` must be followed
@@ -808,6 +818,13 @@ change MUST rotate the keys it affects, **in the same request**:
 4. It appends the removal entry (with `rotations`) and the `rotate` entries.
 5. The server commits all of it in one transaction, or nothing.
 
+A machine device does not follow the person who approved it: it keeps its grants until an owner ends them. A removed owner
+can therefore still hold the key of a machine. So when an owner removes a member, the client MUST show the machine devices
+of the project with the owner who signed each grant (the `author` of the `device_grant` entry), and let the owner choose
+which to end in the same `member_remove` (`devices`). It preselects those that the removed member approved. Device names
+come from the server and are not signed; the client shows the fingerprint too. The machine list of a project marks a grant
+whose author is no longer an owner.
+
 Affected environments:
 
 | Removal | Rotated |
@@ -971,7 +988,7 @@ Projects:
 | `GET /v1/projects/{p}/keys` | Every public key set the log pins (members, past members, devices), to verify the log |
 | `GET /v1/projects/{p}/people` | User ID, handle and display name of members and past members (users only). Names only: the log pins the keys |
 | `GET /v1/projects/{p}/wraps?env=` | EK wraps for the caller |
-| `GET /v1/projects/{p}/devices` | Machine devices with grants (owners) |
+| `GET /v1/projects/{p}/devices` | Machine devices with grants: ID, name, fingerprint (owners) |
 | `GET /v1/projects/{p}/audit?cursor=` | Audit log (owners) |
 | `GET /v1/projects/{p}/pending` | Environments that wait for a rotation (members) |
 
@@ -1143,7 +1160,7 @@ When `SECRETS_DEVICE` is set, the CLI uses that credential and ignores the devic
 | `secrets-chad project create NAME[/ENV]` / `ls` / `rename` (**planned**) | Projects. |
 | `secrets-chad env create NAME` / `ls` / `rename`, `rm` (**planned**) | Environments. |
 | `secrets-chad share @handle --role owner\|writer\|reader` | Add a member ([§9.2](#92-share-a-project-with-a-user)). |
-| `secrets-chad unshare @handle` | Remove a member, with rotation. |
+| `secrets-chad unshare @handle [--revoke MACHINE[,M2] \| --keep-machines]` | Remove a member, with rotation. At a terminal, it shows the machines and asks which to revoke too. Otherwise it refuses if the member approved machines and neither option is given. |
 | `secrets-chad approve USER_CODE` | Prints where to approve: a device has no passkey, so it cannot approve another one. |
 | `secrets-chad generate NAME [--kind alnum\|hex\|base64url] [--length N] [--overwrite]` | Creates a random value and stores it without showing it. |
 | `secrets-chad request NAME… [--no-wait] [--timeout S]` | Prints a web app link where a person enters the values, and waits for them. |

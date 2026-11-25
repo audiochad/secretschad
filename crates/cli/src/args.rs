@@ -161,7 +161,15 @@ pub enum Command {
         role: RoleArg,
     },
     /// Remove a member and rotate keys
-    Unshare { handle: String },
+    Unshare {
+        handle: String,
+        /// Revoke these machines too: a name or an ID
+        #[arg(long, value_name = "MACHINE", value_delimiter = ',')]
+        revoke: Vec<String>,
+        /// Let every machine keep its access
+        #[arg(long, conflicts_with = "revoke")]
+        keep_machines: bool,
+    },
     /// Rotate the keys of an environment
     Rotate {
         #[arg(long)]

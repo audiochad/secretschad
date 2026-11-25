@@ -196,7 +196,11 @@ fn secret_writes_follow_roles_epochs_and_versions() {
 
 fn removal(w: &World, who: &Person, with_records: impl Fn(u64) -> Vec<Record>) -> Result<(), AppError> {
     let bodies = vec![
-        EntryBody::MemberRemove { user_id: who.id, rotations: vec![Rotation { env_id: ENV, epoch: 2 }] },
+        EntryBody::MemberRemove {
+            user_id: who.id,
+            devices: vec![],
+            rotations: vec![Rotation { env_id: ENV, epoch: 2 }],
+        },
         EntryBody::Rotate {
             env_id: ENV,
             epoch: 2,
@@ -236,7 +240,11 @@ fn removal_must_reencrypt_every_secret_and_cut_access() {
     assert_eq!(removal(&w, &w.bob, |s| vec![at2(1, &a1, "A", s), at2(1, &a1, "A", s)]), Err(AppError::Records));
     assert_eq!(removal(&w, &w.bob, |s| vec![at2(1, &a1, "A", s), at2(2, &b1, "B", s - 1)]), Err(AppError::Records));
     let bodies = vec![
-        EntryBody::MemberRemove { user_id: w.bob.id, rotations: vec![Rotation { env_id: ENV, epoch: 2 }] },
+        EntryBody::MemberRemove {
+            user_id: w.bob.id,
+            devices: vec![],
+            rotations: vec![Rotation { env_id: ENV, epoch: 2 }],
+        },
         EntryBody::Rotate {
             env_id: ENV,
             epoch: 2,
@@ -265,7 +273,8 @@ fn leaving_blocks_writes_until_an_owner_rotates() {
     let w = world();
     w.create();
     w.add(&w.bob, Role::Writer);
-    w.append(&w.bob, vec![EntryBody::MemberRemove { user_id: w.bob.id, rotations: vec![] }], &[], &[]).unwrap();
+    w.append(&w.bob, vec![EntryBody::MemberRemove { user_id: w.bob.id, devices: vec![], rotations: vec![] }], &[], &[])
+        .unwrap();
     let r = w.rec(&w.owner, 1, 1, None, "A");
     assert_eq!(w.write(&w.owner.principal(), &[r]), Err(AppError::Forbidden));
     let rotate = EntryBody::Rotate {

@@ -6,6 +6,7 @@ mod dotenv;
 mod error;
 mod export;
 mod files;
+mod machines;
 mod show;
 mod target;
 

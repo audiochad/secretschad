@@ -89,6 +89,9 @@ pub enum EntryBody {
     },
     MemberRemove {
         user_id: Id<User>,
+        /// Machines that lose every grant in this project with the member.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        devices: Vec<Id<Device>>,
         rotations: Vec<Rotation>,
     },
     MemberRekey {
@@ -238,6 +241,8 @@ pub struct Grant {
     pub fpr: Fingerprint,
     pub env: Id<Env>,
     pub access: Access,
+    /// The owner who signed it.
+    pub by: Id<User>,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -484,7 +489,9 @@ impl ProjectState {
                 self.member_add(seq, user_id, identity_fpr, *role)?;
             }
             EntryBody::MemberRole { user_id, role } => self.member_role(seq, user_id, *role)?,
-            EntryBody::MemberRemove { user_id, rotations } => self.member_remove(seq, &author, user_id, rotations)?,
+            EntryBody::MemberRemove { user_id, devices, rotations } => {
+                self.member_remove(seq, &author, user_id, devices, rotations)?;
+            }
             EntryBody::MemberRekey { user_id, identity_fpr, rotations } => {
                 self.member_rekey(seq, &author, user_id, identity_fpr, rotations)?;
             }
@@ -492,7 +499,8 @@ impl ProjectState {
             EntryBody::EnvRename { env_id, env_name } => self.env_rename(env_id, env_name)?,
             EntryBody::EnvDelete { env_id } => self.env_delete(seq, env_id)?,
             EntryBody::DeviceGrant { device_id, device_fpr, env_id, access } => {
-                self.device_grant(seq, Grant { device: *device_id, fpr: *device_fpr, env: *env_id, access: *access })?;
+                let (device, fpr, env, access, by) = (*device_id, *device_fpr, *env_id, *access, e.author);
+                self.device_grant(seq, Grant { device, fpr, env, access, by })?;
             }
             EntryBody::DeviceUngrant { device_id, env_id, rotations } => {
                 self.device_ungrant(seq, &e.author, device_id, env_id, rotations)?;
@@ -542,6 +550,7 @@ impl ProjectState {
         seq: u64,
         author: &Member,
         user: &Id<User>,
+        devices: &[Id<Device>],
         rotations: &[Rotation],
     ) -> Result<(), Error> {
         let leave = *user == author.user;
@@ -551,10 +560,15 @@ impl ProjectState {
         check(target.role != Role::Owner || self.owners() > 1, LogError::LastOwner)?;
         let live = self.live_envs();
         if leave {
-            check(rotations.is_empty(), LogError::Inconsistent)?;
+            check(rotations.is_empty() && devices.is_empty(), LogError::Inconsistent)?;
             self.require_rotation(seq, &live);
         } else {
+            let once = |(n, d): (usize, &Id<Device>)| devices.iter().position(|x| x == d) == Some(n);
+            let granted = |d: &Id<Device>| self.grants.iter().any(|g| g.device == *d);
+            let valid = devices.iter().all(granted) && devices.iter().enumerate().all(once);
+            check(valid, LogError::Inconsistent)?;
             self.start_removal(seq, author.user, rotations, &live)?;
+            self.end_grants(seq, |g| devices.contains(&g.device));
         }
         self.members.remove(i);
         self.access.push(AccessEvent { seq, writer: Writer::User(*user), env: None, fpr: target.fpr, write: false });
@@ -563,6 +577,18 @@ impl ProjectState {
 
     fn live_envs(&self) -> Vec<usize> {
         (0..self.envs.len()).filter(|&j| self.envs.get(j).is_some_and(Environment::live)).collect()
+    }
+
+    fn end_grants(&mut self, seq: u64, ends: impl Fn(&Grant) -> bool) {
+        let ended = self.grants.iter().filter(|g| ends(g)).map(|g| AccessEvent {
+            seq,
+            writer: Writer::Device(g.device),
+            env: Some(g.env),
+            fpr: g.fpr,
+            write: false,
+        });
+        self.access.extend(ended);
+        self.grants.retain(|g| !ends(g));
     }
 
     fn require_rotation(&mut self, seq: u64, live: &[usize]) {
@@ -626,16 +652,7 @@ impl ProjectState {
             x.status = EnvStatus::Deleted;
         }
         self.env_event(seq, i, false);
-        for g in self.grants.iter().filter(|g| g.env == *env) {
-            self.access.push(AccessEvent {
-                seq,
-                writer: Writer::Device(g.device),
-                env: Some(g.env),
-                fpr: g.fpr,
-                write: false,
-            });
-        }
-        self.grants.retain(|g| g.env != *env);
+        self.end_grants(seq, |g| g.env == *env);
         Ok(())
     }
 
@@ -658,17 +675,11 @@ impl ProjectState {
         env: &Id<Env>,
         rotations: &[Rotation],
     ) -> Result<(), Error> {
-        let g = self.grants.iter().position(|g| g.device == *device && g.env == *env).ok_or(LogError::Inconsistent)?;
+        let this = |g: &Grant| g.device == *device && g.env == *env;
+        check(self.grants.iter().any(this), LogError::Inconsistent)?;
         let i = self.env_index(env)?;
         self.start_removal(seq, *author, rotations, &[i])?;
-        let removed = self.grants.remove(g);
-        self.access.push(AccessEvent {
-            seq,
-            writer: Writer::Device(*device),
-            env: Some(*env),
-            fpr: removed.fpr,
-            write: false,
-        });
+        self.end_grants(seq, this);
         Ok(())
     }
 

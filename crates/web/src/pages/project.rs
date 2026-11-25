@@ -3,8 +3,8 @@ use std::rc::Rc;
 
 use leptos::prelude::*;
 use secrets_client::plan::Trigger;
-use secrets_client::{Error, Secret, Workspace};
-use secrets_core::id::{Env, Id, Project as ProjectKind, User};
+use secrets_client::{Error, Machine, Secret, Workspace, machines};
+use secrets_core::id::{Device, Env, Id, Project as ProjectKind, User};
 use secrets_core::log::{EnvStatus, Environment, Role};
 use secrets_core::record::Writer;
 
@@ -40,6 +40,7 @@ pub struct Loaded {
     ws: Workspace,
     people: BTreeMap<Id<User>, String>,
     pending: Vec<Id<Env>>,
+    machines: Vec<Machine>,
     me: Id<User>,
     env: Option<Id<Env>>,
     secrets: Vec<Secret>,
@@ -71,6 +72,14 @@ impl Loaded {
         self.people.get(id).map_or_else(|| id.to_string(), |h| format!("@{h}"))
     }
 
+    fn people_of(&self, ids: &[Id<User>]) -> String {
+        ids.iter().map(|u| self.person(u)).collect::<Vec<_>>().join(", ")
+    }
+
+    fn machine(&self, id: &Id<Device>) -> String {
+        self.machines.iter().find(|m| m.device == *id).map_or_else(|| id.to_string(), |m| m.name.clone())
+    }
+
     fn writer(&self, w: &Writer) -> String {
         match w {
             Writer::User(u) => self.person(u),
@@ -92,6 +101,10 @@ async fn load(login: &mut Login, ctx: Ctx, id: &Id<ProjectKind>, env: Option<Id<
     let people: BTreeMap<_, _> = login.api.people(id).await?.into_iter().map(|p| (p.user_id, p.handle)).collect();
     let pending = login.api.pending_rotations(id).await?;
     let me = *login.user();
+    let state = &ws.project.state;
+    let owner = state.member(&me).is_some_and(|m| m.role == Role::Owner);
+    let named = if owner && !state.grants().is_empty() { login.api.machines(id).await? } else { Vec::new() };
+    let machines = machines(state, &named);
     for r in ws.project.rekeyed.iter().filter(|r| r.user != me) {
         let who = people.get(&r.user).map_or_else(|| r.user.to_string(), |h| format!("@{h}"));
         ctx.notices.update(|n| {
@@ -101,7 +114,6 @@ async fn load(login: &mut Login, ctx: Ctx, id: &Id<ProjectKind>, env: Option<Id<
             ));
         });
     }
-    let state = &ws.project.state;
     let live = |e: &Id<Env>| state.env(e).is_some_and(|e| e.status != EnvStatus::Deleted);
     let first = state.envs().iter().find(|e| e.status != EnvStatus::Deleted).map(|e| e.id);
     let env = env.filter(live).or(first);
@@ -109,7 +121,7 @@ async fn load(login: &mut Login, ctx: Ctx, id: &Id<ProjectKind>, env: Option<Id<
         Some(env) => login.api.secrets(&ws.project, env, &ws.keys, &mut login.pins).await?,
         None => Vec::new(),
     };
-    Ok(Loaded { ws, people, pending, me, env, secrets })
+    Ok(Loaded { ws, people, pending, machines, me, env, secrets })
 }
 
 #[derive(Clone, Copy)]

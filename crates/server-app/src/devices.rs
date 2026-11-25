@@ -1,3 +1,4 @@
+use std::collections::BTreeSet;
 use std::net::IpAddr;
 
 use auth_chad_core::encoding::unb64_array;
@@ -10,7 +11,7 @@ use secrets_core::encoding::b64_encode;
 use secrets_core::fingerprint::Fingerprint;
 use secrets_core::id::{Device, Env, Id, Project, User};
 use secrets_core::keys::{EncryptionPublic, PublicKeys, VerifyingKey};
-use secrets_core::log::{Access, EntryBody, Head, Role, SignedEntry};
+use secrets_core::log::{Access, EntryBody, Head, ProjectState, Role, SignedEntry};
 use secrets_core::ports::UnixTime;
 use secrets_core::wrap::Sealed;
 use serde::{Deserialize, Serialize};
@@ -196,11 +197,11 @@ impl<P: Ports> App<P> {
         })
     }
 
-    pub(crate) async fn require_owner(&self, caller: &Caller, project: &Id<Project>) -> Result<(), AppError> {
+    pub(crate) async fn require_owner(&self, caller: &Caller, project: &Id<Project>) -> Result<ProjectState, AppError> {
         let loaded = self.load(project, &caller.principal()).await?;
         let Principal::User(u) = caller.principal() else { return Err(AppError::Forbidden) };
         match loaded.state.member(&u) {
-            Some(m) if m.role == Role::Owner => Ok(()),
+            Some(m) if m.role == Role::Owner => Ok(loaded.state),
             _ => Err(AppError::Forbidden),
         }
     }
@@ -304,6 +305,19 @@ impl<P: Ports> App<P> {
             rows.into_iter().filter(|d| d.kind == DeviceKind::User).map(record).collect::<Result<_, _>>()?;
         list.sort_unstable_by_key(|d| (d.created, d.id));
         Ok(list)
+    }
+
+    /// The machines with a grant in this project, for its owners.
+    pub async fn project_devices(&self, caller: &Caller, project: &Id<Project>) -> Result<Vec<DeviceRecord>, AppError> {
+        let state = self.require_owner(caller, project).await?;
+        let ids: BTreeSet<Id<Device>> = state.grants().iter().map(|g| g.device).collect();
+        let mut out = Vec::with_capacity(ids.len());
+        for id in ids {
+            if let Some(row) = self.device_row(&id).await? {
+                out.push(record(row)?);
+            }
+        }
+        Ok(out)
     }
 
     pub async fn revoke_my_device(

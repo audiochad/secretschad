@@ -23,7 +23,10 @@ fn describe(d: &Loaded, body: &EntryBody) -> String {
             format!("Added {} as {} with identity {identity_fpr}", d.person(user_id), role_name(*role))
         }
         EntryBody::MemberRole { user_id, role } => format!("Made {} {}", d.person(user_id), role_name(*role)),
-        EntryBody::MemberRemove { user_id, .. } => format!("Removed {}", d.person(user_id)),
+        EntryBody::MemberRemove { user_id, devices, .. } => {
+            let machines: Vec<String> = devices.iter().map(|m| format!(", and the machine {m}")).collect();
+            format!("Removed {}{}", d.person(user_id), machines.concat())
+        }
         EntryBody::MemberRekey { user_id, identity_fpr, .. } => {
             format!("{} replaced their identity key with {identity_fpr}", d.person(user_id))
         }

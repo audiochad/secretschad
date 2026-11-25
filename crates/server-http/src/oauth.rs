@@ -12,7 +12,9 @@ use secrets_api::{
     EnvRefDto, MeKeysResponse, OAuthErrorResponse, PublicKeysDto, RotationsResponse, ScopeDto, TokenResponse,
 };
 use secrets_core::id::Id;
-use secrets_server_app::{App, AppError, AuthorizationRequest, Conflict, DeviceOwner, Grant, Ports, Scope, Wrap};
+use secrets_server_app::{
+    App, AppError, AuthorizationRequest, Conflict, DeviceOwner, DeviceRecord, Grant, Ports, Scope, Wrap,
+};
 use serde::Deserialize;
 
 use crate::Fail;
@@ -195,19 +197,29 @@ pub async fn me_keys<P: Ports>(State(s): St<P>, Authed(caller): Authed) -> Resul
     Ok(Json(MeKeysResponse { device_id: me.device.id, device_name: me.device.name, user_id, envelope: me.envelope }))
 }
 
+fn device(d: DeviceRecord) -> DeviceDto {
+    DeviceDto {
+        device_id: d.id,
+        device_name: d.name,
+        fingerprint: d.fpr.display().as_str().into(),
+        created: d.created.0,
+        revoked: d.revoked,
+    }
+}
+
 pub async fn devices<P: Ports>(State(s): St<P>, Authed(caller): Authed) -> Result<Json<DevicesResponse>, ApiError> {
     let list = s.my_devices(&caller).await.map_err(|e| s.fail(e))?;
-    let devices = list
-        .into_iter()
-        .map(|d| DeviceDto {
-            device_id: d.id,
-            device_name: d.name,
-            fingerprint: d.fpr.display().as_str().into(),
-            created: d.created.0,
-            revoked: d.revoked,
-        })
-        .collect();
-    Ok(Json(DevicesResponse { devices }))
+    Ok(Json(DevicesResponse { devices: list.into_iter().map(device).collect() }))
+}
+
+pub async fn project_devices<P: Ports>(
+    State(s): St<P>,
+    Authed(caller): Authed,
+    Path(project): Path<String>,
+) -> Result<Json<DevicesResponse>, ApiError> {
+    let project = id(&s, &project)?;
+    let list = s.project_devices(&caller, &project).await.map_err(|e| s.fail(e))?;
+    Ok(Json(DevicesResponse { devices: list.into_iter().map(device).collect() }))
 }
 
 pub async fn revoke_device<P: Ports>(

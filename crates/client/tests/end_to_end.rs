@@ -239,7 +239,7 @@ fn two_users_share_and_remove_with_rotation() {
         a.set(&id, &env, &[("DB", Some("back"))]).await.unwrap();
 
         let (before, old_keys) = b.open(&id).await.unwrap();
-        a.rotate(&id, Trigger::RemoveMember(&pb.id)).await.unwrap();
+        a.rotate(&id, Trigger::RemoveMember(&pb.id, &[])).await.unwrap();
         assert!(matches!(b.open(&id).await, Err(Error::Status { status: 404, .. })));
         assert_eq!(a.pairs(&id, &env).await.unwrap(), vec![pair("API", "three"), pair("DB", "back")]);
         let after = a.read(&id, &env).await.unwrap();
@@ -259,7 +259,7 @@ fn leaving_blocks_writes_until_rotation() {
         a.share(&id, &pb, Role::Reader).await.unwrap();
         assert!(matches!(b.set(&id, &env, &[("A", Some("2"))]).await, Err(Error::Status { status: 403, .. })));
         let (project, _) = b.open(&id).await.unwrap();
-        let leave = EntryBody::MemberRemove { user_id: pb.id, rotations: vec![] };
+        let leave = EntryBody::MemberRemove { user_id: pb.id, devices: vec![], rotations: vec![] };
         let req = plan::change(&w.clock, Owner::of(&b.identity).unwrap(), &project, leave).unwrap();
         b.api.append(&project, &req).await.unwrap();
         assert_eq!(a.set(&id, &env, &[("A", Some("2"))]).await, Err(Error::RotationRequired));
@@ -432,6 +432,85 @@ fn an_approver_chooses_twenty_environments_at_most() {
                 plan::grant_device(&mut a.api.rng(), &w.clock, owner, opened, &view.device_id, &keys, some).unwrap();
             assert_eq!(a.api.approve_machine_device(&code, req).await.is_ok(), works, "{count}");
         }
+    });
+}
+
+async fn machine(w: &World, owner: &mut User, id: &Id<ProjectKind>, env: &Id<Env>) -> (Id<Device>, User) {
+    let (mut api, pending) = w.device("machine").await;
+    let code = pending.authorization.user_code.clone();
+    let (view, keys) = owner.api.device_request(&code).await.unwrap();
+    let (project, env_keys) = owner.open(id).await.unwrap();
+    let opened = Opened { project: &project, env_keys: &env_keys };
+    let signer = Owner::of(&owner.identity).unwrap();
+    let envs = [(*env, Access::Read)];
+    let req =
+        plan::grant_device(&mut owner.api.rng(), &w.clock, signer, opened, &view.device_id, &keys, &envs).unwrap();
+    owner.api.approve_machine_device(&code, req).await.unwrap();
+    let Ok(Poll::Done(device)) = api.poll_login(&pending).await else { unreachable!() };
+    let session = api.open_session(&api.credential(pending, device)).await.unwrap();
+    (device, User { api, identity: session.identity, pins: Pins::default() })
+}
+
+#[test]
+fn an_owner_removes_a_member_and_the_machines_they_choose() {
+    run(async {
+        let w = world();
+        let (pa, pb, pc) = (Person::new(1), Person::new(2), Person::new(3));
+        let (mut a, mut b, mut c) = (w.user(&pa).await, w.user(&pb).await, w.user(&pc).await);
+        let (id, env) = a.new_project().await;
+        a.set(&id, &env, &[("A", Some("1"))]).await.unwrap();
+        a.share(&id, &pb, Role::Owner).await.unwrap();
+        a.share(&id, &pc, Role::Writer).await.unwrap();
+        let (first, mut ended) = machine(&w, &mut b, &id, &env).await;
+        let (second, mut kept) = machine(&w, &mut b, &id, &env).await;
+        let (third, mut own) = machine(&w, &mut a, &id, &env).await;
+
+        let named = a.api.machines(&id).await.unwrap();
+        assert!(named.iter().all(|d| d.device_name == "laptop") && named.len() == 3);
+        for other in [&mut c, &mut own] {
+            assert!(matches!(other.api.machines(&id).await, Err(Error::Status { status: 403, .. })));
+        }
+        let (project, _) = a.open(&id).await.unwrap();
+        let made = plan::create_env(&mut a.api.rng(), &w.clock, Owner::of(&a.identity).unwrap(), &project, "staging");
+        let (staging, req) = made.unwrap();
+        a.api.append(&project, &req).await.unwrap();
+        for (owner, device, machine) in [(&mut a, third, &own), (&mut b, second, &kept)] {
+            let (project, env_keys) = owner.open(&id).await.unwrap();
+            let opened = Opened { project: &project, env_keys: &env_keys };
+            let (signer, keys) = (Owner::of(&owner.identity).unwrap(), machine.identity.keys().public());
+            let envs = [(staging, Access::ReadWrite)];
+            let req =
+                plan::grant_device(&mut owner.api.rng(), &w.clock, signer, opened, &device, &keys, &envs).unwrap();
+            owner.api.append(&project, &req).await.unwrap();
+        }
+        let (project, _) = a.open(&id).await.unwrap();
+        let list = secrets_client::machines(&project.state, &named);
+        let found: Vec<_> = list.iter().map(|m| (m.device, m.by.clone(), m.grants.clone())).collect();
+        let grants = vec![(env, Access::Read)];
+        let both = vec![(env, Access::Read), (staging, Access::ReadWrite)];
+        assert_eq!(
+            found,
+            [(first, vec![pb.id], grants), (second, vec![pb.id], both.clone()), (third, vec![pa.id], both)]
+        );
+        assert!(list[0].approved_by(&pb.id) && !list[2].approved_by(&pb.id));
+        assert_eq!(secrets_client::machines(&project.state, &[])[0].name, first.to_string());
+
+        let stranger: Id<Device> = Id::from_bytes([77; 16]);
+        assert!(a.rotate(&id, Trigger::RemoveMember(&pb.id, &[stranger])).await.is_err());
+        a.rotate(&id, Trigger::RemoveMember(&pb.id, &[first])).await.unwrap();
+        a.set(&id, &env, &[("A", Some("2"))]).await.unwrap();
+        assert!(matches!(b.open(&id).await, Err(Error::Status { status: 404, .. })));
+        assert!(matches!(ended.open(&id).await, Err(Error::Status { status: 404, .. })));
+        assert_eq!(ended.api.project_ids().await.unwrap(), []);
+        for reader in [&mut kept, &mut own, &mut c] {
+            assert_eq!(reader.pairs(&id, &env).await.unwrap(), vec![pair("A", "2")]);
+        }
+        let left: Vec<_> = a.api.machines(&id).await.unwrap().iter().map(|d| d.device_id).collect();
+        assert!(left.len() == 2 && !left.contains(&first));
+        a.rotate(&id, Trigger::RevokeGrant(&second, &env)).await.unwrap();
+        assert!(kept.read(&id, &env).await.is_err() && kept.read(&id, &staging).await.is_ok());
+        a.rotate(&id, Trigger::RevokeGrant(&second, &staging)).await.unwrap();
+        assert!(kept.open(&id).await.is_err());
     });
 }
 
@@ -1108,7 +1187,7 @@ fn the_audit_log_shows_reads_and_changes_to_owners_only() {
         let mut c = w.user(&Person::new(3)).await;
         assert!(matches!(c.api.audit(&id, None).await, Err(Error::Status { status: 404, .. })));
 
-        a.rotate(&id, Trigger::RemoveMember(&pb.id)).await.unwrap();
+        a.rotate(&id, Trigger::RemoveMember(&pb.id, &[])).await.unwrap();
         let rows = a.audit(&id).await;
         assert_eq!(actions(&rows)[..2], ["rotate", "member_remove"], "no row per re-encrypted secret");
         let shown = serde_json::to_string(&rows).unwrap();
@@ -1391,7 +1470,7 @@ fn members_see_the_people_of_a_project() {
         let ws = u.api.open(&id, &u.identity, &mut u.pins).await.unwrap();
         u.api.set(&ws, &u.identity, &stage, &[], &[("A", Some("1"))]).await.unwrap();
         assert_eq!(u.api.log(&ws.project).await.unwrap().len() as u64, ws.project.state.head().seq);
-        u.api.rotate(&ws, &u.identity, Trigger::RemoveMember(&found.user.user_id), &mut u.pins).await.unwrap();
+        u.api.rotate(&ws, &u.identity, Trigger::RemoveMember(&found.user.user_id, &[]), &mut u.pins).await.unwrap();
         assert_eq!(u.pairs(&id, &stage).await.unwrap(), vec![pair("A", "1")]);
         assert_eq!(handles(u.api.people(&id).await.unwrap()), ["bob", "jane"], "the log still names bob");
         assert!(matches!(bob.user.api.people(&id).await, Err(Error::Status { status: 404, .. })));

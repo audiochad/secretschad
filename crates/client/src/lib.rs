@@ -1,6 +1,7 @@
 pub mod accounts;
 pub mod api;
 mod error;
+mod machines;
 mod pins;
 pub mod plan;
 pub mod ports;
@@ -10,6 +11,7 @@ mod workspace;
 
 pub use api::{Api, discover};
 pub use error::Error;
+pub use machines::{Machine, machines};
 pub use pins::{Pins, SecretPin};
 pub use plan::Opened;
 pub use ports::{Entropy, EntropyRng, Http, Request, Response};
