@@ -8,19 +8,21 @@ use secrets_client::plan::Trigger;
 use secrets_client::{Api, DeviceCredential, DeviceParams, Identity, Pins, Poll, Secret, Session, Workspace};
 use secrets_core::fingerprint::Fingerprint;
 use secrets_core::id::{Device, Env, Id, Project as ProjectKind};
-use secrets_core::log::{EnvStatus, Role};
+use secrets_core::log::{Access, EnvStatus, Role};
 use secrets_core::ports::{Clock, UnixTime};
 use secrets_core::record::{Writer, validate_name};
 use secrets_core::time::rfc3339;
 use zeroize::Zeroizing;
 
-use crate::adapters::{Net, OsEntropy, SystemClock};
+use crate::adapters::{Net, OsEntropy, SystemBrowser, SystemClock};
 use crate::agent;
 use crate::args::{AccessArg, Cli, Command, DeviceCommand, EnvCommand, Kind, ProjectCommand, RoleArg, Select};
 use crate::dotenv;
 use crate::error::Failure;
 use crate::export::{self, Format};
 use crate::files::{self, HostConfig, PROJECT_FILE, ProjectFile, Store};
+use crate::show::{self, Screen};
+use crate::target::{self, Conflict, Level};
 
 type Result<T> = std::result::Result<T, Failure>;
 type CliApi = Api<Net, SystemClock, OsEntropy>;
@@ -60,18 +62,36 @@ impl<F: Fn(&str) -> Option<String>> Ctx<'_, F> {
             })
     }
 
-    fn pick(&self, flag: Option<&String>, var: &str, file: &str) -> Option<String> {
-        flag.cloned().or_else(|| self.var(var)).or_else(|| Some(file.to_owned()).filter(|v| !v.is_empty()))
+    fn pick(
+        &self,
+        which: for<'a> fn(&[Level<'a>]) -> std::result::Result<Option<&'a str>, Conflict>,
+    ) -> Result<Option<String>> {
+        let vars = (self.var("SECRETS_PROJECT"), self.var("SECRETS_ENV"));
+        let file = |text: &'_ String| Some(text.clone()).filter(|v| !v.is_empty());
+        let files = (file(&self.file.project), file(&self.file.env));
+        let levels = [
+            Level { project: self.cli.project.as_deref(), env: self.cli.env.as_deref() },
+            Level { project: vars.0.as_deref(), env: vars.1.as_deref() },
+            Level { project: files.0.as_deref(), env: files.1.as_deref() },
+        ];
+        let twice = |Conflict| Failure::new(2, "two projects: give --project, or a project in --env, not both");
+        Ok(which(&levels).map_err(twice)?.map(Into::into))
     }
 
     fn project_name(&self) -> Result<String> {
-        self.pick(self.cli.project.as_ref(), "SECRETS_PROJECT", &self.file.project)
-            .ok_or_else(|| Failure::new(2, "no project: use --project, SECRETS_PROJECT, or `secrets-chad init`"))
+        self.pick(target::project)?.ok_or_else(|| {
+            Failure::new(2, "no project: use --env PROJECT/ENV, --project, SECRETS_PROJECT, or `secrets-chad init`")
+        })
     }
 
     fn env_name(&self) -> Result<String> {
-        self.pick(self.cli.env.as_ref(), "SECRETS_ENV", &self.file.env)
-            .ok_or_else(|| Failure::new(2, "no environment: use --env, SECRETS_ENV, or `secrets-chad init`"))
+        self.pick(target::env)?.ok_or_else(|| {
+            Failure::new(2, "no environment: use --env PROJECT/ENV, SECRETS_ENV, or `secrets-chad init`")
+        })
+    }
+
+    fn screen(&self, no_browser: bool) -> Screen {
+        show::screen(self.env, std::io::stderr().is_terminal(), self.agent(), no_browser)
     }
 
     fn credential(&self) -> Result<DeviceCredential> {
@@ -234,23 +254,31 @@ async fn wait(api: &mut CliApi, pending: &secrets_client::PendingLogin) -> Resul
     }
 }
 
-fn announce(pending: &secrets_client::PendingLogin) {
-    let a = &pending.authorization;
-    say(&format!("Open {} and enter the code {}", a.verification_uri, a.user_code));
-    say(&format!("Device fingerprint: {}", pending.fingerprint()));
-    say("Approve only if the browser shows the same fingerprint. Waiting...");
+fn announce(started: &Started, screen: Screen) {
+    let Started { pending, web, .. } = started;
+    let fingerprint = pending.fingerprint().to_string();
+    let mut out = std::io::stderr();
+    show::announce(&mut out, &SystemBrowser, &pending.authorization, &fingerprint, web, screen).ok();
 }
 
 fn client_info() -> String {
     format!("secrets-chad/{} {}-{}", env!("CARGO_PKG_VERSION"), std::env::consts::OS, std::env::consts::ARCH)
 }
 
-async fn begin(host: &str, scope: &str, name: &str) -> Result<(CliApi, secrets_client::PendingLogin)> {
+struct Started {
+    api: CliApi,
+    pending: secrets_client::PendingLogin,
+    web: String,
+}
+
+async fn begin(host: &str, scope: &str, name: &str) -> Result<Started> {
     let net = Net::new();
     let doc = secrets_client::discover(&net, host).await?;
     let info = client_info();
     let params = DeviceParams { scope, name, client_info: &info };
-    Ok(Api::begin_login(net, SystemClock, OsEntropy, doc.issuer.into_owned(), params).await?)
+    let web = doc.web_app.into_owned();
+    let (api, pending) = Api::begin_login(net, SystemClock, OsEntropy, doc.issuer.into_owned(), params).await?;
+    Ok(Started { api, pending, web })
 }
 
 fn check_identity(received: &Fingerprint) -> Result<()> {
@@ -274,11 +302,12 @@ fn check_identity(received: &Fingerprint) -> Result<()> {
     ))
 }
 
-async fn login<F: Fn(&str) -> Option<String>>(ctx: &Ctx<'_, F>, name: Option<&str>) -> Result<()> {
+async fn login<F: Fn(&str) -> Option<String>>(ctx: &Ctx<'_, F>, name: Option<&str>, no_browser: bool) -> Result<()> {
     let host = ctx.host()?;
     let fallback = ctx.var("HOSTNAME").unwrap_or_else(|| "device".into());
-    let (mut api, pending) = begin(&host, "user", name.unwrap_or(&fallback)).await?;
-    announce(&pending);
+    let started = begin(&host, "user", name.unwrap_or(&fallback)).await?;
+    announce(&started, ctx.screen(no_browser));
+    let Started { mut api, pending, .. } = started;
     let device = wait(&mut api, &pending).await?;
     let credential = api.credential(pending, device);
     let session = api.open_session(&credential).await?;
@@ -297,31 +326,82 @@ async fn login<F: Fn(&str) -> Option<String>>(ctx: &Ctx<'_, F>, name: Option<&st
     Ok(())
 }
 
-async fn enroll<F: Fn(&str) -> Option<String>>(
+/// IDs need no login. Names need one, to look them up.
+async fn wanted<F: Fn(&str) -> Option<String>>(
     ctx: &Ctx<'_, F>,
-    name: &str,
-    access: AccessArg,
-    out: Option<&Path>,
-) -> Result<()> {
-    let need = |what| Failure::new(2, format!("device enroll needs the {what} ID (a machine cannot look up names)"));
-    let project = Id::<ProjectKind>::parse(&ctx.project_name()?).map_err(|_| need("project"))?;
-    let access = match access {
+    project: &str,
+    envs: &str,
+) -> Result<(Id<ProjectKind>, Vec<Id<Env>>)> {
+    let ids: std::result::Result<Vec<_>, _> = envs.split(',').map(Id::<Env>::parse).collect();
+    if let (Ok(project), Ok(envs)) = (Id::parse(project), ids) {
+        return Ok((project, envs));
+    }
+    let mut c = ctx.connect().await.map_err(|e| match e.code {
+        3 => Failure::new(
+            3,
+            "not logged in, so names cannot be looked up: leave out the project and choose it when you approve, \
+             or use IDs",
+        ),
+        _ => e,
+    })?;
+    let open = c.open(project).await?;
+    let envs = envs.split(',').map(|e| find_env(&open, e)).collect::<Result<_>>()?;
+    Ok((*open.project.state.project(), envs))
+}
+
+async fn enroll_scope<F: Fn(&str) -> Option<String>>(ctx: &Ctx<'_, F>, access: Option<AccessArg>) -> Result<String> {
+    let half = || Failure::new(2, "give a project and an environment (--env PROJECT/ENV), or neither");
+    let (project, envs) = match (ctx.pick(target::project)?, ctx.pick(target::env)?) {
+        (Some(project), Some(envs)) => wanted(ctx, &project, &envs).await?,
+        (None, None) if access.is_none() => return Ok("machine".into()),
+        (None, None) => {
+            return Err(Failure::new(
+                2,
+                "--access needs --env PROJECT/ENV: without it, the approver chooses the access",
+            ));
+        }
+        _ => return Err(half()),
+    };
+    let access = match access.unwrap_or(AccessArg::Read) {
         AccessArg::Read => "read",
         AccessArg::ReadWrite => "read-write",
     };
-    let mut scope = Vec::new();
-    for e in ctx.env_name()?.split(',') {
-        let env = Id::<Env>::parse(e).map_err(|_| need("environment"))?;
-        scope.push(format!("env:{project}/{env}:{access}"));
+    let items: Vec<String> = envs.iter().map(|env| format!("env:{project}/{env}:{access}")).collect();
+    Ok(items.join(" "))
+}
+
+/// What the approver gave to this machine. The project log is verified.
+async fn given(api: &mut CliApi, device: &Id<Device>) -> Result<Vec<String>> {
+    let mut pins = Pins::default();
+    let mut out = Vec::new();
+    for id in api.project_ids().await? {
+        let project = api.project(&id, &mut pins).await?;
+        for grant in project.state.grants().iter().filter(|g| g.device == *device) {
+            let env = project.state.env(&grant.env).map_or("", |e| e.name.as_str());
+            let access = if grant.access == Access::Read { "read" } else { "read and write" };
+            out.push(format!("{}/{env} ({access})", project.state.name()));
+        }
     }
+    Ok(out)
+}
+
+async fn enroll<F: Fn(&str) -> Option<String>>(
+    ctx: &Ctx<'_, F>,
+    name: &str,
+    access: Option<AccessArg>,
+    no_browser: bool,
+    out: Option<&Path>,
+) -> Result<()> {
     if out.is_none() && ctx.agent() {
         return Err(agent::refuse("printing a device credential", "Use --out FILE."));
     }
     if out.is_none() && std::io::stdout().is_terminal() && !ctx.cli.yes {
         return Err(Failure::new(2, "this prints a credential: use --out FILE, a pipe, or --yes"));
     }
-    let (mut api, pending) = begin(&ctx.host()?, &scope.join(" "), name).await?;
-    announce(&pending);
+    let scope = enroll_scope(ctx, access).await?;
+    let started = begin(&ctx.host()?, &scope, name).await?;
+    announce(&started, ctx.screen(no_browser));
+    let Started { mut api, pending, .. } = started;
     let device = wait(&mut api, &pending).await?;
     let text = api.credential(pending, device).encode()?;
     match out {
@@ -329,6 +409,10 @@ async fn enroll<F: Fn(&str) -> Option<String>>(
         None => print(&format!("{}\n", *text))?,
     }
     say(&format!("Enrolled device {device}."));
+    match given(&mut api, &device).await {
+        Ok(list) => say(&format!("It can use: {}", list.join(", "))),
+        Err(e) => say(&format!("The credential is stored, but it did not work yet: {e}")),
+    }
     Ok(())
 }
 
@@ -822,11 +906,22 @@ async fn whoami<F: Fn(&str) -> Option<String>>(ctx: &Ctx<'_, F>) -> Result<()> {
     ))
 }
 
+async fn create_project<F: Fn(&str) -> Option<String>>(ctx: &Ctx<'_, F>, name: &str) -> Result<()> {
+    let (name, env) = match (name.split_once('/'), ctx.cli.env.as_deref()) {
+        (Some(_), Some(_)) => return Err(Failure::new(2, "two environments: give NAME/ENVIRONMENT or --env")),
+        (Some((name, env)), None) => (name, env),
+        (None, env) => (name, env.unwrap_or("default")),
+    };
+    let mut c = ctx.connect().await?;
+    let new = c.api.create_project(&c.session.identity, name, env).await?;
+    print(&format!("{}\t{}\n", new.id, new.env))
+}
+
 pub async fn run<F: Fn(&str) -> Option<String>>(cli: Cli, env: &F) -> Result<u8> {
     let cwd = std::env::current_dir().map_err(|_| Failure::new(1, "cannot read the current directory"))?;
     let ctx = Ctx { store: Store::new(env)?, file: files::project_file(&cwd)?, cli: &cli, env };
     match &cli.command {
-        Command::Login { name } => login(&ctx, name.as_deref()).await?,
+        Command::Login { name, no_browser } => login(&ctx, name.as_deref(), *no_browser).await?,
         Command::Logout { local } => {
             if !*local {
                 let mut c = ctx.connect().await?;
@@ -850,12 +945,7 @@ pub async fn run<F: Fn(&str) -> Option<String>>(cli: Cli, env: &F) -> Result<u8>
         Command::Whoami => whoami(&ctx).await?,
         Command::Activity { limit } => activity(&ctx, *limit).await?,
         Command::Init => init(&ctx).await?,
-        Command::Project(ProjectCommand::Create { name }) => {
-            let mut c = ctx.connect().await?;
-            let env_name = ctx.cli.env.clone().unwrap_or_else(|| "default".into());
-            let new = c.api.create_project(&c.session.identity, name, &env_name).await?;
-            print(&format!("{}\t{}\n", new.id, new.env))?;
-        }
+        Command::Project(ProjectCommand::Create { name }) => create_project(&ctx, name).await?,
         Command::Project(ProjectCommand::Ls) => {
             let mut c = ctx.connect().await?;
             let mut rows = Vec::new();
@@ -898,8 +988,8 @@ pub async fn run<F: Fn(&str) -> Option<String>>(cli: Cli, env: &F) -> Result<u8>
         Command::Device(DeviceCommand::Revoke { device }) if own_device(&ctx, device).await? => {
             revoke_own(&ctx, device).await?;
         }
-        Command::Device(DeviceCommand::Enroll { name, access, out }) => {
-            enroll(&ctx, name, *access, out.as_deref()).await?;
+        Command::Device(DeviceCommand::Enroll { name, access, no_browser, out }) => {
+            enroll(&ctx, name, *access, *no_browser, out.as_deref()).await?;
         }
         Command::Import { file, format, overwrite } => import(&ctx, file, *format, *overwrite).await?,
         Command::Ls

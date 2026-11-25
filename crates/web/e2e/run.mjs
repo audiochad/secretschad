@@ -64,8 +64,8 @@ function cli(args, input = "") {
   const r = spawnSync(bin("secrets-chad"), args, { input, encoding: "utf8", cwd: dir, env: { PATH: process.env.PATH, XDG_CONFIG_HOME: join(dir, "cfg"), SECRETS_HOST: WEB } });
   return { code: r.status, out: r.stdout, err: r.stderr };
 }
-function cliLive(args) {
-  const c = spawn(bin("secrets-chad"), args, { cwd: dir, env: { PATH: process.env.PATH, XDG_CONFIG_HOME: join(dir, "cfg"), SECRETS_HOST: WEB } });
+function cliLive(args, cwd = dir) {
+  const c = spawn(bin("secrets-chad"), args, { cwd, env: { PATH: process.env.PATH, XDG_CONFIG_HOME: join(dir, "cfg"), SECRETS_HOST: WEB } });
   const s = { err: "", out: "", code: null, stdin: c.stdin }; c.stderr.on("data", (d) => (s.err += d)); c.stdout.on("data", (d) => (s.out += d)); c.on("exit", (x) => (s.code = x)); children.push(c); return s;
 }
 
@@ -233,7 +233,7 @@ try {
   assert.equal(cli(["set", "API_KEY"], "s3cret").code, 0);
   assert.equal(cli(["get", "API_KEY"]).out, "s3cret");
 
-  const enroll = cliLive(["device", "enroll", "--name", "server", "--access", "read", "--out", "machine.key"]);
+  const enroll = cliLive(["device", "enroll", "--name", "server", "-e", "shop/production", "--access", "read", "--out", "machine.key"]);
   const code2 = (await until("enroll code", () => enroll.err.match(/code ([A-Z]{4}-[A-Z]{4})/)))[1];
   await page.go(`${WEB}/device?user_code=${code2}`); await page.enter(); await page.click("#show");
   assert.equal(await page.text("#device-scope"), "project shop: production (read)");
@@ -242,7 +242,27 @@ try {
   assert.equal(statSync(join(dir, "machine.key")).mode & 0o777, 0o600);
   const machine = (args, input) => spawnSync(bin("secrets-chad"), args, { input: input ?? "", encoding: "utf8", cwd: dir, env: { PATH: process.env.PATH, XDG_CONFIG_HOME: join(dir, "m"), SECRETS_DEVICE: readFileSync(join(dir, "machine.key"), "utf8") } });
   assert.equal(machine(["get", "API_KEY"]).stdout, "s3cret"); assert.equal(machine(["set", "API_KEY"], "x").status, 4);
+  assert.ok(enroll.err.includes("It can use: shop/production (read)"), enroll.err);
   console.log("machine device ok");
+
+  const bare = mkdtempSync(join(tmpdir(), "secrets-e2e-bare-"));
+  const open = cliLive(["device", "enroll", "--name", "anywhere", "--out", "open.key"], bare);
+  const code5 = (await until("open code", () => open.err.match(/code ([A-Z]{4}-[A-Z]{4})/)))[1];
+  await page.go(`${WEB}/device?user_code=${code5}`); await page.enter(); await page.click("#show");
+  assert.equal(await page.text("#device-scope"), "environments that you choose");
+  await page.click("#approve"); await until("a choice is needed", async () => (await page.text("#message")).includes("Choose a project"));
+  assert.equal(open.code, null, "nothing was approved");
+  await page.js(`{const e=document.querySelector("#device-project"); e.value=[...e.options].find((o) => o.textContent === "shop").value; e.dispatchEvent(new Event("change",{bubbles:true}))}`);
+  await page.click("#device-envs li input"); await page.js(`{const e=document.querySelector("#device-access"); e.value="read-write"; e.dispatchEvent(new Event("change",{bubbles:true}))}`);
+  await page.click("#approve"); await page.has("#approved");
+  await until("enrolled", () => open.code !== null); assert.equal(open.code, 0, open.err);
+  assert.ok(open.err.includes("It can use: shop/production (read and write)"), open.err);
+  const anywhere = (args, input) => spawnSync(bin("secrets-chad"), args, { input: input ?? "", encoding: "utf8", cwd: bare, env: { PATH: process.env.PATH, XDG_CONFIG_HOME: join(dir, "n"), SECRETS_DEVICE: readFileSync(join(bare, "open.key"), "utf8") } });
+  assert.equal(anywhere(["get", "API_KEY", "-e", "shop/production"]).stdout, "s3cret");
+  assert.equal(anywhere(["set", "FROM_MACHINE", "-e", "shop/production"], "x").status, 0);
+  assert.equal(anywhere(["rm", "FROM_MACHINE", "-e", "shop/production"]).status, 0);
+  rmSync(bare, { recursive: true });
+  console.log("machine without a project ok");
 
   const denied = cliLive(["login", "--name", "thief"]);
   const code9 = (await until("user code", () => denied.err.match(/code ([A-Z]{4}-[A-Z]{4})/)))[1];
@@ -264,7 +284,7 @@ try {
   await page.click("#activity"); await page.has("#events .row");
   const activity = (await page.js("[...document.querySelectorAll('#events .row span:first-child')].map((e) => e.textContent)")).reverse();
   const login2 = "Login with a passkey", pair = ["Device approved", "Device logged in"];
-  const out = "Log out"; assert.deepEqual(activity, ["You created the account", out, login2, out, login2, ...pair, ...pair, ...pair, "Device denied", "Invite created", "Invite created", "Invite cancelled", "New recovery key", "Passkey added", "Passkey removed", "Device revoked"]);
+  const out = "Log out"; assert.deepEqual(activity, ["You created the account", out, login2, out, login2, ...pair, ...pair, ...pair, ...pair, "Device denied", "Invite created", "Invite created", "Invite cancelled", "New recovery key", "Passkey added", "Passkey removed", "Device revoked"]);
   console.log("activity ok");
 
   await page.click("#logout"); await page.has("#login");

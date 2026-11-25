@@ -131,7 +131,12 @@ pub struct EnvAccess {
 #[derive(Clone, PartialEq, Eq, Debug)]
 pub enum Scope {
     User,
-    Machine { project: Id<Project>, envs: Vec<EnvAccess> },
+    Machine {
+        project: Id<Project>,
+        envs: Vec<EnvAccess>,
+    },
+    /// A machine. The person who approves it chooses the project, the environments and the access.
+    Unassigned,
 }
 
 /// What this application knows about a user, besides the account.

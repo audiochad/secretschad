@@ -2,8 +2,9 @@ use secrets_api::{DeviceRequestView, ScopeDto, SessionResponse};
 use secrets_client::accounts::{NewAccount, NewIdentity, Recovery, RecoveryKey, unlock};
 use secrets_client::plan::{self, Owner};
 use secrets_client::{Api, Error, Http, Identity, Pins, Request, Workspace};
-use secrets_core::id::{Id, Project, User};
+use secrets_core::id::{Env, Id, Project, User};
 use secrets_core::keys::{KeyPair, PublicKeys, SigningKey};
+use secrets_core::log::Access;
 use secrets_core::ports::{Clock, UnixTime};
 use serde::Deserialize;
 
@@ -53,6 +54,15 @@ async fn connect() -> Result<WebApi, Error> {
     let key = SigningKey::generate(&mut rng);
     Ok(Api::new(Fetch, BrowserClock, BrowserEntropy, config().await?.issuer, key))
 }
+
+/// What the approver gives to a machine that asked for no project.
+#[derive(Clone)]
+pub struct Chosen {
+    pub project: Id<Project>,
+    pub envs: Vec<(Id<Env>, Access)>,
+}
+
+const NOTHING_CHOSEN: Error = Error::Invalid("Choose a project and at least one environment.");
 
 impl Login {
     fn new(api: WebApi, keys: Identity, session: &SessionResponse) -> Self {
@@ -192,26 +202,25 @@ impl Login {
         code: &str,
         view: &DeviceRequestView,
         keys: &PublicKeys,
+        chosen: Option<Chosen>,
     ) -> Result<(), Error> {
-        self.fresh(ctx, "approve device").await?;
-        match &view.scope {
-            ScopeDto::User => self.api.approve_user_device(code, &self.identity, view, keys).await,
-            ScopeDto::Machine { project_id, envs } => {
-                let ws = self.open(project_id).await?;
-                let list: Vec<_> = envs.iter().map(|e| (e.env_id, e.access)).collect();
-                let owner = Owner::of(&self.identity)?;
-                let req = plan::grant_device(
-                    &mut self.api.rng(),
-                    &BrowserClock,
-                    owner,
-                    ws.parts(),
-                    &view.device_id,
-                    keys,
-                    &list,
-                )?;
-                self.api.approve_machine_device(code, req).await
-            }
+        if view.scope == ScopeDto::Unassigned && chosen.as_ref().is_none_or(|c| c.envs.is_empty()) {
+            return Err(NOTHING_CHOSEN);
         }
+        self.fresh(ctx, "approve device").await?;
+        let (project, envs) = match (&view.scope, chosen) {
+            (ScopeDto::User, _) => return self.api.approve_user_device(code, &self.identity, view, keys).await,
+            (ScopeDto::Machine { project_id, envs }, _) => {
+                (*project_id, envs.iter().map(|e| (e.env_id, e.access)).collect())
+            }
+            (ScopeDto::Unassigned, Some(c)) if !c.envs.is_empty() => (c.project, c.envs),
+            (ScopeDto::Unassigned, _) => return Err(NOTHING_CHOSEN),
+        };
+        let ws = self.open(&project).await?;
+        let owner = Owner::of(&self.identity)?;
+        let rng = &mut self.api.rng();
+        let req = plan::grant_device(rng, &BrowserClock, owner, ws.parts(), &view.device_id, keys, &envs)?;
+        self.api.approve_machine_device(code, req).await
     }
 }
 

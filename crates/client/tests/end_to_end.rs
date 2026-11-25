@@ -12,14 +12,15 @@ use std::sync::Arc;
 use axum::Router;
 use axum::body::Body;
 use http_body_util::BodyExt;
+use secrets_api::{AppendLogRequest, ScopeDto};
 use secrets_client::api::Call;
 use secrets_client::plan::{self, Opened, Owner, Trigger};
 use secrets_client::{
     Api, DeviceCredential, DeviceParams, Entropy, EnvKeys, Error, Http, Identity, Pins, Poll, Request, Response, Secret,
 };
 use secrets_core::envelope::{EnvKey, EnvKeyRef, wrap_env_key};
-use secrets_core::id::{Env, Id, Project as ProjectKind};
-use secrets_core::keys::SigningKey;
+use secrets_core::id::{Device, Env, Id, Project as ProjectKind};
+use secrets_core::keys::{PublicKeys, SigningKey};
 use secrets_core::log::{Access, EntryBody, EnvStatus, Role};
 use secrets_core::ports::UnixTime;
 use secrets_core::testing::ManualClock;
@@ -334,6 +335,126 @@ fn devices_log_in_work_and_lose_access() {
         a.rotate(&id, Trigger::RevokeGrant(&device, &env)).await.unwrap();
         assert!(server.pairs(&id, &env).await.is_err());
         assert_eq!(a.pairs(&id, &env).await.unwrap().len(), 2);
+    });
+}
+
+#[test]
+fn the_approver_chooses_for_a_machine_without_a_project() {
+    run(async {
+        let w = world();
+        let mut a = w.user(&Person::new(1)).await;
+        let mut b = w.user(&Person::new(2)).await;
+        let (id, env) = a.new_project().await;
+        let (other, other_env) = a.new_project().await;
+        a.set(&id, &env, &[("A", Some("1"))]).await.unwrap();
+
+        let (mut api, pending) = w.device("machine").await;
+        let code = pending.authorization.user_code.clone();
+        let (view, keys) = a.api.device_request(&code).await.unwrap();
+        assert_eq!(view.scope, ScopeDto::Unassigned);
+        let (project, env_keys) = a.open(&id).await.unwrap();
+        let (second, second_keys) = a.open(&other).await.unwrap();
+        let grant = |a: &mut User, device: &Id<Device>, keys: &PublicKeys, envs: &[(Id<Env>, Access)]| {
+            let opened = Opened { project: &project, env_keys: &env_keys };
+            plan::grant_device(&mut a.api.rng(), &w.clock, Owner::of(&a.identity).unwrap(), opened, device, keys, envs)
+        };
+        let good = grant(&mut a, &view.device_id, &keys, &[(env, Access::Read)]).unwrap();
+        let elsewhere = plan::grant_device(
+            &mut a.api.rng(),
+            &w.clock,
+            Owner::of(&a.identity).unwrap(),
+            Opened { project: &second, env_keys: &second_keys },
+            &view.device_id,
+            &keys,
+            &[(other_env, Access::Read)],
+        )
+        .unwrap();
+        let stranger: Id<Device> = Id::from_bytes([77; 16]);
+        let another_device = grant(&mut a, &stranger, &keys, &[(env, Access::Read)]).unwrap();
+        let person = Person::new(9);
+        let another_key = grant(&mut a, &view.device_id, &person.public(), &[(env, Access::Read)]).unwrap();
+        let mut two_projects = good.clone();
+        two_projects.entries.extend(elsewhere.entries);
+        two_projects.wraps.extend(elsewhere.wraps);
+        let none = AppendLogRequest { entries: Vec::new(), wraps: Vec::new(), records: Vec::new() };
+        let no_keys = AppendLogRequest { wraps: Vec::new(), ..good.clone() };
+        for (what, req) in [
+            ("nothing", none),
+            ("another device", another_device),
+            ("another key", another_key),
+            ("two projects", two_projects),
+            ("no keys", no_keys),
+        ] {
+            let got = a.api.approve_machine_device(&code, req).await;
+            assert!(
+                matches!(got, Err(Error::Status { status: 400..=422, .. } | Error::NotFound(_))),
+                "{what}: {got:?}"
+            );
+        }
+        assert!(b.api.approve_machine_device(&code, good.clone()).await.is_err(), "not an owner");
+        assert!(matches!(api.poll_login(&pending).await, Ok(Poll::Wait { .. })), "nothing happened");
+
+        a.api.approve_machine_device(&code, good.clone()).await.unwrap();
+        assert!(a.api.approve_machine_device(&code, good).await.is_err(), "once");
+        w.clock.advance(6);
+        let Ok(Poll::Done(device)) = api.poll_login(&pending).await else { unreachable!() };
+        let credential = api.credential(pending, device);
+        let session = api.open_session(&credential).await.unwrap();
+        assert_eq!(api.project_ids().await.unwrap(), [id]);
+        let mut server = User { api, identity: session.identity, pins: Pins::default() };
+        assert_eq!(server.pairs(&id, &env).await.unwrap(), vec![pair("A", "1")]);
+        assert!(server.open(&other).await.is_err());
+    });
+}
+
+#[test]
+fn an_approver_chooses_twenty_environments_at_most() {
+    run(async {
+        let w = world();
+        let mut a = w.user(&Person::new(1)).await;
+        let (id, env) = a.new_project().await;
+        let mut envs = vec![(env, Access::Read)];
+        for n in 0..20 {
+            let (project, _) = a.open(&id).await.unwrap();
+            let owner = Owner::of(&a.identity).unwrap();
+            let made = plan::create_env(&mut a.api.rng(), &w.clock, owner, &project, &format!("e{n}")).unwrap();
+            a.api.append(&project, &made.1).await.unwrap();
+            envs.push((made.0, Access::Read));
+        }
+        let (_, pending) = w.device("machine").await;
+        let code = pending.authorization.user_code.clone();
+        let (view, keys) = a.api.device_request(&code).await.unwrap();
+        let (project, env_keys) = a.open(&id).await.unwrap();
+        for (count, works) in [(21, false), (20, true)] {
+            let opened = Opened { project: &project, env_keys: &env_keys };
+            let (owner, some) = (Owner::of(&a.identity).unwrap(), &envs[..count]);
+            let req =
+                plan::grant_device(&mut a.api.rng(), &w.clock, owner, opened, &view.device_id, &keys, some).unwrap();
+            assert_eq!(a.api.approve_machine_device(&code, req).await.is_ok(), works, "{count}");
+        }
+    });
+}
+
+#[test]
+fn a_request_with_a_project_takes_no_other() {
+    run(async {
+        let w = world();
+        let mut a = w.user(&Person::new(1)).await;
+        let (id, env) = a.new_project().await;
+        let (other, other_env) = a.new_project().await;
+        let (_, pending) = w.device(&format!("env:{id}/{env}:read")).await;
+        let code = pending.authorization.user_code.clone();
+        let (view, keys) = a.api.device_request(&code).await.unwrap();
+        let (first, second) = (a.open(&id).await.unwrap(), a.open(&other).await.unwrap());
+        for ((project, env_keys), env, access) in [(&second, other_env, Access::Read), (&first, env, Access::ReadWrite)]
+        {
+            let opened = Opened { project, env_keys };
+            let owner = Owner::of(&a.identity).unwrap();
+            let req =
+                plan::grant_device(&mut a.api.rng(), &w.clock, owner, opened, &view.device_id, &keys, &[(env, access)])
+                    .unwrap();
+            assert!(a.api.approve_machine_device(&code, req).await.is_err());
+        }
     });
 }
 

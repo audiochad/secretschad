@@ -68,8 +68,10 @@ pub struct MeKeys {
 }
 
 pub fn parse_scope(scope: &str) -> Option<Scope> {
-    if scope == "user" {
-        return Some(Scope::User);
+    match scope {
+        "user" => return Some(Scope::User),
+        "machine" => return Some(Scope::Unassigned),
+        _ => {}
     }
     let mut project: Option<Id<Project>> = None;
     let mut envs: Vec<EnvAccess> = Vec::new();
@@ -124,18 +126,30 @@ fn record(row: Row) -> Result<DeviceRecord, AppError> {
     })
 }
 
-fn expected_grants(pending: &PendingDevice) -> Option<(Id<Project>, Vec<EntryBody>)> {
-    let Scope::Machine { project, envs } = &pending.scope else { return None };
-    let bodies = envs
-        .iter()
-        .map(|e| EntryBody::DeviceGrant {
-            device_id: pending.device_id,
-            device_fpr: pending.fpr,
-            env_id: e.env,
-            access: e.access,
-        })
-        .collect();
-    Some((*project, bodies))
+/// The environments that these entries give to this device, if they give nothing else.
+fn granted(pending: &PendingDevice, entries: &[SignedEntry]) -> Option<Vec<EnvAccess>> {
+    let one = |e: &SignedEntry| match e.entry.body {
+        EntryBody::DeviceGrant { device_id, device_fpr, env_id, access }
+            if device_id == pending.device_id && device_fpr == pending.fpr =>
+        {
+            Some(EnvAccess { env: env_id, access })
+        }
+        _ => None,
+    };
+    entries.iter().map(one).collect()
+}
+
+/// The project that the entries give, if it is what the request allows.
+fn chosen(pending: &PendingDevice, entries: &[SignedEntry]) -> Result<Id<Project>, AppError> {
+    let given = granted(pending, entries);
+    match &pending.scope {
+        Scope::User => Err(AppError::Forbidden),
+        Scope::Machine { project, envs } if given.as_ref() == Some(envs) => Ok(*project),
+        Scope::Unassigned if given.is_some_and(|g| g.len() <= MAX_SCOPE_ENVS) => {
+            entries.first().map(|e| e.entry.project_id).ok_or(AppError::Invalid(secrets_core::Error::Integrity))
+        }
+        Scope::Machine { .. } | Scope::Unassigned => Err(AppError::Invalid(secrets_core::Error::Integrity)),
+    }
 }
 
 impl<P: Ports> App<P> {
@@ -238,10 +252,7 @@ impl<P: Ports> App<P> {
         let ip = caller.address();
         let fresh = self.fresh(caller)?;
         let pending = self.pending(code).await?;
-        let (project, bodies) = expected_grants(&pending).ok_or(AppError::Forbidden)?;
-        if entries.len() != bodies.len() || entries.iter().zip(&bodies).any(|(e, b)| e.entry.body != *b) {
-            return Err(AppError::Invalid(secrets_core::Error::Integrity));
-        }
+        let project = chosen(&pending, entries)?;
         let (ctx, mut dice) = (self.ctx_of(caller, ip.as_deref()), self.dice());
         let kind = DeviceKind::Machine;
         let done = device::approve(&ctx, &self.store, &mut dice, fresh, &pending.waiting, kind).await?;
@@ -337,6 +348,7 @@ mod tests {
     #[test]
     fn scopes() {
         assert_eq!(parse_scope("user"), Some(Scope::User));
+        assert_eq!(parse_scope("machine"), Some(Scope::Unassigned));
         let p = "prj_00000000000000000000000001";
         let (e1, e2) = ("env_00000000000000000000000002", "env_00000000000000000000000003");
         let s = parse_scope(&format!("env:{p}/{e1}:read env:{p}/{e2}:read-write")).unwrap();
@@ -350,6 +362,9 @@ mod tests {
             format!("env:{p}/{e1}:read env:prj_00000000000000000000000009/{e2}:read"),
             format!("env:{p}:read"),
             format!("user env:{p}/{e1}:read"),
+            format!("machine env:{p}/{e1}:read"),
+            "machine user".into(),
+            "machine ".into(),
         ] {
             assert_eq!(parse_scope(&bad), None, "{bad}");
         }

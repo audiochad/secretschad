@@ -57,6 +57,25 @@ impl Http for Net {
     }
 }
 
+/// The program that opens an address. It gets the address as one argument, without a shell.
+pub struct SystemBrowser;
+
+impl crate::show::Opener for SystemBrowser {
+    fn open(&self, url: &str) -> bool {
+        let (program, first): (&str, &[&str]) = if cfg!(target_os = "macos") {
+            ("open", &[])
+        } else if cfg!(windows) {
+            ("rundll32", &["url.dll,FileProtocolHandler"])
+        } else {
+            ("xdg-open", &[])
+        };
+        let null = std::process::Stdio::null;
+        let mut command = std::process::Command::new(program);
+        command.args(first).arg(url).stdin(null()).stdout(null()).stderr(null());
+        command.env_remove("SECRETS_DEVICE").spawn().is_ok()
+    }
+}
+
 pub fn block_on<F: Future>(future: F) -> F::Output {
     let mut future = std::pin::pin!(future);
     let mut cx = std::task::Context::from_waker(std::task::Waker::noop());

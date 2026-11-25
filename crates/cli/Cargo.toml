@@ -20,6 +20,7 @@ secrets-client.workspace = true
 secrets-core.workspace = true
 clap.workspace = true
 getrandom.workspace = true
+qrcodegen.workspace = true
 rpassword.workspace = true
 serde.workspace = true
 serde_json = { workspace = true, features = ["std", "preserve_order"] }
@@ -28,6 +29,7 @@ ureq.workspace = true
 zeroize.workspace = true
 
 [dev-dependencies]
+auth-chad-core.workspace = true
 auth-chad-testing.workspace = true
 proptest.workspace = true
 secrets-core = { workspace = true, features = ["testing"] }

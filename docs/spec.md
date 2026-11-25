@@ -6,6 +6,8 @@
   (`secrets-server`), environment variables (`SECRETS_*`), the project file (`.secrets.toml`), the well-known path
   (`/.well-known/secrets-server`) and the domain-separation strings (`secrets/v1/...`).
 
+Parts marked **planned** do not exist yet.
+
 The key words MUST, MUST NOT, SHOULD, SHOULD NOT and MAY are used as described in RFC 2119 and RFC 8174.
 
 ## Contents
@@ -105,7 +107,7 @@ The key words MUST, MUST NOT, SHOULD, SHOULD NOT and MAY are used as described i
 | **Stolen database or backup** (database files or dump, backup replica in object storage, disk snapshot) | Read metadata: user handles and display names, project and environment names, secret IDs and counts, version counts, ciphertext sizes, timestamps, public keys, audit log. | Read any secret name or value, or any private key. Use any credential (tokens are stored hashed; device auth needs private keys the server never has). |
 | **Network or CDN** (TLS-terminating proxy, tunnel provider) | See the same metadata as above, in transit. Drop or delay requests. | Read secret values. Replay requests (DPoP proofs are bound to method, URL, time, token, and a server nonce). |
 | **Malicious or compromised server** (root on the host) | Everything above. Refuse service. Withhold new versions from a client that has not seen them (freeze). Serve stale data to a client with no local state. Offer a wrong public key for a user being invited (mitigated by fingerprints, see below). | Read secret values. Add a member, device or grant (needs an owner signature). Forge or alter a secret value (needs a writer signature). Roll back a client that has seen a newer state (detected by the client's cached log head and versions). |
-| **Compromised web app hosting** (whoever can change the JS/WASM served to browsers) | Steal keys from users who log in while the hosting is compromised. | Nothing for CLI-only users. This is why the recommended deployment serves the web app from a host separate from the API server; see [§4.3](#43-recommended-deployment). |
+| **Compromised web app hosting** (whoever can change the JS/WASM served to browsers) | Steal keys from users who log in, sign up or approve a device while the hosting is compromised. | Read anything through a user who does not open the web app in that time. Every user opens it: to sign up, and for each new device. This is why the recommended deployment serves the web app from a host separate from the API server; see [§4.3](#43-recommended-deployment). |
 | **Removed member or revoked device** | Keep any plaintext and keys it already had. | Read anything written after its removal (removal forces key rotation, see [§9.4](#94-removal-and-mandatory-rotation)). Authenticate. |
 | **Other users of the instance** | See user display names and identity fingerprints of users they share projects with. | See anything in projects they are not members of. |
 | **Instance admin** | Disable users and devices (denial of service), see instance-wide metadata, read the database (same as a stolen database). | Read secret values. Grant access. |
@@ -248,7 +250,7 @@ No other algorithms are allowed in protocol version 1. A new algorithm needs a n
 | Key | Material | Where the private part lives |
 |---|---|---|
 | **Identity key** (per user) | Ed25519 signing key + X25519 encryption key | Wrapped on the server (see [§5.4](#54-identity-key-protection)); unwrapped in the web app memory and in user devices. |
-| **Device key** (per device) | Ed25519 signing key (also the DPoP key) + X25519 encryption key | On the device only: OS keyring, a `0600` file, or a CI secret. Never sent anywhere. |
+| **Device key** (per device) | Ed25519 signing key (also the DPoP key) + X25519 encryption key | On the device only: a `0600` file, a CI secret, or the OS keyring (**planned**). Never sent anywhere. |
 | **Browser DPoP key** (per browser session) | Ed25519 | WASM memory, and encrypted in IndexedDB ([§7.3](#73-people-passkeys-webauthn)), deleted at logout or expiry. |
 | **Environment key (EK)** | 32 random bytes, one per (environment, epoch) | Wrapped to each recipient with HPKE. |
 | **Recovery key** (per user) | 32 random bytes | Shown once to the user (to store in a password manager or on paper). |
@@ -603,7 +605,7 @@ and machine devices.
 | Parameter | Value |
 |---|---|
 | `client_id` | `secrets-cli` (a public client; no client secret) |
-| `scope` | `user` for a user device, or `env:<project_id>/<env_id>:read` / `:read-write` (space-separated, all in one project) for a machine device |
+| `scope` | `user` for a user device. `env:<project_id>/<env_id>:read` / `:read-write` (space-separated, all in one project) for a machine device. `machine` for a machine device whose approver chooses the project, the environments and the access |
 | `device_name` | A label chosen by the user, for example `alice-laptop` or `shop-prod-web` (1–64 chars) |
 | `device_sig_key` | Ed25519 public key, base64url |
 | `device_enc_key` | X25519 public key, base64url |
@@ -629,8 +631,11 @@ The server assigns the `device_id` at this step; the approving owner signs it in
 nonce rules of [§7.2](#72-dpop) apply to both OAuth endpoints; a missing or stale nonce returns
 `400 {"error": "use_dpop_nonce"}` with a fresh `DPoP-Nonce` header (RFC 9449 §8).
 
-The CLI prints the URI, the user code, and the device fingerprint, and offers to open the browser. It MUST NOT treat
-`verification_uri_complete` as a substitute for showing the code (RFC 8628 §3.3.1).
+The CLI prints the URI, the user code, and the device fingerprint. It MUST NOT treat `verification_uri_complete` as a
+substitute for showing the code (RFC 8628 §3.3.1). If a person looks at the terminal, it also shows
+`verification_uri_complete` as a QR code, and opens it in the browser unless `--no-browser` is given, the session is
+remote (SSH) or there is no desktop. It does both only if that link is `<web_app>/device?user_code=<user_code>`, with the
+`web_app` of the discovery document: a server must not make the CLI open another address.
 
 **Step 2: user interaction** (in the web app at `verification_uri`):
 
@@ -642,6 +647,9 @@ The CLI prints the URI, the user code, and the device fingerprint, and offers to
    - **User device (`scope=user`):** any logged-in user may approve, for their own account. The web app seals the
      identity private key to `device_enc_key` (see [§5.4](#54-identity-key-protection)) and uploads the envelope with
      the approval.
+   - **Machine device (`scope=machine`):** the approver first chooses one project that they own, at least one of its
+     environments, and the access. Anyone who is logged in and has the user code can see or deny the request, as for a
+     user device. The rest is the same as below.
    - **Machine device (`scope=env:…`):** the approver MUST be an owner of the project. The web app appends one signed
      `device_grant` log entry per environment, and seals the current EK of each environment to `device_enc_key`.
      The server checks the approver's role and the log entries.
@@ -677,14 +685,15 @@ A machine device lists its projects with `GET /v1/projects` and fetches its EK w
 
 The approval API used by the web app:
 
-- `GET /v1/device_requests/{user_code}` returns `device_id`, `device_name`, `scope`
-  (`{"kind":"user"}` or `{"kind":"machine","project_id":…,"envs":[{"env_id":…,"access":…}]}`), `fingerprint`
+- `GET /v1/device_requests/{user_code}` returns `device_id`, `device_name`, `scope` (`{"kind":"user"}`,
+  `{"kind":"machine","project_id":…,"envs":[{"env_id":…,"access":…}]}` or `{"kind":"unassigned"}`), `fingerprint`
   (display form), `keys`, `client_info`, `created` and `expires`. For a machine scope, only an owner of the project
   sees it; anyone else gets `403` (members) or `404`.
 - `POST /v1/device_requests/{user_code}/approve` with `{"kind":"user","envelope":…}` or
   `{"kind":"machine","entries":[…],"wraps":[…]}`. The machine entries MUST be exactly one `device_grant` per
-  requested environment, in scope order, with the request's `device_id`, fingerprint and access. The server commits
-  them, the wraps, the device and the approval in one transaction.
+  requested environment, in scope order, with the request's `device_id`, fingerprint and access. For an unassigned
+  request they MUST be 1 to 20 `device_grant` entries of one project, with the request's `device_id` and fingerprint. The
+  server commits them, the wraps, the device and the approval in one transaction.
 - `POST /v1/device_requests/{user_code}/deny`.
 - A request that is no longer pending returns `404` (or `409 request_not_pending` if it changed during the call).
 
@@ -716,8 +725,8 @@ assertion=<JWT>
 
 | Client | Storage |
 |---|---|
-| CLI on a desktop OS | OS keyring (macOS Keychain, Windows Credential Manager, Secret Service on Linux) through the `keyring` crate. Keyed by `issuer` + `device_id`. |
-| CLI on a server (no keyring) | A file, default `$XDG_CONFIG_HOME/secrets-chad/devices/<issuer-hash>.key`, mode `0600`, owner-only directory `0700`. The CLI refuses a file with looser permissions. |
+| CLI on a desktop OS (**planned**; today: as on a server) | OS keyring (macOS Keychain, Windows Credential Manager, Secret Service on Linux) through the `keyring` crate. Keyed by `issuer` + `device_id`. |
+| CLI on a server (no keyring) | A file, default `$XDG_CONFIG_HOME/secrets-chad/devices/<device-id>.key`, mode `0600`, owner-only directory `0700`. The CLI refuses a file with looser permissions. |
 | CI | A single environment variable `SECRETS_DEVICE` holding an exported device credential (see [§11.7](#117-device-commands)). |
 
 A **device credential** export is `sdc1_` followed by base64url of the JCS JSON
@@ -784,8 +793,8 @@ transaction.
 ### 9.3 Approve a device
 
 See [§7.4](#74-cli-and-machines-device-authorization-grant-rfc-8628). An owner can also add a grant to an existing
-machine device (`device_grant` + EK wrap) from the web app or CLI, for another environment or another project they
-own. A device can have grants in several projects; an owner of each project approves its own grants.
+machine device (`device_grant` + EK wrap), for another environment or another project they own (**planned** in the web
+app and the CLI). A device can have grants in several projects; an owner of each project approves its own grants.
 
 ### 9.4 Removal and mandatory rotation
 
@@ -1036,8 +1045,10 @@ project = "prj_01jd8k3x9w7q2m5n4p6r8t0v2y"   # IDs, not names, so renames do not
 env = "env_01jd8k4b2c3d4e5f6g7h8j9k0m"       # default environment
 ```
 
-`--project` and `--env` flags (names or IDs) override the file. A project name resolves among the projects the caller
-can see; if two match, the CLI fails and asks for `@owner-handle/name` or the ID. Environment names are unique within a
+`--project` and `--env` flags (names or IDs) override the file. `--env shop/prod` gives both: names have no `/`. `SECRETS_ENV`
+can have both too. A project from `--env` or `SECRETS_ENV` and one from an option of the same or a higher rank is an error.
+A project name resolves among the projects the caller can see; if two match, the CLI fails and asks for the ID
+(`@owner-handle/name` is **planned**). Environment names are unique within a
 project. The environment variables `SECRETS_PROJECT` and
 `SECRETS_ENV` sit between the flags and the file.
 
@@ -1045,21 +1056,21 @@ project. The environment variables `SECRETS_PROJECT` and
 
 | Command | Does |
 |---|---|
-| `secrets-chad login [--host H] [--name N] [--no-browser]` | Device grant with `scope=user` ([§7.4](#74-cli-and-machines-device-authorization-grant-rfc-8628)). Stores the device key in the keyring. |
+| `secrets-chad login [--host H] [--name N] [--no-browser]` | Device grant with `scope=user` ([§7.4](#74-cli-and-machines-device-authorization-grant-rfc-8628)). Stores the device key in a `0600` file (in the keyring: **planned**). |
 | `secrets-chad logout [--host H]` | Revokes this user device (with the rotation it requires, see [§9.4](#94-removal-and-mandatory-rotation)) and deletes local keys. `--local` deletes local keys only. |
 | `secrets-chad whoami` | Host, user, device, fingerprints. |
-| `secrets-chad fingerprint [@handle]` | Show own or another user's identity fingerprint, and whether it is pinned. |
+| `secrets-chad fingerprint [@handle]` (**planned**) | Show own or another user's identity fingerprint, and whether it is pinned. |
 
 ### 11.4 Secret commands
 
 | Command | Does |
 |---|---|
-| `secrets-chad init` | Choose a project and environment interactively; write `.secrets.toml`. |
+| `secrets-chad init` | Write `.secrets.toml` for the project and environment of `-p` and `-e` (an interactive choice is **planned**). |
 | `secrets-chad ls` | Names, versions, last writer, time. |
 | `secrets-chad get NAME` | Print the value to stdout (no trailing newline added when stdout is not a TTY). |
-| `secrets-chad set NAME` | Read the value from a hidden prompt, or from stdin when stdin is not a TTY. `secrets-chad set NAME=VALUE` is refused (values in argv leak to shell history and `ps`), unless `--allow-argv`. |
+| `secrets-chad set NAME` | Read the value from a hidden prompt, or from stdin when stdin is not a TTY. `secrets-chad set NAME=VALUE` is refused (values in argv leak to shell history and `ps`), unless `--allow-argv` (**planned**). |
 | `secrets-chad rm NAME` | Delete (tombstone). |
-| `secrets-chad history NAME` | Versions, writers, times. `--show` decrypts. |
+| `secrets-chad history NAME` (**planned**) | Versions, writers, times. `--show` decrypts. |
 | `secrets-chad import FILE [--format env\|json] [--overwrite]` | Write all keys from a file in one atomic request. Without `--overwrite`, existing names are skipped and listed. |
 | `secrets-chad export ...` | See [§11.5](#115-export). |
 | `secrets-chad run [--] CMD ARGS...` | See [§11.6](#116-run). |
@@ -1073,7 +1084,7 @@ secrets-chad export [--project P] [--env E] --format env|json|docker [--out FILE
 - Without `--out`, export writes to stdout.
 - With `--out`, the CLI writes to a temporary file in the same directory with mode `0600`, calls `fsync`, and renames it
   over `FILE` (atomic replace). It keeps `FILE`'s owner and group when it can, and sets the mode to `0600` unless
-  `--mode` says otherwise.
+  `--mode` says otherwise (**planned**).
 - `--only` limits the export to the listed names. `--prefix` adds a prefix to every key in the output.
 - **`--merge`** (requires `--out`) reads the existing file and:
   - replaces the value of every key that is also in the export, in place (same line position);
@@ -1117,20 +1128,20 @@ SECRETS_DEVICE="$DEPLOY_DEVICE" secrets-chad export --host secrets.example.com \
 
 | Command | Does |
 |---|---|
-| `secrets-chad device enroll --project P --env E[,E2] [--access read\|read-write] --name N` | Machine device grant. Prints the user code and fingerprint, then waits for an owner to approve. Stores the device key in a file (or the keyring with `--keyring`). |
-| `secrets-chad device export` | Print the current machine device credential as `sdc1_…` for a CI secret. Asks for confirmation; refuses when stdout is a TTY unless `--yes`. |
-| `secrets-chad device ls` | Own user devices, and (owners) machine devices of the current project. |
+| `secrets-chad device enroll [--env P/E[,E2]] [--access read\|read-write] [--no-browser] [--out FILE] --name N` | Machine device grant. With names, the CLI looks them up, and needs a login. With IDs (also from `.secrets.toml`), it needs none. With neither, the approver chooses. Prints the user code and fingerprint, waits for an owner to approve, then prints what the machine can use. Stores the credential in `--out`, or prints it (in the keyring with `--keyring`: **planned**). |
+| `secrets-chad device export` (**planned**) | Print the current machine device credential as `sdc1_…` for a CI secret. Asks for confirmation; refuses when stdout is a TTY unless `--yes`. |
+| `secrets-chad device ls` | Own user devices (machine devices of the current project: **planned**). |
 | `secrets-chad device revoke ID` | Revoke, with the rotation it requires. |
-| `secrets-chad device grant ID --env E [--access …]` | Owner: add a grant to an existing machine device. |
+| `secrets-chad device grant ID --env E [--access …]` (**planned**) | Owner: add a grant to an existing machine device. |
 
-When `SECRETS_DEVICE` is set, the CLI uses that credential and ignores the keyring and device files.
+When `SECRETS_DEVICE` is set, the CLI uses that credential and ignores the device files.
 
 ### 11.8 Owner commands
 
 | Command | Does |
 |---|---|
-| `secrets-chad project create NAME` / `ls` / `rename` | Projects. |
-| `secrets-chad env create NAME` / `ls` / `rename` / `rm` | Environments. |
+| `secrets-chad project create NAME[/ENV]` / `ls` / `rename` (**planned**) | Projects. |
+| `secrets-chad env create NAME` / `ls` / `rename`, `rm` (**planned**) | Environments. |
 | `secrets-chad share @handle --role owner\|writer\|reader` | Add a member ([§9.2](#92-share-a-project-with-a-user)). |
 | `secrets-chad unshare @handle` | Remove a member, with rotation. |
 | `secrets-chad approve USER_CODE` | Prints where to approve: a device has no passkey, so it cannot approve another one. |
@@ -1145,13 +1156,13 @@ When `SECRETS_DEVICE` is set, the CLI uses that credential and ignores the keyri
 
 ### 11.9 Output and exit codes
 
-- Human output by default; `--json` gives machine-readable output for every command.
+- Human output by default; `--json` gives machine-readable output for `ls`, `check`, `project ls` and `env ls` (other commands:
+  **planned**).
 - Exit codes: `0` success, `1` generic error, `2` usage error, `3` not logged in or device revoked, `4` permission
   denied, `5` not found, `6` integrity error (verification failed, possible rollback or fork), `7` network or server
   error, `8` rotation required (writes refused).
 - Every command is non-interactive when stdin is not a TTY or `--yes` is given; it fails instead of prompting.
-- The CLI never prints a secret value unless the command's purpose is to print it (`get`, `export` to stdout,
-  `history --show`).
+- The CLI never prints a secret value unless the command's purpose is to print it (`get`, `export` to stdout).
 
 ### 11.10 Local state
 
@@ -1159,7 +1170,7 @@ When `SECRETS_DEVICE` is set, the CLI uses that credential and ignores the keyri
 
 - `config.toml`: default host, per-host issuer and device ID.
 - `state/<issuer-hash>/pins.json`: pinned user fingerprints, verified log heads, highest seen secret versions.
-- `devices/`: device key files (machine devices without a keyring).
+- `devices/<device-id>.key`: device key files, mode `0600`.
 
 No local cache of secret values or EKs.
 

@@ -6,6 +6,8 @@ mod dotenv;
 mod error;
 mod export;
 mod files;
+mod show;
+mod target;
 
 use std::io::Write;
 use std::process::ExitCode;

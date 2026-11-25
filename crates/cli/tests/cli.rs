@@ -5,6 +5,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
 use std::sync::Arc;
 
+use auth_chad_core::rows::DeviceRequest;
 use auth_chad_testing::MemReplay;
 use secrets_client::DeviceCredential;
 use secrets_core::id::{Device, Id};
@@ -402,6 +403,89 @@ fn an_agent_uses_secrets_without_seeing_them() {
     assert_eq!(w.agent(&jane, &["share", "@bob", "--role", "reader", "--yes"], "").status.code(), Some(2));
     let guide = w.ok(&jane, &["agent"], "");
     assert!(guide.contains("secrets-chad run --"));
+}
+
+/// Starts an enrollment and stops it when it waits. Returns what it asked for.
+fn asked_scope(w: &World, device: &str, args: &[&str]) -> String {
+    use std::io::{BufRead, BufReader};
+    let name = format!("machine-{}", args.join("-").replace(['/', ','], "-"));
+    let name = name.get(..name.len().min(64)).unwrap();
+    let mut child = Command::new(env!("CARGO_BIN_EXE_secrets-chad"))
+        .args(["device", "enroll", "--name", name, "--out", "m.key"])
+        .args(args)
+        .current_dir(&w.dir)
+        .env_clear()
+        .env("XDG_CONFIG_HOME", w.dir.join("enroll"))
+        .env("SECRETS_DEVICE", device)
+        .env("SECRETS_HOST", &w.issuer)
+        .env("DISPLAY", ":0")
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let lines = BufReader::new(child.stderr.take().unwrap()).lines().map_while(Result::ok);
+    let text: Vec<String> = lines.take_while(|l| !l.contains("Waiting")).collect();
+    child.kill().unwrap();
+    child.wait().unwrap();
+    let text = text.join("\n");
+    assert!(text.contains("enter the code ") && !text.contains('\x1b'), "no picture without a terminal: {text}");
+    secrets_store_tests::block_on(async {
+        use auth_chad_core::{Reader, Value};
+        let found = w.store.find_by::<DeviceRequest>("state", Value::Text("pending".into())).await.unwrap();
+        found.into_iter().map(|r| r.row).find(|r| r.name == name).unwrap().scope
+    })
+}
+
+#[cfg(unix)]
+#[test]
+fn one_argument_names_the_project_and_the_environment() {
+    let w = world("target");
+    let jane = w.device_for(1, "jane");
+    let created = w.ok(&jane, &["project", "create", "shop/production"], "");
+    let (project, env) = created.trim().split_once('\t').unwrap();
+    assert_eq!(w.code(&jane, &["project", "create", "blog/dev", "-e", "dev"], ""), 2);
+    w.ok(&jane, &["project", "create", "blog"], "");
+    w.ok(&jane, &["set", "A", "-e", "shop/production"], "1");
+    w.ok(&jane, &["set", "A", "-e", "blog/default"], "2");
+    assert_eq!(w.ok(&jane, &["get", "A", "-e", "shop/production"], ""), "1");
+    assert_eq!(w.ok(&jane, &["get", "A", "-e", &format!("{project}/{env}")], ""), "1");
+    assert_eq!(w.code(&jane, &["get", "A", "-p", "blog", "-e", "shop/production"], ""), 2);
+    assert_eq!(w.code(&jane, &["get", "A", "-e", "blog/production"], ""), 5);
+    let vars = [("SECRETS_ENV", "shop/production")];
+    assert_eq!(w.run_with(&jane, &["get", "A"], "", &vars).stdout, b"1");
+    assert_eq!(w.run_with(&jane, &["get", "A", "-p", "blog"], "", &vars).status.code(), Some(2));
+    w.ok(&jane, &["init", "-e", "shop/production"], "");
+    assert_eq!(w.ok(&jane, &["get", "A"], ""), "1");
+    assert_eq!(w.ok(&jane, &["get", "A", "-e", "blog/default"], ""), "2", "an argument counts more than the file");
+    assert!(w.ok(&jane, &["env", "ls", "-p", "blog"], "").starts_with("default\t"));
+}
+
+#[cfg(unix)]
+#[test]
+fn a_machine_asks_for_names_ids_or_nothing() {
+    let w = world("enroll");
+    let jane = w.device_for(1, "jane");
+    let created = w.ok(&jane, &["project", "create", "shop/production"], "");
+    let (project, env) = created.trim().split_once('\t').unwrap();
+    let second = w.ok(&jane, &["env", "create", "staging", "-p", "shop"], "");
+    let one = format!("env:{project}/{env}:read");
+    assert_eq!(asked_scope(&w, &jane, &["-e", "shop/production"]), one);
+    assert_eq!(asked_scope(&w, "", &["-e", &format!("{project}/{env}")]), one, "IDs need no login");
+    let both = format!("env:{project}/{env}:read-write env:{project}/{}:read-write", second.trim());
+    assert_eq!(asked_scope(&w, &jane, &["-e", "shop/production,staging", "--access", "read-write"]), both);
+    assert_eq!(asked_scope(&w, "", &[]), "machine");
+    let enroll = |device: &str, args: &[&str]| {
+        let all = [&["device", "enroll", "--name", "m", "--out", "m.key"], args].concat();
+        w.run(device, &all, "").status.code()
+    };
+    assert_eq!(enroll("", &["--access", "read"]), Some(2));
+    assert_eq!(enroll("", &["-p", "shop"]), Some(2));
+    assert_eq!(enroll("", &["-e", "production"]), Some(2));
+    assert_eq!(enroll("", &["-e", "shop/production"]), Some(3), "a name needs a login");
+    assert_eq!(enroll(&jane, &["-e", "shop/nope"]), Some(5));
+    assert_eq!(enroll(&jane, &["-e", "nope/production"]), Some(5));
+    assert!(!w.dir.join("m.key").exists());
 }
 
 #[cfg(unix)]

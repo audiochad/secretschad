@@ -13,7 +13,7 @@ pub struct Cli {
     /// Project ID or name
     #[arg(long, short, global = true)]
     pub project: Option<String>,
-    /// Environment ID or name
+    /// Environment ID or name, or project/environment
     #[arg(long, short, global = true)]
     pub env: Option<String>,
     /// Answer yes to every question
@@ -64,6 +64,9 @@ pub enum Command {
     Login {
         #[arg(long)]
         name: Option<String>,
+        /// Do not open a browser
+        #[arg(long)]
+        no_browser: bool,
     },
     /// Revoke this device and delete its keys
     Logout {
@@ -180,7 +183,7 @@ pub enum Command {
 
 #[derive(Subcommand)]
 pub enum ProjectCommand {
-    /// Create a project with one environment
+    /// Create a project with one environment: NAME, or NAME/ENVIRONMENT
     Create { name: String },
     /// List projects
     Ls,
@@ -196,12 +199,16 @@ pub enum EnvCommand {
 
 #[derive(Subcommand)]
 pub enum DeviceCommand {
-    /// Enroll this machine and print its credential after approval
+    /// Enroll this machine and print its credential after approval. Without a project, the approver chooses one
     Enroll {
         #[arg(long)]
         name: String,
-        #[arg(long, default_value = "read")]
-        access: AccessArg,
+        /// Only with a project [default: read]
+        #[arg(long)]
+        access: Option<AccessArg>,
+        /// Do not open a browser
+        #[arg(long)]
+        no_browser: bool,
         /// Write the credential to this file instead of stdout
         #[arg(long)]
         out: Option<PathBuf>,

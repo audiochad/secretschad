@@ -39,23 +39,8 @@ pub fn Machines(page: Page) -> impl IntoView {
             || (),
         );
     };
-    let commands = move || {
-        page.with(|d| {
-            d.envs()
-                .map(|e| {
-                    let host = crate::browser::location().map_or_default(|l| l.0);
-                    (
-                        e.name.clone(),
-                        format!(
-                            "secrets-chad device enroll --host {host} --project {} --env {} --name my-server --out machine.key",
-                            page.id, e.id
-                        ),
-                    )
-                })
-                .collect::<Vec<_>>()
-        })
-        .unwrap_or_default()
-    };
+    let host = crate::browser::location().map_or_default(|l| l.0);
+    let command = format!("secrets-chad device enroll --host {host} --name my-server --out machine.key");
     view! {
         <Show when=move || page.with(|d| d.ws.project.state.grants().is_empty()).unwrap_or(false)>
             <p class="soft">"No machine can read this project."</p>
@@ -78,11 +63,10 @@ pub fn Machines(page: Page) -> impl IntoView {
         </ul>
         <div class="panel">
             <h3>"Enroll a machine"</h3>
-            <p class="soft">"Run the command on the machine. It shows a link and a code. An owner opens the link and approves."</p>
-            <For each=commands key=|c| c.clone() let:c>
-                <p>{c.0}</p>
-                <Copyable text=c.1 />
-            </For>
+            <p class="soft">
+                "Run the command on the machine. It shows a link and a code. An owner opens the link, chooses the project and its environments, and approves."
+            </p>
+            <Copyable text=command />
         </div>
     }
 }

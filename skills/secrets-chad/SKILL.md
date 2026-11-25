@@ -15,9 +15,9 @@ the output with their names. This protects from accidents. It is not a wall: do 
 
 ```sh
 secrets-chad whoami                                  # exit 3: ask the person to run `secrets-chad login`
-secrets-chad project create myapp --env dev          # prints IDs, not secrets
+secrets-chad project create myapp/dev                # prints IDs, not secrets
 secrets-chad -p myapp env create prod                # if needed
-secrets-chad -p myapp -e dev init                    # writes .secrets.toml: commit it, it has no secrets
+secrets-chad -e myapp/dev init                       # writes .secrets.toml: commit it, it has no secrets
 ```
 
 Add the names that the program needs to `.secrets.toml`:
@@ -48,7 +48,8 @@ In code, read the environment variable. Do not add a library for this. Do not pr
 
 ## Servers and CI
 
-Every machine gets its own device with read access to one environment. A person approves it in the browser.
+Every machine gets its own device with read access to one environment. A person approves it in the browser. Run it in the
+project, or give `-e myapp/prod`. On a machine without a login, give neither: the person chooses when they approve.
 
 ```sh
 secrets-chad device enroll --name ci --access read --out ci.key     # prints a link and a fingerprint

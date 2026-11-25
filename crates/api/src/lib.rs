@@ -151,6 +151,7 @@ pub struct EnvAccessDto {
 pub enum ScopeDto {
     User,
     Machine { project_id: Id<Project>, envs: Vec<EnvAccessDto> },
+    Unassigned,
 }
 
 #[derive(Clone, PartialEq, Eq, Debug, Serialize, Deserialize)]

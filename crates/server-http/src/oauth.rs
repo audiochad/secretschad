@@ -145,6 +145,7 @@ pub async fn device_request<P: Ports>(
             project_id: project,
             envs: envs.iter().map(|e| EnvAccessDto { env_id: e.env, access: e.access }).collect(),
         },
+        Scope::Unassigned => ScopeDto::Unassigned,
     };
     Ok(Json(DeviceRequestView {
         device_id: r.device_id,
