@@ -27,7 +27,8 @@ A purpose that needs the server to read a secret does not belong here.
 ## Status
 
 Before a first release. The server, the CLI and the web app work and are tested. There was no external security review
-yet. Read [`docs/spec.md`](docs/spec.md).
+yet. Read [`docs/spec.md`](docs/spec.md), or the pages in [`docs/wiki`](docs/wiki): open
+[`data-flows.html`](docs/wiki/data-flows.html) in a browser to see what each flow sends.
 
 Accounts, passkeys, sessions and devices come from [`auth-chad`](https://github.com/audiochad/auth-chad).
 
