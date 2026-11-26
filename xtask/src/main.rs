@@ -47,7 +47,7 @@ fn main() -> ExitCode {
         "deny" => cargo(&["deny", "check"]),
         "web" => web(rest),
         _ => Err(String::from(
-            "usage: cargo xtask <ci [--all] [--base REF] | affected [--linux-only] [--base REF] | check [--native-only] PKG... | fmt | deny | web --issuer URL --web URL>",
+            "usage: cargo xtask <ci [--all] [--base REF] | affected [--linux-only] [--base REF] | check [--native-only] PKG... | fmt | deny | web --issuer URL --web URL [--auth-path PATH]>",
         )),
     };
     match result {
@@ -66,6 +66,7 @@ fn option<'a>(args: &'a [String], name: &str) -> Result<&'a str, String> {
 
 fn web(args: &[String]) -> Result<(), String> {
     let (issuer, web) = (option(args, "--issuer")?, option(args, "--web")?);
+    let auth_path = if args.iter().any(|a| a == "--auth-path") { option(args, "--auth-path")? } else { "/v1/auth" };
     cargo(&["build", "-p", "secrets-web", "--profile", "release-wasm", "--target", WASM_TARGET])?;
     let dist = Path::new("target/web");
     std::fs::remove_dir_all(dist).ok();
@@ -80,10 +81,12 @@ fn web(args: &[String]) -> Result<(), String> {
     }
     let version = env!("CARGO_PKG_VERSION");
     let json = |v: serde_json::Value| v.to_string() + "\n";
-    let config = json(serde_json::json!({ "api_base": format!("{issuer}/v1"), "issuer": issuer }));
+    let config =
+        json(serde_json::json!({ "api_base": format!("{issuer}/v1"), "auth_path": auth_path, "issuer": issuer }));
     let discovery = json(serde_json::json!({
         "issuer": issuer,
         "api_base": format!("{issuer}/v1"),
+        "auth_path": auth_path,
         "web_app": web,
         "device_authorization_endpoint": format!("{issuer}/oauth/device_authorization"),
         "token_endpoint": format!("{issuer}/oauth/token"),

@@ -1,25 +1,35 @@
 use std::future::Future;
 use std::time::Duration;
 
-use secrets_client::{Entropy, Error, Http, Request, Response};
-use secrets_core::ports::{Clock, UnixTime};
+use auth_chad_client::Error;
+use secrets_client::{Clock, Draws, Http, Request, Response};
 
 const MAX_BODY: u64 = 64 * 1024 * 1024;
 
 #[derive(Clone, Copy)]
 pub struct SystemClock;
 
+fn seconds() -> u64 {
+    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs())
+}
+
 impl Clock for SystemClock {
-    fn now(&self) -> UnixTime {
-        UnixTime(std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs()))
+    fn now(&self) -> auth_chad_core::UnixTime {
+        auth_chad_core::UnixTime(seconds())
+    }
+}
+
+impl secrets_core::ports::Clock for SystemClock {
+    fn now(&self) -> secrets_core::ports::UnixTime {
+        secrets_core::ports::UnixTime(seconds())
     }
 }
 
 #[derive(Clone, Copy)]
 pub struct OsEntropy;
 
-impl Entropy for OsEntropy {
-    fn fill(&self, buf: &mut [u8]) {
+impl Draws for OsEntropy {
+    fn fill(&mut self, _: &'static str, buf: &mut [u8]) {
         if getrandom::fill(buf).is_err() {
             std::process::abort();
         }

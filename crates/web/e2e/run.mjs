@@ -79,9 +79,9 @@ async function screens(page) {
   assert.ok(link.startsWith(WEB + "/signup?invite=")); await page.click("#invite");
   await until("second link", async () => (await page.js("document.querySelectorAll('#invites li').length")) === 2 && (await page.text("#invite-link code")) !== link); await page.idle();
   const cancelled = await page.text("#invite-link code");
-  for (const [l, works] of [[link, true], [cancelled, true]]) assert.equal((await fetch(`${API}/v1/invites/${l.split("=")[1]}`)).ok, works);
+  for (const [l, works] of [[link, true], [cancelled, true]]) assert.equal((await fetch(`${API}/v1/auth/invites/${l.split("=")[1]}`)).ok, works);
   await page.confirm("#invites li:last-child button"); await until("one invite", async () => (await page.js("document.querySelectorAll('#invites li').length")) === 1); await page.idle();
-  const open = await Promise.all([link, cancelled].map(async (l) => [l, (await fetch(`${API}/v1/invites/${l.split("=")[1]}`)).ok]));
+  const open = await Promise.all([link, cancelled].map(async (l) => [l, (await fetch(`${API}/v1/auth/invites/${l.split("=")[1]}`)).ok]));
   assert.equal(open.filter(([, ok]) => ok).length, 1, "one link stays open");
   await bob.go(open.find(([, ok]) => ok)[0]); await bob.type("#new-handle", "bob"); await bob.type("#new-name", "Bob"); await bob.click("#signup");
   const bobKey = await bob.text("#recovery"), want = (await bob.text("#wanted")).split(", ").map((i) => bobKey.split("-")[i - 1]);
@@ -175,10 +175,12 @@ async function screens(page) {
   await page.go(WEB + "/#/account"); await page.enter(); await page.click("#new-recovery"); recoveryKey = await page.text("#recovery");
   await page.type("#groups", (await page.text("#wanted")).split(", ").map((i) => recoveryKey.split("-")[i - 1]).join(" ")); await page.click("#saved"); await page.has("#recovery-changed"); await page.idle();
   const { authenticatorId: second } = await page.send("WebAuthn.addVirtualAuthenticator", { options: { ...AUTHENTICATOR, transport: "usb" } });
-  await page.click("#add-passkey"); await page.click("#tap"); await until("two passkeys", async () => (await page.js("document.querySelectorAll('#passkeys li').length")) === 2); await page.idle();
+  await page.click("#add-passkey"); await until("two passkeys", async () => (await page.js("document.querySelectorAll('#passkeys li').length")) === 2); await page.idle();
   await page.confirm("#passkeys button"); await until("one passkey", async () => (await page.js("document.querySelectorAll('#passkeys li').length")) === 1);
   await page.send("WebAuthn.removeVirtualAuthenticator", { authenticatorId: second });
   assert.deepEqual(bob.problems.filter((p) => !/status of (404|401)|missing at least one/.test(p)), [], "no problem in the other browser");
+  await page.has("#sessions li"); assert.ok((await page.text("#sessions")).includes("this browser"), "the session list");
+  assert.ok((await page.text("#passkeys")).includes("this login"), "the passkey of this session");
   console.log("account screens ok");
 }
 
@@ -238,6 +240,7 @@ try {
   await page.click("#show");
   assert.equal(await page.text("#device-fingerprint"), device); assert.equal(await page.text("#device-name"), "laptop");
   assert.equal(await page.text("#device-scope"), "your full account");
+  assert.ok(["127.0.0.1", "::1"].includes(await page.text("#device-ip")), "the address of the request");
   await page.click("#approve"); await page.has("#approved"); assert.ok((await page.text("main")).includes(fingerprint), "the fingerprint to compare");
   const asked = (n) => until("fingerprint prompt " + n, () => login.err.split("from the browser: ").length > n);
   await asked(1); login.stdin.write("yes\n"); await asked(2); login.stdin.write(fingerprint.toLowerCase() + "\n");
@@ -335,6 +338,7 @@ try {
   await page.type("#recover-key", recoveryKey); await page.click("#recover"); await page.has("#account");
   assert.equal(await page.identity(), fingerprint, "recovery gives the same identity");
   await page.click("#logout"); await page.has("#login"); await page.enter(); assert.equal(await page.identity(), fingerprint, "the new passkey works");
+  await page.has("#recovery-hold"); assert.ok((await page.js("[...document.querySelectorAll('.notice')].map((e) => e.textContent).join()")).includes("was recovered"), "the hold is shown");
 
   const again = cliLive(["login", "--name", "laptop2"]);
   const code3 = (await until("user code", () => again.err.match(/code ([A-Z]{4}-[A-Z]{4})/)))[1];

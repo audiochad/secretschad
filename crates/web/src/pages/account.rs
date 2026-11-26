@@ -1,12 +1,12 @@
+use auth_chad_client::browser::WebDraws;
 use leptos::prelude::*;
-use secrets_api::{AccountEventDto, DeviceDto, InviteDto, PasskeyDto};
+use secrets_api::DeviceDto;
+use secrets_api::auth::{Event, Invite, Passkey, RecoveryStatus, Session};
 use secrets_client::accounts::NewIdentity;
-use secrets_core::encoding::b64_encode;
 
 use crate::browser::{local_time, location};
 use crate::ctx::Ctx;
 use crate::login::Login;
-use crate::net::BrowserEntropy;
 use crate::pages::entry::SaveKey;
 use crate::ui::{Act, Confirm, Copyable};
 
@@ -30,6 +30,7 @@ pub fn Account() -> impl IntoView {
         </section>
         <Passkeys />
         <RecoveryCard />
+        <Sessions />
         <Devices />
         <Invites />
         <Activity />
@@ -40,11 +41,14 @@ pub fn Account() -> impl IntoView {
 #[component]
 fn Passkeys() -> impl IntoView {
     let ctx = expect_context::<Ctx>();
-    let list = RwSignal::new(Vec::<PasskeyDto>::new());
-    let current = RwSignal::new(Vec::<u8>::new());
+    let list = RwSignal::new(Vec::<Passkey>::new());
+    let current = RwSignal::new(None::<String>);
     let load = move || {
         ctx.run(
-            async |l: &mut Login| Ok((l.api.passkeys().await?, l.credential_id().to_vec())),
+            async |l: &mut Login| {
+                let mine = l.api.sessions().await?.into_iter().find(|s| s.current).and_then(|s| s.passkey);
+                Ok((l.api.passkeys().await?, mine))
+            },
             move |(found, mine)| {
                 current.try_set(mine);
                 list.try_set(found);
@@ -53,7 +57,7 @@ fn Passkeys() -> impl IntoView {
     };
     load();
     let add = move || ctx.run(async move |l: &mut Login| l.add_passkey(ctx).await, move |()| load());
-    let remove = move |id: Vec<u8>| {
+    let remove = move |id: String| {
         ctx.run(async move |l: &mut Login| l.remove_passkey(ctx, &id).await, move |()| load());
     };
     view! {
@@ -62,15 +66,15 @@ fn Passkeys() -> impl IntoView {
             <h2>"How you log in."</h2>
             <p class="soft">"Add a passkey on another device or in another password manager, so that you do not depend on one."</p>
             <ul class="rows" id="passkeys">
-                <For each=move || list.get() key=|p| p.credential_id.clone() let:p>
+                <For each=move || list.get() key=|p| p.id.clone() let:p>
                     <li>
-                        <span>"Created " {local_time(p.created)}</span>
-                        <code>{b64_encode(&p.credential_id).chars().take(12).collect::<String>()}</code>
+                        <span>"Created " {local_time(p.created.0)}</span>
+                        <code>{p.id.chars().take(12).collect::<String>()}</code>
+                        {p.syncs.then(|| view! { <span class="badge">"synced"</span> })}
                         {
-                            let id = p.credential_id.clone();
-                            let mine = p.credential_id;
+                            let id = p.id;
                             move || {
-                                if current.get() == mine {
+                                if current.get().as_deref() == Some(id.as_str()) {
                                     view! { <span class="badge">"this login"</span> }.into_any()
                                 } else {
                                     let id = id.clone();
@@ -92,7 +96,11 @@ fn RecoveryCard() -> impl IntoView {
     let ctx = expect_context::<Ctx>();
     let recovery = RwSignal::new(None::<String>);
     let changed = RwSignal::new(false);
+    let status = RwSignal::new(None::<RecoveryStatus>);
     let pending = StoredValue::new_local(None::<secrets_client::accounts::RecoveryKey>);
+    let load =
+        move || ctx.run(async |l: &mut Login| l.api.recovery_status().await, move |found| status.set(Some(found)));
+    load();
     let begin = move || {
         ctx.run(
             async |l: &mut Login| Ok(l.api.new_recovery_key()),
@@ -106,16 +114,72 @@ fn RecoveryCard() -> impl IntoView {
     let saved = move || {
         recovery.set(None);
         let Some(key) = pending.try_update_value(Option::take).flatten() else { return };
-        ctx.run(async move |l: &mut Login| l.set_recovery(ctx, &key).await, move |()| changed.set(true));
+        ctx.run(
+            async move |l: &mut Login| l.set_recovery(ctx, &key).await,
+            move |()| {
+                changed.set(true);
+                load();
+            },
+        );
     };
+    let missing = move || status.get().is_some_and(|s| !s.has_key);
+    let hold = move || status.get().and_then(|s| s.hold_until).map(|t| local_time(t.0));
     view! {
         <section class="card wide" id="recovery-card">
             <p class="eyebrow">"Recovery key"</p>
             <h2>"Your way back in."</h2>
+            <Show when=missing>
+                <p class="warn" id="no-recovery">"Your account has no recovery key. Make one now, and keep it safe."</p>
+            </Show>
+            {move || hold().map(|until| view! {
+                <p class="warn" id="recovery-hold">"Your account was recovered. Until " {until} ", an older passkey can undo the recovery, and the recovery key cannot change."</p>
+            })}
             <p class="soft">"A new recovery key replaces the old one. The old one stops working."</p>
             <Act id="new-recovery" label="Make a new recovery key" on=begin />
             <SaveKey recovery saved />
             <Show when=move || changed.get()><p id="recovery-changed" class="key">"Your recovery key is new."</p></Show>
+        </section>
+    }
+}
+
+#[component]
+fn Sessions() -> impl IntoView {
+    let ctx = expect_context::<Ctx>();
+    let list = RwSignal::new(Vec::<Session>::new());
+    let run = move |end: Option<Session>| {
+        ctx.run(
+            async move |l: &mut Login| {
+                if let Some(s) = end {
+                    l.api.end_session(&s.id).await?;
+                }
+                l.api.sessions().await
+            },
+            move |found| {
+                list.try_set(found);
+            },
+        );
+    };
+    run(None);
+    view! {
+        <section class="card wide">
+            <p class="eyebrow">"Sessions"</p>
+            <h2>"Where you are logged in with a passkey."</h2>
+            <p class="soft">"End a session that you do not know. Devices are below."</p>
+            <ul class="rows" id="sessions">
+                <For each=move || list.get() key=|s| s.id let:s>
+                    <li>
+                        <span>{s.kind.clone()} ", since " {local_time(s.created.0)}</span>
+                        <span class="soft">"last used " {local_time(s.renewed.0)}</span>
+                        {if s.current {
+                            view! { <span class="badge">"this browser"</span> }.into_any()
+                        } else {
+                            let target = s;
+                            view! { <Confirm class="small plain" label="End" sure="Really end it?" on=move || run(Some(target.clone())) /> }
+                                .into_any()
+                        }}
+                    </li>
+                </For>
+            </ul>
         </section>
     }
 }
@@ -127,7 +191,7 @@ fn ReplaceKey() -> impl IntoView {
     let replaced = RwSignal::new(false);
     let pending = StoredValue::new_local(None::<NewIdentity>);
     let begin = move || {
-        let new = NewIdentity::generate(&BrowserEntropy);
+        let new = NewIdentity::generate(WebDraws);
         recovery.set(Some(new.recovery.display().as_str().to_owned()));
         pending.set_value(Some(new));
         replaced.set(false);
@@ -219,7 +283,7 @@ fn Devices() -> impl IntoView {
 fn Invites() -> impl IntoView {
     let ctx = expect_context::<Ctx>();
     let admin = RwSignal::new(false);
-    let list = RwSignal::new(Vec::<InviteDto>::new());
+    let list = RwSignal::new(Vec::<Invite>::new());
     let link = RwSignal::new(None::<String>);
     let load = move || {
         ctx.run(
@@ -244,7 +308,7 @@ fn Invites() -> impl IntoView {
             },
         );
     };
-    let cancel = move |id: [u8; 32]| {
+    let cancel = move |id: String| {
         link.set(None);
         ctx.run(async move |l: &mut Login| l.api.cancel_invite(&id).await, move |()| load());
     };
@@ -260,12 +324,15 @@ fn Invites() -> impl IntoView {
                     <p class="soft">"This page shows the link once."</p>
                 })}
                 <ul class="rows" id="invites">
-                    <For each=move || list.get() key=|i| i.id let:i>
+                    <For each=move || list.get() key=|i| i.id.clone() let:i>
                         <li>
-                            <span>"Open until " {local_time(i.expires)}</span>
-                            <code>{b64_encode(&i.id).chars().take(12).collect::<String>()}</code>
-                            {i.admin.then(|| view! { <span class="badge">"admin"</span> })}
-                            <Confirm class="small plain" label="Cancel invite" sure="Really cancel?" on=move || cancel(i.id) />
+                            <span>"Open until " {local_time(i.expires.0)}</span>
+                            <code>{i.id.chars().take(12).collect::<String>()}</code>
+                            {(i.data == "admin").then(|| view! { <span class="badge">"admin"</span> })}
+                            {
+                                let id = i.id;
+                                view! { <Confirm class="small plain" label="Cancel invite" sure="Really cancel?" on=move || cancel(id.clone()) /> }
+                            }
                         </li>
                     </For>
                 </ul>
@@ -274,12 +341,13 @@ fn Invites() -> impl IntoView {
     }
 }
 
-fn describe(e: &AccountEventDto) -> String {
+fn describe(e: &Event) -> String {
     let text = match e.action.as_str() {
         "signup" => "You created the account",
         "login" => "Login with a passkey",
         "recovered" => "Login with the recovery key",
         "logout" => "Log out",
+        "session_end" => "Session ended",
         "step_up" => "Passkey used again",
         "recovery_key_set" => "New recovery key",
         "passkey_add" => "Passkey added",
@@ -296,10 +364,19 @@ fn describe(e: &AccountEventDto) -> String {
     text.into()
 }
 
+/// The device of an event, in this application's form: the one it names, or the one that caused it.
+fn device(e: &Event) -> String {
+    let named = e.target.as_deref().and_then(auth_chad_core::DeviceId::parse).or(e.device);
+    named.map_or_else(
+        || "browser".into(),
+        |d| secrets_core::id::Id::<secrets_core::id::Device>::from_bytes(d.0).to_string(),
+    )
+}
+
 #[component]
 fn Activity() -> impl IntoView {
     let ctx = expect_context::<Ctx>();
-    let list = RwSignal::new(Vec::<AccountEventDto>::new());
+    let list = RwSignal::new(Vec::<Event>::new());
     let next = RwSignal::new(None::<String>);
     let load = move |cursor: Option<String>| {
         let first = cursor.is_none();
@@ -321,8 +398,8 @@ fn Activity() -> impl IntoView {
                 view! {
                     <div class="row">
                         <span>{describe(&e)}</span>
-                        <code>{e.target_device_id.or(e.device_id).map_or_else(|| "browser".into(), |d| d.to_string())}</code>
-                        <span class="soft">{e.ip.clone().unwrap_or_default()} " " {local_time(e.time)}</span>
+                        <code>{device(&e)}</code>
+                        <span class="soft">{e.ip.clone().unwrap_or_default()} " " {local_time(e.time.0)}</span>
                     </div>
                 }
             })

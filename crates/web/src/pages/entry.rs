@@ -1,10 +1,10 @@
+use auth_chad_client::browser::WebDraws;
 use leptos::attr::custom::custom_attribute;
 use leptos::prelude::*;
-use secrets_client::Entropy;
+use secrets_client::Draws as _;
 
 use crate::ctx::Ctx;
 use crate::login;
-use crate::net::BrowserEntropy;
 use crate::ui::{Act, Field};
 
 fn pick_groups() -> [usize; 4] {
@@ -12,7 +12,7 @@ fn pick_groups() -> [usize; 4] {
     let mut out = [0; 4];
     for slot in &mut out {
         let mut b = [0; 8];
-        BrowserEntropy.fill(&mut b);
+        WebDraws.fill("group", &mut b);
         *slot = left.remove(usize::try_from(u64::from_le_bytes(b) % left.len() as u64).unwrap_or(0));
     }
     out.sort_unstable();
@@ -35,7 +35,7 @@ pub fn LogIn(on_device: bool) -> impl IntoView {
     let ctx = expect_context::<Ctx>();
     let log_in = move || {
         ctx.task(async move {
-            let login = login::sign_in().await?;
+            let login = login::sign_in(ctx).await?;
             ctx.enter(login).await;
             Ok(())
         });

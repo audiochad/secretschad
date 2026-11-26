@@ -14,7 +14,6 @@ const SIG_DOMAIN: &[u8] = b"secrets/v1/sig/";
 pub enum Purpose {
     Record,
     Log,
-    RecoveryProof,
     IdentityProof,
 }
 
@@ -23,7 +22,6 @@ impl Purpose {
         match self {
             Self::Record => "record",
             Self::Log => "log",
-            Self::RecoveryProof => "recovery-proof",
             Self::IdentityProof => "identity-proof",
         }
     }

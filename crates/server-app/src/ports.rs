@@ -74,9 +74,10 @@ impl From<CommitError> for StoreError {
 }
 
 /// The store as auth-chad sees it: its writes are a batch of their own.
-pub(crate) struct AuthStore<'a, S>(pub &'a S);
+#[derive(Clone, Debug)]
+pub struct AuthStore<S>(pub S);
 
-impl<S: Store> Reader for AuthStore<'_, S> {
+impl<S: Store> Reader for AuthStore<S> {
     fn get_raw(
         &self,
         table: &'static Table,
@@ -90,7 +91,7 @@ impl<S: Store> Reader for AuthStore<'_, S> {
     }
 }
 
-impl<S: Store> auth_chad_core::Store for AuthStore<'_, S> {
+impl<S: Store> auth_chad_core::Store for AuthStore<S> {
     async fn commit(&self, writes: Writes) -> Result<(), CommitError> {
         let table = writes.first().map_or("", |w| w.table().name);
         self.0.commit(Batch::auth(writes)).await.map_err(|e| match e {
@@ -295,7 +296,7 @@ pub trait Random: Send + Sync {
 }
 
 pub trait Ports: Send + Sync + 'static {
-    type Store: Store + 'static;
+    type Store: Store + Clone + 'static;
     type Clock: Clock + Send + Sync + 'static;
     type Random: Random + 'static;
     type Audit: AuditBuffer + 'static;

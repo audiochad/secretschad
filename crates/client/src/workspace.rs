@@ -2,13 +2,12 @@ use secrets_api::{LogResponse, RecordsResponse};
 use secrets_core::id::{Env, Id, Project as ProjectKind, Secret as SecretKind, User};
 use secrets_core::keys::PublicKeys;
 use secrets_core::log::{EntryBody, Role, SignedEntry};
-use secrets_core::ports::Clock;
 use secrets_core::record::{Record, check_successor};
 use zeroize::Zeroizing;
 
 use crate::api::{Api, Call};
 use crate::plan::{self, Opened, Owner, Trigger};
-use crate::ports::{Entropy, Http};
+use crate::ports::{Clock, Draws, Http};
 use crate::{EnvKeys, Error, Identity, Pins, Project, Secret};
 
 pub struct Workspace {
@@ -48,7 +47,7 @@ pub struct Version {
     pub readable: bool,
 }
 
-impl<H: Http, C: Clock, E: Entropy> Api<H, C, E> {
+impl<H: Http, C: Clock, D: Draws + Clone> Api<H, C, D> {
     pub async fn open(
         &mut self,
         id: &Id<ProjectKind>,
@@ -87,18 +86,18 @@ impl<H: Http, C: Clock, E: Entropy> Api<H, C, E> {
         existing: &[Secret],
         changes: &[(&str, Option<&str>)],
     ) -> Result<(), Error> {
-        let req = plan::write(&mut self.rng(), &self.clock, identity, ws.parts(), env, existing, changes)?;
+        let req = plan::write(&mut self.rng(), &self.clock(), identity, ws.parts(), env, existing, changes)?;
         self.write(&ws.project, env, &req).await
     }
 
     pub async fn change(&mut self, ws: &Workspace, identity: &Identity, body: EntryBody) -> Result<(), Error> {
-        let req = plan::change(&self.clock, Owner::of(identity)?, &ws.project, body)?;
+        let req = plan::change(&self.clock(), Owner::of(identity)?, &ws.project, body)?;
         self.append(&ws.project, &req).await
     }
 
     pub async fn create_env(&mut self, ws: &Workspace, identity: &Identity, name: &str) -> Result<Id<Env>, Error> {
         let owner = Owner::of(identity)?;
-        let (env, req) = plan::create_env(&mut self.rng(), &self.clock, owner, &ws.project, name)?;
+        let (env, req) = plan::create_env(&mut self.rng(), &self.clock(), owner, &ws.project, name)?;
         self.append(&ws.project, &req).await?;
         Ok(env)
     }
@@ -112,7 +111,7 @@ impl<H: Http, C: Clock, E: Entropy> Api<H, C, E> {
         role: Role,
     ) -> Result<(), Error> {
         let owner = Owner::of(identity)?;
-        let req = plan::add_member(&mut self.rng(), &self.clock, owner, ws.parts(), user, keys, role)?;
+        let req = plan::add_member(&mut self.rng(), &self.clock(), owner, ws.parts(), user, keys, role)?;
         self.append(&ws.project, &req).await
     }
 
@@ -128,7 +127,7 @@ impl<H: Http, C: Clock, E: Entropy> Api<H, C, E> {
             latest.extend(self.secrets(&ws.project, &env, &ws.keys, pins).await?);
         }
         let owner = Owner::of(identity)?;
-        let req = plan::rotate(&mut self.rng(), &self.clock, owner, &ws.project, trigger, &latest)?;
+        let req = plan::rotate(&mut self.rng(), &self.clock(), owner, &ws.project, trigger, &latest)?;
         self.append(&ws.project, &req).await?;
         Ok(latest)
     }

@@ -93,7 +93,9 @@ pub struct RequestLogConfig {
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct RateLimits {
+    /// Calls of the account API without a login, per address, counted in the store.
     pub auth_per_minute: u32,
+    /// Changes through this application's own routes, per address, counted in this process.
     pub writes_per_minute: u32,
 }
 
@@ -117,29 +119,23 @@ pub struct ClientIp(pub IpAddr);
 #[derive(Clone, Default)]
 pub struct ActorSlot(pub Arc<OnceLock<String>>);
 
-#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
-enum Class {
-    Auth,
-    Write,
-}
-
 const PRUNE_AT: usize = 16_384;
 
 #[derive(Default)]
 struct Limiter {
-    buckets: Mutex<HashMap<(IpAddr, Class), (f64, u64)>>,
+    buckets: Mutex<HashMap<IpAddr, (f64, u64)>>,
 }
 
 impl Limiter {
     #[allow(clippy::cast_precision_loss)]
-    fn allow(&self, ip: IpAddr, class: Class, per_minute: u32, now: u64) -> bool {
+    fn allow(&self, ip: IpAddr, per_minute: u32, now: u64) -> bool {
         let Ok(mut buckets) = self.buckets.lock() else { return false };
         let capacity = f64::from(per_minute);
         let rate = capacity / 60.0;
         if buckets.len() >= PRUNE_AT {
             buckets.retain(|_, (tokens, last)| *tokens + rate * (now.saturating_sub(*last) as f64) < capacity);
         }
-        let (tokens, last) = buckets.entry((ip, class)).or_insert((capacity, now));
+        let (tokens, last) = buckets.entry(ip).or_insert((capacity, now));
         *tokens = (*tokens + rate * (now.saturating_sub(*last)) as f64).min(capacity);
         *last = now;
         if *tokens >= 1.0 {
@@ -164,16 +160,11 @@ impl<P: Ports, W: LogSink> Ops<P, W> {
     }
 }
 
-fn classify(method: &Method, route: &str) -> Option<Class> {
-    const AUTH: [&str; 6] =
-        ["/v1/signup/", "/v1/login/", "/v1/recovery/", "/v1/device_requests/", "/v1/invites/", "/oauth/"];
-    if AUTH.iter().any(|p| route.starts_with(p)) {
-        Some(Class::Auth)
-    } else if *method == Method::GET || *method == Method::HEAD || *method == Method::OPTIONS {
-        None
-    } else {
-        Some(Class::Write)
-    }
+/// A change through this application's own routes. The account API limits its own calls in the store.
+fn is_write(method: &Method, route: &str, auth_path: &str) -> bool {
+    let account = route.strip_prefix(auth_path).is_some_and(|rest| rest.is_empty() || rest.starts_with('/'));
+    let safe = *method == Method::GET || *method == Method::HEAD || *method == Method::OPTIONS;
+    !safe && !account && !route.starts_with("/oauth/") && !route.starts_with("/.well-known/")
 }
 
 fn client_ip(req: &Request, header: Option<&HeaderName>) -> Option<IpAddr> {
@@ -266,18 +257,16 @@ pub async fn middleware<P: Ports, W: LogSink>(
     let ip = client_ip(&req, ops.options.client_ip_header.as_ref());
     let route = req.extensions().get::<MatchedPath>().map_or("-", MatchedPath::as_str).to_owned();
     let method = req.method().clone();
-    let limits = ops.options.rate_limits;
-    let allowed = classify(&method, &route).is_none_or(|class| {
-        let per_minute = match class {
-            Class::Auth => limits.auth_per_minute,
-            Class::Write => limits.writes_per_minute,
-        };
-        ops.limiter.allow(ip.unwrap_or(IpAddr::V4(Ipv4Addr::UNSPECIFIED)), class, per_minute, now.0)
-    });
+    let per_minute = ops.options.rate_limits.writes_per_minute;
+    let allowed = !is_write(&method, &route, &ops.app.settings().auth_path)
+        || ops.limiter.allow(ip.unwrap_or(IpAddr::V4(Ipv4Addr::UNSPECIFIED)), per_minute, now.0);
     let slot = ActorSlot::default();
     req.extensions_mut().insert(slot.clone());
-    if let Some(ip) = ip.filter(|_| !ops.options.hide_ips) {
-        req.extensions_mut().insert(ClientIp(ip.to_canonical()));
+    if let Some(ip) = ip.map(|i| i.to_canonical()) {
+        req.extensions_mut().insert(ip);
+        if !ops.options.hide_ips {
+            req.extensions_mut().insert(ClientIp(ip));
+        }
     }
     let bytes_in = content_length(req.headers());
     let mut res = if allowed {
@@ -371,12 +360,13 @@ mod tests {
     }
 
     #[test]
-    fn classes() {
-        assert_eq!(classify(&Method::POST, "/v1/login/finish"), Some(Class::Auth));
-        assert_eq!(classify(&Method::GET, "/v1/device_requests/{code}"), Some(Class::Auth));
-        assert_eq!(classify(&Method::POST, "/oauth/token"), Some(Class::Auth));
-        assert_eq!(classify(&Method::PUT, "/v1/projects/{p}/envs/{e}/secrets"), Some(Class::Write));
-        assert_eq!(classify(&Method::GET, "/v1/projects/{p}/log"), None);
+    fn writes() {
+        assert!(!is_write(&Method::POST, "/v1/auth/login/finish", "/v1/auth"), "the account API limits itself");
+        assert!(!is_write(&Method::POST, "/v1/auth", "/v1/auth"));
+        assert!(!is_write(&Method::POST, "/oauth/token", "/v1/auth"));
+        assert!(is_write(&Method::POST, "/v1/authors", "/v1/auth"), "only below the path");
+        assert!(is_write(&Method::PUT, "/v1/projects/{p}/envs/{e}/secrets", "/v1/auth"));
+        assert!(!is_write(&Method::GET, "/v1/projects/{p}/log", "/v1/auth"));
     }
 
     #[test]
@@ -385,12 +375,11 @@ mod tests {
         let ip = IpAddr::V4(Ipv4Addr::new(203, 0, 113, 7));
         let other = IpAddr::V4(Ipv4Addr::new(203, 0, 113, 8));
         for _ in 0..3 {
-            assert!(l.allow(ip, Class::Auth, 3, 100));
+            assert!(l.allow(ip, 3, 100));
         }
-        assert!(!l.allow(ip, Class::Auth, 3, 100));
-        assert!(l.allow(other, Class::Auth, 3, 100));
-        assert!(l.allow(ip, Class::Write, 3, 100));
-        assert!(!l.allow(ip, Class::Auth, 3, 119));
-        assert!(l.allow(ip, Class::Auth, 3, 120));
+        assert!(!l.allow(ip, 3, 100));
+        assert!(l.allow(other, 3, 100));
+        assert!(!l.allow(ip, 3, 119));
+        assert!(l.allow(ip, 3, 120));
     }
 }

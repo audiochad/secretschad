@@ -22,7 +22,7 @@ impl From<secrets_client::Error> for Failure {
     fn from(e: secrets_client::Error) -> Self {
         use secrets_client::Error as E;
         let code = match &e {
-            E::OAuth(_) | E::Status { status: 401, .. } => 3,
+            E::OAuth(_) | E::LoggedOut | E::StepUp | E::Status { status: 401, .. } => 3,
             E::Forbidden(_) | E::Status { status: 403, .. } => 4,
             E::NotFound(_) | E::Status { status: 404, .. } => 5,
             E::Integrity(_) => 6,
@@ -31,9 +31,8 @@ impl From<secrets_client::Error> for Failure {
             _ => 1,
         };
         let message = match &e {
-            E::OAuth(c) if c == "invalid_grant" || c == "not_logged_in" => {
-                "not logged in, or this device was revoked".into()
-            }
+            E::LoggedOut => "not logged in, or this device was revoked".into(),
+            E::OAuth(c) if c == "invalid_grant" => "not logged in, or this device was revoked".into(),
             E::Integrity(m) => format!("INTEGRITY ERROR: {m}. Nothing was read or written."),
             other => other.to_string(),
         };

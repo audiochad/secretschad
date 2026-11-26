@@ -19,6 +19,9 @@ pub struct Config {
     pub web_origins: Vec<String>,
     #[serde(default)]
     pub rp_id: String,
+    /// Where the account API is, below the issuer.
+    #[serde(default = "default_auth_path")]
+    pub auth_path: String,
     #[serde(default)]
     pub client_ip_header: String,
     #[serde(default)]
@@ -100,6 +103,10 @@ const fn default_write_limit() -> u32 {
     600
 }
 
+fn default_auth_path() -> String {
+    "/v1/auth".into()
+}
+
 fn default_listen() -> SocketAddr {
     SocketAddr::from(([127, 0, 0, 1], 8470))
 }
@@ -124,14 +131,24 @@ pub enum ConfigError {
     Audit,
     #[error("rp_id must be the web origins' host or a parent domain of it")]
     RpId,
+    #[error("auth_path must be like /v1/auth: lower-case letters, digits, '-', '_' and '/', and not a path of the API")]
+    AuthPath,
     #[error("database must start with sqlite:// or postgres://")]
     DatabaseScheme,
     #[error("this build has no {0} support")]
     NotBuilt(&'static str),
 }
 
-const KEYS: &[&str] =
-    &["public_listen", "database", "database_password_file", "issuer", "web_origins", "rp_id", "client_ip_header"];
+const KEYS: &[&str] = &[
+    "public_listen",
+    "database",
+    "database_password_file",
+    "issuer",
+    "web_origins",
+    "rp_id",
+    "auth_path",
+    "client_ip_header",
+];
 
 pub fn load(text: &str, env: impl Fn(&str) -> Option<String>) -> Result<Config, ConfigError> {
     let mut table: toml::Table = text.parse().map_err(|e: toml::de::Error| ConfigError::Parse(e.message().into()))?;
@@ -162,6 +179,9 @@ pub fn load(text: &str, env: impl Fn(&str) -> Option<String>) -> Result<Config, 
     if !config.web_origins.iter().all(|o| host_matches(host(o), &config.rp_id)) {
         return Err(ConfigError::RpId);
     }
+    if !auth_path_ok(&config.auth_path) {
+        return Err(ConfigError::AuthPath);
+    }
     let log = &config.request_log;
     let known = [
         "time",
@@ -185,6 +205,19 @@ pub fn load(text: &str, env: impl Fn(&str) -> Option<String>) -> Result<Config, 
         return Err(ConfigError::Audit);
     }
     Ok(config)
+}
+
+/// A path of its own: not the root, and not a path of this application's routes.
+fn auth_path_ok(path: &str) -> bool {
+    let taken = ["/v1/me", "/v1/users", "/v1/projects", "/oauth", "/.well-known", "/healthz"];
+    let under = |p: &str, of: &str| p == of || p.strip_prefix(of).is_some_and(|r| r.starts_with('/'));
+    let chars = path.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b"-_/".contains(&b));
+    path.len() > 1
+        && path.starts_with('/')
+        && !path.ends_with('/')
+        && !path.contains("//")
+        && chars
+        && !taken.iter().any(|t| under(path, t) || under(t, path))
 }
 
 fn host(origin: &str) -> &str {
@@ -259,6 +292,17 @@ mod tests {
         assert_eq!(c.issuer, "https://secrets-api.example.com");
         assert_eq!(c.database_password_file, "");
         assert_eq!(c.rp_id, "secrets.example.com");
+        assert_eq!(c.auth_path, "/v1/auth");
+    }
+
+    #[test]
+    fn auth_paths() {
+        let with = |path: &str| load(&format!("{MINIMAL}\nauth_path = \"{path}\""), no_env).map(|c| c.auth_path);
+        assert_eq!(with("/accounts").unwrap(), "/accounts");
+        assert_eq!(with("/v2/auth").unwrap(), "/v2/auth");
+        for bad in ["", "/", "auth", "/auth/", "/A", "/a//b", "/oauth", "/v1/projects/x", "/v1", "/v1/me"] {
+            assert_eq!(with(bad).err(), Some(ConfigError::AuthPath), "{bad}");
+        }
     }
 
     #[test]

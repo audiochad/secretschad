@@ -1,6 +1,8 @@
 use std::borrow::Cow;
 
+use auth_chad_core::{DeviceId, UnixTime};
 use auth_chad_e2ee::Envelope as IdentityEnvelope;
+use auth_chad_passkey::Assertion;
 use secrets_core::id::{Device, Env, Id, Project, Secret, User};
 use secrets_core::keys::{EncryptionPublic, PublicKeys, VerifyingKey};
 use secrets_core::log::Access;
@@ -88,10 +90,20 @@ pub struct KeysResponse<'a> {
     pub keys: Cow<'a, [PublicKeysDto]>,
 }
 
+/// Where the account API is, below the issuer, when a server does not say.
+pub const AUTH_PATH: &str = "/v1/auth";
+
+fn auth_path() -> Cow<'static, str> {
+    Cow::Borrowed(AUTH_PATH)
+}
+
 #[derive(Clone, PartialEq, Eq, Debug, Serialize, Deserialize)]
 pub struct Discovery<'a> {
     pub issuer: Cow<'a, str>,
     pub api_base: Cow<'a, str>,
+    /// The path of the account API (auth-chad) below the issuer.
+    #[serde(default = "auth_path")]
+    pub auth_path: Cow<'a, str>,
     pub web_app: Cow<'a, str>,
     pub device_authorization_endpoint: Cow<'a, str>,
     pub token_endpoint: Cow<'a, str>,
@@ -101,19 +113,17 @@ pub struct Discovery<'a> {
     pub server_version: Cow<'a, str>,
 }
 
+/// A refusal, the same on every route: `{"error": "<code>"}`, with a field for some codes.
 #[derive(Clone, PartialEq, Eq, Debug, Serialize, Deserialize)]
-pub struct Problem<'a> {
-    #[serde(rename = "type")]
-    pub kind: Cow<'a, str>,
-    pub title: Cow<'a, str>,
-    pub status: u16,
-    pub code: Cow<'a, str>,
+pub struct ErrorBody<'a> {
+    pub error: Cow<'a, str>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub head: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub secret_id: Option<Id<Secret>>,
 }
 
+/// What a client shows while a device waits.
 #[derive(Clone, PartialEq, Eq, Debug, Serialize, Deserialize)]
 pub struct DeviceAuthorizationResponse {
     pub device_code: String,
@@ -124,20 +134,13 @@ pub struct DeviceAuthorizationResponse {
     pub interval: u64,
 }
 
+/// The `data` of a device request: the device's encryption key, and what the client says it is.
 #[derive(Clone, PartialEq, Eq, Debug, Serialize, Deserialize)]
-pub struct TokenResponse {
-    pub access_token: String,
-    pub token_type: String,
-    pub expires_in: u64,
-    pub scope: String,
-    pub device_id: Id<Device>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub user_id: Option<Id<User>>,
-}
-
-#[derive(Clone, PartialEq, Eq, Debug, Serialize, Deserialize)]
-pub struct OAuthErrorResponse {
-    pub error: String,
+pub struct DeviceData {
+    #[serde(with = "secrets_core::serde_b64::array")]
+    pub enc_key: [u8; 32],
+    #[serde(default)]
+    pub client_info: String,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Serialize, Deserialize)]
@@ -154,23 +157,31 @@ pub enum ScopeDto {
     Unassigned,
 }
 
+/// A device request, as the account API shows it to the person who may approve it.
 #[derive(Clone, PartialEq, Eq, Debug, Serialize, Deserialize)]
-pub struct DeviceRequestView {
-    pub device_id: Id<Device>,
-    pub device_name: String,
-    pub scope: ScopeDto,
-    pub fingerprint: String,
-    pub keys: PublicKeysDto,
-    pub client_info: String,
-    pub created: u64,
-    pub expires: u64,
+pub struct DeviceRequestRow {
+    pub device: DeviceId,
+    pub name: String,
+    pub public_key: String,
+    pub scope: String,
+    pub data: String,
+    #[serde(default)]
+    pub ip: Option<String>,
+    pub created: UnixTime,
 }
 
+/// What the approving client adds to an approval, in its `app` field.
 #[derive(Clone, PartialEq, Eq, Debug, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "lowercase")]
 pub enum ApproveRequest {
     User { envelope: Sealed<64> },
     Machine { entries: Vec<SignedEntry>, wraps: Vec<WrapDto> },
+}
+
+/// The `app` field of a signup: the public part of the new identity key.
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Serialize, Deserialize)]
+pub struct SignupApp {
+    pub identity: PublicKeysDto,
 }
 
 #[derive(Clone, PartialEq, Eq, Debug, Serialize, Deserialize)]
@@ -188,66 +199,6 @@ pub struct ProjectsResponse<'a> {
 }
 
 #[derive(Clone, PartialEq, Eq, Debug, Serialize, Deserialize)]
-pub struct SignupStartRequest {
-    pub invite: String,
-    pub handle: String,
-    pub display_name: String,
-}
-
-#[derive(Clone, PartialEq, Eq, Debug, Serialize, Deserialize)]
-pub struct RegistrationOptionsDto {
-    pub ceremony: String,
-    #[serde(with = "secrets_core::serde_b64::array")]
-    pub challenge: [u8; 32],
-    pub user_id: Id<User>,
-    pub user_name: String,
-    pub display_name: String,
-    pub rp_id: String,
-    pub pub_key_cred_params: Vec<i64>,
-}
-
-#[derive(Clone, PartialEq, Eq, Debug, Serialize, Deserialize)]
-pub struct CredentialDto {
-    #[serde(with = "secrets_core::serde_b64")]
-    pub id: Vec<u8>,
-    #[serde(with = "secrets_core::serde_b64")]
-    pub client_data_json: Vec<u8>,
-    #[serde(with = "secrets_core::serde_b64")]
-    pub attestation_object: Vec<u8>,
-    pub envelope: IdentityEnvelope,
-}
-
-#[derive(Clone, PartialEq, Eq, Debug, Serialize, Deserialize)]
-pub struct SignupFinishRequest {
-    pub ceremony: String,
-    pub credential: CredentialDto,
-    pub identity: PublicKeysDto,
-    pub recovery_envelope: IdentityEnvelope,
-}
-
-#[derive(Clone, PartialEq, Eq, Debug, Serialize, Deserialize)]
-pub struct CeremonyDto {
-    pub ceremony: String,
-    #[serde(with = "secrets_core::serde_b64::array")]
-    pub challenge: [u8; 32],
-}
-
-#[derive(Clone, PartialEq, Eq, Debug, Serialize, Deserialize)]
-pub struct LoginFinishRequest {
-    pub ceremony: String,
-    #[serde(with = "secrets_core::serde_b64")]
-    pub credential_id: Vec<u8>,
-    #[serde(with = "secrets_core::serde_b64")]
-    pub user_handle: Vec<u8>,
-    #[serde(with = "secrets_core::serde_b64")]
-    pub client_data_json: Vec<u8>,
-    #[serde(with = "secrets_core::serde_b64")]
-    pub authenticator_data: Vec<u8>,
-    #[serde(with = "secrets_core::serde_b64")]
-    pub signature: Vec<u8>,
-}
-
-#[derive(Clone, PartialEq, Eq, Debug, Serialize, Deserialize)]
 pub struct UserDto {
     pub user_id: Id<User>,
     pub handle: String,
@@ -262,86 +213,8 @@ pub struct MeResponse {
 }
 
 #[derive(Clone, PartialEq, Eq, Debug, Serialize, Deserialize)]
-pub struct NewInviteResponse {
-    pub token: String,
-    pub expires: u64,
-}
-
-#[derive(Clone, Copy, PartialEq, Eq, Debug, Serialize, Deserialize)]
-pub struct InviteDto {
-    #[serde(with = "secrets_core::serde_b64::array")]
-    pub id: [u8; 32],
-    pub admin: bool,
-    pub expires: u64,
-}
-
-#[derive(Clone, PartialEq, Eq, Debug, Serialize, Deserialize)]
-pub struct InvitesResponse {
-    pub invites: Vec<InviteDto>,
-}
-
-#[derive(Clone, PartialEq, Eq, Debug, Serialize, Deserialize)]
 pub struct PeopleResponse {
     pub people: Vec<UserDto>,
-}
-
-#[derive(Clone, PartialEq, Eq, Debug, Serialize, Deserialize)]
-pub struct SessionResponse {
-    pub access_token: String,
-    pub token_type: String,
-    pub expires_in: u64,
-    pub user: UserDto,
-    #[serde(with = "secrets_core::serde_b64")]
-    pub credential_id: Vec<u8>,
-    pub envelope: IdentityEnvelope,
-}
-
-#[derive(Clone, PartialEq, Eq, Debug, Serialize, Deserialize)]
-pub struct RenewResponse {
-    pub access_token: String,
-    pub expires_in: u64,
-}
-
-#[derive(Clone, PartialEq, Eq, Debug, Serialize, Deserialize)]
-pub struct RecoveryStartRequest {
-    pub handle: String,
-}
-
-#[derive(Clone, PartialEq, Eq, Debug, Serialize, Deserialize)]
-pub struct RecoveryStartResponse {
-    pub registration: RegistrationOptionsDto,
-    pub envelope: IdentityEnvelope,
-}
-
-#[derive(Clone, PartialEq, Eq, Debug, Serialize, Deserialize)]
-pub struct RecoveryFinishRequest {
-    pub ceremony: String,
-    #[serde(with = "secrets_core::serde_b64::array")]
-    pub signature: [u8; 64],
-    pub credential: CredentialDto,
-}
-
-#[derive(Clone, PartialEq, Eq, Debug, Serialize, Deserialize)]
-pub struct AddPasskeyRequest {
-    pub ceremony: String,
-    pub credential: CredentialDto,
-}
-
-#[derive(Clone, PartialEq, Eq, Debug, Serialize, Deserialize)]
-pub struct PasskeyDto {
-    #[serde(with = "secrets_core::serde_b64")]
-    pub credential_id: Vec<u8>,
-    pub created: u64,
-}
-
-#[derive(Clone, PartialEq, Eq, Debug, Serialize, Deserialize)]
-pub struct PasskeysResponse {
-    pub passkeys: Vec<PasskeyDto>,
-}
-
-#[derive(Clone, PartialEq, Eq, Debug, Serialize, Deserialize)]
-pub struct RecoveryEnvelopeRequest {
-    pub envelope: IdentityEnvelope,
 }
 
 #[derive(Clone, PartialEq, Eq, Debug, Serialize, Deserialize)]
@@ -360,12 +233,16 @@ pub struct ProjectRekeyDto {
 
 #[derive(Clone, PartialEq, Eq, Debug, Serialize, Deserialize)]
 pub struct ReplaceIdentityRequest {
-    pub assertion: LoginFinishRequest,
+    pub ceremony: String,
+    pub credential: Assertion,
     pub identity: PublicKeysDto,
     #[serde(with = "secrets_core::serde_b64::array")]
     pub signature: [u8; 64],
     pub envelope: IdentityEnvelope,
     pub recovery_envelope: IdentityEnvelope,
+    /// The public key of the new recovery key's signer.
+    #[serde(with = "secrets_core::serde_b64::array")]
+    pub recovery_verifier: [u8; 32],
     pub projects: Vec<ProjectRekeyDto>,
 }
 
@@ -385,34 +262,6 @@ pub struct AuditEventDto {
 pub struct AuditResponse {
     pub events: Vec<AuditEventDto>,
     pub next: Option<u64>,
-}
-
-#[derive(Clone, PartialEq, Eq, Debug, Serialize, Deserialize)]
-pub struct AccountEventDto {
-    pub id: String,
-    pub time: u64,
-    pub action: String,
-    pub device_id: Option<Id<Device>>,
-    pub target_device_id: Option<Id<Device>>,
-    pub ip: Option<String>,
-}
-
-#[derive(Clone, PartialEq, Eq, Debug, Serialize, Deserialize)]
-pub struct AccountEventsResponse {
-    pub events: Vec<AccountEventDto>,
-    /// Ask for more with this.
-    pub next: Option<String>,
-}
-
-#[derive(Clone, PartialEq, Eq, Debug, Serialize, Deserialize)]
-pub struct StepUpStartRequest {
-    pub action: String,
-}
-
-#[derive(Clone, PartialEq, Eq, Debug, Serialize, Deserialize)]
-pub struct StepUpFinishRequest {
-    pub action: String,
-    pub assertion: LoginFinishRequest,
 }
 
 #[derive(Clone, PartialEq, Eq, Debug, Serialize, Deserialize)]
@@ -438,6 +287,80 @@ pub struct EnvRefDto {
 #[derive(Clone, PartialEq, Eq, Debug, Serialize, Deserialize)]
 pub struct RotationsResponse {
     pub rotation_required: Vec<EnvRefDto>,
+}
+
+/// The account API's answers that clients read. Its IDs are base64url.
+pub mod auth {
+    use auth_chad_core::{DeviceId, SessionId, UnixTime};
+    use serde::{Deserialize, Serialize};
+
+    /// A device of the user, from `GET {auth}/devices`.
+    #[derive(Clone, PartialEq, Eq, Debug, Serialize, Deserialize)]
+    pub struct Device {
+        pub id: DeviceId,
+        pub name: String,
+        pub kind: String,
+        pub scope: String,
+        pub public_key: String,
+        pub data: String,
+        pub created: UnixTime,
+        pub revoked: bool,
+    }
+
+    /// From `GET {auth}/events`, newest first.
+    #[derive(Clone, PartialEq, Eq, Debug, Serialize, Deserialize)]
+    pub struct Event {
+        pub id: String,
+        pub time: UnixTime,
+        pub action: String,
+        pub target: Option<String>,
+        pub ip: Option<String>,
+        pub device: Option<DeviceId>,
+    }
+
+    #[derive(Clone, PartialEq, Eq, Debug, Serialize, Deserialize)]
+    pub struct Invite {
+        pub id: String,
+        pub identifier: Option<String>,
+        pub data: String,
+        pub expires: UnixTime,
+    }
+
+    #[derive(Clone, PartialEq, Eq, Debug, Serialize, Deserialize)]
+    pub struct NewInvite {
+        pub token: String,
+        pub expires: UnixTime,
+    }
+
+    /// From `GET {auth}/recovery`.
+    #[derive(Clone, PartialEq, Eq, Debug, Serialize, Deserialize)]
+    pub struct RecoveryStatus {
+        pub ready_at: Option<UnixTime>,
+        /// After a recovery: until then, an older passkey can undo it.
+        pub hold_until: Option<UnixTime>,
+        pub has_key: bool,
+    }
+
+    #[derive(Clone, PartialEq, Eq, Debug, Serialize, Deserialize)]
+    pub struct Session {
+        pub id: SessionId,
+        pub kind: String,
+        pub created: UnixTime,
+        pub renewed: UnixTime,
+        pub current: bool,
+        pub view: bool,
+        /// The passkey that opened it, as in the list of passkeys.
+        #[serde(default)]
+        pub passkey: Option<String>,
+    }
+
+    #[derive(Clone, PartialEq, Eq, Debug, Serialize, Deserialize)]
+    pub struct Passkey {
+        pub id: String,
+        pub created: UnixTime,
+        pub last_used: Option<UnixTime>,
+        pub syncs: bool,
+    }
 }
 
 #[cfg(test)]
@@ -468,16 +391,19 @@ mod tests {
     }
 
     #[test]
-    fn problem_omits_empty_fields() {
-        let p = Problem {
-            kind: "t".into(),
-            title: "x".into(),
-            status: 409,
-            code: "conflict".into(),
-            head: None,
-            secret_id: None,
-        };
-        assert_eq!(serde_json::to_string(&p).unwrap(), r#"{"type":"t","title":"x","status":409,"code":"conflict"}"#);
+    fn errors_have_one_shape() {
+        let e = ErrorBody { error: "log_changed".into(), head: None, secret_id: None };
+        assert_eq!(serde_json::to_string(&e).unwrap(), r#"{"error":"log_changed"}"#);
+        let e = ErrorBody { head: Some(4), ..e };
+        assert_eq!(serde_json::to_string(&e).unwrap(), r#"{"error":"log_changed","head":4}"#);
+    }
+
+    #[test]
+    fn discovery_without_an_auth_path_has_the_default() {
+        let v = serde_json::json!({ "issuer": "i", "api_base": "a", "web_app": "w", "device_authorization_endpoint": "d",
+            "token_endpoint": "t", "verification_uri": "v", "protocol_versions": ["1"],
+            "dpop_signing_alg_values_supported": [], "server_version": "0" });
+        assert_eq!(serde_json::from_value::<Discovery<'_>>(v).unwrap().auth_path, AUTH_PATH);
     }
 
     #[test]

@@ -9,7 +9,7 @@ use secrets_client::{Api, DeviceCredential, DeviceParams, Identity, Machine, Pin
 use secrets_core::fingerprint::Fingerprint;
 use secrets_core::id::{Device, Env, Id, Project as ProjectKind, User};
 use secrets_core::log::{Access, EnvStatus, Role};
-use secrets_core::ports::{Clock, UnixTime};
+use secrets_core::ports::UnixTime;
 use secrets_core::record::{Writer, validate_name};
 use secrets_core::time::rfc3339;
 use zeroize::Zeroizing;
@@ -117,7 +117,7 @@ impl<F: Fn(&str) -> Option<String>> Ctx<'_, F> {
     async fn connect(&self) -> Result<Client<'_>> {
         let credential = self.credential()?;
         let mut api =
-            Api::new(Net::new(), SystemClock, OsEntropy, credential.issuer.clone(), credential.copy_signing_key());
+            Api::new(Net::new(), SystemClock, OsEntropy, credential.issuer.clone(), &credential.copy_signing_key());
         let session = api.open_session(&credential).await?;
         let pins = self.store.pins(&credential.issuer)?;
         Ok(Client { api, session, pins, store: &self.store })
@@ -324,7 +324,7 @@ async fn begin(host: &str, scope: &str, name: &str) -> Result<Started> {
     let params = DeviceParams { scope, name, client_info: &info };
     let web = doc.web_app.into_owned();
     let (api, pending) = Api::begin_login(net, SystemClock, OsEntropy, doc.issuer.into_owned(), params).await?;
-    Ok(Started { api, pending, web })
+    Ok(Started { api: api.with_mount(&doc.auth_path), pending, web })
 }
 
 fn check_identity(received: &Fingerprint) -> Result<()> {
@@ -369,6 +369,7 @@ async fn login<F: Fn(&str) -> Option<String>>(ctx: &Ctx<'_, F>, name: Option<&st
     }
     ctx.store.save_config(&config)?;
     say(&format!("Logged in to {host} as device {device}."));
+    recovery_hint(&mut api).await;
     Ok(())
 }
 
@@ -736,10 +737,11 @@ async fn activity<F: Fn(&str) -> Option<String>>(ctx: &Ctx<'_, F>, limit: usize)
     }
     events.truncate(limit);
     for e in events {
-        let device = e.device_id.map_or_else(|| "browser".into(), |d| d.to_string());
+        let device = e.device.map_or_else(|| "browser".into(), |d| Id::<Device>::from_bytes(d.0).to_string());
         let ip = e.ip.as_deref().map_or_else(|| "-".into(), clean);
-        let target = e.target_device_id.map_or_else(|| "-".into(), |d| d.to_string());
-        let (time, action) = (rfc3339(UnixTime(e.time)), clean(&e.action));
+        let target = e.target.as_deref().and_then(auth_chad_core::DeviceId::parse);
+        let target = target.map_or_else(|| "-".into(), |d| Id::<Device>::from_bytes(d.0).to_string());
+        let (time, action) = (rfc3339(UnixTime(e.time.0)), clean(&e.action));
         print(&format!("{}\n", [time.as_str(), &device, &ip, &action, &target].join("\t")))?;
     }
     Ok(())
@@ -918,7 +920,7 @@ async fn secret_command<F: Fn(&str) -> Option<String>>(ctx: &Ctx<'_, F>) -> Resu
                 Some(p) if *merge => files::read_optional(p)?.map(Zeroizing::new),
                 _ => None,
             };
-            let time = rfc3339(SystemClock.now());
+            let time = rfc3339(secrets_core::ports::Clock::now(&SystemClock));
             let text =
                 Zeroizing::new(export::render(*format, &pairs, existing.as_ref().map(|t| t.as_str()), time.as_str())?);
             match out {
@@ -1090,8 +1092,28 @@ async fn revoke_own<F: Fn(&str) -> Option<String>>(ctx: &Ctx<'_, F>, device: &st
     Ok(())
 }
 
+/// An account from before the recovery keys of the account API has none: the person makes a new one in the web app.
+/// A recovery puts the account on hold for a while: the person sees it.
+async fn recovery_hint(api: &mut CliApi) {
+    let Ok(status) = api.recovery_status().await else { return };
+    if !status.has_key {
+        say(
+            "Your account has no recovery key. Make a new one in the web app (Account, Recovery key), and keep it safe.",
+        );
+    }
+    if let Some(until) = status.hold_until {
+        say(&format!(
+            "Your account was recovered. Until {}, an older passkey can undo it.",
+            rfc3339(UnixTime(until.0)).as_str()
+        ));
+    }
+}
+
 async fn whoami<F: Fn(&str) -> Option<String>>(ctx: &Ctx<'_, F>) -> Result<()> {
-    let c = ctx.connect().await?;
+    let mut c = ctx.connect().await?;
+    if matches!(c.session.identity, Identity::User { .. }) {
+        recovery_hint(&mut c.api).await;
+    }
     let who = match &c.session.identity {
         Identity::User { id, .. } => format!("user {id}"),
         Identity::Machine { .. } => "machine device".into(),
@@ -1128,7 +1150,13 @@ pub async fn run<F: Fn(&str) -> Option<String>>(cli: Cli, env: &F) -> Result<u8>
                     return Err(Failure::new(2, "a machine device is revoked by an owner: use --local here"));
                 }
                 ctx.confirm("Revoke this device? Writes stop in your projects until an owner rotates their keys.")?;
-                let flagged = c.api.revoke_my_device(&c.session.device).await?;
+                let mut flagged = Vec::new();
+                for project_id in c.api.project_ids().await? {
+                    let open = c.load(&project_id).await?;
+                    let live = open.project.state.envs().iter().filter(|e| e.status != EnvStatus::Deleted);
+                    flagged.extend(live.map(|e| EnvRefDto { project_id, env_id: e.id }));
+                }
+                c.api.revoke_my_device(&c.session.device).await?;
                 report_flagged(&flagged);
             }
             let host = ctx.host()?;

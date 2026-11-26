@@ -1,58 +1,45 @@
 use core::convert::Infallible;
-use core::future::Future;
 
-use crate::Error;
+pub use auth_chad_client::{Http, Request, Response};
+pub use auth_chad_core::{Clock, Draws};
 
-#[derive(Clone, PartialEq, Eq, Debug)]
-pub struct Request {
-    pub method: &'static str,
-    pub url: String,
-    pub headers: Vec<(&'static str, String)>,
-    pub body: Vec<u8>,
-}
+/// A random source as the cryptography of this application takes it.
+pub struct Rng<D>(pub D);
 
-#[derive(Clone, PartialEq, Eq, Debug, Default)]
-pub struct Response {
-    pub status: u16,
-    pub dpop_nonce: Option<String>,
-    pub body: Vec<u8>,
-}
-
-pub trait Http {
-    fn send(&self, request: Request) -> impl Future<Output = Result<Response, Error>>;
-}
-
-pub trait Entropy {
-    fn fill(&self, buf: &mut [u8]);
-}
-
-pub struct EntropyRng<'a, E>(pub &'a E);
-
-impl<E: Entropy> rand_core::TryRng for EntropyRng<'_, E> {
+impl<D: Draws> rand_core::TryRng for Rng<D> {
     type Error = Infallible;
 
     fn try_next_u32(&mut self) -> Result<u32, Infallible> {
         let mut b = [0; 4];
-        self.0.fill(&mut b);
+        self.0.fill("u32", &mut b);
         Ok(u32::from_le_bytes(b))
     }
 
     fn try_next_u64(&mut self) -> Result<u64, Infallible> {
         let mut b = [0; 8];
-        self.0.fill(&mut b);
+        self.0.fill("u64", &mut b);
         Ok(u64::from_le_bytes(b))
     }
 
     fn try_fill_bytes(&mut self, dst: &mut [u8]) -> Result<(), Infallible> {
-        self.0.fill(dst);
+        self.0.fill("bytes", dst);
         Ok(())
     }
 }
 
-impl<E: Entropy> rand_core::TryCryptoRng for EntropyRng<'_, E> {}
+impl<D: Draws> rand_core::TryCryptoRng for Rng<D> {}
 
-impl<E: Entropy> auth_chad_core::Draws for EntropyRng<'_, E> {
-    fn fill(&mut self, _: &'static str, out: &mut [u8]) {
-        self.0.fill(out);
+impl<D: Draws> Draws for Rng<D> {
+    fn fill(&mut self, label: &'static str, out: &mut [u8]) {
+        self.0.fill(label, out);
+    }
+}
+
+/// A clock as the cryptography of this application takes it.
+pub struct Tick<'a, C>(pub &'a C);
+
+impl<C: Clock> secrets_core::ports::Clock for Tick<'_, C> {
+    fn now(&self) -> secrets_core::ports::UnixTime {
+        secrets_core::ports::UnixTime(self.0.now().0)
     }
 }

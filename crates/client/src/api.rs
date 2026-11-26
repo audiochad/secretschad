@@ -1,18 +1,18 @@
-use auth_chad_core::DeviceId;
-use auth_chad_dpop::{Target, assertion, prove};
-use secrets_api::{Discovery, OAuthErrorResponse, PROTOCOL_VERSION, Problem, RenewResponse, TokenResponse};
-use secrets_core::id::{Device, Id};
+use auth_chad_client::Client;
+use auth_chad_core::UserId;
+use secrets_api::{AUTH_PATH, Discovery, PROTOCOL_VERSION};
+use secrets_core::id::{Device, Id, User};
 use secrets_core::keys::SigningKey;
-use secrets_core::ports::{Clock, UnixTime};
+use secrets_core::ports::UnixTime;
 use serde::Serialize;
 use serde::de::DeserializeOwned;
 use zeroize::Zeroizing;
 
 use crate::Error;
-use crate::ports::{Entropy, EntropyRng, Http, Request, Response};
+use crate::ports::{Clock, Draws, Http, Request, Response, Rng, Tick};
 
-pub const JWT_BEARER: &str = "urn:ietf:params:oauth:grant-type:jwt-bearer";
-const RENEW_MARGIN_SECS: u64 = 30;
+/// The namespace of the account API.
+pub const NAMESPACE: &str = "secrets/v1";
 
 fn is_local(rest: &str) -> bool {
     ["localhost", "127.0.0.1", "[::1]"]
@@ -32,6 +32,14 @@ fn base_url(host: &str) -> Result<String, Error> {
     }
 }
 
+/// A path below the issuer: `/`, then lower-case letters, digits, `-`, `_` and `/`.
+fn path_ok(path: &str) -> bool {
+    path.len() > 1
+        && path.starts_with('/')
+        && !path.ends_with('/')
+        && path.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b"-_/".contains(&b))
+}
+
 pub async fn discover<H: Http>(http: &H, host: &str) -> Result<Discovery<'static>, Error> {
     let url = format!("{}/.well-known/secrets-server", base_url(host)?);
     let res = http.send(Request { method: "GET", url, headers: Vec::new(), body: Vec::new() }).await?;
@@ -46,49 +54,24 @@ pub async fn discover<H: Http>(http: &H, host: &str) -> Result<Discovery<'static
     if issuer != doc.issuer
         || doc.api_base != format!("{issuer}/v1")
         || doc.token_endpoint != format!("{issuer}/oauth/token")
+        || !path_ok(&doc.auth_path)
     {
         return Err(Error::Response);
     }
     Ok(doc)
 }
 
-pub fn form(pairs: &[(&str, &str)]) -> Vec<u8> {
-    let mut out = String::new();
-    for (i, (k, v)) in pairs.iter().enumerate() {
-        if i > 0 {
-            out.push('&');
-        }
-        out.push_str(k);
-        out.push('=');
-        for b in v.bytes() {
-            if b.is_ascii_alphanumeric() || b"-._~".contains(&b) {
-                out.push(char::from(b));
-            } else {
-                const HEX: &[u8; 16] = b"0123456789ABCDEF";
-                out.push('%');
-                for n in [b >> 4, b & 15] {
-                    out.push(char::from(HEX.get(usize::from(n)).copied().unwrap_or(b'0')));
-                }
-            }
-        }
-    }
-    out.into_bytes()
+/// The text of a user in the envelopes of the identity key: this application's form of the ID.
+fn label(user: UserId) -> String {
+    Id::<User>::from_bytes(user.0).encode().as_str().to_owned()
 }
 
-struct Token {
-    value: Zeroizing<String>,
-    expires: UnixTime,
-}
-
-pub struct Api<H, C, E> {
-    pub http: H,
-    pub clock: C,
-    pub entropy: E,
+/// One account's (or one device's) connection to one server: the account API of auth-chad, and this application's own
+/// routes with the same login.
+pub struct Api<H, C, D> {
+    pub client: Client<H, C, D>,
     issuer: String,
-    key: SigningKey,
-    device: Option<Id<Device>>,
-    token: Option<Token>,
-    nonce: Option<String>,
+    mount: Option<String>,
 }
 
 #[derive(Clone, Copy)]
@@ -117,199 +100,118 @@ impl<'a> Call<'a> {
     }
 }
 
-fn problem_code(res: &Response) -> Option<String> {
-    serde_json::from_slice::<Problem<'_>>(&res.body).ok().map(|p| p.code.into_owned())
+fn parse<T: DeserializeOwned>(res: &Response) -> Result<T, Error> {
+    serde_json::from_slice(&res.body).map_err(|_| Error::Response)
 }
 
-fn oauth_code(res: &Response) -> Option<String> {
-    serde_json::from_slice::<OAuthErrorResponse>(&res.body).ok().map(|e| e.error)
-}
+impl<H: Http, C: Clock, D: Draws + Clone> Api<H, C, D> {
+    /// `key` is this client's own key: a device key, or the key of a browser session. Calls of the account API find it
+    /// in the server's discovery document when they first need it. Logins, signups and passkeys use the path that
+    /// [`Api::with_mount`] gives, by default [`AUTH_PATH`].
+    pub fn new(http: H, clock: C, draws: D, issuer: String, key: &SigningKey) -> Self {
+        let key = auth_chad_keys::SigningKey::ed25519(&key.seed());
+        let client = Client::new(http, clock, draws, &issuer, NAMESPACE, key).with_label(label).mounted_at(AUTH_PATH);
+        Self { client, issuer, mount: None }
+    }
 
-impl<H: Http, C: Clock, E: Entropy> Api<H, C, E> {
-    pub const fn new(http: H, clock: C, entropy: E, issuer: String, key: SigningKey) -> Self {
-        Self { http, clock, entropy, issuer, key, device: None, token: None, nonce: None }
+    /// Where the server has the account API, from its discovery document.
+    #[must_use]
+    pub fn with_mount(mut self, mount: &str) -> Self {
+        self.client = self.client.mounted_at(mount);
+        self.mount = Some(mount.into());
+        self
     }
 
     pub fn issuer(&self) -> &str {
         &self.issuer
     }
 
-    pub const fn rng(&self) -> EntropyRng<'_, E> {
-        EntropyRng(&self.entropy)
+    pub fn rng(&self) -> Rng<D> {
+        Rng(self.client.draws.clone())
     }
 
-    pub fn set_device(&mut self, device: Id<Device>) {
-        self.device = Some(device);
+    pub const fn clock(&self) -> Tick<'_, C> {
+        Tick(&self.client.clock)
     }
 
+    pub const fn set_device(&mut self, device: Id<Device>) {
+        self.client.set_device(auth_chad_core::DeviceId(*device.as_bytes()));
+    }
+
+    /// The seed of this client's key, to keep it with the session.
     pub fn session_key(&self) -> Zeroizing<[u8; 32]> {
-        self.key.seed()
+        self.client.key().seed().unwrap_or_default()
     }
 
     pub fn session_token(&self) -> Option<(&str, UnixTime)> {
-        self.token.as_ref().map(|t| (t.value.as_str(), t.expires))
+        self.client.token().map(|(t, end)| (t, UnixTime(end.0)))
     }
 
     pub fn resume(&mut self, token: String, expires: UnixTime) {
-        self.token = Some(Token { value: Zeroizing::new(token), expires });
-    }
-
-    pub fn set_token(&mut self, value: String, expires_in: u64) {
-        let expires = UnixTime(self.clock.now().0.saturating_add(expires_in));
-        self.token = Some(Token { value: Zeroizing::new(value), expires });
-    }
-
-    fn signer(&self) -> auth_chad_keys::SigningKey {
-        auth_chad_keys::SigningKey::ed25519(&self.key.seed())
-    }
-
-    fn now(&self) -> auth_chad_core::UnixTime {
-        auth_chad_core::UnixTime(self.clock.now().0)
-    }
-
-    async fn attempt(
-        &mut self,
-        call: Call<'_>,
-        token: Option<&str>,
-        content_type: Option<&'static str>,
-        body: &[u8],
-    ) -> Result<Response, Error> {
-        let mut last = None;
-        for _ in 0..2 {
-            let url = format!("{}{}", self.issuer, call.path);
-            let target = Target { method: call.method, path: call.path, token };
-            let mut dice = EntropyRng(&self.entropy);
-            let proof = prove(&self.signer(), self.now(), &mut dice, &self.issuer, target, self.nonce.as_deref())
-                .map_err(|_| Error::Response)?;
-            let mut headers = vec![("dpop", proof)];
-            if let Some(t) = token {
-                headers.push(("authorization", format!("DPoP {t}")));
-            }
-            if let Some(t) = content_type {
-                headers.push(("content-type", t.into()));
-            }
-            if let Some(seq) = call.if_match {
-                headers.push(("if-match", format!("\"log:{seq}\"")));
-            }
-            let url = if call.query.is_empty() { url } else { format!("{url}?{}", call.query) };
-            let res = self.http.send(Request { method: call.method, url, headers, body: body.to_vec() }).await?;
-            if let Some(n) = &res.dpop_nonce {
-                self.nonce = Some(n.clone());
-            }
-            let code = if res.status < 400 { None } else { problem_code(&res).or_else(|| oauth_code(&res)) };
-            let retry = code.as_deref() == Some("use_dpop_nonce");
-            last = Some(res);
-            if !retry {
-                break;
-            }
-        }
-        last.ok_or(Error::Network)
-    }
-
-    pub async fn oauth<T: DeserializeOwned>(&mut self, path: &str, pairs: &[(&str, &str)]) -> Result<T, Error> {
-        let body = form(pairs);
-        let res = self.attempt(Call::post(path), None, Some("application/x-www-form-urlencoded"), &body).await?;
-        if res.status == 200 {
-            return serde_json::from_slice(&res.body).map_err(|_| Error::Response);
-        }
-        match oauth_code(&res) {
-            Some(code) => Err(Error::OAuth(code)),
-            None => Err(Error::Status { status: res.status, code: problem_code(&res).unwrap_or_default() }),
-        }
-    }
-
-    pub async fn public<B: Serialize, T: DeserializeOwned>(&mut self, path: &str, body: &B) -> Result<T, Error> {
-        let body = serde_json::to_vec(body).map_err(|_| Error::Response)?;
-        let res = self.attempt(Call::post(path), None, Some("application/json"), &body).await?;
-        if res.status == 200 {
-            return serde_json::from_slice(&res.body).map_err(|_| Error::Response);
-        }
-        Err(Error::Status { status: res.status, code: problem_code(&res).unwrap_or_default() })
-    }
-
-    async fn renew_session(&mut self) -> Result<(), Error> {
-        let token = self.token.as_ref().map(|t| t.value.clone()).ok_or(Error::OAuth("not_logged_in".into()))?;
-        let res = self.attempt(Call::post("/v1/session/renew"), Some(&token), None, &[]).await?;
-        match res.status {
-            200 => {
-                let new: RenewResponse = serde_json::from_slice(&res.body).map_err(|_| Error::Response)?;
-                self.set_token(new.access_token, new.expires_in);
-                Ok(())
-            }
-            401 | 403 => {
-                self.token = None;
-                Err(Error::LoggedOut)
-            }
-            status => Err(Error::Status { status, code: problem_code(&res).unwrap_or_default() }),
-        }
+        self.client.resume(token, auth_chad_core::UnixTime(expires.0));
     }
 
     pub async fn renew(&mut self) -> Result<(), Error> {
-        if self.device.is_none() {
-            return self.renew_session().await;
-        }
-        let device = self.device.ok_or(Error::OAuth("not_logged_in".into()))?;
-        let url = format!("{}/oauth/token", self.issuer);
-        let subject = DeviceId(*device.as_bytes()).to_string();
-        let mut dice = EntropyRng(&self.entropy);
-        let assertion =
-            assertion(&self.signer(), self.now(), &mut dice, &subject, &url).map_err(|_| Error::Response)?;
-        let token: TokenResponse =
-            self.oauth("/oauth/token", &[("grant_type", JWT_BEARER), ("assertion", &assertion)]).await?;
-        if token.device_id != device {
-            return Err(Error::Integrity("the server answered for another device"));
-        }
-        self.set_token(token.access_token, token.expires_in);
-        Ok(())
+        Ok(self.client.renew().await?)
     }
 
-    async fn current_token(&mut self) -> Result<Zeroizing<String>, Error> {
-        let limit = self.clock.now().0.saturating_add(RENEW_MARGIN_SECS);
-        if self.token.as_ref().is_none_or(|t| t.expires.0 <= limit) {
-            self.renew().await?;
+    /// The path of the account API, from the discovery document if nobody gave it.
+    async fn mount(&mut self) -> Result<String, Error> {
+        if let Some(mount) = &self.mount {
+            return Ok(mount.clone());
         }
-        self.token.as_ref().map(|t| t.value.clone()).ok_or(Error::OAuth("not_logged_in".into()))
+        let found = discover(&self.client.http, &self.issuer).await.map_or_else(|_| AUTH_PATH.into(), |d| d.auth_path);
+        let mount = found.into_owned();
+        self.mount = Some(mount.clone());
+        Ok(mount)
     }
 
-    async fn authorized(&mut self, call: Call<'_>, body: &[u8], json: bool) -> Result<Response, Error> {
-        let content_type = json.then_some("application/json");
-        let token = self.current_token().await?;
-        let mut res = self.attempt(call, Some(&token), content_type, body).await?;
-        if res.status == 401 && problem_code(&res).as_deref() == Some("step_up_required") {
-            return Err(Error::StepUp);
-        }
-        if res.status == 401 {
-            self.renew().await?;
-            let token = self.current_token().await?;
-            res = self.attempt(call, Some(&token), content_type, body).await?;
-        }
-        if res.status < 300 {
-            return Ok(res);
-        }
-        match problem_code(&res).unwrap_or_default() {
-            code if code == "rotation_required" => Err(Error::RotationRequired),
-            code => Err(Error::Status { status: res.status, code }),
-        }
+    pub(crate) async fn account(&mut self, path: &str) -> Result<String, Error> {
+        Ok(format!("{}{path}", self.mount().await?))
+    }
+
+    async fn send(&mut self, call: Call<'_>, body: Option<&[u8]>) -> Result<Response, Error> {
+        let path = if call.query.is_empty() { call.path.to_owned() } else { format!("{}?{}", call.path, call.query) };
+        let headers: Vec<(&'static str, String)> =
+            call.if_match.map(|seq| ("if-match", format!("\"log:{seq}\""))).into_iter().collect();
+        Ok(self.client.call_with(call.method, &path, &headers, body).await?)
     }
 
     pub async fn fetch<T: DeserializeOwned>(&mut self, call: Call<'_>) -> Result<T, Error> {
-        let res = self.authorized(call, &[], false).await?;
-        serde_json::from_slice(&res.body).map_err(|_| Error::Response)
+        parse(&self.send(call, None).await?)
     }
 
     pub async fn discard(&mut self, call: Call<'_>) -> Result<(), Error> {
-        self.authorized(call, &[], false).await.map(|_| ())
+        self.send(call, None).await.map(|_| ())
     }
 
     pub async fn answer<B: Serialize, T: DeserializeOwned>(&mut self, call: Call<'_>, body: &B) -> Result<T, Error> {
         let body = serde_json::to_vec(body).map_err(|_| Error::Response)?;
-        let res = self.authorized(call, &body, true).await?;
-        serde_json::from_slice(&res.body).map_err(|_| Error::Response)
+        parse(&self.send(call, Some(&body)).await?)
     }
 
     pub async fn submit<B: Serialize>(&mut self, call: Call<'_>, body: &B) -> Result<(), Error> {
         let body = serde_json::to_vec(body).map_err(|_| Error::Response)?;
-        self.authorized(call, &body, true).await.map(|_| ())
+        self.send(call, Some(&body)).await.map(|_| ())
+    }
+
+    /// A `GET` on the account API.
+    pub(crate) async fn account_get<T: DeserializeOwned>(&mut self, path: &str) -> Result<T, Error> {
+        let path = self.account(path).await?;
+        self.fetch(Call::get(&path)).await
+    }
+
+    /// A change on the account API, with a JSON body if one is given.
+    pub(crate) async fn account_send<B: Serialize>(
+        &mut self,
+        method: &'static str,
+        path: &str,
+        body: Option<&B>,
+    ) -> Result<Response, Error> {
+        let path = self.account(path).await?;
+        let call = Call { method, ..Call::get(&path) };
+        let body = body.map(serde_json::to_vec).transpose().map_err(|_| Error::Response)?;
+        self.send(call, body.as_deref()).await
     }
 }
 
@@ -341,8 +243,16 @@ mod tests {
     }
 
     #[test]
-    fn form_encoding() {
-        assert_eq!(form(&[("a", "x y&z=1"), ("b", "é-._~")]), b"a=x%20y%26z%3D1&b=%C3%A9-._~");
-        assert_eq!(form(&[]), b"");
+    fn account_paths() {
+        assert!(path_ok("/v1/auth") && path_ok("/accounts"));
+        for bad in ["", "/", "v1/auth", "/v1/auth/", "/x?y", "https://evil.example.com"] {
+            assert!(!path_ok(bad), "{bad}");
+        }
+    }
+
+    #[test]
+    fn users_in_envelopes_have_this_application_s_form() {
+        assert_eq!(label(UserId([0; 16])), Id::<User>::from_bytes([0; 16]).to_string());
+        assert!(label(UserId([1; 16])).starts_with("usr_"));
     }
 }

@@ -1,28 +1,28 @@
+use auth_chad_client::DeviceCode;
+use auth_chad_core::encoding::{b64, unb64_array};
+use secrets_api::auth::Device as AuthDevice;
 use secrets_api::{
-    AccountEventsResponse, AppendLogRequest, ApproveRequest, AuditResponse, DeviceAuthorizationResponse, DeviceDto,
-    DeviceRequestView, DevicesResponse, EnvRefDto, MeKeysResponse, PeopleResponse, ProjectsResponse, RotationsResponse,
-    TokenResponse, UserDto, UserKeysResponse, WriteRecordsRequest,
+    AppendLogRequest, ApproveRequest, AuditResponse, DeviceAuthorizationResponse, DeviceData, DeviceDto,
+    DeviceRequestRow, DevicesResponse, EnvAccessDto, EnvRefDto, MeKeysResponse, PeopleResponse, ProjectsResponse,
+    RotationsResponse, ScopeDto, UserDto, UserKeysResponse, WriteRecordsRequest,
 };
 use secrets_core::encoding::{b64_decode, b64_encode};
 use secrets_core::envelope::{open_identity_on_device, seal_identity_to_device};
 use secrets_core::id::{Device, Env, Id, Project as ProjectKind};
-use secrets_core::keys::{EncryptionSecret, KeyPair, PublicKeys, SigningKey};
-use secrets_core::ports::Clock;
+use secrets_core::keys::{EncryptionPublic, EncryptionSecret, KeyPair, PublicKeys, SigningKey, VerifyingKey};
+use secrets_core::log::Access;
 use serde::{Deserialize, Serialize};
+use serde_json::json;
 use zeroize::Zeroizing;
 
+use crate::accounts::segment;
 use crate::api::{Api, Call};
 use crate::plan::{self, NewProject, Owner};
-use crate::ports::{Entropy, Http};
+use crate::ports::{Clock, Draws, Http, Rng};
 use crate::{Error, Identity, Project};
 
-const DEVICE_CODE: &str = "urn:ietf:params:oauth:grant-type:device_code";
-const CLIENT_ID: &str = "secrets-cli";
-
-fn segment(text: &str) -> Result<&str, Error> {
-    let ok = !text.is_empty() && text.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_');
-    if ok { Ok(text) } else { Err(Error::Invalid("not a valid code or handle")) }
-}
+/// The most environments that one machine request asks for.
+const MAX_SCOPE_ENVS: usize = 20;
 
 #[derive(Clone, Copy, Debug)]
 pub struct DeviceParams<'a> {
@@ -33,6 +33,7 @@ pub struct DeviceParams<'a> {
 
 pub struct PendingLogin {
     pub authorization: DeviceAuthorizationResponse,
+    code: DeviceCode,
     keys: KeyPair,
 }
 
@@ -51,6 +52,19 @@ pub struct Session {
     pub device: Id<Device>,
     pub device_name: String,
     pub identity: Identity,
+}
+
+/// A device request, as the person who may approve it sees it.
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub struct DeviceRequest {
+    pub device_id: Id<Device>,
+    pub device_name: String,
+    pub scope: ScopeDto,
+    pub fingerprint: String,
+    pub client_info: String,
+    /// The address that the request came from.
+    pub ip: Option<String>,
+    pub created: u64,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -102,45 +116,88 @@ impl DeviceCredential {
     }
 }
 
-impl<H: Http, C: Clock, E: Entropy> Api<H, C, E> {
+/// The scope that a device asks for: the same grammar as the server's.
+pub fn parse_scope(scope: &str) -> Option<ScopeDto> {
+    match scope {
+        "user" => return Some(ScopeDto::User),
+        "machine" => return Some(ScopeDto::Unassigned),
+        _ => {}
+    }
+    let mut project: Option<Id<ProjectKind>> = None;
+    let mut envs: Vec<EnvAccessDto> = Vec::new();
+    for item in scope.split(' ').filter(|s| !s.is_empty()) {
+        let (path, access) = item.strip_prefix("env:")?.rsplit_once(':')?;
+        let access = match access {
+            "read" => Access::Read,
+            "read-write" => Access::ReadWrite,
+            _ => return None,
+        };
+        let (p, e) = path.split_once('/')?;
+        let p: Id<ProjectKind> = Id::parse(p).ok()?;
+        let env_id: Id<Env> = Id::parse(e).ok()?;
+        if project.is_some_and(|x| x != p) || envs.iter().any(|x| x.env_id == env_id) {
+            return None;
+        }
+        project = Some(p);
+        envs.push(EnvAccessDto { env_id, access });
+    }
+    let project_id = project.filter(|_| envs.len() <= MAX_SCOPE_ENVS)?;
+    Some(ScopeDto::Machine { project_id, envs })
+}
+
+/// The keys of a device: the key of its proofs, and the encryption key in its data.
+fn device_keys(public_key: &str, data: &str) -> Option<(PublicKeys, DeviceData)> {
+    let jwk = auth_chad_keys::from_canonical(public_key).ok()?.jwk();
+    let sig = jwk.x.filter(|_| jwk.kty == "OKP" && jwk.crv.as_deref() == Some("Ed25519"))?;
+    let data: DeviceData = serde_json::from_str(data).ok()?;
+    let keys = PublicKeys {
+        sig: VerifyingKey::from_bytes(&unb64_array(&sig).ok()?).ok()?,
+        enc: EncryptionPublic(data.enc_key),
+    };
+    Some((keys, data))
+}
+
+fn device_dto(d: AuthDevice) -> DeviceDto {
+    let fingerprint = device_keys(&d.public_key, &d.data)
+        .map_or_else(|| "-".into(), |(k, _)| k.fingerprint().display().as_str().into());
+    DeviceDto {
+        device_id: Id::from_bytes(d.id.0),
+        device_name: d.name,
+        fingerprint,
+        created: d.created.0,
+        revoked: d.revoked,
+    }
+}
+
+impl<H: Http, C: Clock, D: Draws + Clone> Api<H, C, D> {
     pub async fn begin_login(
         http: H,
         clock: C,
-        entropy: E,
+        draws: D,
         issuer: String,
         params: DeviceParams<'_>,
     ) -> Result<(Self, PendingLogin), Error> {
-        let keys = KeyPair::generate(&mut crate::EntropyRng(&entropy));
-        let public = keys.public();
-        let mut api = Self::new(http, clock, entropy, issuer, SigningKey::from_seed(&keys.sig.seed()));
-        let (sig, enc) = (b64_encode(public.sig.as_bytes()), b64_encode(&public.enc.0));
-        let form = [
-            ("client_id", CLIENT_ID),
-            ("scope", params.scope),
-            ("device_name", params.name),
-            ("device_sig_key", &sig),
-            ("device_enc_key", &enc),
-            ("client_info", params.client_info),
-        ];
-        let authorization = api.oauth("/oauth/device_authorization", &form).await?;
-        Ok((api, PendingLogin { authorization, keys }))
+        let keys = KeyPair::generate(&mut Rng(draws.clone()));
+        let mut api = Self::new(http, clock, draws, issuer, &keys.sig);
+        let data = DeviceData { enc_key: keys.public().enc.0, client_info: params.client_info.into() };
+        let data = serde_json::to_string(&data).map_err(|_| Error::Response)?;
+        let code = api.client.request_device(params.name, params.scope, &data).await.map_err(oauth)?;
+        let authorization = DeviceAuthorizationResponse {
+            device_code: code.device_code.clone(),
+            user_code: code.user_code.clone(),
+            verification_uri: code.verification_uri.clone(),
+            verification_uri_complete: code.verification_uri_complete.clone(),
+            expires_in: code.expires_in,
+            interval: code.interval,
+        };
+        Ok((api, PendingLogin { authorization, code, keys }))
     }
 
     pub async fn poll_login(&mut self, pending: &PendingLogin) -> Result<Poll, Error> {
-        let form = [
-            ("grant_type", DEVICE_CODE),
-            ("device_code", &pending.authorization.device_code),
-            ("client_id", CLIENT_ID),
-        ];
-        match self.oauth::<TokenResponse>("/oauth/token", &form).await {
-            Ok(t) => {
-                self.set_device(t.device_id);
-                self.set_token(t.access_token, t.expires_in);
-                Ok(Poll::Done(t.device_id))
-            }
-            Err(Error::OAuth(code)) if code == "authorization_pending" => Ok(Poll::Wait { slow_down: false }),
-            Err(Error::OAuth(code)) if code == "slow_down" => Ok(Poll::Wait { slow_down: true }),
-            Err(e) => Err(e),
+        match self.client.poll(&pending.code).await.map_err(oauth)? {
+            auth_chad_client::Poll::Pending => Ok(Poll::Wait { slow_down: false }),
+            auth_chad_client::Poll::SlowDown => Ok(Poll::Wait { slow_down: true }),
+            auth_chad_client::Poll::Approved => Ok(Poll::Done(Id::from_bytes(pending.code.device_id.0))),
         }
     }
 
@@ -169,24 +226,34 @@ impl<H: Http, C: Clock, E: Entropy> Api<H, C, E> {
         Ok(Session { device: me.device_id, device_name: me.device_name, identity })
     }
 
+    /// The user devices of this account, with their fingerprints.
     pub async fn my_devices(&mut self) -> Result<Vec<DeviceDto>, Error> {
-        let list: DevicesResponse = self.fetch(Call::get("/v1/me/devices")).await?;
-        Ok(list.devices)
+        let list: Vec<AuthDevice> = self.account_get("/devices?kind=user").await?;
+        let mut out: Vec<DeviceDto> = list.into_iter().map(device_dto).collect();
+        out.sort_unstable_by_key(|d| (d.created, d.device_id));
+        Ok(out)
     }
 
+    /// Revokes one of this account's user devices. It held the identity key, so every environment of the account's
+    /// projects waits for a rotation: the answer lists those that wait. A device that revokes itself is logged out
+    /// after it, and gets an empty list.
     pub async fn revoke_my_device(&mut self, device: &Id<Device>) -> Result<Vec<EnvRefDto>, Error> {
-        let list: RotationsResponse = self.fetch(Call::delete(&format!("/v1/me/devices/{device}"))).await?;
-        Ok(list.rotation_required)
+        let projects = self.project_ids().await?;
+        self.account_send::<()>("DELETE", &format!("/devices/{}", b64(device.as_bytes())), None).await?;
+        let mut flagged = Vec::new();
+        for project_id in projects {
+            let envs = match self.pending_rotations(&project_id).await {
+                Err(Error::LoggedOut) => return Ok(Vec::new()),
+                other => other?,
+            };
+            flagged.extend(envs.into_iter().map(|env_id| EnvRefDto { project_id, env_id }));
+        }
+        Ok(flagged)
     }
 
     pub async fn pending_rotations(&mut self, project: &Id<ProjectKind>) -> Result<Vec<Id<Env>>, Error> {
         let list: RotationsResponse = self.fetch(Call::get(&format!("/v1/projects/{project}/pending"))).await?;
         Ok(list.rotation_required.into_iter().filter(|e| e.project_id == *project).map(|e| e.env_id).collect())
-    }
-
-    pub async fn account_events(&mut self, before: Option<&str>) -> Result<AccountEventsResponse, Error> {
-        let query = before.map_or_else(String::new, |c| format!("before={c}"));
-        self.fetch(Call { query: &query, ..Call::get("/v1/me/audit") }).await
     }
 
     pub async fn audit(&mut self, project: &Id<ProjectKind>, cursor: Option<u64>) -> Result<AuditResponse, Error> {
@@ -221,7 +288,7 @@ impl<H: Http, C: Clock, E: Entropy> Api<H, C, E> {
     }
 
     pub async fn create_project(&mut self, identity: &Identity, name: &str, env: &str) -> Result<NewProject, Error> {
-        let new = plan::create_project(&mut self.rng(), &self.clock, Owner::of(identity)?, name, env)?;
+        let new = plan::create_project(&mut self.rng(), &self.clock(), Owner::of(identity)?, name, env)?;
         self.submit(Call::post("/v1/projects"), &new.request).await?;
         Ok(new)
     }
@@ -242,40 +309,57 @@ impl<H: Http, C: Clock, E: Entropy> Api<H, C, E> {
         self.submit(Call::put(&path), request).await
     }
 
-    pub async fn device_request(&mut self, user_code: &str) -> Result<(DeviceRequestView, PublicKeys), Error> {
-        let view: DeviceRequestView =
-            self.fetch(Call::get(&format!("/v1/device_requests/{}", segment(user_code)?))).await?;
-        let keys = PublicKeys::try_from(&view.keys)?;
-        if view.fingerprint != keys.fingerprint().display().as_str() {
-            return Err(Error::Integrity("the device fingerprint does not match its keys"));
-        }
+    /// A device request, with the device's keys. The fingerprint comes from the keys.
+    pub async fn device_request(&mut self, user_code: &str) -> Result<(DeviceRequest, PublicKeys), Error> {
+        let row: DeviceRequestRow = self.account_get(&format!("/device/{}", segment(user_code)?)).await?;
+        let (keys, data) =
+            device_keys(&row.public_key, &row.data).ok_or(Error::Integrity("the device sent no keys"))?;
+        let scope = parse_scope(&row.scope).ok_or(Error::Response)?;
+        let view = DeviceRequest {
+            device_id: Id::from_bytes(row.device.0),
+            device_name: row.name,
+            scope,
+            fingerprint: keys.fingerprint().display().as_str().into(),
+            client_info: data.client_info,
+            ip: row.ip,
+            created: row.created.0,
+        };
         Ok((view, keys))
+    }
+
+    async fn approve(&mut self, user_code: &str, app: &ApproveRequest) -> Result<(), Error> {
+        let path = format!("/device/{}/approve", segment(user_code)?);
+        self.account_send("POST", &path, Some(&json!({ "app": app }))).await.map(|_| ())
     }
 
     pub async fn approve_user_device(
         &mut self,
         user_code: &str,
         identity: &Identity,
-        view: &DeviceRequestView,
+        view: &DeviceRequest,
         keys: &PublicKeys,
     ) -> Result<(), Error> {
         let Identity::User { id, keys: mine } = identity else {
             return Err(Error::Forbidden("a machine device cannot approve devices"));
         };
         let envelope = seal_identity_to_device(&mut self.rng(), &keys.enc, id, &view.device_id, mine)?;
-        self.submit(
-            Call::post(&format!("/v1/device_requests/{}/approve", segment(user_code)?)),
-            &ApproveRequest::User { envelope },
-        )
-        .await
+        self.approve(user_code, &ApproveRequest::User { envelope }).await
     }
 
     pub async fn deny_device(&mut self, user_code: &str) -> Result<(), Error> {
-        self.discard(Call::post(&format!("/v1/device_requests/{}/deny", segment(user_code)?))).await
+        let path = format!("/device/{}/deny", segment(user_code)?);
+        self.account_send::<()>("POST", &path, None).await.map(|_| ())
     }
 
     pub async fn approve_machine_device(&mut self, user_code: &str, request: AppendLogRequest) -> Result<(), Error> {
-        let body = ApproveRequest::Machine { entries: request.entries, wraps: request.wraps };
-        self.submit(Call::post(&format!("/v1/device_requests/{}/approve", segment(user_code)?)), &body).await
+        self.approve(user_code, &ApproveRequest::Machine { entries: request.entries, wraps: request.wraps }).await
+    }
+}
+
+/// The errors of the device endpoints: their codes, as RFC 8628 names them.
+fn oauth(e: auth_chad_client::Error) -> Error {
+    match e {
+        auth_chad_client::Error::Refused { code, .. } => Error::OAuth(code),
+        e => e.into(),
     }
 }

@@ -18,6 +18,9 @@ pub struct Who {
 }
 
 type Shared = Rc<Mutex<Option<Login>>>;
+
+/// An account from before the recovery keys of the account API has none.
+const NO_RECOVERY_KEY: &str = "Your account has no recovery key. Make a new one under Account, Recovery key, and keep it safe: it is your way back in.";
 type Answer = Rc<RefCell<Option<oneshot::Sender<bool>>>>;
 
 #[derive(Clone, Copy)]
@@ -36,6 +39,10 @@ pub struct Ctx {
 fn explain(e: &Error) -> String {
     match e {
         Error::LoggedOut => "Your session ended. Log in again.".into(),
+        Error::Status { code, .. } if code == "on_hold" => {
+            "Not possible for 72 hours after a recovery of the account.".into()
+        }
+        Error::Status { code, .. } if code == "last_passkey" => "Your account keeps one passkey.".into(),
         Error::Network => "Cannot reach the server.".into(),
         Error::Status { status: 429, .. } => "Too many requests. Wait a minute and try again.".into(),
         Error::Status { status: 409 | 412, .. } => {
@@ -46,6 +53,7 @@ fn explain(e: &Error) -> String {
             "This name is not valid. Projects and environments: lower-case letters, digits, - and _. Secrets: letters, digits and _, and no digit first.".into()
         }
         Error::RotationRequired => "An owner must rotate this environment before anyone can write to it.".into(),
+        Error::Passkey(why) => format!("The passkey was not used: {why}."),
         e => e.to_string(),
     }
 }
@@ -72,6 +80,15 @@ impl Ctx {
     pub async fn enter(self, mut login: Login) {
         let who = Who { handle: login.handle.clone(), fingerprint: login.fingerprint() };
         login.keep().await;
+        if let Ok(status) = login.api.recovery_status().await {
+            if !status.has_key {
+                self.notices.update(|n| n.push(NO_RECOVERY_KEY.into()));
+            }
+            if let Some(until) = status.hold_until {
+                let when = browser::local_time(until.0);
+                self.notices.update(|n| n.push(format!("Your account was recovered. Until {when}, an older passkey can undo the recovery. If that was not you, log in with your old passkey and undo it.")));
+            }
+        }
         let shared = self.login.get_value();
         *shared.lock().await = Some(login);
         self.message.set(String::new());

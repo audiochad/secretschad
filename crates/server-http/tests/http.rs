@@ -17,8 +17,8 @@ use secrets_core::testing::SeqRng;
 use secrets_server_app::{App, Wrap};
 use secrets_server_http::router;
 use secrets_store_tests::fixtures::{
-    ENV, ISSUER, MemPorts, NOW, PROJECT, Person, RecordSpec, chain, mem_app, new_project, record, secret, seed_session,
-    seed_user,
+    ENV, ISSUER, MASTER, MemPorts, NOW, PROJECT, Person, RecordSpec, chain, mem_app, new_project, record, secret,
+    seed_session, seed_user,
 };
 use serde_json::{Value, json};
 
@@ -60,7 +60,8 @@ async fn world() -> World {
         seed_session(&m.store, who, &client.token, &[seed; 32]).await;
     }
     let app = Arc::new(m.app);
-    World { router: router(Arc::clone(&app)), app, owner, as_owner, as_outsider, seed: AtomicU8::new(0) }
+    let router = router(Arc::clone(&app), &MASTER).unwrap();
+    World { router, app, owner, as_owner, as_outsider, seed: AtomicU8::new(0) }
 }
 
 struct Reply {
@@ -152,14 +153,15 @@ async fn public_endpoints_and_headers() {
     assert_eq!(r.body["token_endpoint"], format!("{ISSUER}/oauth/token"));
     assert_eq!(r.body["verification_uri"], "https://secrets.example.com/device");
     assert_eq!(r.body["protocol_versions"], json!(["1"]));
+    assert_eq!(r.body["auth_path"], "/v1/auth");
     assert_eq!(r.headers["cache-control"], "no-store");
     assert_eq!(r.headers["dpop-nonce"].to_str().unwrap(), w.app.nonce());
     let r = w.send(Request::get("/healthz").body(Body::empty()).unwrap()).await;
     assert_eq!(r.status, StatusCode::OK);
     let r = w.send(Request::get("/nope").body(Body::empty()).unwrap()).await;
-    assert_eq!((r.status, r.body["code"].as_str()), (StatusCode::NOT_FOUND, Some("not_found")));
-    assert_eq!(r.headers["content-type"], "application/problem+json");
-    assert_eq!(r.body["type"], format!("{ISSUER}/problems/not_found"));
+    assert_eq!(r.status, StatusCode::NOT_FOUND);
+    assert_eq!(r.body, json!({ "error": "not_found" }), "one shape for every refusal");
+    assert_eq!(r.headers["content-type"], "application/json");
 }
 
 #[tokio::test]
@@ -176,7 +178,7 @@ async fn authentication_failures_are_401_with_challenges() {
         .unwrap();
     let r = w.send(no_nonce).await;
     assert_eq!(r.status, StatusCode::UNAUTHORIZED);
-    assert_eq!(r.body["code"], "use_dpop_nonce");
+    assert_eq!(r.body["error"], "use_dpop_nonce");
     assert!(r.headers["www-authenticate"].to_str().unwrap().contains("use_dpop_nonce"));
     assert!(r.headers.contains_key("dpop-nonce"));
     let nonce = w.app.nonce();
@@ -187,9 +189,10 @@ async fn authentication_failures_are_401_with_challenges() {
         .header("dpop", &proof)
         .body(Body::empty())
         .unwrap();
-    assert_eq!(w.send(twice).await.body["code"], "invalid_dpop_proof");
+    assert_eq!(w.send(twice).await.body["error"], "invalid_request");
     let wrong_key = Client { token: "sat_owner".into(), key: SigningKey::from_seed(&[52; 32]) };
-    assert_eq!(w.call(&wrong_key, Method::GET, &path, None, None).await.body["code"], "invalid_token");
+    let r = w.call(&wrong_key, Method::GET, &path, None, None).await;
+    assert_eq!((r.status, r.body["error"].as_str()), (StatusCode::UNAUTHORIZED, Some("unauthenticated")));
 }
 
 #[tokio::test]
@@ -235,10 +238,10 @@ async fn secrets_over_http() {
     let r = w.call(&w.as_owner, Method::PUT, &secrets_path(), Some(put(vec![v1.clone()])), None).await;
     assert_eq!(r.status, StatusCode::NO_CONTENT);
     let r = w.call(&w.as_owner, Method::PUT, &secrets_path(), Some(put(vec![v1.clone()])), None).await;
-    assert_eq!((r.status, r.body["code"].as_str()), (StatusCode::CONFLICT, Some("version_conflict")));
+    assert_eq!((r.status, r.body["error"].as_str()), (StatusCode::CONFLICT, Some("version_conflict")));
     let dup = w.rec(2, 1, None, "API_KEY");
     let r = w.call(&w.as_owner, Method::PUT, &secrets_path(), Some(put(vec![dup])), None).await;
-    assert_eq!(r.body["code"], "name_exists");
+    assert_eq!(r.body["error"], "name_exists");
     assert_eq!(r.body["secret_id"], json!(secret(1)));
     let v2 = w.rec(1, 2, Some(&v1), "API_KEY");
     w.call(&w.as_owner, Method::PUT, &secrets_path(), Some(put(vec![v2.clone()])), None).await;
@@ -274,10 +277,10 @@ async fn malformed_and_oversized_bodies() {
     let w = world().await;
     w.create().await;
     let r = w.call(&w.as_owner, Method::PUT, &secrets_path(), Some(json!({ "records": "nope" })), None).await;
-    assert_eq!((r.status, r.body["code"].as_str()), (StatusCode::BAD_REQUEST, Some("invalid_request")));
+    assert_eq!((r.status, r.body["error"].as_str()), (StatusCode::BAD_REQUEST, Some("invalid_request")));
     let huge = json!({ "records": [], "pad": "x".repeat(secrets_server_http::BULK_BODY) });
     let r = w.call(&w.as_owner, Method::PUT, &secrets_path(), Some(huge), None).await;
-    assert_eq!((r.status, r.body["code"].as_str()), (StatusCode::PAYLOAD_TOO_LARGE, Some("payload_too_large")));
+    assert_eq!((r.status, r.body["error"].as_str()), (StatusCode::PAYLOAD_TOO_LARGE, Some("payload_too_large")));
     let r = w.call(&w.as_owner, Method::PUT, &secrets_path(), Some(json!({ "records": [] })), None).await;
     assert_eq!(r.status, StatusCode::NO_CONTENT);
 }
@@ -293,21 +296,32 @@ async fn form(w: &World, path: &str, key: &SigningKey, body: &str, nonce: Option
     w.send(req).await
 }
 
+fn device_data(keys: &KeyPair) -> String {
+    let enc = secrets_core::encoding::b64_encode(&keys.public().enc.0);
+    format!(r#"{{"enc_key":"{enc}","client_info":"test"}}"#)
+}
+
+fn form_body(pairs: &[(&str, &str)]) -> String {
+    pairs
+        .iter()
+        .map(|(k, v)| format!("{k}={}", v.replace('%', "%25").replace('"', "%22").replace(' ', "%20")))
+        .collect::<Vec<_>>()
+        .join("&")
+}
+
 #[tokio::test]
 async fn device_login_over_http() {
     let w = world().await;
     let device = KeyPair::generate(&mut SeqRng(160));
     let public = device.public();
-    let b64 = secrets_core::encoding::b64_encode;
-    let body = format!(
-        "client_id=secrets-cli&scope=user&device_name=laptop&device_sig_key={}&device_enc_key={}&dpop_jkt={}&client_info=test",
-        b64(public.sig.as_bytes()),
-        b64(&public.enc.0),
-        String::new()
-    );
+    let data = device_data(&device);
+    let body = form_body(&[("scope", "user"), ("device_name", "laptop"), ("data", &data)]);
     let r = form(&w, "/oauth/device_authorization", &device.sig, &body, None).await;
     assert_eq!((r.status, r.body["error"].as_str()), (StatusCode::BAD_REQUEST, Some("use_dpop_nonce")));
     let nonce = r.headers["dpop-nonce"].to_str().unwrap().to_owned();
+    let bad = form_body(&[("scope", "user"), ("device_name", "laptop"), ("data", "{}")]);
+    let r = form(&w, "/oauth/device_authorization", &device.sig, &bad, Some(&nonce)).await;
+    assert_eq!(r.body["error"], "invalid_scope", "the data has the encryption key");
     let r = form(&w, "/oauth/device_authorization", &device.sig, &body, Some(&nonce)).await;
     assert_eq!(r.status, StatusCode::OK);
     assert_eq!(r.body["verification_uri"], "https://secrets.example.com/device");
@@ -318,24 +332,33 @@ async fn device_login_over_http() {
         format!("https://secrets.example.com/device?user_code={user_code}")
     );
 
-    let poll = format!(
-        "grant_type=urn:ietf:params:oauth:grant-type:device_code&client_id=secrets-cli&device_code={device_code}"
-    );
+    let poll = format!("grant_type=urn:ietf:params:oauth:grant-type:device_code&device_code={device_code}");
     let r = form(&w, "/oauth/token", &device.sig, &poll, Some(&nonce)).await;
     assert_eq!(r.body["error"], "authorization_pending");
     let r = form(&w, "/oauth/token", &device.sig, "grant_type=password", Some(&nonce)).await;
     assert_eq!(r.body["error"], "unsupported_grant_type");
 
-    let r = w.call(&w.as_owner, Method::GET, &format!("/v1/device_requests/{user_code}"), None, None).await;
+    let r = w.call(&w.as_owner, Method::GET, &format!("/v1/auth/device/{user_code}"), None, None).await;
     assert_eq!(r.status, StatusCode::OK);
-    assert_eq!(r.body["scope"]["kind"], "user");
-    assert_eq!(r.body["fingerprint"], public.fingerprint().display().as_str());
-    let device_id: secrets_core::id::Id<secrets_core::id::Device> =
-        serde_json::from_value(r.body["device_id"].clone()).unwrap();
+    assert_eq!((r.body["scope"].as_str(), r.body["data"].as_str()), (Some("user"), Some(data.as_str())));
+    let key = auth_chad_keys::from_canonical(r.body["public_key"].as_str().unwrap()).unwrap();
+    assert_eq!(key.jwk().x.unwrap(), secrets_core::encoding::b64_encode(public.sig.as_bytes()));
+    let device_id = auth_chad_core::DeviceId::parse(r.body["device"].as_str().unwrap()).unwrap();
+    let device_id = secrets_core::id::Id::from_bytes(device_id.0);
     let envelope =
         seal_identity_to_device(&mut SeqRng(1), &public.enc, &w.owner.id, &device_id, &w.owner.keys).unwrap();
-    let approve = json!({ "kind": "user", "envelope": envelope });
-    let path = format!("/v1/device_requests/{user_code}/approve");
+    let path = format!("/v1/auth/device/{user_code}/approve");
+    let r = w
+        .call(
+            &w.as_owner,
+            Method::POST,
+            &path,
+            Some(json!({ "app": { "kind": "machine", "entries": [], "wraps": [] } })),
+            None,
+        )
+        .await;
+    assert_eq!(r.status, StatusCode::FORBIDDEN, "a user device is no machine: {}", r.body);
+    let approve = json!({ "app": { "kind": "user", "envelope": envelope } });
     assert_eq!(
         w.call(&w.as_owner, Method::POST, &path, Some(approve.clone()), None).await.status,
         StatusCode::NO_CONTENT
@@ -345,15 +368,41 @@ async fn device_login_over_http() {
     let r = form(&w, "/oauth/token", &device.sig, &poll, Some(&nonce)).await;
     assert_eq!(r.status, StatusCode::OK);
     assert_eq!(r.body["token_type"], "DPoP");
-    assert_eq!(r.body["user_id"], json!(w.owner.id));
     let as_device = Client { token: r.body["access_token"].as_str().unwrap().to_owned(), key: device.sig };
     let r = w.call(&as_device, Method::GET, "/v1/me/keys", None, None).await;
     assert_eq!(r.status, StatusCode::OK);
-    assert_eq!(r.body["envelope"], json!(envelope));
+    assert_eq!((&r.body["envelope"], &r.body["user_id"]), (&json!(envelope), &json!(w.owner.id)));
     w.create().await;
     let r = w.call(&as_device, Method::GET, "/v1/projects", None, None).await;
     assert_eq!(r.body["projects"], json!([PROJECT]));
     assert_eq!(w.call(&w.as_outsider, Method::GET, "/v1/projects", None, None).await.body["projects"], json!([]));
+
+    let r = w.call(&w.as_owner, Method::GET, "/v1/auth/devices?kind=user", None, None).await;
+    let id = r.body[0]["id"].as_str().unwrap().to_owned();
+    let gone = format!("/v1/auth/devices/{id}");
+    assert_eq!(w.call(&w.as_outsider, Method::DELETE, &gone, None, None).await.status, StatusCode::NOT_FOUND);
+    assert_eq!(w.call(&w.as_owner, Method::DELETE, &gone, None, None).await.status, StatusCode::NO_CONTENT);
+    assert_eq!(w.call(&as_device, Method::GET, "/v1/me/keys", None, None).await.status, StatusCode::UNAUTHORIZED);
+    let r = w.call(&w.as_owner, Method::GET, &(base() + "/pending"), None, None).await;
+    assert_eq!(r.body["rotation_required"][0]["env_id"], json!(ENV), "the device held the identity key");
+}
+
+#[tokio::test]
+async fn only_owners_see_and_approve_a_machine_of_their_project() {
+    let w = world().await;
+    w.create().await;
+    let device = KeyPair::generate(&mut SeqRng(161));
+    let scope = format!("env:{PROJECT}/{ENV}:read");
+    let body = form_body(&[("scope", &scope), ("device_name", "ci"), ("data", &device_data(&device))]);
+    let r = form(&w, "/oauth/device_authorization", &device.sig, &body, Some(&w.app.nonce())).await;
+    let code = r.body["user_code"].as_str().unwrap().to_owned();
+    let page = format!("/v1/auth/device/{code}");
+    assert_eq!(w.call(&w.as_outsider, Method::GET, &page, None, None).await.status, StatusCode::FORBIDDEN);
+    let deny = format!("{page}/deny");
+    assert_eq!(w.call(&w.as_outsider, Method::POST, &deny, None, None).await.status, StatusCode::FORBIDDEN);
+    let r = w.call(&w.as_owner, Method::GET, &page, None, None).await;
+    assert_eq!((r.status, r.body["name"].as_str()), (StatusCode::OK, Some("ci")));
+    assert_eq!(w.call(&w.as_owner, Method::POST, &deny, None, None).await.status, StatusCode::NO_CONTENT);
 }
 
 async fn json_post(w: &World, path: &str, body: &Value, key: Option<&SigningKey>, token: Option<&str>) -> Reply {
@@ -369,94 +418,162 @@ async fn json_post(w: &World, path: &str, body: &Value, key: Option<&SigningKey>
     w.send(req.body(Body::from(body.to_string())).unwrap()).await
 }
 
-#[tokio::test]
-async fn passkey_accounts_over_http() {
-    let w = world().await;
-    let invite = w.app.host_invite(true).await.unwrap();
-    let r = w.send(Request::get(format!("/v1/invites/{invite}")).body(Body::empty()).unwrap()).await;
-    assert_eq!(r.status, StatusCode::NO_CONTENT);
-    let r = json_post(
-        &w,
-        "/v1/signup/start",
-        &json!({ "invite": invite, "handle": "jane", "display_name": "Jane Doe" }),
-        None,
-        None,
-    )
-    .await;
-    assert_eq!(r.status, StatusCode::OK);
-    assert_eq!(r.body["pub_key_cred_params"], json!([-7, -8, -257]));
+fn envelope(n: u8) -> Value {
+    let b64 = secrets_core::encoding::b64_encode;
+    json!({ "salt": b64(&[n; 32]), "nonce": b64(&[n; 24]), "ciphertext": b64(&[n; 64]), "tag": b64(&[n; 16]) })
+}
+
+async fn signup(w: &World, invite: &str, seed: u8, browser: &SigningKey) -> (Reply, Person) {
+    let b64 = secrets_core::encoding::b64_encode;
+    let start = json!({ "invite": invite, "identifier": "jane", "display_name": "Jane Doe" });
+    let r = json_post(w, "/v1/auth/signup/start", &start, None, None).await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.body);
     assert_eq!(r.body["rp_id"], "secrets.example.com");
     let challenge = secrets_core::encoding::b64_decode(r.body["challenge"].as_str().unwrap()).unwrap();
-    let authenticator =
-        auth_chad_testing::SoftAuthenticator::new(5, "secrets.example.com", "https://secrets.example.com").unwrap();
+    let authenticator = soft(seed);
     let created = authenticator.create(&challenge);
-    let b64 = secrets_core::encoding::b64_encode;
-    let env =
-        json!({ "salt": b64(&[1; 32]), "nonce": b64(&[2; 24]), "ciphertext": b64(&[3; 64]), "tag": b64(&[4; 16]) });
-    let identity = Person::new(3).public();
+    let identity = Person::new(seed);
+    let verifier = recovery_verifier(&[seed; 32]);
     let finish = json!({
         "ceremony": r.body["ceremony"],
         "credential": {
             "id": b64(&authenticator.credential_id),
             "client_data_json": b64(&created.client_data_json),
             "attestation_object": b64(&created.attestation_object),
-            "envelope": env,
         },
-        "identity": { "sig_pub": b64(identity.sig.as_bytes()), "enc_pub": b64(&identity.enc.0) },
-        "recovery_envelope": env,
+        "e2ee": { "envelope": envelope(1), "recovery_envelope": envelope(2), "recovery_verifier": verifier },
+        "app": { "identity": { "sig_pub": b64(identity.public().sig.as_bytes()), "enc_pub": b64(&identity.public().enc.0) } },
     });
+    (json_post(w, "/v1/auth/signup/finish", &finish, Some(browser), None).await, identity)
+}
+
+fn soft(seed: u8) -> auth_chad_testing::SoftAuthenticator {
+    auth_chad_testing::SoftAuthenticator::new(seed, "secrets.example.com", "https://secrets.example.com").unwrap()
+}
+
+fn recovery_verifier(key: &[u8; 32]) -> String {
+    let signer = auth_chad_recovery::recovery_signer("secrets/v1", key).unwrap();
+    signer.public().jwk().x.unwrap()
+}
+
+#[tokio::test]
+async fn passkey_accounts_over_http() {
+    let w = world().await;
+    let invite = w.app.host_invite(true).await.unwrap();
+    let r = w.send(Request::get(format!("/v1/auth/invites/{invite}")).body(Body::empty()).unwrap()).await;
+    assert_eq!(r.status, StatusCode::NO_CONTENT);
     let browser = SigningKey::from_seed(&[70; 32]);
-    assert_eq!(json_post(&w, "/v1/signup/finish", &finish, None, None).await.status, StatusCode::UNAUTHORIZED);
-    let r = json_post(&w, "/v1/signup/finish", &finish, Some(&browser), None).await;
+    let start = json!({ "invite": invite, "display_name": "Jane Doe" });
+    let r = json_post(&w, "/v1/auth/signup/start", &start, None, None).await;
+    assert_eq!(r.status, StatusCode::BAD_REQUEST, "a handle is needed");
+    let start = json!({ "invite": invite, "identifier": "Jane Doe", "display_name": "Jane Doe" });
+    assert_eq!(json_post(&w, "/v1/auth/signup/start", &start, None, None).await.status, StatusCode::BAD_REQUEST);
+    let (r, identity) = signup(&w, &invite, 5, &browser).await;
     assert_eq!(r.status, StatusCode::OK, "{}", r.body);
-    assert_eq!(r.body["user"]["handle"], "jane");
     let session =
         Client { token: r.body["access_token"].as_str().unwrap().to_owned(), key: SigningKey::from_seed(&[70; 32]) };
     let r = w.call(&session, Method::GET, "/v1/me", None, None).await;
-    assert_eq!((r.status, r.body["display_name"].as_str()), (StatusCode::OK, Some("Jane Doe")));
-    assert_eq!(r.body["admin"], true);
-    let r = w.call(&session, Method::POST, "/v1/invites", None, None).await;
-    assert_eq!(r.status, StatusCode::CREATED);
-    let token = r.body["token"].as_str().unwrap().to_owned();
-    let r = w.call(&session, Method::GET, "/v1/invites", None, None).await;
-    let path = format!("/v1/invites/{}", r.body["invites"][0]["id"].as_str().unwrap());
-    assert_eq!((r.status, &r.body["invites"][0]["admin"]), (StatusCode::OK, &json!(false)));
-    assert!(!r.body.to_string().contains(&token), "the list does not show the link");
-    let open = || Request::get(format!("/v1/invites/{token}")).body(Body::empty()).unwrap();
-    assert_eq!(w.send(open()).await.status, StatusCode::NO_CONTENT);
-    let anonymous = Request::delete(&path).body(Body::empty()).unwrap();
-    assert_eq!(w.send(anonymous).await.status, StatusCode::UNAUTHORIZED);
-    assert_eq!(w.call(&session, Method::DELETE, &path, None, None).await.status, StatusCode::NO_CONTENT);
-    assert_eq!(w.call(&session, Method::DELETE, &path, None, None).await.status, StatusCode::NOT_FOUND);
-    assert_eq!(w.call(&session, Method::DELETE, "/v1/invites/x", None, None).await.status, StatusCode::NOT_FOUND);
-    assert_eq!(w.send(open()).await.status, StatusCode::NOT_FOUND);
+    assert_eq!(
+        (r.status, r.body["display_name"].as_str(), r.body["handle"].as_str()),
+        (StatusCode::OK, Some("Jane Doe"), Some("jane"))
+    );
+    assert_eq!(r.body["admin"], true, "the host's invite");
     let r = w.call(&session, Method::GET, "/v1/users/jane", None, None).await;
-    assert_eq!(r.body["fingerprint"], identity.fingerprint().display().as_str());
+    assert_eq!(r.body["fingerprint"], identity.public().fingerprint().display().as_str());
+    let r = w.call(&session, Method::GET, "/v1/auth/recovery", None, None).await;
+    assert_eq!(r.body["has_key"], true);
+    let r = w.call(&w.as_owner, Method::GET, "/v1/auth/recovery", None, None).await;
+    assert_eq!(r.body["has_key"], false, "an account from before has no recovery key");
+
+    let r = w.call(&session, Method::POST, "/v1/auth/invites", Some(json!({ "data": "admin" })), None).await;
+    assert_eq!(r.status, StatusCode::FORBIDDEN, "only the host makes admins");
+    let r = w.call(&w.as_owner, Method::POST, "/v1/auth/invites", Some(json!({})), None).await;
+    assert_eq!(r.status, StatusCode::FORBIDDEN, "only admins invite");
+    let r = w.call(&session, Method::POST, "/v1/auth/invites", Some(json!({})), None).await;
+    assert_eq!(r.status, StatusCode::OK);
+    let token = r.body["token"].as_str().unwrap().to_owned();
+    let r = w.call(&session, Method::GET, "/v1/auth/invites", None, None).await;
+    assert_eq!((r.status, &r.body[0]["data"]), (StatusCode::OK, &json!("")));
+    assert!(!r.body.to_string().contains(&token), "the list does not show the link");
+    let path = format!("/v1/auth/invites/{}", r.body[0]["id"].as_str().unwrap());
+    assert_eq!(w.call(&w.as_owner, Method::DELETE, &path, None, None).await.status, StatusCode::FORBIDDEN);
+    assert_eq!(w.call(&session, Method::DELETE, &path, None, None).await.status, StatusCode::NO_CONTENT);
+    let open = || Request::get(format!("/v1/auth/invites/{token}")).body(Body::empty()).unwrap();
+    assert_eq!(w.send(open()).await.status, StatusCode::NOT_FOUND);
 
     let user = w.app.user_by_handle("jane").await.unwrap().0;
-    let user_handle = *user.id.as_bytes();
-    let r = json_post(&w, "/v1/login/start", &json!({}), None, None).await;
+    let r = json_post(&w, "/v1/auth/login/start", &json!({}), None, None).await;
     let challenge = secrets_core::encoding::b64_decode(r.body["challenge"].as_str().unwrap()).unwrap();
-    let got = authenticator.get(&challenge, 1);
+    let got = soft(5).get(&challenge, 1);
+    let b64 = secrets_core::encoding::b64_encode;
     let login = json!({
         "ceremony": r.body["ceremony"],
-        "credential_id": b64(&authenticator.credential_id),
-        "user_handle": b64(&user_handle),
-        "client_data_json": b64(&got.client_data_json),
-        "authenticator_data": b64(&got.authenticator_data),
-        "signature": b64(&got.signature),
+        "credential": {
+            "id": b64(&soft(5).credential_id),
+            "user_handle": b64(user.id.as_bytes()),
+            "client_data_json": b64(&got.client_data_json),
+            "authenticator_data": b64(&got.authenticator_data),
+            "signature": b64(&got.signature),
+        },
     });
-    let r = json_post(&w, "/v1/login/finish", &login, Some(&browser), None).await;
-    assert_eq!(r.status, StatusCode::OK);
-    assert!(r.body.get("prf_salt").is_none());
+    let r = json_post(&w, "/v1/auth/login/finish", &login, Some(&browser), None).await;
+    assert_eq!(r.status, StatusCode::OK, "{}", r.body);
+    assert_eq!(r.body["envelope"], envelope(1), "the passkey's envelope");
     let token = r.body["access_token"].as_str().unwrap().to_owned();
-
-    let r = json_post(&w, "/v1/session/renew", &json!({}), Some(&browser), Some(&token)).await;
+    let r = json_post(&w, "/v1/auth/session", &json!({}), Some(&browser), Some(&token)).await;
     assert_eq!(r.status, StatusCode::OK);
     let renewed =
         Client { token: r.body["access_token"].as_str().unwrap().to_owned(), key: SigningKey::from_seed(&[70; 32]) };
-    assert_eq!(w.call(&renewed, Method::POST, "/v1/logout", None, None).await.status, StatusCode::NO_CONTENT);
+    let r = w.call(&renewed, Method::GET, "/v1/auth/sessions", None, None).await;
+    assert_eq!(r.body.as_array().unwrap().len(), 2);
+    assert_eq!(w.call(&renewed, Method::DELETE, "/v1/auth/session", None, None).await.status, StatusCode::NO_CONTENT);
     assert_eq!(w.call(&renewed, Method::GET, "/v1/me", None, None).await.status, StatusCode::UNAUTHORIZED);
+}
+
+#[tokio::test]
+async fn recovery_with_the_recovery_key() {
+    let w = world().await;
+    let invite = w.app.host_invite(false).await.unwrap();
+    let browser = SigningKey::from_seed(&[71; 32]);
+    let (r, _) = signup(&w, &invite, 6, &browser).await;
+    assert_eq!(r.status, StatusCode::OK);
+    let start = |name: &str| json!({ "identifier": name, "display_name": "Jane" });
+    let r = json_post(&w, "/v1/auth/recovery/key/start", &start("jane"), None, None).await;
+    assert_eq!((r.status, &r.body["envelope"]), (StatusCode::OK, &envelope(2)), "the recovery envelope");
+    let nobody = json_post(&w, "/v1/auth/recovery/key/start", &start("nobody"), None, None).await;
+    let again = json_post(&w, "/v1/auth/recovery/key/start", &start("nobody"), None, None).await;
+    assert_eq!(nobody.status, StatusCode::OK);
+    assert_eq!(nobody.body["envelope"], again.body["envelope"], "a decoy, the same each time");
+    assert_ne!(nobody.body["envelope"], envelope(2));
+
+    let challenge = secrets_core::encoding::b64_decode(r.body["challenge"].as_str().unwrap()).unwrap();
+    let user = auth_chad_core::UserId::parse(r.body["user_id"].as_str().unwrap()).unwrap();
+    let challenge: [u8; 32] = challenge.try_into().unwrap();
+    let message = auth_chad_recovery::recovery_message("secrets/v1", &challenge, user);
+    let b64 = secrets_core::encoding::b64_encode;
+    let finish = |key: &[u8; 32], seed: u8| {
+        let signer = auth_chad_recovery::recovery_signer("secrets/v1", key).unwrap();
+        let created = soft(seed).create(&challenge);
+        json!({
+            "ceremony": r.body["ceremony"],
+            "credential": {
+                "id": b64(&soft(seed).credential_id),
+                "client_data_json": b64(&created.client_data_json),
+                "attestation_object": b64(&created.attestation_object),
+            },
+            "signature": b64(&signer.sign(&message)),
+            "envelope": envelope(3),
+        })
+    };
+    let wrong = json_post(&w, "/v1/auth/recovery/key/finish", &finish(&[9; 32], 40), Some(&browser), None).await;
+    assert_ne!(wrong.status, StatusCode::OK, "the recovery key proves it");
+    let ok = json_post(&w, "/v1/auth/recovery/key/finish", &finish(&[6; 32], 41), Some(&browser), None).await;
+    assert_eq!(ok.status, StatusCode::OK, "{}", ok.body);
+    let session = Client { token: ok.body["access_token"].as_str().unwrap().to_owned(), key: browser };
+    let r = w.call(&session, Method::GET, "/v1/auth/recovery", None, None).await;
+    assert!(r.body["hold_until"].as_u64().is_some(), "the account is on hold");
+    let r = json_post(&w, "/v1/auth/recovery/email", &json!({ "address": "jane@example.com" }), None, None).await;
+    assert_eq!(r.status, StatusCode::FORBIDDEN, "email cannot restore the key");
 }
 
 #[derive(Clone, Default)]
@@ -479,10 +596,11 @@ async fn cors_request_log_and_rate_limits() {
             fields: vec![LogField::Method, LogField::Route, LogField::Status, LogField::Actor, LogField::ClientIp],
         }),
         client_ip_header: Some(axum::http::HeaderName::from_static("x-real-ip")),
-        rate_limits: RateLimits { auth_per_minute: 2, writes_per_minute: 100 },
+        rate_limits: RateLimits { auth_per_minute: 2, writes_per_minute: 1 },
         hide_ips: false,
     };
-    let routes = router_with(Arc::clone(&w.app), options, lines.clone());
+    let accounts = secrets_server_http::accounts(&w.app, &MASTER, &options).unwrap();
+    let routes = router_with(Arc::clone(&w.app), &accounts, options, lines.clone());
     let send = |req: Request<Body>| tower::ServiceExt::oneshot(routes.clone(), req);
 
     let preflight = Request::builder()
@@ -527,16 +645,38 @@ async fn cors_request_log_and_rate_limits() {
     );
     assert!(!last.contains(&PROJECT.to_string()));
 
-    let login = || Request::post("/v1/login/start").header("x-real-ip", "203.0.113.10").body(Body::empty()).unwrap();
-    assert_eq!(send(login()).await.unwrap().status(), StatusCode::OK);
-    assert_eq!(send(login()).await.unwrap().status(), StatusCode::OK);
-    let limited = send(login()).await.unwrap();
-    assert_eq!(limited.status(), StatusCode::TOO_MANY_REQUESTS);
-    assert_eq!(limited.headers()["retry-after"], "60");
+    let login = |ip: &str| Request::post("/v1/auth/login/start").header("x-real-ip", ip).body(Body::empty()).unwrap();
+    assert_eq!(send(login("203.0.113.10")).await.unwrap().status(), StatusCode::OK);
+    assert_eq!(send(login("203.0.113.10")).await.unwrap().status(), StatusCode::OK);
+    let limited = send(login("203.0.113.10")).await.unwrap();
+    assert_eq!(limited.status(), StatusCode::TOO_MANY_REQUESTS, "the account API counts in the store");
     assert_eq!(limited.headers()["cache-control"], "no-store");
     assert_eq!(limited.headers()["x-request-id"].len(), 22);
     let last = lines.0.lock().unwrap().last().cloned().unwrap();
-    assert_eq!(last, "method=POST route=/v1/login/start status=429 actor=- client_ip=203.0.113.10");
-    let other_ip = Request::post("/v1/login/start").header("x-real-ip", "203.0.113.11").body(Body::empty()).unwrap();
-    assert_eq!(send(other_ip).await.unwrap().status(), StatusCode::OK);
+    assert_eq!(last, "method=POST route=/v1/auth/login/start status=429 actor=- client_ip=203.0.113.10");
+    assert_eq!(send(login("203.0.113.11")).await.unwrap().status(), StatusCode::OK);
+    let account = Request::builder()
+        .method(Method::OPTIONS)
+        .uri("/v1/auth/login/start")
+        .header("origin", "https://secrets.example.com")
+        .body(Body::empty())
+        .unwrap();
+    let res = send(account).await.unwrap();
+    assert_eq!(res.headers()["access-control-allow-origin"], "https://secrets.example.com", "the web app's origin");
+
+    let write = |ip: &str| {
+        let path = "/v1/projects";
+        let nonce = w.app.nonce();
+        Request::post(path)
+            .header("authorization", "DPoP sat_owner")
+            .header("x-real-ip", ip.to_owned())
+            .header("content-type", "application/json")
+            .header("dpop", w.proof(&w.as_owner, &Method::POST, path, Some(&nonce)))
+            .body(Body::from("{}"))
+            .unwrap()
+    };
+    assert_eq!(send(write("203.0.113.12")).await.unwrap().status(), StatusCode::BAD_REQUEST);
+    let limited = send(write("203.0.113.12")).await.unwrap();
+    assert_eq!(limited.status(), StatusCode::TOO_MANY_REQUESTS, "writes of this application, in this process");
+    assert_eq!(limited.headers()["retry-after"], "60");
 }

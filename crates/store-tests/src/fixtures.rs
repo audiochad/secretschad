@@ -153,6 +153,8 @@ pub fn secret(n: u8) -> Id<Secret> {
 pub const ISSUER: &str = "https://secrets-api.example.com";
 pub const WEB_APP: &str = "https://secrets.example.com";
 pub const NOW: u64 = 1_795_464_840;
+/// The key of ceremonies and nonces in tests.
+pub const MASTER: [u8; 32] = [7; 32];
 
 #[derive(Default)]
 pub struct SeqRandom(AtomicU64);
@@ -190,10 +192,12 @@ pub fn mem_app() -> MemApp {
         web_app: WEB_APP.into(),
         web_origins: vec![WEB_APP.into()].into(),
         rp_id: "secrets.example.com".into(),
+        auth_path: "/v1/auth".into(),
         server_version: "0.0.0",
     };
-    let app = App::new(settings, store.clone(), Arc::clone(&clock), SeqRandom::default(), MemoryAuditBuffer::default())
-        .unwrap();
+    let random = SeqRandom::default();
+    let app =
+        App::new(settings, &MASTER, store.clone(), Arc::clone(&clock), random, MemoryAuditBuffer::default()).unwrap();
     MemApp { app, store, clock }
 }
 

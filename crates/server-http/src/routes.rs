@@ -84,6 +84,7 @@ pub async fn discovery<P: Ports>(State(s): St<P>) -> Json<Discovery<'static>> {
     Json(Discovery {
         issuer: Cow::Owned(issuer.to_string()),
         api_base: Cow::Owned(format!("{issuer}/v1")),
+        auth_path: Cow::Owned(s.settings().auth_path.to_string()),
         web_app: Cow::Owned(web.to_string()),
         device_authorization_endpoint: Cow::Owned(format!("{issuer}/oauth/device_authorization")),
         token_endpoint: Cow::Owned(format!("{issuer}/oauth/token")),

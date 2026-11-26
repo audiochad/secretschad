@@ -12,6 +12,8 @@ wasm = true
 native = false
 
 [dependencies]
+auth-chad-client = { workspace = true, features = ["browser"] }
+auth-chad-core.workspace = true
 secrets-api.workspace = true
 secrets-client.workspace = true
 secrets-core.workspace = true

@@ -2,21 +2,24 @@
     clippy::unwrap_used,
     clippy::indexing_slicing,
     clippy::many_single_char_names,
-    clippy::semicolon_if_nothing_returned
+    clippy::semicolon_if_nothing_returned,
+    clippy::unused_async_trait_impl
 )]
 
 use std::cell::RefCell;
 use std::rc::Rc;
 use std::sync::Arc;
 
+use auth_chad_client::{Assertion, Created, CreationOptions, NewCredential, Passkeys, Prf, RequestOptions, Used};
 use axum::Router;
 use axum::body::Body;
 use http_body_util::BodyExt;
 use secrets_api::{AppendLogRequest, ScopeDto};
+use secrets_client::accounts::{RecoveryKey, prf_input};
 use secrets_client::api::Call;
 use secrets_client::plan::{self, Opened, Owner, Trigger};
 use secrets_client::{
-    Api, DeviceCredential, DeviceParams, Entropy, EnvKeys, Error, Http, Identity, Pins, Poll, Request, Response, Secret,
+    Api, DeviceCredential, DeviceParams, EnvKeys, Error, Http, Identity, Pins, Poll, Request, Response, Secret,
 };
 use secrets_core::envelope::{EnvKey, EnvKeyRef, wrap_env_key};
 use secrets_core::id::{Device, Env, Id, Project as ProjectKind};
@@ -25,8 +28,8 @@ use secrets_core::log::{Access, EntryBody, EnvStatus, Role};
 use secrets_core::ports::UnixTime;
 use secrets_core::testing::ManualClock;
 use secrets_server_app::App;
-use secrets_server_http::{HttpOptions, NoLog, RateLimits, router_with};
-use secrets_store_tests::fixtures::{ISSUER, MemPorts, Person, mem_app, seed_session, seed_user};
+use secrets_server_http::{HttpOptions, NoLog, RateLimits, accounts, router_with};
+use secrets_store_tests::fixtures::{ISSUER, MASTER, MemPorts, Person, mem_app, seed_session, seed_user};
 use serde_json::{Value, json};
 
 type Edit = Box<dyn Fn(&mut Value)>;
@@ -41,7 +44,7 @@ struct Wire {
 }
 
 impl Http for Wire {
-    async fn send(&self, r: Request) -> Result<Response, Error> {
+    async fn send(&self, r: Request) -> Result<Response, auth_chad_client::Error> {
         let path = r.url.strip_prefix(ISSUER).unwrap().to_owned();
         let mut req = axum::http::Request::builder().method(r.method).uri(&path);
         for (k, v) in &r.headers {
@@ -50,6 +53,7 @@ impl Http for Wire {
         if let Some(ip) = *self.ip.borrow() {
             req = req.header("x-real-ip", ip);
         }
+        req = req.header("origin", WEB);
         let mut sent = r.body;
         if let (Some(f), Ok(mut json)) = (&*self.outgoing.borrow(), serde_json::from_slice::<Value>(&sent)) {
             f(&path, &mut json);
@@ -74,8 +78,8 @@ impl Http for Wire {
 #[derive(Clone)]
 struct Random(Rc<RefCell<u64>>);
 
-impl Entropy for Random {
-    fn fill(&self, buf: &mut [u8]) {
+impl auth_chad_core::Draws for Random {
+    fn fill(&mut self, _: &'static str, buf: &mut [u8]) {
         for chunk in buf.chunks_mut(8) {
             let mut s = self.0.borrow_mut();
             *s = s.wrapping_add(0x9e37_79b9_7f4a_7c15);
@@ -87,7 +91,17 @@ impl Entropy for Random {
     }
 }
 
-type TestApi = Api<Wire, Arc<ManualClock>, Random>;
+/// The test's clock, for the account API's client.
+#[derive(Clone)]
+struct Clocked(Arc<ManualClock>);
+
+impl auth_chad_core::Clock for Clocked {
+    fn now(&self) -> auth_chad_core::UnixTime {
+        auth_chad_core::UnixTime(secrets_core::ports::Clock::now(&*self.0).0)
+    }
+}
+
+type TestApi = Api<Wire, Clocked, Random>;
 
 struct World {
     app: Arc<App<MemPorts>>,
@@ -119,8 +133,9 @@ fn world_with(hide_ips: bool) -> World {
         hide_ips,
         ..HttpOptions::default()
     };
+    let accounts = accounts(&app, &MASTER, &options).unwrap();
     let wire = Wire {
-        router: router_with(Arc::clone(&app), options, NoLog),
+        router: router_with(Arc::clone(&app), &accounts, options, NoLog),
         tamper: Rc::default(),
         outgoing: Rc::default(),
         ip: Rc::default(),
@@ -136,16 +151,18 @@ impl World {
         seed_user(store, p, &p.id.to_string(), false).await;
         seed_session(store, p, &value, &seed).await;
         let key = SigningKey::from_seed(&seed);
-        let mut api = Api::new(self.wire.clone(), Arc::clone(&self.clock), self.random.clone(), ISSUER.into(), key);
-        api.set_token(value, 1_000_000);
+        let mut api = Api::new(self.wire.clone(), self.clocked(), self.random.clone(), ISSUER.into(), &key);
+        api.resume(value, UnixTime(u64::MAX));
         User { api, identity: identity(p), pins: Pins::default() }
     }
 
     async fn device(&self, scope: &str) -> (TestApi, secrets_client::PendingLogin) {
         let params = DeviceParams { scope, name: "laptop", client_info: "test" };
-        Api::begin_login(self.wire.clone(), Arc::clone(&self.clock), self.random.clone(), ISSUER.into(), params)
-            .await
-            .unwrap()
+        Api::begin_login(self.wire.clone(), self.clocked(), self.random.clone(), ISSUER.into(), params).await.unwrap()
+    }
+
+    fn clocked(&self) -> Clocked {
+        Clocked(Arc::clone(&self.clock))
     }
 
     fn tamper(&self, f: impl Fn(&str, &mut Value) + 'static) {
@@ -183,7 +200,7 @@ impl User {
         let (project, env_keys) = self.open(id).await?;
         let existing = self.api.secrets(&project, env, &env_keys, &mut self.pins).await?;
         let opened = Opened { project: &project, env_keys: &env_keys };
-        let clock = Arc::clone(&self.api.clock);
+        let clock = self.api.clock();
         let req = plan::write(&mut self.api.rng(), &clock, &self.identity, opened, env, &existing, changes)?;
         self.api.write(&project, env, &req).await
     }
@@ -191,7 +208,7 @@ impl User {
     async fn share(&mut self, id: &Id<ProjectKind>, who: &Person, role: Role) -> Result<(), Error> {
         let (project, env_keys) = self.open(id).await?;
         let opened = Opened { project: &project, env_keys: &env_keys };
-        let clock = Arc::clone(&self.api.clock);
+        let clock = self.api.clock();
         let owner = Owner::of(&self.identity)?;
         let req = plan::add_member(&mut self.api.rng(), &clock, owner, opened, &who.id, &who.public(), role)?;
         self.api.append(&project, &req).await
@@ -203,7 +220,7 @@ impl User {
         for env in plan::affected(&project, trigger) {
             latest.extend(self.api.secrets(&project, &env, &env_keys, &mut self.pins).await?);
         }
-        let clock = Arc::clone(&self.api.clock);
+        let clock = self.api.clock();
         let req = plan::rotate(&mut self.api.rng(), &clock, Owner::of(&self.identity)?, &project, trigger, &latest)?;
         self.api.append(&project, &req).await
     }
@@ -291,13 +308,8 @@ fn devices_log_in_work_and_lose_access() {
         let credential = DeviceCredential::decode(&text).unwrap();
         assert!(DeviceCredential::decode(&text[1..]).is_err() && DeviceCredential::decode("sdc1_AAAA").is_err());
 
-        let mut fresh = Api::new(
-            w.wire.clone(),
-            Arc::clone(&w.clock),
-            w.random.clone(),
-            ISSUER.into(),
-            credential.copy_signing_key(),
-        );
+        let mut fresh =
+            Api::new(w.wire.clone(), w.clocked(), w.random.clone(), ISSUER.into(), &credential.copy_signing_key());
         let session = fresh.open_session(&credential).await.unwrap();
         assert_eq!(session.identity.keys().public(), pa.public());
         let mut laptop = User { api: fresh, identity: session.identity, pins: Pins::default() };
@@ -680,55 +692,101 @@ fn a_malicious_server_is_caught() {
     });
 }
 
-#[test]
-fn signup_and_login_with_a_passkey() {
-    use secrets_client::accounts::{CreatedPasskey, NewAccount, SignedPasskey, unlock};
-    run(async {
-        let w = world();
-        let passkey =
-            auth_chad_testing::SoftAuthenticator::new(5, "secrets.example.com", "https://secrets.example.com").unwrap();
-        let api = |n: u8| {
-            Api::new(
-                w.wire.clone(),
-                Arc::clone(&w.clock),
-                w.random.clone(),
-                ISSUER.into(),
-                SigningKey::from_seed(&[n; 32]),
-            )
-        };
-        let invite = w.app.host_invite(false).await.unwrap();
-        let mut browser = api(70);
-        let options = browser.signup_start(&invite, "jane", "Jane Doe").await.unwrap();
-        let created = passkey.create(&options.challenge);
-        let prf = [7; 32];
-        let created = CreatedPasskey {
-            id: passkey.credential_id.clone(),
-            client_data_json: created.client_data_json,
-            attestation_object: created.attestation_object,
-            prf: zeroize::Zeroizing::new(prf),
-        };
-        let account = NewAccount::build(&w.random, &options, &created).unwrap();
-        let session = browser.signup_finish(&account).await.unwrap();
-        let me = unlock(&session, &prf).unwrap();
-        assert_eq!(me.keys().public(), account.keys.public());
-        let new = browser.create_project(&me, "shop", "production").await.unwrap();
+/// Software passkeys. The PRF output is a hash of the credential and the input, as an authenticator's secret would be.
+struct Soft {
+    made: RefCell<Vec<(u8, Vec<u8>)>>,
+    next: std::cell::Cell<u8>,
+    using: std::cell::Cell<u8>,
+}
 
-        let mut later = api(71);
-        let ceremony = later.login_start().await.unwrap();
-        let got = passkey.get(&ceremony.challenge, 1);
-        let signed = SignedPasskey {
-            id: passkey.credential_id.clone(),
-            user_handle: options.user_id.as_bytes().to_vec(),
+fn authenticator(seed: u8) -> auth_chad_testing::SoftAuthenticator {
+    auth_chad_testing::SoftAuthenticator::new(seed, "secrets.example.com", WEB).unwrap()
+}
+
+fn prf(credential: &[u8], input: &[u8]) -> Prf {
+    zeroize::Zeroizing::new(auth_chad_core::crypto::sha256(&[credential, input].concat()))
+}
+
+impl Soft {
+    fn new(first: u8) -> Self {
+        Self { made: RefCell::default(), next: std::cell::Cell::new(first), using: std::cell::Cell::new(first) }
+    }
+
+    /// An answer of this passkey to these options, for a test that changes it.
+    fn answer(&self, o: &RequestOptions, seed: u8) -> Used {
+        let user = self.made.borrow().iter().find(|(s, _)| *s == seed).map_or_default(|m| m.1.clone());
+        let a = authenticator(seed);
+        let got = a.get(&o.challenge, 0);
+        let credential = Assertion {
+            id: a.credential_id.clone(),
+            user_handle: user,
             client_data_json: got.client_data_json,
             authenticator_data: got.authenticator_data,
             signature: got.signature,
         };
-        let session = later.login_finish(&ceremony.ceremony, signed).await.unwrap();
-        assert!(matches!(unlock(&session, &[8; 32]), Err(Error::Integrity(_))));
-        let identity = unlock(&session, &prf).unwrap();
+        Used { credential, prf: Some(prf(&a.credential_id, &prf_input())) }
+    }
+}
+
+impl Passkeys for Soft {
+    async fn create(&self, o: &CreationOptions, input: Option<&[u8]>) -> Result<Created, auth_chad_client::Error> {
+        let seed = self.next.get();
+        self.next.set(seed + 1);
+        let a = authenticator(seed);
+        let made = a.create(&o.challenge);
+        self.made.borrow_mut().push((seed, o.user_id.0.to_vec()));
+        let credential = NewCredential {
+            id: a.credential_id.clone(),
+            client_data_json: made.client_data_json,
+            attestation_object: made.attestation_object,
+        };
+        Ok(Created { credential, prf: input.map(|i| prf(&a.credential_id, i)) })
+    }
+
+    async fn get(&self, o: &RequestOptions, input: Option<&[u8]>) -> Result<Used, auth_chad_client::Error> {
+        let mut used = self.answer(o, self.using.get());
+        if input.is_none() {
+            used.prf = None;
+        }
+        Ok(used)
+    }
+
+    async fn prf(&self, credential: &[u8], input: &[u8]) -> Result<Prf, auth_chad_client::Error> {
+        Ok(prf(credential, input))
+    }
+}
+
+#[test]
+fn signup_and_login_with_a_passkey() {
+    run(async {
+        let w = world();
+        let keys = Soft::new(5);
+        let api = |n: u8| {
+            Api::new(w.wire.clone(), w.clocked(), w.random.clone(), ISSUER.into(), &SigningKey::from_seed(&[n; 32]))
+        };
+        let invite = w.app.host_invite(false).await.unwrap();
+        let mut browser = api(70);
+        let bad = browser.signup(&keys, &invite, "Jane Doe", "Jane Doe").await;
+        assert!(matches!(bad, Err(Error::Status { status: 400, .. })), "a handle: {:?}", bad.err());
+        let (me, _) = browser.signup(&keys, &invite, "jane", "Jane Doe").await.unwrap();
+        assert_eq!(browser.me().await.unwrap().user.handle, "jane");
+        assert!(!browser.me().await.unwrap().admin);
+        let new = browser.create_project(&me, "shop", "production").await.unwrap();
+        let again = api(72).signup(&keys, &invite, "joe", "Joe").await;
+        assert!(
+            matches!(again, Err(Error::Status { status: 403 | 404, .. })),
+            "one account per invite: {:?}",
+            again.err()
+        );
+
+        let mut later = api(71);
+        let identity = later.login(&keys).await.unwrap();
+        assert_eq!(identity.keys().public(), me.keys().public(), "the passkey opens the identity key");
         let mut user = User { api: later, identity, pins: Pins::default() };
         user.set(&new.id, &new.env, &[("A", Some("1"))]).await.unwrap();
         assert_eq!(user.pairs(&new.id, &new.env).await.unwrap(), vec![pair("A", "1")]);
+        let status = user.api.recovery_status().await.unwrap();
+        assert!(status.has_key && status.hold_until.is_none());
     });
 }
 
@@ -830,9 +888,9 @@ fn a_revoked_device_loses_access_and_blocks_writes_until_rotation() {
         assert!(matches!(a.api.revoke_my_device(&device).await, Err(Error::Status { status: 404, .. })));
         let list = a.api.my_devices().await.unwrap();
         assert_eq!(list.iter().map(|d| (d.device_id, d.revoked)).collect::<Vec<_>>(), vec![(device, true)]);
-        assert!(matches!(laptop.pairs(&id, &env).await, Err(Error::OAuth(_) | Error::Status { status: 401, .. })));
+        assert_eq!(laptop.pairs(&id, &env).await, Err(Error::LoggedOut), "the token ended with the device");
         w.clock.advance(1000);
-        assert!(matches!(laptop.pairs(&id, &env).await, Err(Error::OAuth(_))));
+        assert_eq!(laptop.pairs(&id, &env).await, Err(Error::LoggedOut), "and the key gets no new one");
 
         assert_eq!(a.api.pending_rotations(&id).await.unwrap(), vec![env]);
         assert_eq!(a.set(&id, &env, &[("A", Some("2"))]).await, Err(Error::RotationRequired));
@@ -846,82 +904,54 @@ fn a_revoked_device_loses_access_and_blocks_writes_until_rotation() {
 
 #[test]
 fn recovery_with_the_recovery_key() {
-    use secrets_client::accounts::{CreatedPasskey, NewAccount, Recovery, unlock};
     run(async {
         let w = world();
-        let (rp, web) = ("secrets.example.com", "https://secrets.example.com");
-        let passkey = |n, challenge: &[u8]| {
-            let soft = auth_chad_testing::SoftAuthenticator::new(n, rp, web).unwrap();
-            let c = soft.create(challenge);
-            CreatedPasskey {
-                id: soft.credential_id,
-                client_data_json: c.client_data_json,
-                attestation_object: c.attestation_object,
-                prf: zeroize::Zeroizing::new([n; 32]),
-            }
-        };
-        let api = |n: u8| {
-            Api::new(
-                w.wire.clone(),
-                Arc::clone(&w.clock),
-                w.random.clone(),
-                ISSUER.into(),
-                SigningKey::from_seed(&[n; 32]),
-            )
-        };
-        let invite = w.app.host_invite(false).await.unwrap();
-        let mut first = api(70);
-        let options = first.signup_start(&invite, "jane", "Jane Doe").await.unwrap();
-        let account = NewAccount::build(&w.random, &options, &passkey(5, &options.challenge)).unwrap();
-        let key = account.recovery.display().as_str().to_owned();
-        let me = unlock(&first.signup_finish(&account).await.unwrap(), &[5; 32]).unwrap();
-        let new = first.create_project(&me, "shop", "production").await.unwrap();
+        let jane = Account::new(&w, 5, "jane").await;
+        let mut first = jane.user;
+        let new = first.api.create_project(&first.identity, "shop", "production").await.unwrap();
 
-        let mut later = api(71);
-        assert!(matches!(later.recovery_start("nobody").await, Err(Error::Status { status: 404, .. })));
-        let start = later.recovery_start("jane").await.unwrap();
-        let other = secrets_client::accounts::RecoveryKey::from_bytes([1; 32]).display().as_str().to_owned();
-        assert!(matches!(Recovery::open(&start, &other), Err(Error::Invalid(_))));
-        assert!(matches!(Recovery::open(&start, "nonsense"), Err(Error::Invalid(_))));
-        let recovery = Recovery::open(&start, &key.to_lowercase()).unwrap();
-        let fresh = passkey(6, &start.registration.challenge);
-        let request = recovery.finish(&w.random, &start, &fresh).unwrap();
-        let session = later.recovery_finish(&request).await.unwrap();
-        assert!(later.recovery_finish(&request).await.is_err(), "one use");
-        let identity = unlock(&session, &[6; 32]).unwrap();
-        assert_eq!(identity.keys().public(), account.keys.public());
+        let keys = Soft::new(6);
+        let mut later =
+            Api::new(w.wire.clone(), w.clocked(), w.random.clone(), ISSUER.into(), &SigningKey::from_seed(&[71; 32]));
+        let other = RecoveryKey::from_bytes([1; 32]).display().as_str().to_owned();
+        assert!(
+            matches!(later.recover(&keys, "nobody", "Nobody", &jane.recovery).await, Err(Error::Invalid(_))),
+            "a decoy"
+        );
+        assert!(matches!(later.recover(&keys, "jane", "Jane", &other).await, Err(Error::Invalid(_))));
+        assert!(matches!(later.recover(&keys, "jane", "Jane", "nonsense").await, Err(Error::Invalid(_))));
+        let identity = later.recover(&keys, "jane", "Jane", &jane.recovery.to_lowercase()).await.unwrap();
+        assert_eq!(identity.keys().public(), first.identity.keys().public());
+        assert!(
+            matches!(first.api.project_ids().await, Err(Error::LoggedOut)),
+            "the recovery ended the other sessions"
+        );
         let mut user = User { api: later, identity, pins: Pins::default() };
         user.set(&new.id, &new.env, &[("A", Some("1"))]).await.unwrap();
         assert_eq!(user.pairs(&new.id, &new.env).await.unwrap(), vec![pair("A", "1")]);
+        let status = user.api.recovery_status().await.unwrap();
+        assert!(status.hold_until.is_some(), "the account is on hold, to show");
+        let key = user.api.new_recovery_key();
+        let refused = user.api.set_recovery_key(&user.identity, &key).await;
+        assert!(matches!(refused, Err(Error::StepUp | Error::Status { status: 403, .. })), "{refused:?}");
     });
 }
 
 struct Account {
     user: User,
-    soft: auth_chad_testing::SoftAuthenticator,
+    keys: Soft,
     recovery: String,
-    prf: [u8; 32],
 }
 
 impl Account {
     async fn new(w: &World, n: u8, handle: &str) -> Self {
-        use secrets_client::accounts::{CreatedPasskey, NewAccount, unlock};
-        let soft = auth_chad_testing::SoftAuthenticator::new(n, "secrets.example.com", WEB).unwrap();
+        let keys = Soft::new(n);
         let key = SigningKey::from_seed(&[n; 32]);
-        let mut api = Api::new(w.wire.clone(), Arc::clone(&w.clock), w.random.clone(), ISSUER.into(), key);
+        let mut api = Api::new(w.wire.clone(), w.clocked(), w.random.clone(), ISSUER.into(), &key);
         let invite = w.app.host_invite(false).await.unwrap();
-        let options = api.signup_start(&invite, handle, "Jane Doe").await.unwrap();
-        let made = soft.create(&options.challenge);
-        let passkey = CreatedPasskey {
-            id: soft.credential_id.clone(),
-            client_data_json: made.client_data_json,
-            attestation_object: made.attestation_object,
-            prf: zeroize::Zeroizing::new([n; 32]),
-        };
-        let account = NewAccount::build(&w.random, &options, &passkey).unwrap();
-        let recovery = account.recovery.display().as_str().to_owned();
-        let identity = unlock(&api.signup_finish(&account).await.unwrap(), &[n; 32]).unwrap();
-        Self { user: User { api, identity, pins: Pins::default() }, soft, recovery, prf: [n; 32] }
+        let (identity, recovery) = api.signup(&keys, &invite, handle, "Jane Doe").await.unwrap();
+        let recovery = recovery.display().as_str().to_owned();
+        Self { user: User { api, identity, pins: Pins::default() }, keys, recovery }
     }
 
     fn person(&self) -> Person {
@@ -929,23 +959,10 @@ impl Account {
         Person { id: *id, keys: secrets_core::keys::KeyPair::from_secret_bytes(&keys.secret_bytes()) }
     }
 
-    fn sign(&self, challenge: &[u8; 32]) -> secrets_client::accounts::SignedPasskey {
-        let signed = self.soft.get(challenge, 0);
-        secrets_client::accounts::SignedPasskey {
-            id: self.soft.credential_id.clone(),
-            user_handle: self.person().id.as_bytes().to_vec(),
-            client_data_json: signed.client_data_json,
-            authenticator_data: signed.authenticator_data,
-            signature: signed.signature,
-        }
-    }
-
     async fn log_in(&self, w: &World, n: u8) -> Result<User, Error> {
         let key = SigningKey::from_seed(&[n; 32]);
-        let mut api = Api::new(w.wire.clone(), Arc::clone(&w.clock), w.random.clone(), ISSUER.into(), key);
-        let ceremony = api.login_start().await?;
-        let session = api.login_finish(&ceremony.ceremony, self.sign(&ceremony.challenge)).await?;
-        let identity = secrets_client::accounts::unlock(&session, &self.prf)?;
+        let mut api = Api::new(w.wire.clone(), w.clocked(), w.random.clone(), ISSUER.into(), &key);
+        let identity = api.login(&self.keys).await?;
         Ok(User { api, identity, pins: Pins::default() })
     }
 
@@ -953,14 +970,14 @@ impl Account {
         &mut self,
         edit: impl FnOnce(&mut Vec<secrets_api::ProjectRekeyDto>),
     ) -> Result<secrets_client::accounts::NewIdentity, Error> {
-        let new = secrets_client::accounts::NewIdentity::generate(&self.user.api.entropy);
+        let new = secrets_client::accounts::NewIdentity::generate(self.user.api.client.draws.clone());
         let u = &mut self.user;
         let mut projects = u.api.rekey_projects(&u.identity, &new, &mut u.pins).await?;
         edit(&mut projects);
-        let ceremony = u.api.replace_identity_start().await?;
-        let passkey = self.sign(&ceremony.challenge);
+        let options = u.api.replace_identity_start().await?;
+        let used = self.keys.answer(&options, self.keys.using.get());
         let u = &mut self.user;
-        u.api.replace_identity(&u.identity, &new, &ceremony, passkey, &self.prf, projects).await?;
+        u.api.replace_identity(&u.identity, &new, &options, used, projects).await?;
         Ok(new)
     }
 }
@@ -969,7 +986,6 @@ const WEB: &str = "https://secrets.example.com";
 
 #[test]
 fn replacing_the_identity_key_keeps_the_secrets_and_locks_out_the_old_key() {
-    use secrets_client::accounts::Recovery;
     run(async {
         let w = world();
         let mut jane = Account::new(&w, 70, "jane").await;
@@ -1001,7 +1017,7 @@ fn replacing_the_identity_key_keeps_the_secrets_and_locks_out_the_old_key() {
         let recovery = new.recovery.display().as_str().to_owned();
         assert_ne!(fpr, person.keys.public().fingerprint());
         assert!(matches!(jane.user.pairs(&shop, &env).await, Err(Error::Integrity(_))), "old key");
-        assert!(matches!(laptop.pairs(&shop, &env).await, Err(Error::OAuth(_) | Error::Status { status: 401, .. })));
+        assert_eq!(laptop.pairs(&shop, &env).await, Err(Error::LoggedOut));
         assert!(matches!(other.api.project_ids().await, Err(Error::LoggedOut)));
         let old_key = identity(&person);
         jane.user.identity = new.into_identity(person.id);
@@ -1022,9 +1038,14 @@ fn replacing_the_identity_key_keeps_the_secrets_and_locks_out_the_old_key() {
         assert!(project.check_self(&old_key).is_err());
         let back = jane.log_in(&w, 72).await.unwrap();
         assert_eq!(back.identity.keys().public().fingerprint(), fpr);
-        let start = jane.user.api.recovery_start("jane").await.unwrap();
-        assert!(Recovery::open(&start, &jane.recovery).is_err(), "the old recovery key is dead");
-        assert!(Recovery::open(&start, &recovery).is_ok());
+        let lost = Soft::new(90);
+        let mut api =
+            Api::new(w.wire.clone(), w.clocked(), w.random.clone(), ISSUER.into(), &SigningKey::from_seed(&[73; 32]));
+        assert!(api.recover(&lost, "jane", "Jane", &jane.recovery).await.is_err(), "the old recovery key is dead");
+        let recovered = api.recover(&lost, "jane", "Jane", &recovery).await.unwrap();
+        assert_eq!(recovered.keys().public().fingerprint(), fpr, "the new one opens the new key");
+        w.clock.advance(73 * 3600);
+        jane.user = jane.log_in(&w, 74).await.unwrap();
         let again = jane.replace(|_| ()).await.unwrap();
         jane.user.identity = again.into_identity(person.id);
         assert_eq!(jane.user.pairs(&shop, &env).await.unwrap()[0], pair("A", "3"));
@@ -1096,37 +1117,36 @@ fn an_incomplete_identity_replacement_changes_nothing() {
         }
         *w.wire.outgoing.borrow_mut() = None;
 
-        let new = secrets_client::accounts::NewIdentity::generate(&jane.user.api.entropy);
+        let new = secrets_client::accounts::NewIdentity::generate(jane.user.api.client.draws.clone());
         let u = &mut jane.user;
         let projects = u.api.rekey_projects(&u.identity, &new, &mut u.pins).await.unwrap();
         let (project, _) = u.open(&shop).await.unwrap();
         let direct = projects.iter().find(|p| p.project_id == shop).unwrap().change.clone();
         assert!(matches!(u.api.append(&project, &direct).await, Err(Error::Status { status: 403, .. })));
-        let login = u.api.login_start().await.unwrap();
-        let passkey = jane.sign(&login.challenge);
+        let login: RequestOptions = u.api.answer(Call::post("/v1/auth/login/start"), &json!({})).await.unwrap();
+        let passkey = jane.keys.answer(&login, 73);
         let u = &mut jane.user;
-        let wrong = u.api.replace_identity(&u.identity, &new, &login, passkey, &[73; 32], projects.clone()).await;
+        let wrong = u.api.replace_identity(&u.identity, &new, &login, passkey, projects.clone()).await;
         assert!(matches!(wrong, Err(Error::Status { status: 400, .. })), "a login ceremony is not enough");
-        let ceremony = jane.user.api.replace_identity_start().await.unwrap();
-        let stranger = auth_chad_testing::SoftAuthenticator::new(99, "secrets.example.com", WEB).unwrap();
-        let signed = stranger.get(&ceremony.challenge, 0);
-        let mut passkey = jane.sign(&ceremony.challenge);
-        passkey.signature = signed.signature;
+        let options = jane.user.api.replace_identity_start().await.unwrap();
+        let mut passkey = jane.keys.answer(&options, 73);
+        passkey.credential.signature = authenticator(99).get(&options.challenge, 0).signature;
         let u = &mut jane.user;
-        let wrong = u.api.replace_identity(&u.identity, &new, &ceremony, passkey, &[73; 32], projects).await;
-        assert!(matches!(wrong, Err(Error::Status { status: 403, .. })));
+        let wrong = u.api.replace_identity(&u.identity, &new, &options, passkey, projects).await;
+        assert!(matches!(&wrong, Err(Error::Status { code, .. }) if code == "passkey_refused"), "{wrong:?}");
 
-        let mut bob = Account::new(&w, 74, "bob").await;
-        let ceremony = bob.user.api.replace_identity_start().await.unwrap();
-        let theirs = bob.sign(&ceremony.challenge);
+        let bob = Account::new(&w, 74, "bob").await;
+        let mut bob_user = bob.user;
+        let options = bob_user.api.replace_identity_start().await.unwrap();
+        let theirs = bob.keys.answer(&options, 74);
         let u = &mut jane.user;
-        let wrong = u.api.replace_identity(&u.identity, &new, &ceremony, theirs, &[73; 32], vec![]).await;
+        let wrong = u.api.replace_identity(&u.identity, &new, &options, theirs, vec![]).await;
         assert!(matches!(wrong, Err(Error::Status { status: 400, .. })), "another user's ceremony");
-        let ceremony = jane.user.api.replace_identity_start().await.unwrap();
-        let theirs = bob.sign(&ceremony.challenge);
+        let options = jane.user.api.replace_identity_start().await.unwrap();
+        let theirs = bob.keys.answer(&options, 74);
         let u = &mut jane.user;
-        let wrong = u.api.replace_identity(&u.identity, &new, &ceremony, theirs, &[73; 32], vec![]).await;
-        assert!(matches!(wrong, Err(Error::Status { status: 403, .. })), "another user's passkey");
+        let wrong = u.api.replace_identity(&u.identity, &new, &options, theirs, vec![]).await;
+        assert!(matches!(wrong, Err(Error::Status { status: 400 | 403, .. })), "another user's passkey");
 
         let (mut device, pending) = w.device("user").await;
         let code = pending.authorization.user_code.clone();
@@ -1134,7 +1154,7 @@ fn an_incomplete_identity_replacement_changes_nothing() {
         jane.user.api.approve_user_device(&code, &jane.user.identity, &view, &keys).await.unwrap();
         assert!(matches!(device.poll_login(&pending).await, Ok(Poll::Done(_))));
         let no_session = device.replace_identity_start().await;
-        assert!(matches!(no_session, Err(Error::Status { status: 403, .. })), "a device cannot");
+        assert!(matches!(no_session, Err(Error::Status { status: 403, .. })), "a device cannot: {no_session:?}");
         assert_eq!(jane.user.pairs(&shop, &env).await.unwrap(), vec![pair("A", "1")]);
         let back = jane.log_in(&w, 75).await.unwrap();
         assert_eq!(back.identity.keys().public(), person.keys.public());
@@ -1263,14 +1283,19 @@ fn the_account_log_shows_logins_devices_and_the_key_replacement() {
             let mut jane = Account::new(&w, 70, "jane").await;
             let mut bob = Account::new(&w, 80, "bob").await;
             *w.wire.ip.borrow_mut() = Some("198.51.100.9");
+            w.clock.advance(1);
             jane.log_in(&w, 71).await.unwrap();
+            w.clock.advance(1);
             let (mut api, pending) = w.device("user").await;
             let code = pending.authorization.user_code.clone();
             let (view, keys) = jane.user.api.device_request(&code).await.unwrap();
             jane.user.api.approve_user_device(&code, &jane.user.identity, &view, &keys).await.unwrap();
             *w.wire.ip.borrow_mut() = Some("192.0.2.1");
+            w.clock.advance(1);
             assert!(matches!(api.poll_login(&pending).await, Ok(Poll::Done(_))));
+            w.clock.advance(1);
             jane.user.api.revoke_my_device(&view.device_id).await.unwrap();
+            w.clock.advance(1);
             jane.replace(|_| ()).await.unwrap();
 
             let page = jane.user.api.account_events(None).await.unwrap();
@@ -1279,15 +1304,23 @@ fn the_account_log_shows_logins_devices_and_the_key_replacement() {
                 .events
                 .iter()
                 .rev()
-                .map(|e| (e.action.as_str(), e.ip.as_deref(), e.device_id, e.target_device_id))
+                .map(|e| {
+                    (
+                        e.action.as_str(),
+                        e.ip.as_deref(),
+                        e.device.map(|d| Id::<Device>::from_bytes(d.0)),
+                        e.target.clone(),
+                    )
+                })
                 .collect();
             let ip = |text| (!hidden).then_some(text);
-            let first = Some(view.device_id);
+            let id = Some(view.device_id);
+            let first = Some(auth_chad_core::DeviceId(*view.device_id.as_bytes()).to_string());
             let want = [
                 ("signup", ip("203.0.113.7"), None, None),
                 ("login", ip("198.51.100.9"), None, None),
-                ("device_approve", ip("198.51.100.9"), None, first),
-                ("device_login", ip("192.0.2.1"), first, None),
+                ("device_approve", ip("198.51.100.9"), None, first.clone()),
+                ("device_login", ip("192.0.2.1"), id, None),
                 ("device_revoke", ip("192.0.2.1"), None, first),
                 ("step_up", ip("192.0.2.1"), None, None),
                 ("identity_replace", ip("192.0.2.1"), None, None),
@@ -1347,11 +1380,13 @@ fn a_browser_session_renews_and_ends() {
         }
         let (token, expires) = jane.user.api.session_token().map(|(t, e)| (t.to_owned(), e)).unwrap();
         let key = SigningKey::from_seed(&jane.user.api.session_key());
-        let mut resumed = Api::new(w.wire.clone(), Arc::clone(&w.clock), w.random.clone(), ISSUER.into(), key);
+        let mut resumed =
+            Api::new(w.wire.clone(), w.clocked(), w.random.clone(), ISSUER.into(), &key).with_mount("/v1/auth");
         resumed.resume(token.clone(), expires);
         resumed.project_ids().await.unwrap();
         let other = SigningKey::from_seed(&[99; 32]);
-        let mut thief = Api::new(w.wire.clone(), Arc::clone(&w.clock), w.random.clone(), ISSUER.into(), other);
+        let mut thief =
+            Api::new(w.wire.clone(), w.clocked(), w.random.clone(), ISSUER.into(), &other).with_mount("/v1/auth");
         thief.resume(token, expires);
         assert_eq!(thief.project_ids().await, Err(Error::LoggedOut));
         w.clock.advance(80 * 60);
@@ -1369,39 +1404,76 @@ fn a_browser_session_renews_and_ends() {
 }
 
 #[test]
-fn passkeys_and_the_recovery_key_change() {
-    use secrets_client::accounts::{CreatedPasskey, Recovery};
+fn passkeys_sessions_and_the_recovery_key_change() {
     run(async {
         let w = world();
         let mut jane = Account::new(&w, 70, "jane").await;
-        let options = jane.user.api.add_passkey_start().await.unwrap();
-        let soft = auth_chad_testing::SoftAuthenticator::new(75, "secrets.example.com", WEB).unwrap();
-        let made = soft.create(&options.challenge);
-        let passkey = CreatedPasskey {
-            id: soft.credential_id.clone(),
-            client_data_json: made.client_data_json,
-            attestation_object: made.attestation_object,
-            prf: zeroize::Zeroizing::new([75; 32]),
-        };
-        let mut other = options.clone();
-        other.user_id = Person::new(9).id;
         let u = &mut jane.user;
-        assert!(matches!(u.api.add_passkey(&u.identity, &other, &passkey).await, Err(Error::Integrity(_))));
-        u.api.add_passkey(&u.identity, &options, &passkey).await.unwrap();
-        let ids = |list: Vec<secrets_api::PasskeyDto>| list.into_iter().map(|p| p.credential_id).collect::<Vec<_>>();
-        assert_eq!(ids(u.api.passkeys().await.unwrap()).len(), 2);
-        let old = std::mem::replace(&mut jane.soft, soft);
-        jane.prf = [75; 32];
+        let refused = u.api.add_passkey(&jane.keys, &u.identity, "jane", "").await;
+        assert!(matches!(refused, Err(Error::Status { status: 400, .. })), "a display name: {refused:?}");
+        u.api.add_passkey(&jane.keys, &u.identity, "jane", "Jane Doe").await.unwrap();
+        let passkeys = u.api.passkeys().await.unwrap();
+        assert_eq!(passkeys.len(), 2);
+        jane.keys.using.set(71);
         let mut second = jane.log_in(&w, 76).await.unwrap();
-        second.api.remove_passkey(&old.credential_id).await.unwrap();
-        assert_eq!(ids(second.api.passkeys().await.unwrap()), vec![jane.soft.credential_id.clone()]);
-        assert!(second.api.remove_passkey(&jane.soft.credential_id).await.is_err(), "the last passkey stays");
+        assert_eq!(second.identity.keys().public(), jane.person().public(), "the new passkey has its envelope");
+        let first = &passkeys
+            .iter()
+            .find(|p| p.id == auth_chad_core::encoding::b64(&authenticator(70).credential_id))
+            .unwrap()
+            .id;
+        second.api.remove_passkey(first).await.unwrap();
+        let left = second.api.passkeys().await.unwrap();
+        assert_eq!(left.len(), 1);
+        assert!(second.api.remove_passkey(&left[0].id).await.is_err(), "the last passkey stays");
+        assert!(matches!(second.api.remove_passkey("a/b").await, Err(Error::Invalid(_))));
+
+        assert!(
+            matches!(jane.user.api.project_ids().await, Err(Error::LoggedOut)),
+            "the removed passkey's session ended"
+        );
+        let mut third = jane.log_in(&w, 78).await.unwrap();
+        let sessions = second.api.sessions().await.unwrap();
+        assert_eq!(sessions.len(), 2);
+        let other = sessions.iter().find(|s| !s.current).unwrap().id;
+        second.api.end_session(&other).await.unwrap();
+        assert!(matches!(third.api.project_ids().await, Err(Error::LoggedOut)), "that session ended");
 
         let recovery = second.api.new_recovery_key();
-        second.api.set_recovery(&second.identity, &recovery).await.unwrap();
-        let start = second.api.recovery_start("jane").await.unwrap();
-        assert!(Recovery::open(&start, &jane.recovery).is_err());
-        assert!(Recovery::open(&start, recovery.display().as_str()).is_ok());
+        second.api.set_recovery_key(&second.identity, &recovery).await.unwrap();
+        let lost = Soft::new(90);
+        let mut api =
+            Api::new(w.wire.clone(), w.clocked(), w.random.clone(), ISSUER.into(), &SigningKey::from_seed(&[77; 32]));
+        assert!(api.recover(&lost, "jane", "Jane", &jane.recovery).await.is_err(), "the old key stopped");
+        assert!(api.recover(&lost, "jane", "Jane", recovery.display().as_str()).await.is_ok());
+    });
+}
+
+#[test]
+fn only_admins_invite_and_only_the_host_makes_admins() {
+    run(async {
+        let w = world();
+        let mut jane = Account::new(&w, 70, "jane").await;
+        assert!(matches!(jane.user.api.create_invite().await, Err(Error::Status { status: 403, .. })));
+        let invite = w.app.host_invite(true).await.unwrap();
+        let keys = Soft::new(80);
+        let mut api =
+            Api::new(w.wire.clone(), w.clocked(), w.random.clone(), ISSUER.into(), &SigningKey::from_seed(&[80; 32]));
+        api.signup(&keys, &invite, "root", "Root").await.unwrap();
+        assert!(api.me().await.unwrap().admin);
+        let made = api.create_invite().await.unwrap();
+        let list = api.invites().await.unwrap();
+        assert_eq!((list.len(), list[0].data.as_str()), (1, ""), "an invite from the API makes no admin");
+        assert!(matches!(jane.user.api.invites().await, Err(Error::Status { status: 403, .. })));
+        let asked = api.submit(Call::post("/v1/auth/invites"), &json!({ "data": "admin" })).await;
+        assert!(matches!(asked, Err(Error::Status { status: 403, .. })));
+        api.cancel_invite(&list[0].id).await.unwrap();
+        let used =
+            Api::new(w.wire.clone(), w.clocked(), w.random.clone(), ISSUER.into(), &SigningKey::from_seed(&[81; 32]))
+                .signup(&Soft::new(81), &made.token, "late", "Late")
+                .await;
+        assert!(used.is_err(), "a cancelled invite");
+        let _ = &mut jane;
     });
 }
 

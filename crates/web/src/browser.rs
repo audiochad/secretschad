@@ -48,14 +48,13 @@ pub fn write_local<T: Serialize>(key: &str, value: &T) {
 #[derive(Serialize, Deserialize)]
 pub struct Stored {
     pub issuer: String,
+    /// Where the account API is.
+    pub mount: String,
     pub token: String,
     pub expires: u64,
     pub started: u64,
-    pub proved: u64,
     pub handle: String,
     pub user: secrets_core::id::Id<secrets_core::id::User>,
-    #[serde(with = "secrets_core::serde_b64")]
-    pub credential_id: Vec<u8>,
     #[serde(with = "secrets_core::serde_b64::array")]
     pub identity: [u8; 64],
     #[serde(with = "secrets_core::serde_b64::array")]

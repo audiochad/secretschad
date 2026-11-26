@@ -2,14 +2,18 @@ use std::future::Future;
 use std::sync::Arc;
 
 use secrets_core::ports::{Clock, UnixTime};
-use secrets_server_app::{App, MemoryAuditBuffer, Ports, ProfileStore, Random, Settings, SettingsError, Store};
-use secrets_server_http::{HttpOptions, LogField, LogFormat, LogSink, RateLimits, RequestLogConfig, router_with};
+use secrets_server_app::{App, MemoryAuditBuffer, Ports, Random, Settings, SettingsError, Store};
+use secrets_server_http::{
+    Accounts, HttpOptions, LogField, LogFormat, LogSink, RateLimits, RequestLogConfig, accounts, router_with, work,
+};
 use tokio::net::TcpListener;
 
 use crate::config::{Audit, Config, ConfigError, Database};
 
 const AUDIT_FLUSH: std::time::Duration = std::time::Duration::from_secs(1);
 const AUDIT_PRUNE: std::time::Duration = std::time::Duration::from_secs(3600);
+/// How often the account API removes expired rows.
+const ACCOUNT_WORK: std::time::Duration = std::time::Duration::from_secs(5);
 
 #[derive(Clone, Copy, Debug, Default)]
 pub struct SystemClock;
@@ -66,6 +70,8 @@ pub enum StartError {
     Config(#[from] ConfigError),
     #[error("{0}")]
     Settings(#[from] SettingsError),
+    #[error("the account API refused its configuration")]
+    Accounts,
     #[error("cannot read {0}")]
     Read(String),
     #[cfg(feature = "postgres")]
@@ -90,33 +96,53 @@ impl<S: Store + Clone + 'static> Ports for Wired<S> {
     type Audit = MemoryAuditBuffer;
 }
 
-fn app<S: Store + Clone + 'static>(store: S, config: &Config) -> Result<Arc<App<Wired<S>>>, StartError> {
-    let mut probe = [0u8; 1];
-    getrandom::fill(&mut probe).map_err(|_| StartError::Random)?;
+/// The key of ceremonies, nonces and links: new at each start, so a restart ends the open ones.
+fn master() -> Result<[u8; 32], StartError> {
+    let mut master = [0u8; 32];
+    getrandom::fill(&mut master).map_err(|_| StartError::Random)?;
+    Ok(master)
+}
+
+fn app<S: Store + Clone + 'static>(
+    store: S,
+    config: &Config,
+    master: &[u8; 32],
+) -> Result<Arc<App<Wired<S>>>, StartError> {
     let settings = Settings {
         issuer: config.issuer.as_str().into(),
         web_app: config.web_origins.first().map_or("", String::as_str).into(),
         web_origins: config.web_origins.iter().map(|o| o.as_str().into()).collect(),
         rp_id: config.rp_id.as_str().into(),
+        auth_path: config.auth_path.as_str().into(),
         server_version: env!("CARGO_PKG_VERSION"),
     };
     let audit = MemoryAuditBuffer::default();
-    Ok(Arc::new(App::new(settings, store, SystemClock, OsRandom, audit)?))
+    Ok(Arc::new(App::new(settings, master, store, SystemClock, OsRandom, audit)?))
 }
 
-async fn keep_audit<P: Ports>(app: Arc<App<P>>, keep: Audit, mut stopped: tokio::sync::oneshot::Receiver<()>) {
+/// Stores the audit rows of reads, removes old audit rows and runs the background work of the account API.
+async fn housekeeping<P: Ports>(
+    app: Arc<App<P>>,
+    accounts: Arc<Accounts<P>>,
+    keep: Audit,
+    mut stopped: tokio::sync::oneshot::Receiver<()>,
+) {
     let mut tick = tokio::time::interval(AUDIT_FLUSH);
     tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-    let mut last_prune = None;
+    let (mut last_prune, mut last_work) = (None, None);
+    let due = |last: Option<tokio::time::Instant>, every| last.is_none_or(|t| t.elapsed() >= every);
     loop {
         tokio::select! {
             _ = &mut stopped => break,
             _ = tick.tick() => {}
         }
         app.flush_audit().await.ok();
-        if last_prune.is_none_or(|t: tokio::time::Instant| t.elapsed() >= AUDIT_PRUNE) {
+        if due(last_work, ACCOUNT_WORK) {
+            work(accounts.as_ref()).await.ok();
+            last_work = Some(tokio::time::Instant::now());
+        }
+        if due(last_prune, AUDIT_PRUNE) {
             app.prune_audit(keep.days, keep.ip_days).await.ok();
-            app.store().prune_expired(app.clock().now()).await.ok();
             last_prune = Some(tokio::time::Instant::now());
         }
     }
@@ -129,16 +155,19 @@ async fn serve<S: Store + Clone + 'static>(
     listener: TcpListener,
     shutdown: impl Future<Output = ()> + Send + 'static,
 ) -> Result<(), StartError> {
-    let app = app(store, config)?;
+    let master = master()?;
+    let app = app(store, config, &master)?;
+    let options = http_options(config);
+    let accounts = accounts(&app, &master, &options).map_err(|_| StartError::Accounts)?;
     let (stop, stopped) = tokio::sync::oneshot::channel();
-    let audit = tokio::spawn(keep_audit(Arc::clone(&app), config.audit, stopped));
-    let routes = router_with(app, http_options(config), StdoutSink);
+    let work = tokio::spawn(housekeeping(Arc::clone(&app), Arc::clone(&accounts), config.audit, stopped));
+    let routes = router_with(app, &accounts, options, StdoutSink);
     let served = axum::serve(listener, routes.into_make_service_with_connect_info::<std::net::SocketAddr>())
         .with_graceful_shutdown(shutdown)
         .await
         .map_err(|_| StartError::Serve);
     drop(stop);
-    audit.await.map_err(|_| StartError::Serve)?;
+    work.await.map_err(|_| StartError::Serve)?;
     served
 }
 
@@ -172,7 +201,8 @@ async fn run_task<S: Store + Clone + 'static>(
     match task {
         Task::Serve(listener, shutdown) => serve(store, config, listener, shutdown).await.map(|()| None),
         Task::Invite { admin } => {
-            let token = app(store, config)?.host_invite(admin).await.map_err(|_| StartError::Database)?;
+            let app = app(store, config, &master()?)?;
+            let token = app.host_invite(admin).await.map_err(|_| StartError::Database)?;
             let web = config.web_origins.first().map_or("", String::as_str);
             Ok(Some(format!("{web}/signup?invite={token}")))
         }
@@ -247,7 +277,8 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("secrets-audit-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let store = SqliteStore::open(&dir.join("s.db"), 2).unwrap();
-        let app = app(store.clone(), &config).unwrap();
+        let app = app(store.clone(), &config, &[1; 32]).unwrap();
+        let accounts = accounts(&app, &[1; 32], &http_options(&config)).unwrap();
         let project = Id::from_bytes([1; 16]);
         let event = |time, ip: Option<[u8; 4]>| AuditEvent {
             time: UnixTime(time),
@@ -265,7 +296,7 @@ mod tests {
         let last_month = event(now - 40 * 86_400, Some([203, 0, 113, 7]));
         store.append_audit(&[event(now - 400 * 86_400, None), last_month, last_week]).await.unwrap();
         let (stop, stopped) = tokio::sync::oneshot::channel();
-        let task = tokio::spawn(keep_audit(Arc::clone(&app), config.audit, stopped));
+        let task = tokio::spawn(housekeeping(Arc::clone(&app), accounts, config.audit, stopped));
         while store.audit(&project, None, 10).await.unwrap().len() != 2 {
             tokio::task::yield_now().await;
         }

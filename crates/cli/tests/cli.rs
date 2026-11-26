@@ -13,7 +13,7 @@ use secrets_core::log::EntryBody;
 use secrets_core::ports::{Clock, UnixTime};
 use secrets_core::testing::SeqRng;
 use secrets_server_app::{App, Batch, Commit, KeyStore, MemoryAuditBuffer, Ports, ProjectStore, Random, Settings};
-use secrets_server_http::{HttpOptions, NoLog, RateLimits, router_with};
+use secrets_server_http::{HttpOptions, NoLog, RateLimits, accounts, router_with};
 use secrets_store_tests::MemStore;
 use secrets_store_tests::fixtures::{Person, chain, seed_device, seed_user};
 
@@ -63,15 +63,18 @@ fn world(name: &str) -> World {
         web_app: issuer.as_str().into(),
         web_origins: vec![issuer.as_str().into()].into(),
         rp_id: "127.0.0.1".into(),
+        auth_path: "/v1/auth".into(),
         server_version: "0",
     };
-    let app =
-        Arc::new(App::<TestPorts>::new(settings, store.clone(), Real, Real, MemoryAuditBuffer::default()).unwrap());
+    let master = [5; 32];
+    let audit = MemoryAuditBuffer::default();
+    let app = Arc::new(App::<TestPorts>::new(settings, &master, store.clone(), Real, Real, audit).unwrap());
     let options = HttpOptions {
         rate_limits: RateLimits { auth_per_minute: 10_000, writes_per_minute: 10_000 },
         ..HttpOptions::default()
     };
-    let routes = router_with(app, options, NoLog);
+    let accounts = accounts(&app, &master, &options).unwrap();
+    let routes = router_with(app, &accounts, options, NoLog);
     let service = routes.into_make_service_with_connect_info::<std::net::SocketAddr>();
     rt.spawn(async move { axum::serve(listener, service).await.is_ok() });
     let dir = std::env::temp_dir().join(format!("secrets-cli-{name}-{}", std::process::id()));
@@ -581,4 +584,16 @@ fn github_is_checked_before_anyone_is_asked() {
     });
     assert_eq!(pending, 0);
     assert_eq!(w.code(&jane, &["device", "revoke", "dev_00000000000000000000000000", "--yes"], ""), 5);
+}
+
+#[cfg(unix)]
+#[test]
+fn a_user_without_a_recovery_key_is_told_to_make_one() {
+    let w = world("recovery-hint");
+    let jane = w.device_for(1, "jane");
+    let out = w.run(&jane, &["whoami"], "");
+    assert!(out.status.success());
+    let told = String::from_utf8(out.stderr).unwrap();
+    assert!(told.contains("no recovery key") && told.contains("web app"), "{told}");
+    assert!(String::from_utf8(out.stdout).unwrap().contains("fingerprint"));
 }

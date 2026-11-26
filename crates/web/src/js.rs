@@ -1,4 +1,4 @@
-use js_sys::{Array, Function, Object, Promise, Reflect, Uint8Array};
+use js_sys::{Function, Promise, Reflect, Uint8Array};
 use wasm_bindgen::{JsCast, JsValue};
 use wasm_bindgen_futures::JsFuture;
 
@@ -14,28 +14,12 @@ pub fn global(keys: &[&str]) -> Option<JsValue> {
     path(&js_sys::global(), keys)
 }
 
-pub fn object(entries: &[(&str, JsValue)]) -> JsValue {
-    let o = Object::new();
-    for (k, v) in entries {
-        Reflect::set(&o, &(*k).into(), v).ok();
-    }
-    o.into()
-}
-
-pub fn array(items: &[JsValue]) -> JsValue {
-    items.iter().collect::<Array>().into()
-}
-
 pub fn buffer(bytes: &[u8]) -> JsValue {
     Uint8Array::from(bytes).into()
 }
 
 pub fn bytes(value: &JsValue) -> Vec<u8> {
     Uint8Array::new(value).to_vec()
-}
-
-pub fn error_name(error: &JsValue) -> String {
-    get(error, "name").and_then(|n| n.as_string()).unwrap_or_default()
 }
 
 pub async fn call(target: &JsValue, method: &str, arg: &JsValue) -> Result<JsValue, JsValue> {

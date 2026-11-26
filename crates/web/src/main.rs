@@ -2,9 +2,7 @@ mod browser;
 mod ctx;
 mod js;
 mod login;
-mod net;
 mod pages;
-mod passkey;
 mod route;
 mod ui;
 

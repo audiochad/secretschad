@@ -20,10 +20,12 @@ pub struct Settings {
     pub web_app: Box<str>,
     pub web_origins: Box<[Box<str>]>,
     pub rp_id: Box<str>,
+    /// Where the account API is, for example `/v1/auth`.
+    pub auth_path: Box<str>,
     pub server_version: &'static str,
 }
 
-const NAMESPACE: &str = "secrets/v1";
+pub const NAMESPACE: &str = "secrets/v1";
 
 /// Shorter than the profile of `auth-chad` where this application wants it.
 pub const LIMITS: Limits =
@@ -84,16 +86,16 @@ pub(crate) struct Loaded {
 }
 
 impl<P: Ports> App<P> {
+    /// `master` is the key of ceremonies, nonces and links. The account API must use the same one.
     pub fn new(
         settings: Settings,
+        master: &[u8; 32],
         store: P::Store,
         clock: P::Clock,
         random: P::Random,
         audit: P::Audit,
     ) -> Result<Self, SettingsError> {
-        let mut master = [0u8; 32];
-        random.fill(&mut master);
-        let keys = Keys::new(&master, NAMESPACE).map_err(|_| SettingsError::Keys)?;
+        let keys = Keys::new(master, NAMESPACE).map_err(|_| SettingsError::Keys)?;
         let origins: Vec<&str> = settings.web_origins.iter().map(AsRef::as_ref).collect();
         let config = Config::new(NAMESPACE, &settings.issuer, &settings.rp_id, &settings.rp_id, &origins)?
             .with_limits(LIMITS)
@@ -116,6 +118,11 @@ impl<P: Ports> App<P> {
 
     pub const fn settings(&self) -> &Settings {
         &self.settings
+    }
+
+    /// The configuration of the accounts: namespace, origins, limits and policy.
+    pub const fn auth_config(&self) -> &Config {
+        &self.config
     }
 
     pub const fn clock(&self) -> &P::Clock {

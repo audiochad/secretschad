@@ -1,13 +1,9 @@
 use std::collections::BTreeSet;
-use std::net::IpAddr;
 
 use auth_chad_core::encoding::unb64_array;
-use auth_chad_core::rows::{Device as Row, DeviceKind};
-use auth_chad_core::{Code, DeviceId};
-use auth_chad_device::{self as device, Issued, Poll, Request, Requested, Waiting};
-use auth_chad_dpop::Proof;
+use auth_chad_core::rows::{Device as Row, DeviceKind, DeviceRequest};
+use auth_chad_core::{Authenticated, Writes};
 use auth_chad_keys::PublicKey;
-use secrets_core::encoding::b64_encode;
 use secrets_core::fingerprint::Fingerprint;
 use secrets_core::id::{Device, Env, Id, Project, User};
 use secrets_core::keys::{EncryptionPublic, PublicKeys, VerifyingKey};
@@ -17,50 +13,31 @@ use secrets_core::wrap::Sealed;
 use serde::{Deserialize, Serialize};
 
 use crate::app::App;
-use crate::auth::{Caller, device_id, from_device, from_user, user_id};
+use crate::audit::Actor;
+use crate::auth::{Caller, from_device, from_user};
 use crate::error::AppError;
 use crate::ports::{
-    AuthStore, Batch, DeviceOwner, DeviceRecord, EnvAccess, KeyStore, Ports, Principal, ProfileStore, ProjectStore,
-    Scope, Wrap,
+    Batch, DeviceOwner, DeviceRecord, EnvAccess, KeyStore, Ports, Principal, ProfileStore, ProjectStore, Scope, Wrap,
 };
 
-pub const CLIENT_ID: &str = "secrets-cli";
 pub const MAX_SCOPE_ENVS: usize = 20;
+const MAX_CLIENT_INFO: usize = 128;
 
-#[derive(Clone, Copy, Debug)]
-pub struct AuthorizationRequest<'a> {
-    pub client_id: &'a str,
-    pub scope: &'a str,
-    pub device_name: &'a str,
-    pub device_sig_key: &'a str,
-    pub device_enc_key: &'a str,
-    pub client_info: &'a str,
-}
-
-#[derive(Clone, Copy, Debug)]
-pub enum Grant<'a> {
-    DeviceCode { device_code: &'a str, client_id: &'a str },
-    JwtBearer { assertion: &'a str },
-}
-
-/// What this application keeps with a device.
+/// What this application keeps with a device: the `data` of its request.
 #[derive(Serialize, Deserialize)]
-struct Data {
-    enc_key: String,
-    client_info: String,
+pub struct DeviceData {
+    pub enc_key: String,
+    #[serde(default)]
+    pub client_info: String,
 }
 
-#[derive(Debug)]
-pub struct PendingDevice {
-    pub device_id: Id<Device>,
-    pub name: String,
-    pub scope: Scope,
-    pub fpr: Fingerprint,
-    pub client_info: String,
-    pub created: u64,
-    pub expires: u64,
-    pub keys: PublicKeys,
-    waiting: Waiting,
+/// What the person who approves a device adds to the approval.
+#[derive(Clone, Copy, Debug)]
+pub enum Approval<'a> {
+    /// The identity key of the person, sealed to the device.
+    User(&'a Sealed<64>),
+    /// The grants of a machine, with the environment keys sealed to it.
+    Machine { entries: &'a [SignedEntry], wraps: &'a [Wrap] },
 }
 
 #[derive(Clone, PartialEq, Eq, Debug)]
@@ -97,23 +74,34 @@ pub fn parse_scope(scope: &str) -> Option<Scope> {
     Some(Scope::Machine { project, envs })
 }
 
-/// The signing key of a device is the key of its `DPoP` proofs.
-fn device_keys(key: &PublicKey, data: &str) -> Option<PublicKeys> {
-    let data: Data = serde_json::from_str(data).ok()?;
-    let jwk = key.jwk();
-    let sig = jwk.x.filter(|_| jwk.kty == "OKP")?;
+/// May a device ask for this scope, with this data? The data has its encryption key.
+pub fn valid_request(scope: &str, data: &str) -> bool {
+    let Ok(data) = serde_json::from_str::<DeviceData>(data) else { return false };
+    let info_ok = data.client_info.len() <= MAX_CLIENT_INFO && !data.client_info.chars().any(char::is_control);
+    parse_scope(scope).is_some() && info_ok && unb64_array::<32>(&data.enc_key).is_ok()
+}
+
+/// The kind of device that a scope gives.
+pub fn device_kind(scope: &str) -> Option<DeviceKind> {
+    match parse_scope(scope)? {
+        Scope::User => Some(DeviceKind::User),
+        Scope::Machine { .. } | Scope::Unassigned => Some(DeviceKind::Machine),
+    }
+}
+
+/// The keys of a device: its signing key is the key of its `DPoP` proofs, and must be Ed25519.
+pub fn device_keys(key: &str, data: &str) -> Option<PublicKeys> {
+    let data: DeviceData = serde_json::from_str(data).ok()?;
+    let jwk = auth_chad_keys::from_canonical(key).ok().map(|k: PublicKey| k.jwk())?;
+    let sig = jwk.x.filter(|_| jwk.kty == "OKP" && jwk.crv.as_deref() == Some("Ed25519"))?;
     Some(PublicKeys {
         sig: VerifyingKey::from_bytes(&unb64_array(&sig).ok()?).ok()?,
         enc: EncryptionPublic(unb64_array(&data.enc_key).ok()?),
     })
 }
 
-fn row_keys(row: &Row) -> Option<PublicKeys> {
-    device_keys(&auth_chad_keys::from_canonical(&row.public_key).ok()?, &row.data)
-}
-
 fn record(row: Row) -> Result<DeviceRecord, AppError> {
-    let keys = row_keys(&row).ok_or(AppError::Backend)?;
+    let keys = device_keys(&row.public_key, &row.data).ok_or(AppError::Backend)?;
     let user = from_user(row.user);
     Ok(DeviceRecord {
         id: from_device(row.id),
@@ -129,10 +117,10 @@ fn record(row: Row) -> Result<DeviceRecord, AppError> {
 }
 
 /// The environments that these entries give to this device, if they give nothing else.
-fn granted(pending: &PendingDevice, entries: &[SignedEntry]) -> Option<Vec<EnvAccess>> {
+fn granted(device: Id<Device>, fpr: Fingerprint, entries: &[SignedEntry]) -> Option<Vec<EnvAccess>> {
     let one = |e: &SignedEntry| match e.entry.body {
         EntryBody::DeviceGrant { device_id, device_fpr, env_id, access }
-            if device_id == pending.device_id && device_fpr == pending.fpr =>
+            if device_id == device && device_fpr == fpr =>
         {
             Some(EnvAccess { env: env_id, access })
         }
@@ -142,12 +130,17 @@ fn granted(pending: &PendingDevice, entries: &[SignedEntry]) -> Option<Vec<EnvAc
 }
 
 /// The project that the entries give, if it is what the request allows.
-fn chosen(pending: &PendingDevice, entries: &[SignedEntry]) -> Result<Id<Project>, AppError> {
-    let given = granted(pending, entries);
-    match &pending.scope {
+fn chosen(
+    scope: &Scope,
+    device: Id<Device>,
+    fpr: Fingerprint,
+    entries: &[SignedEntry],
+) -> Result<Id<Project>, AppError> {
+    let given = granted(device, fpr, entries);
+    match scope {
         Scope::User => Err(AppError::Forbidden),
         Scope::Machine { project, envs } if given.as_ref() == Some(envs) => Ok(*project),
-        Scope::Unassigned if given.is_some_and(|g| g.len() <= MAX_SCOPE_ENVS) => {
+        Scope::Unassigned if given.is_some_and(|g| !g.is_empty() && g.len() <= MAX_SCOPE_ENVS) => {
             entries.first().map(|e| e.entry.project_id).ok_or(AppError::Invalid(secrets_core::Error::Integrity))
         }
         Scope::Machine { .. } | Scope::Unassigned => Err(AppError::Invalid(secrets_core::Error::Integrity)),
@@ -155,49 +148,6 @@ fn chosen(pending: &PendingDevice, entries: &[SignedEntry]) -> Result<Id<Project
 }
 
 impl<P: Ports> App<P> {
-    pub async fn authorize_device(&self, req: AuthorizationRequest<'_>, proof: &Proof) -> Result<Requested, AppError> {
-        let refuse = |code| Err(AppError::Auth(code));
-        if req.client_id != CLIENT_ID {
-            return refuse(Code::InvalidClient);
-        }
-        if req.client_info.len() > 128 || req.client_info.chars().any(char::is_control) {
-            return refuse(Code::InvalidRequest);
-        }
-        if parse_scope(req.scope).is_none() {
-            return refuse(Code::InvalidScope);
-        }
-        let data = Data { enc_key: req.device_enc_key.into(), client_info: req.client_info.into() };
-        let data = serde_json::to_string(&data).map_err(|_| AppError::Backend)?;
-        let keys = device_keys(&proof.key, &data).ok_or(AppError::Auth(Code::InvalidRequest))?;
-        if b64_encode(keys.sig.as_bytes()) != req.device_sig_key {
-            return refuse(Code::DpopProof);
-        }
-        let ask = Request { name: req.device_name, scope: req.scope, data: &data };
-        let made = device::request(&self.ctx(None), &mut self.dice(), proof, ask)?;
-        self.store.put_keys(&keys).await?;
-        self.store.commit(Batch::auth(made.writes)).await?;
-        Ok(made.out)
-    }
-
-    async fn pending(&self, code: &str) -> Result<PendingDevice, AppError> {
-        let waiting = device::find(&self.ctx(None), &self.store, code).await?;
-        let r = waiting.request().clone();
-        let key = auth_chad_keys::from_canonical(&r.public_key).map_err(|_| AppError::Backend)?;
-        let keys = device_keys(&key, &r.data).ok_or(AppError::Backend)?;
-        let data: Data = serde_json::from_str(&r.data).map_err(|_| AppError::Backend)?;
-        Ok(PendingDevice {
-            device_id: from_device(r.device),
-            name: r.name,
-            scope: parse_scope(&r.scope).ok_or(AppError::Backend)?,
-            fpr: keys.fingerprint(),
-            client_info: data.client_info,
-            created: r.created.0,
-            expires: r.expires.0,
-            keys,
-            waiting,
-        })
-    }
-
     pub(crate) async fn require_owner(&self, caller: &Caller, project: &Id<Project>) -> Result<ProjectState, AppError> {
         let loaded = self.load(project, &caller.principal()).await?;
         let Principal::User(u) = caller.principal() else { return Err(AppError::Forbidden) };
@@ -207,86 +157,68 @@ impl<P: Ports> App<P> {
         }
     }
 
-    pub async fn pending_device(&self, caller: &Caller, code: &str) -> Result<PendingDevice, AppError> {
-        caller.user()?;
-        let pending = self.pending(code).await?;
-        if let Scope::Machine { project, .. } = &pending.scope {
-            self.require_owner(caller, project).await?;
+    /// Who may see, approve and deny a device request: the person for a user device, an owner of the project for a
+    /// machine with a project, anyone who is logged in for a machine that asks for none.
+    pub async fn may_approve(&self, who: &Authenticated, scope: &str) -> bool {
+        if who.in_person().is_err() {
+            return false;
         }
-        Ok(pending)
+        match parse_scope(scope) {
+            None => false,
+            Some(Scope::User | Scope::Unassigned) => true,
+            Some(Scope::Machine { project, .. }) => {
+                let caller = Caller { who: who.clone(), ip: None };
+                self.require_owner(&caller, &project).await.is_ok()
+            }
+        }
     }
 
-    pub async fn deny_device(&self, caller: &Caller, code: &str) -> Result<(), AppError> {
-        let ip = caller.address();
-        let pending = self.pending_device(caller, code).await?;
-        let user = user_id(&caller.user()?);
-        let done = device::deny(&self.ctx_of(caller, ip.as_deref()), &mut self.dice(), user, &pending.waiting);
-        Ok(self.store.commit(Batch::auth(done.writes)).await?)
-    }
-
-    pub async fn approve_user_device(
+    /// Commits the approval of a device with what the approving client adds: the identity envelope of a user device,
+    /// or the signed grants and the key wraps of a machine.
+    pub async fn commit_approve(
         &self,
-        caller: &Caller,
-        code: &str,
-        envelope: &Sealed<64>,
-    ) -> Result<(), AppError> {
-        let ip = caller.address();
-        let fresh = self.fresh(caller)?;
-        let pending = self.pending(code).await?;
-        if pending.scope != Scope::User {
+        who: &Authenticated,
+        request: &DeviceRequest,
+        approval: Approval<'_>,
+        writes: Writes,
+    ) -> Result<Option<Head>, AppError> {
+        let caller = Caller { who: who.clone(), ip: None };
+        let user = caller.user()?;
+        let scope = parse_scope(&request.scope).ok_or(AppError::Forbidden)?;
+        let keys = device_keys(&request.public_key, &request.data).ok_or(AppError::Forbidden)?;
+        let device = from_device(request.device);
+        self.store.put_keys(&keys).await?;
+        match approval {
+            Approval::User(envelope) if scope == Scope::User => {
+                let envelope = Some((&device, &user, envelope));
+                self.store.commit(Batch { device_envelope: envelope, ..Batch::auth(writes) }).await?;
+                Ok(None)
+            }
+            Approval::User(_) => Err(AppError::Forbidden),
+            Approval::Machine { entries, wraps } => {
+                let project = chosen(&scope, device, keys.fingerprint(), entries)?;
+                let actor = Actor::from(&caller);
+                self.append(actor, &project, None, entries, wraps, &[], writes).await.map(Some)
+            }
+        }
+    }
+
+    /// Commits the revocation of one of the person's user devices. Its envelope goes, and every environment of every
+    /// project of the person waits for a rotation. Machines end through their projects.
+    pub async fn commit_revoke(&self, who: &Authenticated, device: &Row, writes: Writes) -> Result<(), AppError> {
+        let caller = Caller { who: who.clone(), ip: None };
+        let user: Id<User> = caller.user()?;
+        if device.kind != DeviceKind::User || from_user(device.user) != user {
             return Err(AppError::Forbidden);
         }
-        let (ctx, mut dice) = (self.ctx_of(caller, ip.as_deref()), self.dice());
-        let kind = DeviceKind::User;
-        let done = device::approve(&ctx, &self.store, &mut dice, fresh, &pending.waiting, kind).await?;
-        let user = caller.user()?;
-        let envelope = Some((&pending.device_id, &user, envelope));
-        Ok(self.store.commit(Batch { device_envelope: envelope, ..Batch::auth(done.writes) }).await?)
-    }
-
-    pub async fn approve_machine_device(
-        &self,
-        caller: &Caller,
-        code: &str,
-        entries: &[SignedEntry],
-        wraps: &[Wrap],
-    ) -> Result<Head, AppError> {
-        let ip = caller.address();
-        let fresh = self.fresh(caller)?;
-        let pending = self.pending(code).await?;
-        let project = chosen(&pending, entries)?;
-        let (ctx, mut dice) = (self.ctx_of(caller, ip.as_deref()), self.dice());
-        let kind = DeviceKind::Machine;
-        let done = device::approve(&ctx, &self.store, &mut dice, fresh, &pending.waiting, kind).await?;
-        self.append(caller.into(), &project, None, entries, wraps, &[], done.writes).await
-    }
-
-    /// The token endpoint.
-    pub async fn token(&self, grant: Grant<'_>, proof: &Proof, ip: Option<IpAddr>) -> Result<Issued, AppError> {
-        let ip = ip.map(|i| i.to_string());
-        let (ctx, mut dice) = (self.ctx(ip.as_deref()), self.dice());
-        match grant {
-            Grant::DeviceCode { device_code, client_id } => {
-                if client_id != CLIENT_ID {
-                    return Err(AppError::Auth(Code::InvalidClient));
-                }
-                let done = device::poll(&ctx, &self.store, &mut dice, device_code, proof).await?;
-                self.store.commit(Batch::auth(done.writes)).await?;
-                match done.out {
-                    Poll::Issued(issued) => Ok(issued),
-                    Poll::Pending => Err(AppError::Auth(Code::Pending)),
-                    Poll::SlowDown => Err(AppError::Auth(Code::SlowDown)),
-                    Poll::Denied => Err(AppError::Auth(Code::AccessDenied)),
-                }
-            }
-            Grant::JwtBearer { assertion } => {
-                let url = format!("{}/oauth/token", self.settings.issuer);
-                let done =
-                    device::assertion_grant(&ctx, &AuthStore(&self.store), &mut dice, assertion, proof, &url).await?;
-                self.store.commit(Batch::auth(done.writes)).await?;
-                Ok(done.out)
-            }
+        let mut flags = Vec::new();
+        for project in self.store.projects_for(&Principal::User(user)).await? {
+            let loaded = self.load(&project, &Principal::User(user)).await?;
+            flags.extend(crate::policy::wrap_slots(&loaded.state).map(|(env, _)| (project, env)));
         }
+        let id = from_device(device.id);
+        let batch = Batch { rotation_flags: &flags, drop_device_envelope: Some(&id), ..Batch::auth(writes) };
+        Ok(self.store.commit(batch).await?)
     }
 
     pub async fn me_keys(&self, caller: &Caller) -> Result<MeKeys, AppError> {
@@ -300,14 +232,6 @@ impl<P: Ports> App<P> {
         Ok(MeKeys { device, envelope })
     }
 
-    pub async fn my_devices(&self, caller: &Caller) -> Result<Vec<DeviceRecord>, AppError> {
-        let rows = device::list(&self.store, user_id(&caller.user()?)).await?;
-        let mut list: Vec<DeviceRecord> =
-            rows.into_iter().filter(|d| d.kind == DeviceKind::User).map(record).collect::<Result<_, _>>()?;
-        list.sort_unstable_by_key(|d| (d.created, d.id));
-        Ok(list)
-    }
-
     /// The machines with a grant in this project, for its owners.
     pub async fn project_devices(&self, caller: &Caller, project: &Id<Project>) -> Result<Vec<DeviceRecord>, AppError> {
         let state = self.require_owner(caller, project).await?;
@@ -319,30 +243,6 @@ impl<P: Ports> App<P> {
             }
         }
         Ok(out)
-    }
-
-    pub async fn revoke_my_device(
-        &self,
-        caller: &Caller,
-        id: &Id<Device>,
-    ) -> Result<Vec<(Id<Project>, Id<Env>)>, AppError> {
-        let ip = caller.address();
-        let user: Id<User> = caller.user()?;
-        let row = self.device_row(id).await?.ok_or(AppError::NotFound)?;
-        if row.kind != DeviceKind::User || row.user != user_id(&user) {
-            return Err(AppError::NotFound);
-        }
-        let mut flags = Vec::new();
-        for project in self.store.projects_for(&Principal::User(user)).await? {
-            let loaded = self.load(&project, &Principal::User(user)).await?;
-            flags.extend(crate::policy::wrap_slots(&loaded.state).map(|(env, _)| (project, env)));
-        }
-        let (ctx, mut dice) = (self.ctx_of(caller, ip.as_deref()), self.dice());
-        let target: DeviceId = device_id(id);
-        let done = device::revoke(&ctx, &self.store, &mut dice, user_id(&user), target).await?;
-        let batch = Batch { rotation_flags: &flags, drop_device_envelope: Some(id), ..Batch::auth(done.writes) };
-        self.store.commit(batch).await?;
-        Ok(flags)
     }
 
     pub async fn pending_rotations(&self, caller: &Caller, project: &Id<Project>) -> Result<Vec<Id<Env>>, AppError> {
@@ -385,5 +285,33 @@ mod tests {
         }
         let many: Vec<String> = (0..21).map(|i| format!("env:{p}/env_000000000000000000000000{i:02}:read")).collect();
         assert_eq!(parse_scope(&many.join(" ")), None);
+    }
+
+    #[test]
+    fn requests_and_kinds() {
+        let key = "A".repeat(43);
+        let data = |info: &str| format!(r#"{{"enc_key":"{key}","client_info":"{info}"}}"#);
+        assert!(valid_request("user", &data("secrets-chad/0.1.0 linux-aarch64")));
+        assert!(valid_request("machine", &data("")));
+        assert!(!valid_request("admin", &data("")), "a scope of this application");
+        assert!(!valid_request("user", &data(&"x".repeat(129))), "a short client_info");
+        assert!(!valid_request("user", &data("a\\nb")), "no control characters");
+        assert!(!valid_request("user", r#"{"enc_key":"AAAA"}"#), "a whole key");
+        assert!(!valid_request("user", ""), "the key is needed");
+        assert_eq!(device_kind("user"), Some(DeviceKind::User));
+        assert_eq!(device_kind("machine"), Some(DeviceKind::Machine));
+        let p = "prj_00000000000000000000000001";
+        assert_eq!(device_kind(&format!("env:{p}/env_00000000000000000000000002:read")), Some(DeviceKind::Machine));
+        assert_eq!(device_kind("other"), None);
+    }
+
+    #[test]
+    fn only_ed25519_device_keys() {
+        let ed = auth_chad_keys::SigningKey::ed25519(&[4; 32]).public();
+        let p256 = auth_chad_keys::SigningKey::es256(&[4; 32]).unwrap().public();
+        let data = format!(r#"{{"enc_key":"{}"}}"#, "A".repeat(43));
+        assert!(device_keys(&auth_chad_keys::canonical(&ed), &data).is_some());
+        assert!(device_keys(&auth_chad_keys::canonical(&p256), &data).is_none());
+        assert!(device_keys(&auth_chad_keys::canonical(&ed), "{}").is_none());
     }
 }

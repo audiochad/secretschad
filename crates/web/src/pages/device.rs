@@ -1,6 +1,6 @@
 use leptos::prelude::*;
-use secrets_api::{DeviceRequestView, ScopeDto};
-use secrets_client::Error;
+use secrets_api::ScopeDto;
+use secrets_client::{DeviceRequest, Error};
 use secrets_core::id::{Env, Id, Project};
 use secrets_core::keys::PublicKeys;
 use secrets_core::log::{Access, EnvStatus, Role};
@@ -11,7 +11,7 @@ use crate::ui::{Act, Field};
 
 #[derive(Clone)]
 struct Request {
-    view: DeviceRequestView,
+    view: DeviceRequest,
     keys: PublicKeys,
     asks: String,
     /// What the approver can give, if the machine asks for no project.
@@ -45,7 +45,7 @@ async fn choices(login: &mut Login) -> Result<Vec<Choice>, Error> {
     Ok(out)
 }
 
-async fn describe(login: &mut Login, view: &DeviceRequestView) -> Result<String, Error> {
+async fn describe(login: &mut Login, view: &DeviceRequest) -> Result<String, Error> {
     match &view.scope {
         ScopeDto::User => Ok("your full account".into()),
         ScopeDto::Unassigned => Ok("environments that you choose".into()),
@@ -197,6 +197,12 @@ pub fn Device(code: String) -> impl IntoView {
                     <dd><code id="device-fingerprint">{move || request.get().map(|r| r.view.fingerprint)}</code></dd>
                     <dt>"It asks for"</dt>
                     <dd id="device-scope">{move || request.get().map(|r| r.asks)}</dd>
+                    <dt>"From the address"</dt>
+                    <dd><code id="device-ip">{move || request.get().map(|r| r.view.ip.unwrap_or_else(|| "unknown".into()))}</code></dd>
+                    <dt>"Program"</dt>
+                    <dd id="device-client">{move || request.get().map(|r| r.view.client_info)}</dd>
+                    <dt>"Asked at"</dt>
+                    <dd>{move || request.get().map(|r| crate::browser::local_time(r.view.created))}</dd>
                 </dl>
                 <Show when=move || request.with(|r| r.as_ref().is_some_and(|r| r.view.scope == ScopeDto::Unassigned))>
                     <Choose choices=Signal::derive(move || request.get().map_or_default(|r| r.choices)) project envs write />

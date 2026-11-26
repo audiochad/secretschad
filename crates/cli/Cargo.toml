@@ -15,6 +15,8 @@ path = "src/main.rs"
 macos = true
 
 [dependencies]
+auth-chad-client.workspace = true
+auth-chad-core.workspace = true
 secrets-api.workspace = true
 secrets-client.workspace = true
 secrets-core.workspace = true
@@ -29,7 +31,6 @@ ureq.workspace = true
 zeroize.workspace = true
 
 [dev-dependencies]
-auth-chad-core.workspace = true
 auth-chad-testing.workspace = true
 proptest.workspace = true
 secrets-core = { workspace = true, features = ["testing"] }

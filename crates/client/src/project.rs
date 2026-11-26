@@ -6,12 +6,11 @@ use secrets_core::fingerprint::Fingerprint;
 use secrets_core::id::{Device, Env, Id, Project as ProjectKind, User};
 use secrets_core::keys::{KeyPair, PublicKeys};
 use secrets_core::log::{EntryBody, EnvStatus, Head, ProjectState, SignedEntry, replay};
-use secrets_core::ports::Clock;
 use secrets_core::record::{EnvSubkeys, Record, Writer, open_record};
 use zeroize::Zeroizing;
 
 use crate::api::{Api, Call};
-use crate::ports::{Entropy, Http};
+use crate::ports::{Clock, Draws, Http};
 use crate::{Error, Pins};
 
 pub enum Identity {
@@ -184,7 +183,7 @@ impl Project {
     }
 }
 
-impl<H: Http, C: Clock, E: Entropy> Api<H, C, E> {
+impl<H: Http, C: Clock, D: Draws + Clone> Api<H, C, D> {
     pub async fn project(&mut self, id: &Id<ProjectKind>, pins: &mut Pins) -> Result<Project, Error> {
         let log: LogResponse<'static> = self.fetch(Call::get(&format!("/v1/projects/{id}/log"))).await?;
         let keys: KeysResponse<'static> = self.fetch(Call::get(&format!("/v1/projects/{id}/keys"))).await?;

@@ -10,13 +10,10 @@ publish.workspace = true
 [dependencies]
 secrets-core.workspace = true
 auth-chad-core.workspace = true
-auth-chad-device.workspace = true
 auth-chad-dpop.workspace = true
 auth-chad-e2ee.workspace = true
 auth-chad-keys.workspace = true
 auth-chad-passkey.workspace = true
-auth-chad-recovery.workspace = true
-auth-chad-session.workspace = true
 auth-chad-signup.workspace = true
 serde_json = { workspace = true, features = ["std"] }
 serde.workspace = true
