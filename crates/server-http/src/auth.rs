@@ -144,6 +144,16 @@ impl<P: Ports> Hooks<AuthStore<P::Store>> for Rules<P> {
         self.0.commit_revoke(who, device, writes).await.map_err(refusal)
     }
 
+    async fn commit_undo(
+        &self,
+        _: &AuthStore<P::Store>,
+        who: &Authenticated,
+        revoked: &[Device],
+        writes: Writes,
+    ) -> Result<(), Error> {
+        self.0.commit_undo(who, revoked, writes).await.map_err(refusal)
+    }
+
     async fn may_invite(&self, _: &AuthStore<P::Store>, who: &Authenticated, tenant: Tenant) -> bool {
         tenant == Tenant::ROOT && self.0.is_admin(who).await
     }

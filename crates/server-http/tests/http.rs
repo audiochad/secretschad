@@ -572,6 +572,8 @@ async fn recovery_with_the_recovery_key() {
     let session = Client { token: ok.body["access_token"].as_str().unwrap().to_owned(), key: browser };
     let r = w.call(&session, Method::GET, "/v1/auth/recovery", None, None).await;
     assert!(r.body["hold_until"].as_u64().is_some(), "the account is on hold");
+    let r = w.call(&session, Method::POST, "/v1/me/identity/start", None, None).await;
+    assert_eq!(r.body["error"], "on_hold", "no new identity key during the hold");
     let r = json_post(&w, "/v1/auth/recovery/email", &json!({ "address": "jane@example.com" }), None, None).await;
     assert_eq!(r.status, StatusCode::FORBIDDEN, "email cannot restore the key");
 }

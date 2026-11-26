@@ -37,7 +37,7 @@ pub async fn me<P: Ports>(State(s): St<P>, Authed(caller): Authed) -> Result<Jso
 }
 
 pub async fn replace_identity_start<P: Ports>(State(s): St<P>, Authed(caller): Authed) -> Result<Json<RequestOptions>> {
-    s.replace_identity_start(&caller).map(Json).map_err(|e| s.fail(e))
+    s.replace_identity_start(&caller).await.map(Json).map_err(|e| s.fail(e))
 }
 
 pub async fn replace_identity<P: Ports>(

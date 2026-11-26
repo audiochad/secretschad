@@ -220,7 +220,7 @@ try {
   await page.type("#groups", "AAAA BBBB CCCC DDDD"); await page.click("#saved");
   await until("rejected", async () => (await page.text("#message")).includes("do not match"));
   await page.type("#groups", groups.join(" ").toLowerCase()); await page.click("#saved"); await page.has("#done");
-  const fingerprint = await page.identity();
+  let fingerprint = await page.identity();
   await page.go(WEB + "/"); await page.enter();
   assert.equal(await page.js(`document.querySelector("main").innerText.includes("You have no projects yet")`), true, "the session survives a reload");
   await page.go(WEB + "/#/account"); await page.click("#logout"); await page.has("#login");
@@ -330,7 +330,27 @@ try {
   const out = "Log out"; assert.deepEqual(activity, ["You created the account", out, login2, out, login2, ...pair, ...pair, ...pair, ...pair, ...pair, "Device denied", "Invite created", "Invite created", "Invite cancelled", ...pair, "New recovery key", "Passkey added", "Passkey removed", "Device revoked"]);
   console.log("activity ok");
 
-  await page.click("#logout"); await page.has("#login");
+  const before = machine(["get", "API_KEY"]).stdout;
+  await page.identity(); await page.click("#rekey");
+  const key2 = await page.text("#recovery"); const ask = (await page.text("#wanted")).split(", ").map(Number);
+  assert.notEqual(key2, key, "a new recovery key");
+  await page.type("#groups", ask.map((i) => key2.split("-")[i - 1]).join(" ")); await page.click("#saved"); await page.click("#tap"); await page.has("#replaced"); await page.idle();
+  const fingerprint2 = await until("new fingerprint", async () => { const f = await page.text("#fingerprint"); return f !== fingerprint && f; });
+  await page.go(WEB + "/"); assert.equal(await page.identity(), fingerprint2, "a reload keeps the new key");
+  assert.equal(cli(["get", "API_KEY"]).code, 3, "the key replacement logs out every device");
+  assert.equal(machine(["get", "API_KEY"]).stdout, before, "machine devices keep working");
+  await page.click("#logout"); await page.has("#login"); await page.enter(); assert.equal(await page.identity(), fingerprint2, "the passkey opens the new key");
+  const third = cliLive(["login", "--name", "laptop3"]);
+  const code4 = (await until("user code", () => third.err.match(/code ([A-Z]{4}-[A-Z]{4})/)))[1];
+  await page.go(`${WEB}/device?user_code=${code4}`); await page.enter(); await page.click("#show"); await page.click("#approve"); await page.has("#approved");
+  await until("prompt", () => third.err.includes("from the browser: ")); third.stdin.write(fingerprint2 + "\n"); await until("login", () => third.code !== null);
+  assert.equal(third.code, 0, third.err);
+  assert.equal(cli(["get", "API_KEY"]).out, before, "the secrets stay"); assert.equal(cli(["set", "API_KEY"], "newer").code, 0);
+  assert.equal(machine(["get", "API_KEY"]).stdout, "newer");
+  recoveryKey = key2; fingerprint = fingerprint2;
+  console.log("identity replacement ok");
+
+  await page.identity(); await page.click("#logout"); await page.has("#login");
   await page.send("WebAuthn.clearCredentials", { authenticatorId: auth });
   await page.go(WEB + "/recover/"); await page.type("#recover-handle", "jane");
   await page.type("#recover-key", recoveryKey.replace(/.$/, (c) => (c === "0" ? "1" : "0"))); await page.click("#recover");
@@ -345,32 +365,21 @@ try {
   await page.go(`${WEB}/device?user_code=${code3}`); await page.enter(); await page.click("#show"); await page.click("#approve"); await page.has("#approved");
   await until("prompt", () => again.err.includes("from the browser: ")); again.stdin.write(fingerprint + "\n"); await until("login", () => again.code !== null);
   assert.equal(again.code, 0, again.err);
-  assert.equal(cli(["set", "API_KEY"], "new").code, 8, "writes wait for a rotation"); assert.equal(cli(["rotate"]).code, 0);
   assert.equal(cli(["set", "API_KEY"], "new").code, 0); assert.equal(machine(["get", "API_KEY"]).stdout, "new");
   console.log("recovery ok");
 
   await page.identity(); await page.click("#rekey");
-  const key2 = await page.text("#recovery"); const ask = (await page.text("#wanted")).split(", ").map(Number);
-  assert.notEqual(key2, key, "a new recovery key");
-  await page.type("#groups", ask.map((i) => key2.split("-")[i - 1]).join(" ")); await page.click("#saved"); await page.click("#tap"); await page.has("#replaced"); await page.idle();
-  const fingerprint2 = await until("new fingerprint", async () => { const f = await page.text("#fingerprint"); return f !== fingerprint && f; });
-  await page.go(WEB + "/"); assert.equal(await page.identity(), fingerprint2, "a reload keeps the new key");
-  assert.equal(cli(["get", "API_KEY"]).code, 3, "the key replacement logs out every device");
-  assert.equal(machine(["get", "API_KEY"]).stdout, "new", "machine devices keep working");
-  await page.click("#logout"); await page.has("#login"); await page.enter(); assert.equal(await page.identity(), fingerprint2, "the passkey opens the new key");
-  const third = cliLive(["login", "--name", "laptop3"]);
-  const code4 = (await until("user code", () => third.err.match(/code ([A-Z]{4}-[A-Z]{4})/)))[1];
-  await page.go(`${WEB}/device?user_code=${code4}`); await page.enter(); await page.click("#show"); await page.click("#approve"); await page.has("#approved");
-  await until("prompt", () => third.err.includes("from the browser: ")); third.stdin.write(fingerprint2 + "\n"); await until("login", () => third.code !== null);
-  assert.equal(third.code, 0, third.err);
-  assert.equal(cli(["get", "API_KEY"]).out, "new", "the secrets stay"); assert.equal(cli(["set", "API_KEY"], "newer").code, 0);
-  assert.equal(machine(["get", "API_KEY"]).stdout, "newer");
-  console.log("identity replacement ok");
+  const held = await page.text("#recovery"); const wanted = (await page.text("#wanted")).split(", ").map(Number);
+  await page.type("#groups", wanted.map((i) => held.split("-")[i - 1]).join(" ")); await page.click("#saved");
+  await until("hold", async () => (await page.js("document.body.innerText")).includes("72 hours"));
+  console.log("no identity replacement during the hold ok");
+
 
   const db = ["s.db", "s.db-wal"].map((f) => join(dir, f)).filter(existsSync).map((f) => readFileSync(f, "latin1")).join("");
   assert.ok(!db.includes("s3cret") && !db.includes("API_KEY"), "the database holds no name or value");
   const unexpected = page.problems.filter((p) => !/status of (404|401)|missing at least one of the default algorithm/.test(p));
-  assert.deepEqual(unexpected, [], "no CSP violation or exception");
+  assert.equal(unexpected.filter((p) => /status of 403/.test(p)).length, 1, "one 403: the key replacement during the hold");
+  assert.deepEqual(unexpected.filter((p) => !/status of 403/.test(p)), [], "no CSP violation or exception");
   console.log("all ok");
 } catch (e) {
   if (globalThis.page) console.error("page:", await page.js("document.querySelector('main')?.innerText").catch(() => ""), page.problems, await page.js("window.__last").catch(() => ""));

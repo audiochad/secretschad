@@ -429,7 +429,7 @@ pub async fn batches_are_atomic<S: Store>(store: S) {
     let row = store.get::<Used>(&mark(1).key()).await.unwrap().unwrap();
     store.commit(Batch::auth(vec![row.delete()])).await.unwrap();
     assert_eq!(store.commit(Batch::auth(vec![row.delete()])).await, Err(StoreError::Conflict(Conflict::State)));
-    store.commit(Batch { drop_device_envelope: Some(&DEVICE), ..Batch::default() }).await.unwrap();
+    store.commit(Batch { drop_device_envelopes: &[DEVICE], ..Batch::default() }).await.unwrap();
     assert_eq!(store.device_envelope(&DEVICE).await.unwrap(), None);
     store.commit(Batch::auth(vec![Write::insert(mark(3))])).await.unwrap();
     assert_eq!(store.prune_expired(UnixTime(999)).await, Ok(0));

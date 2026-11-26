@@ -592,7 +592,7 @@ struct OwnedBatch {
     profile: Option<Profile>,
     fingerprint: Option<([u8; 16], [u8; 20])>,
     envelope: Option<([u8; 16], [u8; 16], Vec<u8>)>,
-    drop_envelope: Option<[u8; 16]>,
+    drop_envelopes: Vec<[u8; 16]>,
     flags: Vec<([u8; 16], [u8; 16])>,
 }
 
@@ -604,7 +604,7 @@ impl OwnedBatch {
             profile: batch.new_profile.cloned(),
             fingerprint: batch.new_fingerprint.map(|(u, f)| (blob(u), *f.as_bytes())),
             envelope: batch.device_envelope.map(|(d, u, sealed)| (blob(d), blob(u), sealed.to_vec())),
-            drop_envelope: batch.drop_device_envelope.map(blob),
+            drop_envelopes: batch.drop_device_envelopes.iter().map(blob).collect(),
             flags: batch.rotation_flags.iter().map(|(p, e)| (blob(p), blob(e))).collect(),
         })
     }
@@ -640,7 +640,7 @@ impl OwnedBatch {
                 other => other.map_err(backend)?,
             };
         }
-        if let Some(device) = &self.drop_envelope {
+        for device in &self.drop_envelopes {
             run("DELETE FROM device_envelopes WHERE device = ?1", &[device])?;
         }
         for (project, env) in &self.flags {

@@ -250,7 +250,7 @@ impl ProjectStore for MemStore {
         if let Some((device, user, sealed)) = batch.device_envelope {
             next.envelopes.insert(*device, (*user, *sealed));
         }
-        if let Some(device) = batch.drop_device_envelope {
+        for device in batch.drop_device_envelopes {
             next.envelopes.remove(device);
         }
         next.flags.extend(batch.rotation_flags.iter().copied());

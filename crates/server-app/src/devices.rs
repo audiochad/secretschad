@@ -211,13 +211,28 @@ impl<P: Ports> App<P> {
         if device.kind != DeviceKind::User || from_user(device.user) != user {
             return Err(AppError::Forbidden);
         }
+        self.commit_revoked(user, &[from_device(device.id)], writes).await
+    }
+
+    /// The undo of a recovery revoked these devices: every environment that the user sees needs a rotation, and the
+    /// envelopes of the user devices go, in the same commit.
+    pub async fn commit_undo(&self, who: &Authenticated, revoked: &[Row], writes: Writes) -> Result<(), AppError> {
+        if revoked.is_empty() {
+            return Ok(self.store.commit(Batch::auth(writes)).await?);
+        }
+        let user: Id<User> = Caller { who: who.clone(), ip: None }.user()?;
+        let users: Vec<Id<Device>> =
+            revoked.iter().filter(|d| d.kind == DeviceKind::User).map(|d| from_device(d.id)).collect();
+        self.commit_revoked(user, &users, writes).await
+    }
+
+    async fn commit_revoked(&self, user: Id<User>, envelopes: &[Id<Device>], writes: Writes) -> Result<(), AppError> {
         let mut flags = Vec::new();
         for project in self.store.projects_for(&Principal::User(user)).await? {
             let loaded = self.load(&project, &Principal::User(user)).await?;
             flags.extend(crate::policy::wrap_slots(&loaded.state).map(|(env, _)| (project, env)));
         }
-        let id = from_device(device.id);
-        let batch = Batch { rotation_flags: &flags, drop_device_envelope: Some(&id), ..Batch::auth(writes) };
+        let batch = Batch { rotation_flags: &flags, drop_device_envelopes: envelopes, ..Batch::auth(writes) };
         Ok(self.store.commit(batch).await?)
     }
 

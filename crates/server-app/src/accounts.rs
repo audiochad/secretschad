@@ -161,8 +161,20 @@ impl<P: Ports> App<P> {
         self.record(account).await
     }
 
-    pub fn replace_identity_start(&self, caller: &Caller) -> Result<RequestOptions, AppError> {
+    /// Refused while the account is on hold after a recovery: a thief would take the recovery key, and the owner could
+    /// not undo the recovery.
+    async fn not_on_hold(&self, user: &Id<User>) -> Result<(), AppError> {
+        let owner = self.store.get::<auth_chad_core::rows::User>(&[user_id(user).store()]).await?;
+        let now = self.ctx(None).now;
+        if owner.ok_or(AppError::NotFound)?.row.hold_until.is_some_and(|until| now < until) {
+            return Err(AppError::Auth(Code::OnHold));
+        }
+        Ok(())
+    }
+
+    pub async fn replace_identity_start(&self, caller: &Caller) -> Result<RequestOptions, AppError> {
         caller.who.session().ok_or(AppError::Forbidden)?;
+        self.not_on_hold(&caller.user()?).await?;
         let ip = caller.address();
         let ctx = self.ctx_of(caller, ip.as_deref());
         Ok(passkey::step_up_start(&ctx, &mut self.dice(), &caller.who, REPLACE_IDENTITY)?)
@@ -216,6 +228,7 @@ impl<P: Ports> App<P> {
         let user = caller.user()?;
         let keep = caller.who.session().ok_or(AppError::Forbidden)?;
         let (ctx, who) = (self.ctx_of(caller, ip.as_deref()), &caller.who);
+        self.not_on_hold(&user).await?;
         let mut dice = self.dice();
         let challenge = passkey::step_up_challenge(&ctx, ceremony)?;
         let proved =

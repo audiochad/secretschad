@@ -194,7 +194,7 @@ pub struct Batch<'a> {
     pub new_fingerprint: Option<(&'a Id<User>, &'a Fingerprint)>,
     /// The identity key of a user, sealed to their new device.
     pub device_envelope: Option<(&'a Id<Device>, &'a Id<User>, &'a Sealed<64>)>,
-    pub drop_device_envelope: Option<&'a Id<Device>>,
+    pub drop_device_envelopes: &'a [Id<Device>],
     pub rotation_flags: &'a [(Id<Project>, Id<Env>)],
 }
 

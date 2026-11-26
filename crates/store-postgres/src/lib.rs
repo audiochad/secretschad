@@ -533,7 +533,7 @@ impl ProjectStore for PostgresStore {
             let (device, owner) = (device.as_bytes().as_slice(), owner.as_bytes().as_slice());
             tx.execute(sql, &[&device, &owner, &sealed.to_vec()]).await.map_err(on_unique(Conflict::Duplicate))?;
         }
-        if let Some(device) = batch.drop_device_envelope {
+        for device in batch.drop_device_envelopes {
             let device = device.as_bytes().as_slice();
             tx.execute("DELETE FROM device_envelopes WHERE device = $1", &[&device]).await.map_err(backend)?;
         }

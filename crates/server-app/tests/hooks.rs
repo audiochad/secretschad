@@ -223,3 +223,21 @@ fn revoking_a_user_device_drops_its_envelope_and_waits_for_rotations() {
     assert_eq!(block_on(app.store().device_envelope(&DEVICE)).unwrap(), None);
     assert_eq!(block_on(app.store().rotation_required(&PROJECT)).unwrap(), vec![ENV]);
 }
+
+#[test]
+fn undoing_a_recovery_treats_its_devices_as_revoked() {
+    let w = world();
+    let app = &w.m.app;
+    let keys = device_keys();
+    let r = request("user", &keys);
+    let sealed =
+        seal_identity_to_device(&mut SeqRng(3), &keys.public().enc, &w.owner.id, &DEVICE, &w.owner.keys).unwrap();
+    let mine = approved(&r, &w.owner, DeviceKind::User);
+    block_on(app.commit_approve(&who(&w.owner), &r, Approval::User(&sealed), vec![Write::insert(mine.clone())]))
+        .unwrap();
+    block_on(app.commit_undo(&who(&w.owner), &[], vec![])).unwrap();
+    assert!(block_on(app.store().device_envelope(&DEVICE)).unwrap().is_some(), "nothing revoked, nothing changes");
+    block_on(app.commit_undo(&who(&w.owner), &[mine], vec![])).unwrap();
+    assert_eq!(block_on(app.store().device_envelope(&DEVICE)).unwrap(), None);
+    assert_eq!(block_on(app.store().rotation_required(&PROJECT)).unwrap(), vec![ENV]);
+}

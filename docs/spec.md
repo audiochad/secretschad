@@ -970,6 +970,12 @@ Discovery, health and OAuth:
 | `POST /oauth/token` | RFC 8628 device code grant, RFC 7523 JWT bearer grant |
 | `POST /oauth/revoke` | Revoke the current access token (RFC 7009) |
 
+`auth-chad`'s OAuth router also serves its metadata (`/.well-known/oauth-authorization-server`,
+`/.well-known/oauth-protected-resource`, `/.well-known/openid-configuration`, `/oauth/jwks`) and the routes for connected
+apps (`/oauth/authorize`, `/oauth/par`, `/oauth/register`, and `{auth}/consent`, `{auth}/apps`). This application
+registers no connected app and has dynamic registration off, so these routes give no access. Its own routes accept
+first-party callers only.
+
 The account API (`auth-chad`, below `{auth}`, by default `/v1/auth`). Bodies and answers are those of `auth-chad`; what
 this application adds:
 
