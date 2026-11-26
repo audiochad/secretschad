@@ -6,7 +6,6 @@ use std::process::{Command, Output, Stdio};
 use std::sync::Arc;
 
 use auth_chad_core::rows::DeviceRequest;
-use auth_chad_testing::MemReplay;
 use secrets_client::DeviceCredential;
 use secrets_core::id::{Device, Id};
 use secrets_core::keys::KeyPair;
@@ -36,7 +35,6 @@ struct TestPorts;
 
 impl Ports for TestPorts {
     type Store = MemStore;
-    type Replay = MemReplay;
     type Clock = Real;
     type Random = Real;
     type Audit = MemoryAuditBuffer;
@@ -67,10 +65,8 @@ fn world(name: &str) -> World {
         rp_id: "127.0.0.1".into(),
         server_version: "0",
     };
-    let app = Arc::new(
-        App::<TestPorts>::new(settings, store.clone(), MemReplay::default(), Real, Real, MemoryAuditBuffer::default())
-            .unwrap(),
-    );
+    let app =
+        Arc::new(App::<TestPorts>::new(settings, store.clone(), Real, Real, MemoryAuditBuffer::default()).unwrap());
     let options = HttpOptions {
         rate_limits: RateLimits { auth_per_minute: 10_000, writes_per_minute: 10_000 },
         ..HttpOptions::default()

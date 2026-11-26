@@ -128,7 +128,7 @@ impl PostgresStore {
             let mut client = open(&config).await?;
             if i == 0 {
                 migrate(&mut client, schema).await?;
-                auth_chad_postgres::migrate(&mut client, &sql).await.map_err(backend)?;
+                auth_chad_postgres::migrate(&mut client, &sql, &[]).await.map_err(backend)?;
             }
             client.batch_execute(&format!("SET search_path TO {schema}")).await.map_err(backend)?;
             clients.push(Mutex::new(client));

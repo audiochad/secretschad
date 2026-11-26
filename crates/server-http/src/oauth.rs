@@ -52,10 +52,10 @@ impl From<AppError> for OAuthFailure {
 
 const INVALID: OAuthFailure = OAuthFailure(AppError::Auth(Code::InvalidRequest));
 
-fn proof<P: Ports>(s: &App<P>, headers: &HeaderMap, path: &str) -> Result<Proof, OAuthFailure> {
+async fn proof<P: Ports>(s: &App<P>, headers: &HeaderMap, path: &str) -> Result<Proof, OAuthFailure> {
     let missing = AppError::Auth(Code::DpopProof);
     let header = dpop_header(headers)?.ok_or(missing)?;
-    Ok(s.verify_proof("POST", path, None, header)?)
+    Ok(s.verify_proof("POST", path, None, header).await?)
 }
 
 #[derive(Deserialize)]
@@ -78,7 +78,7 @@ pub async fn device_authorization<P: Ports>(
     form: Result<Form<AuthorizationForm>, FormRejection>,
 ) -> Result<Json<DeviceAuthorizationResponse>, OAuthFailure> {
     let Form(f) = form.map_err(|_| INVALID)?;
-    let checked = proof(&s, &headers, "/oauth/device_authorization")?;
+    let checked = proof(&s, &headers, "/oauth/device_authorization").await?;
     let req = AuthorizationRequest {
         client_id: &f.client_id,
         scope: &f.scope,
@@ -122,7 +122,7 @@ pub async fn token<P: Ports>(
         JWT_BEARER_GRANT => Grant::JwtBearer { assertion: f.assertion.as_deref().ok_or(INVALID)? },
         _ => return Err(AppError::Auth(Code::UnsupportedGrant).into()),
     };
-    let checked = proof(&s, &headers, "/oauth/token")?;
+    let checked = proof(&s, &headers, "/oauth/token").await?;
     let issued = s.token(grant, &checked, ip).await?;
     Ok(Json(TokenResponse {
         access_token: issued.access_token,

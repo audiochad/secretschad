@@ -8,7 +8,7 @@ use secrets_core::ports::Clock as _;
 
 use crate::app::App;
 use crate::error::AppError;
-use crate::ports::{Ports, Principal, Random};
+use crate::ports::{AuthStore, Ports, Principal, Random};
 
 /// How old a login may be for a change of the account, in seconds.
 pub const SENSITIVE_SECS: u64 = 900;
@@ -100,15 +100,21 @@ impl<P: Ports> App<P> {
         auth_chad_dpop::nonce(&self.keys, self.ctx(None).now).unwrap_or_default()
     }
 
-    pub fn verify_proof(&self, method: &str, path: &str, token: Option<&str>, proof: &str) -> Result<Proof, AppError> {
+    pub async fn verify_proof(
+        &self,
+        method: &str,
+        path: &str,
+        token: Option<&str>,
+        proof: &str,
+    ) -> Result<Proof, AppError> {
         let target = Target { method, path, token };
-        Ok(auth_chad_dpop::verify(&self.ctx(None), &self.replay, proof, target)?)
+        Ok(auth_chad_dpop::verify(&self.ctx(None), proof, target)?.first_use(&AuthStore(&self.store)).await?)
     }
 
     pub async fn authenticate(&self, req: AuthRequest<'_>) -> Result<Caller, AppError> {
         let missing = AppError::Auth(Code::Unauthenticated);
         let token = req.authorization.and_then(|a| a.strip_prefix("DPoP ")).ok_or(missing)?;
-        let proof = self.verify_proof(req.method, req.path, Some(token), req.dpop.ok_or(missing)?)?;
+        let proof = self.verify_proof(req.method, req.path, Some(token), req.dpop.ok_or(missing)?).await?;
         let who = session::authenticate_key(&self.ctx(None), &self.store, token, &proof).await?;
         Ok(Caller { who, ip: req.ip })
     }

@@ -39,7 +39,6 @@ pub enum SettingsError {
 
 pub struct App<P: Ports> {
     pub(crate) store: P::Store,
-    pub(crate) replay: P::Replay,
     pub(crate) clock: P::Clock,
     pub(crate) random: P::Random,
     pub(crate) audit: P::Audit,
@@ -88,7 +87,6 @@ impl<P: Ports> App<P> {
     pub fn new(
         settings: Settings,
         store: P::Store,
-        replay: P::Replay,
         clock: P::Clock,
         random: P::Random,
         audit: P::Audit,
@@ -100,7 +98,7 @@ impl<P: Ports> App<P> {
         let config = Config::new(NAMESPACE, &settings.issuer, &settings.rp_id, &settings.rp_id, &origins)?
             .with_limits(LIMITS)
             .with_policy(Policy { key_bound: true, ..Policy::invite_only() });
-        Ok(Self { store, replay, clock, random, audit, settings, config, keys, ticks: AtomicU64::new(0) })
+        Ok(Self { store, clock, random, audit, settings, config, keys, ticks: AtomicU64::new(0) })
     }
 
     /// Orders the account events of one second.

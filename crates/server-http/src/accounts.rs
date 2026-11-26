@@ -28,10 +28,10 @@ use crate::routes::{id, to_wrap};
 type St<P> = State<Arc<App<P>>>;
 type Result<T> = core::result::Result<T, ApiError>;
 
-fn proof<P: Ports>(s: &App<P>, headers: &HeaderMap, path: &str, token: Option<&str>) -> Result<Proof> {
+async fn proof<P: Ports>(s: &App<P>, headers: &HeaderMap, path: &str, token: Option<&str>) -> Result<Proof> {
     let header = dpop_header(headers).map_err(|e| s.fail(e))?;
     let header = header.ok_or_else(|| s.fail(AppError::Auth(Code::DpopProof)))?;
-    s.verify_proof("POST", path, token, header).map_err(|e| s.fail(e))
+    s.verify_proof("POST", path, token, header).await.map_err(|e| s.fail(e))
 }
 
 fn options(o: CreationOptions) -> RegistrationOptionsDto {
@@ -98,7 +98,7 @@ pub async fn signup_finish<P: Ports>(
     headers: HeaderMap,
     Body(req): Body<SignupFinishRequest>,
 ) -> Result<Json<SessionResponse>> {
-    let checked = proof(&s, &headers, "/v1/signup/finish", None)?;
+    let checked = proof(&s, &headers, "/v1/signup/finish", None).await?;
     let keys = PublicKeys::try_from(&req.identity).map_err(|e| s.fail(AppError::Invalid(e)))?;
     let envelope = req.credential.envelope;
     let credential = credential(req.credential);
@@ -118,7 +118,7 @@ pub async fn login_finish<P: Ports>(
     headers: HeaderMap,
     Body(req): Body<LoginFinishRequest>,
 ) -> Result<Json<SessionResponse>> {
-    let checked = proof(&s, &headers, "/v1/login/finish", None)?;
+    let checked = proof(&s, &headers, "/v1/login/finish", None).await?;
     let ceremony = req.ceremony.clone();
     s.login_finish(&ceremony, &assertion(req), &checked, ip).await.map(session).map_err(|e| s.fail(e))
 }
@@ -137,7 +137,7 @@ pub async fn recovery_finish<P: Ports>(
     headers: HeaderMap,
     Body(req): Body<RecoveryFinishRequest>,
 ) -> Result<Json<SessionResponse>> {
-    let checked = proof(&s, &headers, "/v1/recovery/finish", None)?;
+    let checked = proof(&s, &headers, "/v1/recovery/finish", None).await?;
     let envelope = req.credential.envelope;
     s.recovery_finish(&req.ceremony, &req.signature, &credential(req.credential), &envelope, &checked, ip)
         .await
@@ -151,7 +151,7 @@ pub async fn renew<P: Ports>(State(s): St<P>, headers: HeaderMap) -> Result<Json
         .and_then(|v| v.to_str().ok())
         .and_then(|v| v.strip_prefix("DPoP "))
         .ok_or_else(|| s.fail(AppError::Auth(Code::Unauthenticated)))?;
-    let checked = proof(&s, &headers, "/v1/session/renew", Some(token))?;
+    let checked = proof(&s, &headers, "/v1/session/renew", Some(token)).await?;
     let next = s.renew_session(token, &checked).await.map_err(|e| s.fail(e))?;
     Ok(Json(RenewResponse { access_token: next.token, expires_in: next.expires_in }))
 }

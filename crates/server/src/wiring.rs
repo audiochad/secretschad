@@ -1,7 +1,6 @@
 use std::future::Future;
 use std::sync::Arc;
 
-use auth_chad_core::MemoryReplay;
 use secrets_core::ports::{Clock, UnixTime};
 use secrets_server_app::{App, MemoryAuditBuffer, Ports, ProfileStore, Random, Settings, SettingsError, Store};
 use secrets_server_http::{HttpOptions, LogField, LogFormat, LogSink, RateLimits, RequestLogConfig, router_with};
@@ -86,7 +85,6 @@ pub struct Wired<S>(std::marker::PhantomData<S>);
 
 impl<S: Store + Clone + 'static> Ports for Wired<S> {
     type Store = S;
-    type Replay = MemoryReplay;
     type Clock = SystemClock;
     type Random = OsRandom;
     type Audit = MemoryAuditBuffer;
@@ -103,7 +101,7 @@ fn app<S: Store + Clone + 'static>(store: S, config: &Config) -> Result<Arc<App<
         server_version: env!("CARGO_PKG_VERSION"),
     };
     let audit = MemoryAuditBuffer::default();
-    Ok(Arc::new(App::new(settings, store, MemoryReplay::default(), SystemClock, OsRandom, audit)?))
+    Ok(Arc::new(App::new(settings, store, SystemClock, OsRandom, audit)?))
 }
 
 async fn keep_audit<P: Ports>(app: Arc<App<P>>, keep: Audit, mut stopped: tokio::sync::oneshot::Receiver<()>) {

@@ -20,7 +20,8 @@ use crate::app::App;
 use crate::auth::{Caller, device_id, from_device, from_user, user_id};
 use crate::error::AppError;
 use crate::ports::{
-    Batch, DeviceOwner, DeviceRecord, EnvAccess, KeyStore, Ports, Principal, ProfileStore, ProjectStore, Scope, Wrap,
+    AuthStore, Batch, DeviceOwner, DeviceRecord, EnvAccess, KeyStore, Ports, Principal, ProfileStore, ProjectStore,
+    Scope, Wrap,
 };
 
 pub const CLIENT_ID: &str = "secrets-cli";
@@ -281,7 +282,7 @@ impl<P: Ports> App<P> {
             Grant::JwtBearer { assertion } => {
                 let url = format!("{}/oauth/token", self.settings.issuer);
                 let done =
-                    device::assertion_grant(&ctx, &self.store, &mut dice, &self.replay, assertion, proof, &url).await?;
+                    device::assertion_grant(&ctx, &AuthStore(&self.store), &mut dice, assertion, proof, &url).await?;
                 self.store.commit(Batch::auth(done.writes)).await?;
                 Ok(done.out)
             }

@@ -1,6 +1,8 @@
 use core::future::Future;
 
-use auth_chad_core::{CommitError, Reader, Replay, Writes};
+use auth_chad_core::row::{Table, Value};
+use auth_chad_core::store::{Query, RawRow};
+use auth_chad_core::{CommitError, Reader, Writes};
 
 use crate::audit::{AuditBuffer, AuditEvent};
 use secrets_core::fingerprint::Fingerprint;
@@ -68,6 +70,38 @@ impl From<CommitError> for StoreError {
             CommitError::Stale(_) => Self::Conflict(Conflict::State),
             CommitError::Backend => Self::Backend,
         }
+    }
+}
+
+/// The store as auth-chad sees it: its writes are a batch of their own.
+pub(crate) struct AuthStore<'a, S>(pub &'a S);
+
+impl<S: Store> Reader for AuthStore<'_, S> {
+    fn get_raw(
+        &self,
+        table: &'static Table,
+        key: &[Value],
+    ) -> impl Future<Output = Result<Option<RawRow>, auth_chad_core::StoreError>> + Send {
+        self.0.get_raw(table, key)
+    }
+
+    fn find_raw(&self, query: &Query) -> impl Future<Output = Result<Vec<RawRow>, auth_chad_core::StoreError>> + Send {
+        self.0.find_raw(query)
+    }
+}
+
+impl<S: Store> auth_chad_core::Store for AuthStore<'_, S> {
+    async fn commit(&self, writes: Writes) -> Result<(), CommitError> {
+        let table = writes.first().map_or("", |w| w.table().name);
+        self.0.commit(Batch::auth(writes)).await.map_err(|e| match e {
+            StoreError::Conflict(Conflict::Duplicate) => CommitError::Duplicate(table),
+            StoreError::Conflict(_) => CommitError::Stale(table),
+            StoreError::Backend => CommitError::Backend,
+        })
+    }
+
+    async fn prune(&self, now: auth_chad_core::UnixTime) -> Result<u64, auth_chad_core::StoreError> {
+        self.0.prune_expired(UnixTime(now.0)).await.map_err(|_| auth_chad_core::StoreError)
     }
 }
 
@@ -262,7 +296,6 @@ pub trait Random: Send + Sync {
 
 pub trait Ports: Send + Sync + 'static {
     type Store: Store + 'static;
-    type Replay: Replay + Send + Sync + 'static;
     type Clock: Clock + Send + Sync + 'static;
     type Random: Random + 'static;
     type Audit: AuditBuffer + 'static;

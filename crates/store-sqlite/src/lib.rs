@@ -62,7 +62,7 @@ fn migrate(conn: &mut Connection, sql: &Sql) -> Result<(), StoreError> {
         VERSION => {}
         _ => return Err(StoreError::Backend),
     }
-    auth_chad_sqlite::migrate(&tx, sql).map_err(backend)?;
+    auth_chad_sqlite::migrate(&tx, sql, &[]).map_err(backend)?;
     tx.commit().map_err(backend)
 }
 
@@ -831,6 +831,40 @@ mod tests {
         let mode: String = conn.pragma_query_value(None, "journal_mode", |r| r.get(0)).unwrap();
         let version: i64 = conn.pragma_query_value(None, "user_version", |r| r.get(0)).unwrap();
         assert_eq!((mode.as_str(), version), ("wal", 100));
+        drop((store, conn));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+    #[test]
+    fn auth_schema_4_gets_the_core_tables_only_and_keeps_its_rows() {
+        use secrets_server_app::KeyStore;
+        let dir = std::env::temp_dir().join(format!("secrets-store-sqlite-v4-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("test.db");
+        let keys = secrets_store_tests::fixtures::Person::new(2).public();
+        {
+            let store = super::SqliteStore::open(&path, 1).unwrap();
+            block_on(store.put_keys(&keys)).unwrap();
+        }
+        let conn = rusqlite::Connection::open(&path).unwrap();
+        conn.execute_batch(
+            "DROP TABLE auth_limits; DROP TABLE auth_leases; DROP TABLE auth_features; UPDATE auth_meta SET version = 4;",
+        )
+        .unwrap();
+        drop(conn);
+        let store = super::SqliteStore::open(&path, 1).unwrap();
+        assert_eq!(block_on(store.keys(&[keys.fingerprint()])).unwrap(), vec![keys]);
+        let conn = rusqlite::Connection::open(&path).unwrap();
+        let version: i64 = conn.query_row("SELECT version FROM auth_meta", [], |r| r.get(0)).unwrap();
+        let tables: Vec<String> = conn
+            .prepare("SELECT name FROM sqlite_master WHERE type = 'table' AND name LIKE 'auth_%'")
+            .unwrap()
+            .query_map([], |r| r.get(0))
+            .unwrap()
+            .collect::<Result<_, _>>()
+            .unwrap();
+        assert_eq!(version, 6);
+        assert!(tables.iter().any(|t| t == "auth_leases") && tables.iter().any(|t| t == "auth_limits"));
+        assert!(!tables.iter().any(|t| t == "auth_tenants" || t == "auth_memberships" || t == "auth_places"));
         drop((store, conn));
         std::fs::remove_dir_all(&dir).unwrap();
     }

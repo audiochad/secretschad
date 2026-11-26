@@ -15,7 +15,6 @@ use secrets_server_app::{
 
 use auth_chad_core::proof::Claims;
 use auth_chad_core::{Authenticated, Binding, DeviceId, Level, SessionId, Subject, Tenant, UserId, Write, rows};
-use auth_chad_testing::MemReplay;
 
 use crate::MemStore;
 
@@ -172,7 +171,6 @@ pub struct MemPorts;
 
 impl Ports for MemPorts {
     type Store = MemStore;
-    type Replay = MemReplay;
     type Clock = Arc<ManualClock>;
     type Random = SeqRandom;
     type Audit = MemoryAuditBuffer;
@@ -194,15 +192,8 @@ pub fn mem_app() -> MemApp {
         rp_id: "secrets.example.com".into(),
         server_version: "0.0.0",
     };
-    let app = App::new(
-        settings,
-        store.clone(),
-        MemReplay::default(),
-        Arc::clone(&clock),
-        SeqRandom::default(),
-        MemoryAuditBuffer::default(),
-    )
-    .unwrap();
+    let app = App::new(settings, store.clone(), Arc::clone(&clock), SeqRandom::default(), MemoryAuditBuffer::default())
+        .unwrap();
     MemApp { app, store, clock }
 }
 

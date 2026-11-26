@@ -73,7 +73,7 @@ impl World {
 
     fn proof(&self, key: &SigningKey) -> Proof {
         let text = self.text(key, "/x", None);
-        self.m.app.verify_proof("POST", "/x", None, &text).unwrap()
+        block_on(self.m.app.verify_proof("POST", "/x", None, &text)).unwrap()
     }
 
     fn signup(&self, seed: u8, handle: &str, admin: bool) -> Account {
