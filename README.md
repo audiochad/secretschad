@@ -44,7 +44,7 @@ It makes a key that reads `shop/prod` and nothing else, asks you to approve it, 
 
 ```yaml
 steps:
-  - uses: audiochad/secrets@v0.1.0-alpha.1
+  - uses: audiochad/secrets@v0.1.0-alpha.2
   - run: secrets-chad -e shop/prod run -- ./deploy.sh
     env:
       SECRETS_DEVICE: ${{ secrets.SECRETS_DEVICE }}

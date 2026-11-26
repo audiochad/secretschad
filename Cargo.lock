@@ -2489,7 +2489,7 @@ dependencies = [
 
 [[package]]
 name = "secrets-api"
-version = "0.1.0-alpha.1"
+version = "0.1.0-alpha.2"
 dependencies = [
  "auth-chad-core",
  "auth-chad-e2ee",
@@ -2501,7 +2501,7 @@ dependencies = [
 
 [[package]]
 name = "secrets-cli"
-version = "0.1.0-alpha.1"
+version = "0.1.0-alpha.2"
 dependencies = [
  "auth-chad-client",
  "auth-chad-core",
@@ -2528,7 +2528,7 @@ dependencies = [
 
 [[package]]
 name = "secrets-client"
-version = "0.1.0-alpha.1"
+version = "0.1.0-alpha.2"
 dependencies = [
  "auth-chad-client",
  "auth-chad-core",
@@ -2555,7 +2555,7 @@ dependencies = [
 
 [[package]]
 name = "secrets-core"
-version = "0.1.0-alpha.1"
+version = "0.1.0-alpha.2"
 dependencies = [
  "base64 0.23.1",
  "chacha20poly1305",
@@ -2575,7 +2575,7 @@ dependencies = [
 
 [[package]]
 name = "secrets-server"
-version = "0.1.0-alpha.1"
+version = "0.1.0-alpha.2"
 dependencies = [
  "auth-chad-core",
  "axum",
@@ -2593,7 +2593,7 @@ dependencies = [
 
 [[package]]
 name = "secrets-server-app"
-version = "0.1.0-alpha.1"
+version = "0.1.0-alpha.2"
 dependencies = [
  "auth-chad-core",
  "auth-chad-dpop",
@@ -2611,7 +2611,7 @@ dependencies = [
 
 [[package]]
 name = "secrets-server-http"
-version = "0.1.0-alpha.1"
+version = "0.1.0-alpha.2"
 dependencies = [
  "auth-chad-axum",
  "auth-chad-core",
@@ -2637,7 +2637,7 @@ dependencies = [
 
 [[package]]
 name = "secrets-store-postgres"
-version = "0.1.0-alpha.1"
+version = "0.1.0-alpha.2"
 dependencies = [
  "auth-chad-core",
  "auth-chad-postgres",
@@ -2653,7 +2653,7 @@ dependencies = [
 
 [[package]]
 name = "secrets-store-sqlite"
-version = "0.1.0-alpha.1"
+version = "0.1.0-alpha.2"
 dependencies = [
  "auth-chad-core",
  "auth-chad-sqlite",
@@ -2668,7 +2668,7 @@ dependencies = [
 
 [[package]]
 name = "secrets-store-tests"
-version = "0.1.0-alpha.1"
+version = "0.1.0-alpha.2"
 dependencies = [
  "auth-chad-core",
  "auth-chad-keys",
@@ -2679,7 +2679,7 @@ dependencies = [
 
 [[package]]
 name = "secrets-test-vectors"
-version = "0.1.0-alpha.1"
+version = "0.1.0-alpha.2"
 dependencies = [
  "auth-chad-core",
  "auth-chad-e2ee",
@@ -2690,7 +2690,7 @@ dependencies = [
 
 [[package]]
 name = "secrets-web"
-version = "0.1.0-alpha.1"
+version = "0.1.0-alpha.2"
 dependencies = [
  "auth-chad-client",
  "auth-chad-core",
@@ -3842,7 +3842,7 @@ dependencies = [
 
 [[package]]
 name = "xtask"
-version = "0.1.0-alpha.1"
+version = "0.1.0-alpha.2"
 dependencies = [
  "serde_json",
 ]
