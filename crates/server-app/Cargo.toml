@@ -7,6 +7,9 @@ license.workspace = true
 repository.workspace = true
 publish.workspace = true
 
+[package.metadata.xtask]
+inputs = ["docs/wiki"]
+
 [dependencies]
 secrets-core.workspace = true
 auth-chad-core.workspace = true

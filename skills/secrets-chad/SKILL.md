@@ -76,3 +76,8 @@ is a credential: put it where the machine reads `SECRETS_DEVICE`, and never into
 | 9 | It would show a secret to an agent | Use `run` |
 
 A person must do these: `login`, approving devices, comparing fingerprints when sharing, `get`.
+
+## More
+
+`secrets-chad docs` lists the pages of the wiki and the recipes; `secrets-chad docs <page>` prints one (for example
+`github-actions`, `machines`, `flows`). The same pages are in `docs/wiki/` and `docs/recipes/` of the repository.

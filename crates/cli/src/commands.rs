@@ -1191,7 +1191,7 @@ pub async fn run<F: Fn(&str) -> Option<String>>(cli: Cli, env: &F) -> Result<u8>
         }
         Command::Share { handle, role } => share(&ctx, handle, *role).await?,
         Command::Approve { user_code } => approve(&ctx, user_code).await?,
-        Command::Agent => print(include_str!("../../../skills/secrets-chad/SKILL.md"))?,
+        Command::Agent | Command::Docs { .. } => print(&crate::docs::reference(&cli.command)?)?,
         Command::Generate { name, length, kind, overwrite } => {
             generate(&ctx, name, *kind, *length, *overwrite).await?;
         }

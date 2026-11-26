@@ -1,6 +1,23 @@
 # Contributor guide
 
-Read `docs/spec.md` first. The spec is the contract; change it in the same PR as any behavior change.
+Read [docs/wiki/INDEX.md](docs/wiki/INDEX.md) first, then the wiki page and the part of `docs/spec.md` that you
+change. The spec is the contract; change it in the same PR as any behavior change.
+
+## The wiki
+
+- A change to a concept, a table, a flow, an interface (port, hook, client or CLI trait), a crate or the operation of
+  the server updates the wiki page in the same pull request: `concepts`, `data`, `flows`, `interfaces`, `map` or
+  `operation`. A change to a CLI command updates its recipe in `docs/recipes/`.
+- Pages start with a header (summary, key terms, related), then a lead paragraph of at most five sentences that states
+  what the page covers, then a picture where one helps. Sections have descriptive headings.
+- Write plain technical English: short, direct sentences, precise terms, one term for one meaning. Avoid analogies,
+  filler and contrast formulas ("not A but B", "A, not B"). New terms go in the glossary in `concepts.md`.
+- Rust code on wiki pages compiles as doctests of `secrets-server-app` (`crates/server-app/src/lib.rs`). Pictures are
+  Mermaid blocks.
+- The site follows the design rules of `audiochad/designchad` (`DESIGN.md`): `docs/wiki/theme/tokens.css` and the fonts
+  are copies (see `theme/SOURCE.txt`). Change designchad, then copy again; `wiki.css` maps the tokens onto mdBook.
+- `scripts/wiki.py check` must pass: every crate in `map.md`, every public trait in `interfaces.md`, every link valid.
+  `scripts/wiki.py build` writes the site to `target/wiki`; `secrets-chad docs` embeds it when it exists at build time.
 
 ## Layout
 

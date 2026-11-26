@@ -17,3 +17,13 @@ pub use ports::{
     AccessChange, AuditStore, AuthStore, Batch, Commit, Conflict, DeviceOwner, DeviceRecord, EnvAccess, Health,
     KeyStore, Ports, Principal, Profile, ProfileStore, ProjectStore, Random, Scope, Store, StoreError, Wrap,
 };
+
+#[cfg(doctest)]
+#[doc = include_str!("../../../docs/wiki/concepts.md")]
+pub mod wiki_concepts {}
+#[cfg(doctest)]
+#[doc = include_str!("../../../docs/wiki/flows.md")]
+pub mod wiki_flows {}
+#[cfg(doctest)]
+#[doc = include_str!("../../../docs/wiki/interfaces.md")]
+pub mod wiki_interfaces {}

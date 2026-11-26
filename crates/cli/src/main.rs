@@ -2,6 +2,7 @@ mod adapters;
 mod agent;
 mod args;
 mod commands;
+mod docs;
 mod doctor;
 mod dotenv;
 mod error;

@@ -121,6 +121,13 @@ pub enum Command {
     Check { names: Vec<String> },
     /// Show how a coding agent works with secrets
     Agent,
+    /// List the wiki pages and recipes, print one, or open the wiki in a browser
+    Docs {
+        page: Option<String>,
+        /// Open the wiki in a browser
+        #[arg(long, conflicts_with = "page")]
+        open: bool,
+    },
     /// Delete a secret
     Rm { name: String },
     /// Write all keys of a file
