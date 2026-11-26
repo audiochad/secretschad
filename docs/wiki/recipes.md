@@ -1,0 +1,46 @@
+# Recipes
+
+> **Summary:** one short page per task, from a first login to CI, machines, coding agents and your own server.\
+> **Key terms:** recipe, login, project, machine device, SECRETS_DEVICE, GitHub Action, agent, self-host.\
+> **Related:** [Flows](flows.md) · [Operation](operation.md) · [agent skill](../../skills/secrets-chad/SKILL.md)
+
+Each recipe shows the commands for one task. Find the task in the table, copy the commands, and adapt the names. The
+[flows](flows.md) explain what each command sends, and the [spec](../spec.md) has the exact rules.
+
+## The recipes
+
+| You need | Recipe |
+|---|---|
+| A first login, a project, secrets and `run` | [start](../recipes/start.md) |
+| A team: share, remove, rotate, audit | [sharing](../recipes/sharing.md) |
+| A server or another program that reads one environment | [machines](../recipes/machines.md) |
+| A GitHub Actions workflow with secrets | [github-actions](../recipes/github-actions.md) |
+| A coding agent that uses secrets without seeing them | [agents](../recipes/agents.md) |
+| Your own server | [self-host](../recipes/self-host.md) |
+
+## Common commands
+
+| Task | Command |
+|---|---|
+| Check the setup | `secrets-chad doctor` |
+| See who is logged in | `secrets-chad whoami` |
+| List names and versions | `secrets-chad ls` (`--json` for scripts) |
+| Run with secrets | `secrets-chad run -- CMD` |
+| Write a file | `secrets-chad export --format env\|json\|docker --out FILE [--merge]` |
+| Own account activity | `secrets-chad activity` |
+| Own devices | `secrets-chad device ls`, `device revoke ID` |
+| Read the docs offline | `secrets-chad docs`, `secrets-chad docs <page>`, `secrets-chad docs --open` |
+
+## Exit codes
+
+| Code | Meaning |
+|---|---|
+| 1 | Other error, or `check` found missing names |
+| 2 | Wrong arguments, or a person must act |
+| 3 | Not logged in, or the device was revoked |
+| 4 | Not allowed |
+| 5 | Not found |
+| 6 | Integrity error: a signature or a check failed, and the server may be lying. Stop |
+| 7 | Network or server error |
+| 8 | An owner must rotate keys first |
+| 9 | Refused for a coding agent, because it would show a secret |

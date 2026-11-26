@@ -1,0 +1,18 @@
+# secrets wiki index
+
+For coding agents and search. One line for each page: what it answers, and its key terms. Read the page you need, not
+all of them. Exact rules are in `docs/spec.md`; task commands are in `docs/recipes/`.
+
+- [index.md](index.md): what secrets is, what it is for and not for, where to start. Terms: end-to-end encryption, project, environment, machine device, status.
+- [concepts.md](concepts.md): the model in seven ideas, what the server sees, the glossary. Terms: project log, environment key, epoch, wrap, record, rotation, fingerprint, pin, envelope.
+- [map.md](map.md): repository and crate layout, dependency rules, where to change things, code rules, tests. Terms: ports and adapters, use case, composition root, auth-chad.
+- [data.md](data.md): every table, log entries and records field by field, server types, CLI local files. Terms: Batch, Commit, Principal, Caller, Actor, project_access, rotation_required.
+- [flows.md](flows.md): requests, signup, login, device and machine approval, GitHub Actions, sharing, secrets, removal, revocation, recovery, known gaps. Terms: DPoP, user code, device grant, integrity error, hold.
+- [interfaces.md](interfaces.md): traits: Ports, Store, Health, KeyStore, ProjectStore, ProfileStore, AuditStore, Random, AuditBuffer, Fail, LogSink, Clock, KeyDirectory, IdKind, Http, Draws, Gh, Opener; auth-chad hooks in Rules.
+- [operation.md](operation.md): deployment, origins, configuration, storage and backups, limits, logging, hardening, why one process. Terms: web origin, API origin, admin listener, server.toml.
+- [recipes.md](recipes.md): the task index, common commands, exit codes.
+- [../decisions/README.md](../decisions/README.md): decisions and their reasons.
+- [../spec.md](../spec.md): the normative spec.
+
+Build the site: `scripts/wiki.py build` (output in `target/wiki`). Check it: `scripts/wiki.py check`.
+From the CLI: `secrets-chad docs`, `secrets-chad docs <page>`, `secrets-chad docs --open`.
