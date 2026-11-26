@@ -110,8 +110,8 @@
       <ul class="chips"><li class="open">challenge</li><li class="open">user ID</li></ul></div></li>
     <li><div class="who">In the browser</div><div class="what"><p>Makes a passkey, an identity key and a recovery key. Locks the identity key two times: with the passkey, and with the recovery key.</p>
       <ul class="chips"><li class="local">passkey secret (PRF output)</li><li class="local">identity private key</li><li class="local">recovery key (shown once)</li></ul></div></li>
-    <li><div class="who">Browser → Server</div><div class="what"><p>Sends public keys and the two locked copies.</p>
-      <ul class="chips"><li class="open">passkey public key</li><li class="open">identity public keys</li><li class="sealed">identity key locked by passkey</li><li class="sealed">identity key locked by recovery key</li></ul></div></li>
+    <li><div class="who">Browser → Server</div><div class="what"><p>Sends public keys, the two locked copies, and the public key that the recovery key proves recoveries with.</p>
+      <ul class="chips"><li class="open">passkey public key</li><li class="open">identity public keys</li><li class="open">recovery public key</li><li class="sealed">identity key locked by passkey</li><li class="sealed">identity key locked by recovery key</li></ul></div></li>
   </ol></div>
 </section>
 <section id="login">
@@ -260,12 +260,12 @@
 <div class="sheet"><ol class="steps">
     <li><div class="who">Browser → Server</div><div class="what"><p>Asks by handle.</p>
       <ul class="chips"><li class="open">handle</li></ul></div></li>
-    <li><div class="who">Server → Browser</div><div class="what"><p>Returns a challenge and the locked identity key.</p>
+    <li><div class="who">Server → Browser</div><div class="what"><p>Returns a challenge and the locked identity key. For a handle that does not exist, a copy that looks the same.</p>
       <ul class="chips"><li class="open">challenge</li><li class="sealed">identity key locked by recovery key</li></ul></div></li>
     <li><div class="who">In the browser</div><div class="what"><p>Unlocks it with the recovery key and makes a new passkey.</p>
       <ul class="chips"><li class="local">recovery key</li><li class="local">identity private key</li></ul></div></li>
-    <li><div class="who">Browser → Server</div><div class="what"><p>Proves the identity key and adds the passkey.</p>
-      <ul class="chips"><li class="proof">signature with the identity key</li><li class="open">passkey public key</li><li class="sealed">identity key locked by the new passkey</li></ul></div></li>
+    <li><div class="who">Browser → Server</div><div class="what"><p>Proves the recovery key and adds the passkey. For 72 hours an older passkey can undo it.</p>
+      <ul class="chips"><li class="proof">signature with the recovery key</li><li class="open">passkey public key</li><li class="sealed">identity key locked by the new passkey</li></ul></div></li>
   </ol></div>
 </section>
 <section id="after">

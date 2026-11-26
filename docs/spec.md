@@ -185,6 +185,7 @@ The web origin and the API origin MAY be the same (the server can serve the web 
 {
   "issuer": "https://secrets-api.example.com",
   "api_base": "https://secrets-api.example.com/v1",
+  "auth_path": "/v1/auth",
   "web_app": "https://secrets.example.com",
   "device_authorization_endpoint": "https://secrets-api.example.com/oauth/device_authorization",
   "token_endpoint": "https://secrets-api.example.com/oauth/token",
@@ -199,6 +200,7 @@ The web origin and the API origin MAY be the same (the server can serve the web 
 - A client MUST use HTTPS, except for `localhost`, `127.0.0.1` and `::1` with an explicit `http://` host (development).
 - A client MUST reject a document that does not list a protocol version it supports.
 - A client stores the `issuer` with its login. Every token and every key is scoped to an issuer.
+- `auth_path` is where the account API is, below the issuer; a document without it means `/v1/auth`.
 
 ### 4.3 Recommended deployment
 
@@ -288,7 +290,9 @@ Unlock methods:
      controls; the web app strips it before it sends the assertion.)
    - Registration requires an authenticator that supports PRF. If the authenticator does not return PRF output, the
      web app refuses the registration and explains why.
-2. **Recovery key.** `unlock_secret` is the 32-byte recovery key. One envelope. The recovery key is shown to the user
+2. **Recovery key.** `unlock_secret` is the 32-byte recovery key. One envelope. The recovery key also gives the key that
+   proves a recovery (`auth-chad`'s `recovery_signer`): the server keeps its public key, the **recovery verifier**, and
+   replaces it with the envelope. The recovery key is shown to the user
    once, at signup, as 56 upper-case Crockford base32 characters in 14 groups of 4, joined by `-`: 52 characters for
    the key, then 4 for a checksum (the first 2 bytes of SHA-256 of the key). Each part is encoded most significant bit
    first and padded with zero bits. A client that reads a recovery key ignores case, `-` and white space, reads `O` as
@@ -519,8 +523,12 @@ The server rejects an invalid entry. A client that sees an invalid log stops wit
 | Machine device (server, CI) | Device grant once; then JWT bearer assertions | DPoP, device Ed25519 key |
 
 - **Accounts, sessions, invites, devices and tokens are `auth-chad`** (its specification, profile `AC1`), with namespace
-  `secrets/v1`, invite-only signup, key-bound sessions only, and the limits of this section. This document has what is
-  different or added. `auth-chad` knows nothing of projects or secrets.
+  `secrets/v1`, invite-only signup, key-bound sessions only, end-to-end encryption (its spec 12), and the limits of this
+  section. Its account API is mounted below `/v1/auth` (the server's `auth_path`, written `{auth}` here) and its OAuth
+  endpoints at `/oauth/*`. This document has what is different or added: the rules of this application are its hooks.
+  `auth-chad` knows nothing of projects or secrets.
+- IDs in the account API are base64url of their 16 bytes. This application's own routes and its signed log use the
+  `usr_…`/`dev_…` text of the same bytes. Clients map between the two.
 - **Access tokens** are opaque, 32 random bytes, valid 15 minutes. The server stores only their
   SHA-256 hash. Every access token is DPoP-bound (`cnf.jkt` semantics, RFC 9449); a request with a token and no valid
   proof is rejected.
@@ -554,8 +562,11 @@ The server implements RFC 9449 with these choices:
   2. The web app creates a passkey with `residentKey: required`, `userVerification: required`, and the `prf`
      extension. If the create response has no PRF output, it runs one `get` to evaluate PRF, started by a new user
      gesture: some browsers refuse a second passkey prompt without one.
-  3. The web app generates the identity key and the recovery key, builds two envelopes (passkey PRF, recovery key),
-     and sends the public keys and the envelopes with the attestation. Attestation format `none` is accepted.
+  3. The web app generates the identity key and the recovery key, builds two envelopes (passkey PRF, recovery key), and
+     sends them with the recovery verifier and the attestation (`POST {auth}/signup/finish`, field `e2ee`). The public
+     keys of the identity key are in the signup's `app` field: `{"identity": {"sig_pub", "enc_pub"}}`. The server stores
+     the profile (handle, display name, fingerprint, and the admin flag of a host's admin invite) in the same commit.
+     Attestation format `none` is accepted.
   4. The web app shows the recovery key once and asks the user to confirm that they saved it (by typing 4 random
      groups of it).
 - **Login:**
@@ -580,9 +591,11 @@ The server implements RFC 9449 with these choices:
 - **Ceremonies are stateless:** `…/start` returns an opaque `ceremony` token (a MAC over the challenge, its kind and
   expiry, valid 5 minutes) that the client sends back to `…/finish`. Each challenge is accepted once.
 - **Envelope key IDs:** a passkey envelope uses `kid` = base64url of the credential ID; the recovery envelope uses
-  `kid` = `recovery` ([§5.4](#54-identity-key-protection)).
-- **Login response:** the session token, the user, and the `credential_id` and envelope of the passkey that signed.
-- **Browser session lifetime:** access token 15 minutes, renewable with `POST /v1/session/renew` (the current token in
+  `kid` = `recovery` ([§5.4](#54-identity-key-protection)). The user text in the envelope's AAD is the `usr_…` form of
+  the user ID.
+- **Login response** (`POST {auth}/login/finish`): the user, the session, the access token, and the envelope of the
+  passkey that signed.
+- **Browser session lifetime:** access token 15 minutes, renewable with `POST {auth}/session` (the current token in
   `Authorization` and a DPoP proof over it; the token may already be expired) for up to 1 hour idle and 12 hours
   absolute. After that, the user logs in again with a passkey.
 - **Keeping the identity key across page reloads:** the web app stores the identity private key, the browser DPoP key
@@ -596,13 +609,18 @@ The server implements RFC 9449 with these choices:
   compromise, the user replaces the identity key ([§9.6](#96-account-reset)).
 - **Fresh login:** adding or removing a passkey, setting the recovery key and approving a device need a passkey assertion
   that is at most 15 minutes old. Otherwise the answer is `401 step_up_required`, and the client asks for the passkey
-  with `POST /v1/step-up/start` and `/finish`, for a named action. A device can never do these things.
+  with `POST {auth}/step-up/start` and `/finish`, for a named action. A device can never do these things.
 - **More passkeys:** a logged-in user can add passkeys (each with its own PRF envelope) and remove them, as long as one
   passkey remains.
-- **Recovery:** a user with the recovery key logs in with any new passkey: the server issues a one-time
-  `recovery_challenge`; the web app downloads the recovery envelope, unwraps it, signs `{"challenge": <base64url challenge>, "user_id": …}`
-  with the identity key (purpose `recovery-proof`) to prove possession, and registers the new passkey with a new PRF envelope. Recovery login also needs the
-  handle, and is rate-limited per account.
+- **Recovery** (`auth-chad`'s recovery with the key, end-to-end): `POST {auth}/recovery/key/start` with the handle
+  returns the options of a new passkey and the recovery envelope (for an unknown handle, a decoy of the same shape, the
+  same each time). The web app opens the envelope with the recovery key, signs the challenge with the recovery key's
+  signer, and finishes (`/recovery/key/finish`) with the new passkey and its envelope. The account is then on hold
+  (72 hours): an older passkey can undo the recovery, and the recovery key cannot change. Recovery by email or by an
+  owner is refused: it cannot restore the identity key.
+- **Recovery status:** `GET {auth}/recovery` returns `has_key` and `hold_until`. Accounts from before the recovery
+  verifier have a recovery envelope but no verifier (`has_key` is false): the web app and the CLI tell such a user to make
+  a new recovery key. The web app shows a hold on every page.
 
 ### 7.4 CLI and machines: Device Authorization Grant (RFC 8628)
 
@@ -614,15 +632,12 @@ and machine devices.
 
 | Parameter | Value |
 |---|---|
-| `client_id` | `secrets-cli` (a public client; no client secret) |
-| `scope` | `user` for a user device. `env:<project_id>/<env_id>:read` / `:read-write` (space-separated, all in one project) for a machine device. `machine` for a machine device whose approver chooses the project, the environments and the access |
+| `scope` | `user` for a user device. `env:<project_id>/<env_id>:read` / `:read-write` (space-separated, all in one project, at most 20) for a machine device. `machine` for a machine device whose approver chooses the project, the environments and the access |
 | `device_name` | A label chosen by the user, for example `alice-laptop` or `shop-prod-web` (1–64 chars) |
-| `device_sig_key` | Ed25519 public key, base64url |
-| `device_enc_key` | X25519 public key, base64url |
-| `client_info` | CLI name, version, OS and architecture, for example `secrets-chad/0.1.0 linux-aarch64` |
+| `data` | JSON: `{"enc_key": <X25519 public key, base64url>, "client_info": <CLI name, version, OS and architecture, at most 128 characters, for example "secrets-chad/0.1.0 linux-aarch64">}` |
 
-The request MUST carry a DPoP proof made with `device_sig_key`; its key MUST be `device_sig_key`. This proves
-the requester holds the key it asks to register.
+The request MUST carry a DPoP proof made with the device's Ed25519 signing key: that key is the device key. A request
+with another scope or data is refused with `invalid_scope`. An approval of a device whose key is not Ed25519 is refused.
 
 **Step 1 response** (RFC 8628 §3.2):
 
@@ -633,7 +648,8 @@ the requester holds the key it asks to register.
   "verification_uri": "https://secrets.example.com/device",
   "verification_uri_complete": "https://secrets.example.com/device?user_code=WDJB-MJHT",
   "expires_in": 600,
-  "interval": 5
+  "interval": 5,
+  "device_id": "…"                          // base64url
 }
 ```
 
@@ -650,8 +666,10 @@ remote (SSH) or there is no desktop. It does both only if that link is `<web_app
 **Step 2: user interaction** (in the web app at `verification_uri`):
 
 1. The user logs in with a passkey (if not already logged in) and enters or confirms the user code.
-2. The web app fetches the pending request and shows: device name, device fingerprint, requested scope (project and
-   environment names, access level), the requester's IP address, `client_info`, and the time of the request.
+2. The web app fetches the pending request (`GET {auth}/device/{user_code}`: `device`, `name`, `public_key`, `scope`,
+   `data`, `ip`, `created`) and shows: device name, device fingerprint (from `public_key` and `enc_key`), requested scope
+   (project and environment names, access level), the requester's IP address, `client_info`, and the time of the
+   request.
 3. The page shows a warning: *"Approve only if you started this on a device you control, just now."*
 4. The user clicks **Approve** or **Deny**.
    - **User device (`scope=user`):** any logged-in user may approve, for their own account. The web app seals the
@@ -669,7 +687,6 @@ remote (SSH) or there is no desktop. It does both only if that link is `<web_app
 ```
 grant_type=urn:ietf:params:oauth:grant-type:device_code
 device_code=…
-client_id=secrets-cli
 ```
 
 with a DPoP proof made with the device key. Responses follow RFC 8628 §3.5:
@@ -678,12 +695,11 @@ On success:
 
 ```json
 {
-  "access_token": "sat_…",
+  "access_token": "…",
   "token_type": "DPoP",
   "expires_in": 900,
-  "scope": "user",                 // "user" or "machine"
-  "device_id": "dev_…",
-  "user_id": "usr_…"               // user devices only
+  "scope": "user",                 // the requested scope
+  "device_id": "…"                 // base64url
 }
 ```
 
@@ -693,19 +709,18 @@ identity fingerprint that the approving browser shows, and compare it, before it
 `device_name`, `user_id` (user devices) and `envelope` (the identity key sealed to the device, user devices only).
 A machine device lists its projects with `GET /v1/projects` and fetches its EK wraps per project.
 
-The approval API used by the web app:
+The approval API used by the web app is `auth-chad`'s, with this application's rules in its hooks:
 
-- `GET /v1/device_requests/{user_code}` returns `device_id`, `device_name`, `scope` (`{"kind":"user"}`,
-  `{"kind":"machine","project_id":…,"envs":[{"env_id":…,"access":…}]}` or `{"kind":"unassigned"}`), `fingerprint`
-  (display form), `keys`, `client_info`, `created` and `expires`. For a machine scope, only an owner of the project
-  sees it; anyone else gets `403` (members) or `404`.
-- `POST /v1/device_requests/{user_code}/approve` with `{"kind":"user","envelope":…}` or
-  `{"kind":"machine","entries":[…],"wraps":[…]}`. The machine entries MUST be exactly one `device_grant` per
-  requested environment, in scope order, with the request's `device_id`, fingerprint and access. For an unassigned
-  request they MUST be 1 to 20 `device_grant` entries of one project, with the request's `device_id` and fingerprint. The
-  server commits them, the wraps, the device and the approval in one transaction.
-- `POST /v1/device_requests/{user_code}/deny`.
-- A request that is no longer pending returns `404` (or `409 request_not_pending` if it changed during the call).
+- `GET {auth}/device/{user_code}`, as above. For a machine scope with a project, only an owner of the project sees it;
+  anyone else gets `403`.
+- `POST {auth}/device/{user_code}/approve` with `{"app": {"kind":"user","envelope":…}}` or
+  `{"app": {"kind":"machine","entries":[…],"wraps":[…]}}`. The scope decides the kind of the device. The machine
+  entries MUST be exactly one `device_grant` per requested environment, in scope order, with the request's `device_id`,
+  fingerprint and access. For an unassigned request they MUST be 1 to 20 `device_grant` entries of one project, with the
+  request's `device_id` and fingerprint. The server commits them, the wraps, the device and the approval in one
+  transaction.
+- `POST {auth}/device/{user_code}/deny`.
+- A request that is no longer pending returns `404` (or `409 conflict` if it changed during the call).
 
 **Abuse limits (RFC 8628 §5):**
 
@@ -842,9 +857,10 @@ The server enforces this: it rejects a removal entry without the matching rotati
 - A user revokes one of their own devices, but they are not the owner of every project the user is a member of.
 - A member leaves a project (a `member_remove` they author, with empty `rotations`).
 
-`DELETE /v1/me/devices/{id}` revokes one of the caller's user devices. In one transaction the server marks the device
-revoked, deletes its tokens and its identity envelope, and marks every environment of every project of that user
-`rotation_required`. It returns those environments. A commit that rotates an environment clears its mark. Every request
+`DELETE {auth}/devices/{id}` revokes one of the caller's user devices (a machine is refused: it ends through its
+projects). In one transaction the server marks the device revoked, deletes its tokens and its identity envelope, and
+marks every environment of every project of that user `rotation_required`. Clients read them with
+`GET /v1/projects/{p}/pending`. A commit that rotates an environment clears its mark. Every request
 checks that its device is not revoked and that its user is not disabled.
 
 In those cases the server cuts access at once: it revokes tokens and refuses new ones. It then marks every affected
@@ -867,18 +883,20 @@ An owner can rotate an environment at any time (`secrets-chad rotate`, or the we
 
 1. The user logs in with a passkey in the browser. The client generates a new identity key and a new recovery key, and
    the user saves the recovery key.
-2. The client asks for a challenge (`POST /v1/me/identity/start`) and signs it with the passkey.
+2. The client asks for a challenge (`POST /v1/me/identity/start`, which answers WebAuthn request options) and signs it
+   with the passkey, with the PRF extension.
 3. For every project of the user, the client builds one change:
    - a `member_rekey` entry with the new fingerprint, signed with the **old** identity key;
    - if the user is an owner: a `rotate` entry with reason `removal` for every live environment, signed with the
      **new** key, with the new wraps and the re-encrypted records. `rotations` lists them, as for `member_remove`;
    - if the user is not an owner: no rotations. The entry makes every live environment `rotation_required`;
    - a new wrap, sealed to the new key, for every EK wrap that the user holds, old epochs included.
-4. The request carries the passkey assertion, the new public keys, a signature with the **new** key over
-   `{"challenge": <base64url challenge>, "user_id": …}` (purpose `identity-proof`), the two new envelopes, and the
-   changes.
+4. The request carries the passkey assertion (`ceremony`, `credential`), the new public keys, a signature with the
+   **new** key over `{"challenge": <base64url challenge>, "user_id": …}` (purpose `identity-proof`), the two new
+   envelopes, the new recovery verifier, and the changes.
 5. In one transaction the server checks and appends every change, replaces the user's wraps and fingerprint, stores the
-   envelopes, deletes the user's other passkeys and other sessions, and revokes all user devices. If the changes do not
+   envelopes and the recovery verifier, deletes the user's other passkeys and other sessions, and revokes all user
+   devices. If the changes do not
    cover exactly the user's projects, it refuses with `projects_changed`. It accepts `member_rekey` in no other request.
 
 After the `member_rekey`, the old key can sign nothing in that project, and the old key opens no EK of a later epoch.
@@ -901,36 +919,40 @@ key and control of the server can replace the key first, as they can sign any ot
 - Base path `/v1`. JSON request and response bodies (`application/json`), except OAuth endpoints, which use
   `application/x-www-form-urlencoded` requests as RFC 6749 requires.
 - Auth: `Authorization: DPoP <access_token>` and a `DPoP` proof header on every request except discovery, health, the
-  WebAuthn ceremony starts, and the device authorization request (which carries a proof but no token).
-- Errors: RFC 9457 `application/problem+json` with a stable `type` URI under `https://<issuer>/problems/…` and a
-  `code` field (for example `integrity_error`, `rotation_required`, `quota_exceeded`). OAuth endpoints use the
-  RFC 6749 error format.
+  WebAuthn ceremony starts, and the device authorization request (which carries a proof but no token). The account
+  API authenticates every route, this application's own routes included.
+- Errors: one shape on every route, the account API's: a status and `application/json` `{"error": "<code>"}`, with a
+  field for some codes (`head`, `secret_id`). OAuth endpoints use the RFC 6749 error format, which has the same field.
 - Writes that change the project log carry the client's expected log head: `If-Match: "log:<seq>"`. A mismatch returns
   `412` with the current head (`head` field); the client refetches and retries. A missing `If-Match` returns `428`.
 - Error codes:
 
   | Status | `code` | Meaning |
   |---|---|---|
-  | 400 | `invalid_request` | Malformed JSON, query or header |
+  | 400 | `invalid_request` | Malformed JSON, query or header, or a refused request of the account API |
   | 400 | `integrity_error` | A signature, log rule or record check failed |
   | 400 | `wraps_mismatch` | Key wraps missing for a recipient, or given for someone who is not one |
   | 400 | `records_mismatch` | A rotation did not re-encrypt exactly the latest record of every secret |
-  | 401 | `unauthorized`, `invalid_token`, `invalid_dpop_proof`, `use_dpop_nonce` | With a `WWW-Authenticate: DPoP …` challenge |
+  | 401 | `unauthenticated`, `invalid_dpop_proof`, `use_dpop_nonce`, `step_up_required` | With a `WWW-Authenticate: DPoP …` challenge |
   | 403 | `forbidden` | Authenticated, but the role or grant does not allow it |
   | 404 | `not_found` | Also returned for projects the caller cannot see, so existence does not leak |
   | 409 | `log_changed` | The log changed during the request; retry |
   | 409 | `version_conflict` | `version` is not latest + 1 |
   | 409 | `rotation_required` | An owner must rotate the environment before it can be written |
   | 409 | `projects_changed` | The request does not cover exactly the user's projects ([§9.6](#96-account-reset)) |
-  | 409 | `request_not_pending` | The device request was already decided |
+  | 409 | `conflict` | The state changed during the request, for example a device request that was decided |
   | 409 | `name_exists` | A secret with this `name_hmac` exists (`secret_id` field) |
   | 412 | `log_head_mismatch` | `If-Match` does not match the log head (`head` field) |
   | 413 | `payload_too_large` | Body over the limit |
   | 428 | `precondition_required` | `If-Match` missing on a log write |
   | 429 | `rate_limited` | Too many requests; see `Retry-After` |
-  | 503 | `unavailable` | Storage is unavailable |
+  | 503 | `backend` | Storage is unavailable |
 
-- Every response carries a fresh `DPoP-Nonce`.
+  The account API has more codes, with the statuses of `auth-chad` (for example `403 on_hold`, `409 last_passkey`,
+  `400 passkey_refused`).
+
+- Every response carries a fresh `DPoP-Nonce`. A request without a valid nonce gets `use_dpop_nonce`, and the client
+  retries once.
 - Lists are paginated with `?limit=` (max 500) and an opaque `?cursor=`.
 - Every response has `Cache-Control: no-store`.
 - CORS: the API allows the configured web origin(s) only, without credentials (there are no cookies), with the
@@ -948,34 +970,31 @@ Discovery, health and OAuth:
 | `POST /oauth/token` | RFC 8628 device code grant, RFC 7523 JWT bearer grant |
 | `POST /oauth/revoke` | Revoke the current access token (RFC 7009) |
 
-Accounts and sessions:
+The account API (`auth-chad`, below `{auth}`, by default `/v1/auth`). Bodies and answers are those of `auth-chad`; what
+this application adds:
 
 | Method and path | Purpose |
 |---|---|
-| `GET /v1/invites/{token}` | Check an invite |
-| `GET/POST /v1/invites`, `DELETE /v1/invites/{id}` | List, create and cancel invites (users with the admin flag). `id` is the base64url SHA-256 of the token |
-| `POST /v1/signup/start`, `POST /v1/signup/finish` | WebAuthn registration + identity key upload |
-| `POST /v1/login/start`, `POST /v1/login/finish` | WebAuthn assertion → browser session |
-| `POST /v1/recovery/start`, `POST /v1/recovery/finish` | Recovery-key login ([§7.3](#73-people-passkeys-webauthn)) |
-| `POST /v1/session/renew` | Renew a browser session token |
-| `POST /v1/step-up/start`, `POST /v1/step-up/finish` | A new passkey assertion in a session, for a named action |
-| `POST /v1/logout` | End the browser session |
+| `POST {auth}/signup/start`, `/signup/finish` | Invite-only signup. Needs a valid handle and display name. `finish` carries the envelopes, the recovery verifier and, in `app`, the identity public keys |
+| `POST {auth}/login/start`, `/login/finish` | Passkey login; the answer has the passkey's envelope |
+| `GET/POST/DELETE {auth}/session` | The session; renewal; logout |
+| `POST {auth}/step-up/start`, `/step-up/finish` | A new passkey assertion in a session, for a named action |
+| `GET/DELETE {auth}/sessions`, `DELETE {auth}/sessions/{id}` | List the sessions (with the passkey that opened each), end all, end one |
+| `GET/POST {auth}/passkeys`, `POST {auth}/passkeys/start`, `DELETE {auth}/passkeys/{id}` | Passkeys and their envelopes |
+| `GET {auth}/recovery`, `PUT {auth}/recovery/key`, `POST {auth}/recovery/key/start`, `/finish`, `POST {auth}/recovery/undo` | Recovery status, a new recovery key, recovery with it, undo ([§7.3](#73-people-passkeys-webauthn)) |
+| `GET/POST {auth}/invites`, `GET/DELETE {auth}/invites/{id}` | Invites, for users with the admin flag. `GET` with a token checks it. An invite from the API never makes an admin |
+| `GET {auth}/events?before=` | Own account activity ([§10.3](#103-audit-log)) |
+| `GET {auth}/device/{user_code}`, `POST …/approve`, `POST …/deny` | Device approval ([§7.4](#74-cli-and-machines-device-authorization-grant-rfc-8628)) |
+| `GET {auth}/devices?kind=user`, `DELETE {auth}/devices/{id}` | Own devices; revoking a user device triggers [§9.4](#94-removal-and-mandatory-rotation) |
+
+This application's account routes:
+
+| Method and path | Purpose |
+|---|---|
 | `GET /v1/me` | Profile and admin flag |
-| `GET /v1/me/keys` | Identity public keys, and for the caller: its envelope (user device) or its EK wraps (machine device) |
-| `GET/POST/DELETE /v1/me/passkeys[/{id}]` | Manage passkeys and their envelopes |
-| `GET /v1/me/audit?cursor=` | Own account activity ([§10.3](#103-audit-log)) |
-| `PUT /v1/me/recovery` | Replace the recovery envelope |
+| `GET /v1/me/keys` | For a device: its envelope (user device) or nothing (machine device) |
 | `POST /v1/me/identity/start`, `POST /v1/me/identity` | Replace the identity key ([§9.6](#96-account-reset)); browser session and passkey only |
-| `GET /v1/me/devices`, `DELETE /v1/me/devices/{id}` | List and revoke own user devices (revoke triggers [§9.4](#94-removal-and-mandatory-rotation)) |
 | `GET /v1/users/{handle}` | Public keys and display name, for sharing |
-
-Device approval (web app):
-
-| Method and path | Purpose |
-|---|---|
-| `GET /v1/device_requests/{user_code}` | Show a pending device request |
-| `POST /v1/device_requests/{user_code}/approve` | Approve; body has the identity envelope (user device) or the log entries and EK wraps (machine device) |
-| `POST /v1/device_requests/{user_code}/deny` | Deny |
 
 Projects:
 
@@ -1019,16 +1038,18 @@ written secret). It does not record the user agent: a client can send any text t
   The server keeps these rows in memory and stores them at least once per second and at shutdown. A crash can lose the
   last second of reads, but never a change. When the rows cannot be stored and the memory buffer (16,384 rows) is
   full, the server answers reads with `503`: it does not serve what it cannot record.
-- **Account:** one row per account action, in the same transaction as the action: `signup`, `login` (passkey), `logout`, `step_up`, `recovered`,
-  `recovery_key_set`, `passkey_add`, `passkey_remove`, `identity_replace`, `device_approve`, `device_deny`, `device_login`
-  (the approved device collects its first token), `device_revoke`, `invite_create` and `invite_cancel`. Approve, deny and revoke rows name the target
-  device. These rows belong to no project. Refused attempts, token refreshes and logouts get no row. A machine device's
-  approval is the `device_grant` row of its project.
+- **Account:** `auth-chad`'s events, one row per account action, in the same transaction as the action: `signup`, `login`
+  (passkey), `logout`, `step_up`, `recovered`, `recovery_key_set`, `passkey_add`, `passkey_remove`, `session_end`,
+  `device_approve`, `device_deny`, `device_login` (the approved device collects its first token), `device_revoke`,
+  `invite_create`, `invite_cancel`, and this application's `identity_replace`. Approve, deny and revoke rows name the
+  target device (`target`, base64url). These rows belong to no project. A machine device's approval is also the
+  `device_grant` row of its project.
 - **Retention:** rows 365 days, IP addresses 30 days, by default (`[audit]` in the server config). `ip_days = 0` stores no
   IP addresses.
 - `GET /v1/projects/{p}/audit` returns up to 100 rows, newest first, to owners: `{"events": […], "next": <cursor>}`. `next`
   is null on the last page. Clients show environment and secret names by decrypting them.
-- `GET /v1/me/audit` returns the caller's own account rows in the same form. Machine devices cannot read it.
+- `GET {auth}/events` returns the caller's own account rows, up to 100, newest first: `id`, `time`, `action`,
+  `target`, `ip`, `device`. `?before=<id>` gives the next page. Machine devices cannot read it.
 - The audit log is the server's statement: it is not signed, and a malicious server can change it. The project log
   ([§6](#6-the-project-log)) is the signed record of changes.
 
@@ -1233,7 +1254,9 @@ rendering, no third-party scripts, fonts or analytics.
    history), members (share by handle, change role, remove), machine devices (grants, revoke), audit log, pending
    rotations, project log viewer with fingerprints.
 4. **Device approval** at `/device` ([§7.4](#74-cli-and-machines-device-authorization-grant-rfc-8628)).
-5. **Account**: passkeys, recovery key replace, own devices, own fingerprint, account reset. For a user with the admin flag: invites.
+5. **Account**: passkeys (the one of this session marked), recovery key (status, a missing key, a hold after a recovery,
+   replace), sessions (end one), own devices, own fingerprint, activity, account reset. For a user with the admin flag:
+   invites. A user without a recovery key, or on hold, sees it on every page.
 
 ### 12.2 Security requirements
 
@@ -1255,8 +1278,10 @@ rendering, no third-party scripts, fonts or analytics.
 The bundle is generic. At startup it loads `/config.json` from its own origin:
 
 ```json
-{ "api_base": "https://secrets-api.example.com/v1", "issuer": "https://secrets-api.example.com" }
+{ "api_base": "https://secrets-api.example.com/v1", "auth_path": "/v1/auth", "issuer": "https://secrets-api.example.com" }
 ```
+
+`cargo xtask web --issuer URL --web URL [--auth-path PATH]` writes it.
 
 A deployment adds `config.json`, `/.well-known/secrets-server`, and the CSP `connect-src` value to the bundle before it
 uploads it. Each release publishes the bundle as a `.tar.gz` with its SHA-256, so a deployment can prove which code it
@@ -1289,7 +1314,7 @@ the admin flag. Only this command creates such invites.
 
 | Action | Notes |
 |---|---|
-| Create, list and cancel invite links (single use, 7 days) | Also in the web app, for a logged-in user with the admin flag. The server stores a hash of the token, so it shows a link once. An invite from the web app never gives the admin flag. A signup that started stops when its invite is cancelled. |
+| Create, list and cancel invite links (single use, 7 days) | Also in the web app, for a logged-in user with the admin flag (`{auth}/invites`). The server stores a hash of the token, so it shows a link once. An invite from the API never gives the admin flag. A signup that started stops when its invite is cancelled. |
 | List users (handle, display name, created, last seen, project and device counts) | No project names. |
 | Disable / enable a user | Disable revokes tokens and devices at once and marks affected environments `rotation_required` ([§9.4](#94-removal-and-mandatory-rotation)). |
 | Delete a user | Only when the user is in no project, or after a 30-day disable. |
@@ -1317,6 +1342,7 @@ database_password_file = ""             # PostgreSQL password auth only; see §1
 issuer        = "https://secrets-api.example.com"   # public URL of the API; used for htu and aud checks
 web_origins   = ["https://secrets.example.com"]     # CORS and WebAuthn origins
 rp_id         = "secrets.example.com"   # default: host of the first web origin; must cover every web origin
+auth_path     = "/v1/auth"              # where the account API is; not a path of the other routes
 admin_origin  = "https://secrets-admin.internal.example.com"
 admin_rp_id   = "secrets-admin.internal.example.com"
 
@@ -1387,7 +1413,8 @@ A release binary includes both. The server refuses to start if the URL scheme na
 **Both:**
 
 - Account tables are those of `auth-chad`, with the prefix `auth_`, in the same database. A change that needs both, such as
-  a signup, a device approval or a new identity key, is one transaction.
+  a signup, a device approval or a new identity key, is one transaction. The server runs `auth-chad`'s background work
+  every 5 seconds: it removes expired tokens, challenges, invites, marks and limits.
 - Migrations are embedded per backend and run at startup in a transaction. The schema version is stored in the
   database (`PRAGMA user_version` for SQLite, a `schema_version` table for PostgreSQL).
 - Backups and dumps contain no plaintext secrets and no credentials (see [§3](#3-threat-model)).
@@ -1395,10 +1422,11 @@ A release binary includes both. The server refuses to start if the URL scheme na
 ### 14.3 Limits and abuse controls
 
 - Request body limits as in [§8.3](#83-quotas-defaults-configurable-per-instance-and-per-user-by-the-admin).
-- Per-IP rate limits (token bucket, in memory): `rate_limits.auth_per_minute` (default 20) for login, signup, recovery,
-  invites, device authorization, user code entry and token requests, and `rate_limits.writes_per_minute` (default 600)
-  for other writes. Over the limit: `429 rate_limited` with `Retry-After`. Per-account limits apply on top for user code
-  entry and recovery.
+- `rate_limits.auth_per_minute` (default 20): calls of the account API without a login (login, signup, recovery,
+  invite checks, device authorization and token requests), per client address and minute, counted in the database for
+  every server process. The lookup of user codes has the same limit per user. Over the limit: `429 rate_limited`.
+- `rate_limits.writes_per_minute` (default 600): changes through this application's own routes, per address (token
+  bucket, in memory). Over the limit: `429 rate_limited` with `Retry-After`.
 - Timeouts: 10 s per request, 60 s idle keep-alive.
 
 ### 14.4 Logging and metrics

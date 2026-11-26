@@ -6,10 +6,12 @@ Read `docs/spec.md` first. The spec is the contract; change it in the same PR as
 
 - `crates/core`: `secrets-core`. All cryptography, encodings and validation. `no_std` + `alloc`, no I/O.
 - `crates/api`: `secrets-api`, the JSON wire types shared by server, CLI and web.
-- `crates/client`: `secrets-client`, everything a client checks and plans (log, keys, records, pins, login), generic over
-  `Http`, `Clock` and `Entropy`. Shared by the CLI and the web app. Its tests run the real router in memory.
+- `crates/client`: `secrets-client`, everything a client checks and plans (log, keys, records, pins, login), on top of
+  `auth-chad-client` (one transport, DPoP and tokens for every route), generic over its `Http`, `Clock` and `Draws`.
+  Shared by the CLI and the web app (`auth-chad-client`'s `browser` feature). Its tests run the real router in memory.
 - `auth-chad` (another repository, pinned by commit in `Cargo.toml`): accounts, passkeys, sessions, invites, devices, DPoP,
-  identity envelopes, and their tables. Change it there. This repository adds projects, records and the rules for them.
+  identity envelopes, recovery, their tables and their HTTP routes. Change it there. This repository adds projects,
+  records and the rules for them.
 - `crates/server-app`: the server's application layer. Use cases (`App`) and the ports they need (`Store`, …), generic
   over the ports. Pure policy functions in `policy`. No I/O.
 - `crates/store-tests`: the `Store` conformance suite (`conformance!` macro), the in-memory reference `MemStore`, and
@@ -17,7 +19,8 @@ Read `docs/spec.md` first. The spec is the contract; change it in the same PR as
 - `crates/store-sqlite`: `Store` adapter for SQLite (`rusqlite`, bundled).
 - `crates/store-postgres`: `Store` adapter for PostgreSQL (`tokio-postgres`). Its tests run when `SECRETS_TEST_PG`
   holds a connection URL to a disposable database (CI starts one), and skip otherwise.
-- `crates/server-http`: the HTTP adapter (axum): routes, DPoP extractor, problem+json errors. Generic over a `Ports`
+- `crates/server-http`: the HTTP adapter (axum): this application's routes, and `auth-chad`'s account API (`auth-chad-axum`)
+  mounted at `/v1/auth`, with this application's rules in its hooks (`Rules`). Errors are `{"error": code}`. Generic over a `Ports`
   bundle; tests drive the router in memory with real DPoP proofs.
 - `crates/server`: `secrets-server`, the composition root: config (file + `SECRETS_SERVER_*`), backend choice, real
   clock and randomness, listener, graceful shutdown. Cargo features `sqlite` and `postgres` (both on by default).
@@ -46,7 +49,7 @@ transport and database details; keep adapters free of rules.
 
 ## Web bundle
 
-`cargo xtask web --issuer URL --web URL` writes `target/web` (needs `wasm-bindgen-cli` with the version in `Cargo.lock`).
+`cargo xtask web --issuer URL --web URL [--auth-path PATH]` writes `target/web` (needs `wasm-bindgen-cli` with the version in `Cargo.lock`).
 `node crates/web/e2e/run.mjs` tests it in headless Chromium with a virtual passkey, the real server and the real CLI. It is
 not in CI yet.
 
