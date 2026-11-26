@@ -177,12 +177,11 @@ impl<P: Ports> App<P> {
     /// or the signed grants and the key wraps of a machine.
     pub async fn commit_approve(
         &self,
-        who: &Authenticated,
+        caller: &Caller,
         request: &DeviceRequest,
         approval: Approval<'_>,
         writes: Writes,
     ) -> Result<Option<Head>, AppError> {
-        let caller = Caller { who: who.clone(), ip: None };
         let user = caller.user()?;
         let scope = parse_scope(&request.scope).ok_or(AppError::Forbidden)?;
         let keys = device_keys(&request.public_key, &request.data).ok_or(AppError::Forbidden)?;
@@ -197,7 +196,7 @@ impl<P: Ports> App<P> {
             Approval::User(_) => Err(AppError::Forbidden),
             Approval::Machine { entries, wraps } => {
                 let project = chosen(&scope, device, keys.fingerprint(), entries)?;
-                let actor = Actor::from(&caller);
+                let actor = Actor::from(caller);
                 self.append(actor, &project, None, entries, wraps, &[], writes).await.map(Some)
             }
         }
@@ -205,8 +204,7 @@ impl<P: Ports> App<P> {
 
     /// Commits the revocation of one of the person's user devices. Its envelope goes, and every environment of every
     /// project of the person waits for a rotation. Machines end through their projects.
-    pub async fn commit_revoke(&self, who: &Authenticated, device: &Row, writes: Writes) -> Result<(), AppError> {
-        let caller = Caller { who: who.clone(), ip: None };
+    pub async fn commit_revoke(&self, caller: &Caller, device: &Row, writes: Writes) -> Result<(), AppError> {
         let user: Id<User> = caller.user()?;
         if device.kind != DeviceKind::User || from_user(device.user) != user {
             return Err(AppError::Forbidden);
@@ -216,11 +214,11 @@ impl<P: Ports> App<P> {
 
     /// The undo of a recovery revoked these devices: every environment that the user sees needs a rotation, and the
     /// envelopes of the user devices go, in the same commit.
-    pub async fn commit_undo(&self, who: &Authenticated, revoked: &[Row], writes: Writes) -> Result<(), AppError> {
+    pub async fn commit_undo(&self, caller: &Caller, revoked: &[Row], writes: Writes) -> Result<(), AppError> {
         if revoked.is_empty() {
             return Ok(self.store.commit(Batch::auth(writes)).await?);
         }
-        let user: Id<User> = Caller { who: who.clone(), ip: None }.user()?;
+        let user: Id<User> = caller.user()?;
         let users: Vec<Id<Device>> =
             revoked.iter().filter(|d| d.kind == DeviceKind::User).map(|d| from_device(d.id)).collect();
         self.commit_revoked(user, &users, writes).await

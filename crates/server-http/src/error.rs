@@ -72,6 +72,12 @@ fn describe(f: Failure) -> Shape {
     }
 }
 
+/// The status and the code of a refusal of the application, as its own routes answer it.
+pub(crate) fn status_and_code(e: AppError) -> (StatusCode, &'static str) {
+    let s = describe(Failure::App(e));
+    (s.status, s.code)
+}
+
 impl ApiError {
     pub const fn new(failure: Failure) -> Self {
         Self { failure }

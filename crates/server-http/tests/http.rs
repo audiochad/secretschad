@@ -14,11 +14,11 @@ use secrets_core::keys::SigningKey;
 use secrets_core::log::{EntryBody, SignedEntry};
 use secrets_core::record::{Record, Writer};
 use secrets_core::testing::SeqRng;
-use secrets_server_app::{App, Wrap};
+use secrets_server_app::{App, Principal, ProjectStore as _, Wrap};
 use secrets_server_http::router;
 use secrets_store_tests::fixtures::{
     ENV, ISSUER, MASTER, MemPorts, NOW, PROJECT, Person, RecordSpec, chain, mem_app, new_project, record, secret,
-    seed_session, seed_user,
+    seed_session, seed_user, wrap,
 };
 use serde_json::{Value, json};
 
@@ -403,6 +403,36 @@ async fn only_owners_see_and_approve_a_machine_of_their_project() {
     let r = w.call(&w.as_owner, Method::GET, &page, None, None).await;
     assert_eq!((r.status, r.body["name"].as_str()), (StatusCode::OK, Some("ci")));
     assert_eq!(w.call(&w.as_owner, Method::POST, &deny, None, None).await.status, StatusCode::NO_CONTENT);
+}
+
+#[tokio::test]
+async fn a_machine_approval_gets_the_codes_of_the_project_routes() {
+    let w = world().await;
+    w.create().await;
+    let device = KeyPair::generate(&mut SeqRng(162));
+    let scope = format!("env:{PROJECT}/{ENV}:read");
+    let body = form_body(&[("scope", &scope), ("device_name", "ci"), ("data", &device_data(&device))]);
+    let r = form(&w, "/oauth/device_authorization", &device.sig, &body, Some(&w.app.nonce())).await;
+    let code = r.body["user_code"].as_str().unwrap().to_owned();
+    let page = w.call(&w.as_owner, Method::GET, &format!("/v1/auth/device/{code}"), None, None).await;
+    let id = auth_chad_core::DeviceId::parse(page.body["device"].as_str().unwrap()).unwrap();
+    let id = secrets_core::id::Id::from_bytes(id.0);
+    let log = w.app.store().log_entries(&PROJECT).await.unwrap();
+    let stale = log.get(log.len() - 2).unwrap().head().unwrap();
+    let head = log.last().unwrap().head().unwrap();
+    let grant = EntryBody::DeviceGrant {
+        device_id: id,
+        device_fpr: device.public().fingerprint(),
+        env_id: ENV,
+        access: secrets_core::log::Access::Read,
+    };
+    let wraps = [dto(&wrap(&PROJECT, &ENV, 1, Principal::Device(id), &device.public()))];
+    let path = format!("/v1/auth/device/{code}/approve");
+    let approve = |at| json!({ "app": { "kind": "machine", "entries": chain(&w.owner, &PROJECT, Some(at), vec![grant.clone()]), "wraps": wraps } });
+    let r = w.call(&w.as_owner, Method::POST, &path, Some(approve(stale)), None).await;
+    assert_eq!((r.status, r.body["error"].as_str()), (StatusCode::BAD_REQUEST, Some("integrity_error")), "{}", r.body);
+    let r = w.call(&w.as_owner, Method::POST, &path, Some(approve(head)), None).await;
+    assert_eq!(r.status, StatusCode::NO_CONTENT, "{}", r.body);
 }
 
 async fn json_post(w: &World, path: &str, body: &Value, key: Option<&SigningKey>, token: Option<&str>) -> Reply {

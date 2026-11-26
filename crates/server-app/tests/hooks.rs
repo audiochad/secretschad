@@ -142,9 +142,10 @@ fn a_user_device_gets_the_identity_envelope_in_its_approval() {
     let sealed = seal_identity_to_device(&mut SeqRng(3), &keys.public().enc, &w.bob.id, &DEVICE, &w.bob.keys).unwrap();
     let writes = || vec![Write::insert(approved(&r, &w.bob, DeviceKind::User))];
     let machine = request("machine", &keys);
-    let wrong = block_on(app.commit_approve(&who(&w.bob), &machine, Approval::User(&sealed), writes())).err();
+    let wrong =
+        block_on(app.commit_approve(&caller(w.bob.principal()), &machine, Approval::User(&sealed), writes())).err();
     assert_eq!(wrong, Some(AppError::Forbidden), "a machine gets no identity");
-    block_on(app.commit_approve(&who(&w.bob), &r, Approval::User(&sealed), writes())).unwrap();
+    block_on(app.commit_approve(&caller(w.bob.principal()), &r, Approval::User(&sealed), writes())).unwrap();
     assert_eq!(block_on(app.store().device_envelope(&DEVICE)).unwrap(), Some(sealed));
     let device = Caller { who: device_of(&w.bob, DeviceId(*DEVICE.as_bytes())), ip: None };
     let me = block_on(app.me_keys(&device)).unwrap();
@@ -184,9 +185,10 @@ fn a_machine_gets_exactly_the_grants_it_asked_for() {
     let wraps = [wrap(&PROJECT, &ENV, 1, Principal::Device(DEVICE), &keys.public())];
     let r = request(&format!("env:{PROJECT}/{ENV}:read"), &keys);
     let writes = || vec![Write::insert(approved(&r, &w.owner, DeviceKind::Machine))];
+    let from = Caller { ip: Some([192, 0, 2, 9].into()), ..caller(w.owner.principal()) };
     let commit = |r: &DeviceRequest, given: &[_]| {
         let approval = Approval::Machine { entries: given, wraps: &wraps };
-        block_on(app.commit_approve(&who(&w.owner), r, approval, writes()))
+        block_on(app.commit_approve(&from, r, approval, writes()))
     };
     let other = entries(grant(ENV, Id::from_bytes([77; 16]), Access::Read));
     assert_eq!(commit(&r, &other).err(), Some(AppError::Invalid(secrets_core::Error::Integrity)), "its own ID");
@@ -203,6 +205,9 @@ fn a_machine_gets_exactly_the_grants_it_asked_for() {
     assert_eq!(head.seq, 4);
     let machines = block_on(app.project_devices(&caller(w.owner.principal()), &PROJECT)).unwrap();
     assert_eq!(machines.len(), 1);
+    let audit = block_on(app.audit_page(&caller(w.owner.principal()), &PROJECT, None)).unwrap();
+    let newest = audit.iter().max_by_key(|(n, _)| *n).unwrap();
+    assert_eq!(newest.1.ip, from.ip, "the project audit has the address of the approval");
 }
 
 #[test]
@@ -214,12 +219,20 @@ fn revoking_a_user_device_drops_its_envelope_and_waits_for_rotations() {
     let sealed =
         seal_identity_to_device(&mut SeqRng(3), &keys.public().enc, &w.owner.id, &DEVICE, &w.owner.keys).unwrap();
     let mine = approved(&r, &w.owner, DeviceKind::User);
-    block_on(app.commit_approve(&who(&w.owner), &r, Approval::User(&sealed), vec![Write::insert(mine.clone())]))
-        .unwrap();
+    block_on(app.commit_approve(
+        &caller(w.owner.principal()),
+        &r,
+        Approval::User(&sealed),
+        vec![Write::insert(mine.clone())],
+    ))
+    .unwrap();
     let machine = Device { kind: DeviceKind::Machine, ..mine.clone() };
-    assert_eq!(block_on(app.commit_revoke(&who(&w.owner), &machine, vec![])).err(), Some(AppError::Forbidden));
-    assert_eq!(block_on(app.commit_revoke(&who(&w.bob), &mine, vec![])).err(), Some(AppError::Forbidden));
-    block_on(app.commit_revoke(&who(&w.owner), &mine, vec![])).unwrap();
+    assert_eq!(
+        block_on(app.commit_revoke(&caller(w.owner.principal()), &machine, vec![])).err(),
+        Some(AppError::Forbidden)
+    );
+    assert_eq!(block_on(app.commit_revoke(&caller(w.bob.principal()), &mine, vec![])).err(), Some(AppError::Forbidden));
+    block_on(app.commit_revoke(&caller(w.owner.principal()), &mine, vec![])).unwrap();
     assert_eq!(block_on(app.store().device_envelope(&DEVICE)).unwrap(), None);
     assert_eq!(block_on(app.store().rotation_required(&PROJECT)).unwrap(), vec![ENV]);
 }
@@ -233,11 +246,16 @@ fn undoing_a_recovery_treats_its_devices_as_revoked() {
     let sealed =
         seal_identity_to_device(&mut SeqRng(3), &keys.public().enc, &w.owner.id, &DEVICE, &w.owner.keys).unwrap();
     let mine = approved(&r, &w.owner, DeviceKind::User);
-    block_on(app.commit_approve(&who(&w.owner), &r, Approval::User(&sealed), vec![Write::insert(mine.clone())]))
-        .unwrap();
-    block_on(app.commit_undo(&who(&w.owner), &[], vec![])).unwrap();
+    block_on(app.commit_approve(
+        &caller(w.owner.principal()),
+        &r,
+        Approval::User(&sealed),
+        vec![Write::insert(mine.clone())],
+    ))
+    .unwrap();
+    block_on(app.commit_undo(&caller(w.owner.principal()), &[], vec![])).unwrap();
     assert!(block_on(app.store().device_envelope(&DEVICE)).unwrap().is_some(), "nothing revoked, nothing changes");
-    block_on(app.commit_undo(&who(&w.owner), &[mine], vec![])).unwrap();
+    block_on(app.commit_undo(&caller(w.owner.principal()), &[mine], vec![])).unwrap();
     assert_eq!(block_on(app.store().device_envelope(&DEVICE)).unwrap(), None);
     assert_eq!(block_on(app.store().rotation_required(&PROJECT)).unwrap(), vec![ENV]);
 }

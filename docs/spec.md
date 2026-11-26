@@ -718,7 +718,8 @@ The approval API used by the web app is `auth-chad`'s, with this application's r
   entries MUST be exactly one `device_grant` per requested environment, in scope order, with the request's `device_id`,
   fingerprint and access. For an unassigned request they MUST be 1 to 20 `device_grant` entries of one project, with the
   request's `device_id` and fingerprint. The server commits them, the wraps, the device and the approval in one
-  transaction.
+  transaction. A refusal of the entries or wraps has the codes of the project routes, for example `integrity_error` or
+  `wraps_mismatch`.
 - `POST {auth}/device/{user_code}/deny`.
 - A request that is no longer pending returns `404` (or `409 conflict` if it changed during the call).
 
@@ -1049,7 +1050,7 @@ written secret). It does not record the user agent: a client can send any text t
   `device_approve`, `device_deny`, `device_login` (the approved device collects its first token), `device_revoke`,
   `invite_create`, `invite_cancel`, and this application's `identity_replace`. Approve, deny and revoke rows name the
   target device (`target`, base64url). These rows belong to no project. A machine device's approval is also the
-  `device_grant` row of its project.
+  `device_grant` row of its project, with the approver's IP address.
 - **Retention:** rows 365 days, IP addresses 30 days, by default (`[audit]` in the server config). `ip_days = 0` stores no
   IP addresses.
 - `GET /v1/projects/{p}/audit` returns up to 100 rows, newest first, to owners: `{"events": […], "next": <cursor>}`. `next`
