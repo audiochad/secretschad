@@ -1,6 +1,6 @@
 ---
 name: secrets-chad
-description: Use secrets (API keys, passwords, connection strings) in a project without seeing them, with the secrets-chad CLI. Use when a program needs a secret, when a .env file should go away, when a project or environment for secrets must be set up, when a secret is missing, or when a server or CI job needs secrets.
+description: Use secrets (API keys, passwords, connection strings) in a project without seeing them, with the secrets-chad CLI. Use when a program needs a secret, when a .env file should go away, when a project or environment for secrets must be set up, when a secret is missing, when a server or CI job needs secrets, or when secrets move from AWS Secrets Manager.
 ---
 
 # secrets-chad for coding agents
@@ -11,14 +11,39 @@ a secret into the chat. Never read `.env` files. Never write a value into a file
 In your shell, `get`, `export` to the terminal and similar commands are refused (exit code 9). `run` replaces values in
 the output with their names. This protects from accidents. It is not a wall: do not work around it.
 
+## Choose a host
+
+A host is the server that keeps the secrets. Without one, every command exits 3 and lists three choices. The person
+chooses; ask them which one:
+
+| Choice | Command for the person |
+|---|---|
+| The hosted service | `secrets-chad login --host secretschad.com` |
+| The server of their team | `secrets-chad login --host <host>` |
+| Their own server | `secrets-server setup`, see `secrets-chad docs self-host` |
+
+`login` needs a person: they approve the device in the browser and type a fingerprint. You cannot log in. In your shell,
+`login` without `--host` exits 2.
+
+A computer can be logged in to several hosts. The CLI takes the host from the first of these that has one:
+
+1. `--host HOST`
+2. `SECRETS_HOST`
+3. `host` in `.secrets.toml`, which `init` writes
+4. The default host: `secrets-chad default-host` prints it, `secrets-chad default-host HOST` sets it. The first `login`
+   sets it when there is none.
+
 ## Set up a project
 
 ```sh
-secrets-chad whoami                                  # exit 3: ask the person to run `secrets-chad login`
-secrets-chad project create myapp/dev                # prints IDs, not secrets
+secrets-chad whoami                                  # exit 3: ask the person to log in, see "Choose a host"
+secrets-chad project create myapp/dev                # prints the project and environment IDs
 secrets-chad -p myapp env create prod                # if needed
-secrets-chad -e myapp/dev init                       # writes .secrets.toml: commit it, it has no secrets
+secrets-chad -e myapp/dev init                       # writes .secrets.toml: commit it
 ```
+
+`.secrets.toml` holds the host, the project ID, the environment ID and the `required` names. It never holds a secret,
+so commit it. Never put a value in it.
 
 Add the names that the program needs to `.secrets.toml`:
 
@@ -35,7 +60,29 @@ required = ["DATABASE_URL", "STRIPE_KEY", "SESSION_KEY"]
 | Is a key pair (JWT EdDSA or ES256, WireGuard) | `secrets-chad generate JWT_KEY --kind ed25519`: the public key is in `JWT_KEY_PUBLIC` |
 | Comes from a person | `secrets-chad request DATABASE_URL STRIPE_KEY`: give the person the link, it waits |
 | Is in a `.env` file | `secrets-chad import .env` without reading it, then ask before you delete the file |
+| Is in AWS Secrets Manager | `secrets-chad import --from aws:NAME`: see "Move from AWS Secrets Manager" |
 | Comes from a command | `some-command \| secrets-chad set NAME`, and nothing else reads the output |
+
+For example:
+
+```sh
+secrets-chad generate SESSION_KEY                    # stores a random value, prints no value
+```
+
+## Dry runs
+
+`--dry-run` makes every check of a command (login, permissions, names, conflicts, options), then prints the changes and
+makes none. Each line is one change: `create NAME`, `replace NAME v3 -> v4`, `delete NAME`, `write .secrets.toml`,
+`rotate myapp/prod`, `share @handle writer`. `--json` prints the plan as JSON. It never prints a value. The exit code is 0
+when the real command would pass every check that the CLI can make.
+
+```sh
+secrets-chad --dry-run import .env                   # what the import would create and replace
+secrets-chad --dry-run rotate --all
+```
+
+Dry-run every change before you make it. When the plan is large (many secrets, a rotation, a removed member), show it to
+the person and wait for their go. `login`, `machine create`, `request`, `run` and `docs --open` refuse `--dry-run` with exit 2.
 
 ## Use it
 
@@ -47,6 +94,23 @@ secrets-chad ls --json                   # names and versions
 ```
 
 In code, read the environment variable. Do not add a library for this. Do not print the environment.
+
+## Move from AWS Secrets Manager
+
+`import --from aws:` reads secrets with the `aws` CLI, which the person installed and logged in. A JSON secret gives one
+secret per key; a plain string gives one secret named after the last part of its AWS name. It prints a mapping such as
+`aws:prod/db.password -> PASSWORD v1`, and no value.
+
+```sh
+secrets-chad --dry-run import --from 'aws:myapp/prod/*' --region eu-west-1   # read AWS, print the mapping and the plan
+secrets-chad import --from aws:myapp/prod/db --rename PASSWORD=DATABASE_PASSWORD
+```
+
+When two values give one name, rename one by its source as the mapping prints it:
+`--rename aws:myapp/prod/db.password=DATABASE_PASSWORD`.
+
+`secrets-chad docs migrate` has the whole migration: find where the program reads AWS, import, switch the program to
+environment variables, replace IAM access with machine keys, and verify. Delete nothing in AWS: the person decides when.
 
 ## Servers and CI
 
@@ -69,7 +133,7 @@ is a credential: put it where the machine reads `SECRETS_DEVICE`, and never into
 |---|---|---|
 | 1 | Other, or `check` found missing names | Read the message |
 | 2 | Wrong arguments, or it needs a person | Read the message |
-| 3 | Not logged in, or the device was revoked | Ask the person to run `secrets-chad login` |
+| 3 | No host, not logged in, or the device was revoked | Ask the person to choose a host and log in |
 | 4 | Not allowed | Ask an owner of the project |
 | 5 | Not found | Check `-p`, `-e` and the name |
 | 6 | Integrity error | **Stop.** Tell the person: the server may be lying |
@@ -82,4 +146,4 @@ A person must do these: `login`, approving devices, comparing fingerprints when 
 ## More
 
 `secrets-chad docs` lists the pages of the wiki and the recipes; `secrets-chad docs <page>` prints one (for example
-`github-actions`, `machines`, `flows`). The same pages are in `docs/wiki/` and `docs/recipes/` of the repository.
+`github-actions`, `machines`, `migrate`, `flows`). The same pages are in `docs/wiki/` and `docs/recipes/` of the repository.

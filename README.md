@@ -21,6 +21,7 @@ data, the flows and the interfaces, with commands and code on each page.
 | The reasons for a decision | [docs/decisions/](docs/decisions/README.md) |
 | To work on this repository (agents too) | [AGENTS.md](AGENTS.md) |
 | To use it from a coding agent | [skills/secrets-chad](skills/secrets-chad/SKILL.md) |
+| To move secrets from AWS Secrets Manager | [Migrate](docs/recipes/migrate.md) |
 
 ```sh
 secrets-chad -e shop/prod run -- ./deploy.sh     # a program with its secrets, and no .env file

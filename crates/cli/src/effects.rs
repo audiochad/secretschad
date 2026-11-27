@@ -1,0 +1,242 @@
+use std::cell::RefCell;
+use std::path::Path;
+
+use serde_json::{Value, json};
+
+use crate::args::{Command, DeviceCommand, EnvCommand, MachineCommand, ProjectCommand};
+use crate::error::Failure;
+use crate::files;
+
+/// One change to the server or to a local file. It never holds a value.
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub enum Change {
+    Create(String),
+    Replace { name: String, from: u64 },
+    Delete(String),
+    Write(String),
+    Remove(String),
+    Rotate(String),
+    Share { handle: String, role: &'static str },
+    Unshare(String),
+    CreateProject(String),
+    CreateEnv(String),
+    RevokeDevice(String),
+    RevokeMachine(String),
+    DefaultHost(String),
+}
+
+impl Change {
+    pub fn line(&self) -> String {
+        match self {
+            Self::Create(name) => format!("create {name}"),
+            Self::Replace { name, from } => format!("replace {name} v{from} -> v{}", from + 1),
+            Self::Delete(name) => format!("delete {name}"),
+            Self::Write(path) => format!("write {path}"),
+            Self::Remove(path) => format!("remove {path}"),
+            Self::Rotate(env) => format!("rotate {env}"),
+            Self::Share { handle, role } => format!("share @{handle} {role}"),
+            Self::Unshare(handle) => format!("unshare @{handle}"),
+            Self::CreateProject(name) => format!("create project {name}"),
+            Self::CreateEnv(path) => format!("create env {path}"),
+            Self::RevokeDevice(id) => format!("revoke device {id}"),
+            Self::RevokeMachine(name) => format!("revoke machine {name}"),
+            Self::DefaultHost(host) => format!("set default-host {host}"),
+        }
+    }
+
+    pub fn json(&self) -> Value {
+        let (action, target) = match self {
+            Self::Replace { name, from } => {
+                return json!({ "action": "replace", "target": name, "from": from, "to": from + 1 });
+            }
+            Self::Share { handle, role } => {
+                return json!({ "action": "share", "target": format!("@{handle}"), "role": role });
+            }
+            Self::Create(t) => ("create", t),
+            Self::Delete(t) => ("delete", t),
+            Self::Write(t) => ("write", t),
+            Self::Remove(t) => ("remove", t),
+            Self::Rotate(t) => ("rotate", t),
+            Self::Unshare(t) => return json!({ "action": "unshare", "target": format!("@{t}") }),
+            Self::CreateProject(t) => ("create-project", t),
+            Self::CreateEnv(t) => ("create-env", t),
+            Self::RevokeDevice(t) => ("revoke-device", t),
+            Self::RevokeMachine(t) => ("revoke-machine", t),
+            Self::DefaultHost(t) => ("default-host", t),
+        };
+        json!({ "action": action, "target": target })
+    }
+}
+
+pub fn render(changes: &[Change], as_json: bool) -> String {
+    if as_json {
+        let list: Vec<Value> = changes.iter().map(Change::json).collect();
+        return format!("{}\n", json!({ "dry_run": true, "changes": list }));
+    }
+    if changes.is_empty() {
+        return "nothing to change\n".into();
+    }
+    let mut out = String::new();
+    for c in changes {
+        out.push_str(&c.line());
+        out.push('\n');
+    }
+    out
+}
+
+/// What `--dry-run` does with a command.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum DryRun {
+    /// It changes nothing: it runs as usual.
+    Reads,
+    /// It changes the server or local files: it checks everything, and prints the plan.
+    Plans,
+    /// Its effect cannot be simulated without one on the server, or outside secrets-chad.
+    Refuses(&'static str),
+}
+
+pub fn dry_run(command: &Command) -> DryRun {
+    match command {
+        Command::Login { .. } => DryRun::Refuses("login registers a device on the server"),
+        Command::Machine(MachineCommand::Create { .. }) => {
+            DryRun::Refuses("machine create registers a device on the server")
+        }
+        Command::Request { .. } => DryRun::Refuses("request waits for a person to enter values"),
+        Command::Run { .. } => DryRun::Refuses("run starts a program, and secrets-chad cannot know what it changes"),
+        Command::Docs { open: true, .. } => {
+            DryRun::Refuses("docs --open writes the wiki to a folder and opens a browser")
+        }
+        Command::Whoami
+        | Command::DefaultHost { host: None }
+        | Command::Activity { .. }
+        | Command::Project(ProjectCommand::Ls)
+        | Command::Env(EnvCommand::Ls)
+        | Command::Ls
+        | Command::Get { .. }
+        | Command::Check { .. }
+        | Command::Agent
+        | Command::Docs { .. }
+        | Command::Export { out: None, .. }
+        | Command::Approve { .. }
+        | Command::Machine(MachineCommand::Ls)
+        | Command::Device(DeviceCommand::Ls)
+        | Command::Doctor
+        | Command::Audit { .. }
+        | Command::Verify => DryRun::Reads,
+        Command::Logout { .. }
+        | Command::DefaultHost { host: Some(_) }
+        | Command::Init
+        | Command::Project(ProjectCommand::Create { .. })
+        | Command::Env(EnvCommand::Create { .. })
+        | Command::Set { .. }
+        | Command::Generate { .. }
+        | Command::Rm { .. }
+        | Command::Import { .. }
+        | Command::Export { out: Some(_), .. }
+        | Command::Share { .. }
+        | Command::Unshare { .. }
+        | Command::Rotate { .. }
+        | Command::Machine(MachineCommand::Revoke { .. })
+        | Command::Device(DeviceCommand::Revoke { .. }) => DryRun::Plans,
+    }
+}
+
+/// The one way to change the server or a local file. With `--dry-run`, it records each change and makes none.
+pub struct Effects {
+    dry: bool,
+    planned: RefCell<Vec<Change>>,
+}
+
+impl Effects {
+    pub const fn new(dry: bool) -> Self {
+        Self { dry, planned: RefCell::new(Vec::new()) }
+    }
+
+    pub const fn dry(&self) -> bool {
+        self.dry
+    }
+
+    /// Records these changes. True when they must be made.
+    pub fn allow(&self, changes: impl IntoIterator<Item = Change>) -> bool {
+        if self.dry {
+            self.planned.borrow_mut().extend(changes);
+        }
+        !self.dry
+    }
+
+    pub fn planned(&self) -> Vec<Change> {
+        self.planned.borrow().clone()
+    }
+
+    /// Writes a file: readable only by its owner when `private`.
+    pub fn write(&self, path: &Path, text: &[u8], private: bool) -> Result<(), Failure> {
+        if !self.allow([Change::Write(path.display().to_string())]) {
+            return Ok(());
+        }
+        if private {
+            files::write_private(path, text)
+        } else {
+            std::fs::write(path, text).map_err(|_| Failure::new(1, format!("cannot write {}", path.display())))
+        }
+    }
+
+    pub fn remove(&self, path: &Path) -> Result<(), Failure> {
+        if !self.allow([Change::Remove(path.display().to_string())]) {
+            return Ok(());
+        }
+        match std::fs::remove_file(path) {
+            Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
+                Err(Failure::new(1, format!("cannot delete {}", path.display())))
+            }
+            _ => Ok(()),
+        }
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn lines_name_every_change() {
+        let changes = [
+            Change::Create("DATABASE_URL".into()),
+            Change::Replace { name: "SESSION_KEY".into(), from: 3 },
+            Change::Delete("OLD_NAME".into()),
+            Change::Write(".secrets.toml".into()),
+            Change::Rotate("shop/prod".into()),
+            Change::Share { handle: "bob".into(), role: "writer" },
+        ];
+        assert_eq!(
+            render(&changes, false),
+            "create DATABASE_URL\nreplace SESSION_KEY v3 -> v4\ndelete OLD_NAME\nwrite .secrets.toml\nrotate shop/prod\n\
+             share @bob writer\n"
+        );
+        assert_eq!(render(&[], false), "nothing to change\n");
+        let body: Value = serde_json::from_str(&render(&changes[1..2], true)).unwrap();
+        assert_eq!(
+            body,
+            json!({ "dry_run": true, "changes": [{ "action": "replace", "target": "SESSION_KEY", "from": 3, "to": 4 }] })
+        );
+    }
+
+    #[test]
+    fn a_dry_run_makes_nothing() {
+        let dir = std::env::temp_dir().join(format!("secrets-cli-effects-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("f");
+        let dry = Effects::new(true);
+        dry.write(&path, b"x", true).unwrap();
+        dry.remove(&path).unwrap();
+        assert!(!path.exists());
+        let shown = path.display().to_string();
+        assert_eq!(dry.planned(), [Change::Write(shown.clone()), Change::Remove(shown)]);
+        let real = Effects::new(false);
+        real.write(&path, b"x", false).unwrap();
+        assert!(path.exists() && real.planned().is_empty());
+        real.remove(&path).unwrap();
+        assert!(!path.exists());
+        std::fs::remove_dir_all(&dir).ok();
+    }
+}
