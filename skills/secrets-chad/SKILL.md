@@ -82,7 +82,7 @@ secrets-chad --dry-run rotate --all
 ```
 
 Dry-run every change before you make it. When the plan is large (many secrets, a rotation, a removed member), show it to
-the person and wait for their go. `login`, `machine create`, `request` and `run` refuse `--dry-run` with exit 2.
+the person and wait for their go. `login`, `machine create`, `request`, `run` and `docs --open` refuse `--dry-run` with exit 2.
 
 ## Use it
 
@@ -105,6 +105,9 @@ secret per key; a plain string gives one secret named after the last part of its
 secrets-chad --dry-run import --from 'aws:myapp/prod/*' --region eu-west-1   # read AWS, print the mapping and the plan
 secrets-chad import --from aws:myapp/prod/db --rename PASSWORD=DATABASE_PASSWORD
 ```
+
+When two values give one name, rename one by its source as the mapping prints it:
+`--rename aws:myapp/prod/db.password=DATABASE_PASSWORD`.
 
 `secrets-chad docs migrate` has the whole migration: find where the program reads AWS, import, switch the program to
 environment variables, replace IAM access with machine keys, and verify. Delete nothing in AWS: the person decides when.

@@ -117,7 +117,13 @@ pub fn list(aws: &impl Aws, prefix: &str, options: &Options<'_>) -> Result<Vec<S
     let filter = format!("--filters=Key=name,Values={prefix}");
     let mut names = Vec::new();
     let mut token: Option<String> = None;
-    for _ in 0..MAX_PAGES {
+    for page in 0.. {
+        if page == MAX_PAGES {
+            return Err(Failure::new(
+                1,
+                format!("aws gave more than {MAX_PAGES} pages of secrets: use a longer prefix"),
+            ));
+        }
         let start = token.as_ref().map(|t| format!("--starting-token={t}"));
         let mut args = vec!["secretsmanager", "list-secrets", filter.as_str()];
         args.extend(start.as_deref());
@@ -197,6 +203,8 @@ impl<'de> Deserialize<'de> for Field {
 
 #[derive(Deserialize)]
 struct Fetched {
+    #[serde(rename = "Name")]
+    name: String,
     #[serde(rename = "SecretString")]
     string: Option<Field>,
 }
@@ -218,11 +226,13 @@ pub fn name_of(text: &str) -> String {
     out
 }
 
-/// The values of one AWS secret. `refused` gets the sources that cannot be imported: binary values, and JSON values
-/// that are not strings.
-pub fn items(name: &str, out: &str, refused: &mut Vec<String>) -> Result<Vec<Item>> {
+/// The values of one AWS secret, named after the `Name` in the answer: an ARN or a typed ID can differ from it.
+/// `refused` gets the sources that cannot be imported: binary values, empty JSON objects, and JSON values that are not
+/// strings.
+pub fn items(id: &str, out: &str, refused: &mut Vec<String>) -> Result<Vec<Item>> {
     let fetched: Fetched = serde_json::from_str(out)
-        .map_err(|_| Failure::new(1, format!("aws gave an answer for {name} that is not a secret")))?;
+        .map_err(|_| Failure::new(1, format!("aws gave an answer for {id} that is not a secret")))?;
+    let name = fetched.name.as_str();
     let Some(Field::Text(text)) = fetched.string else {
         refused.push(format!("aws:{name}"));
         return Ok(Vec::new());
@@ -236,6 +246,9 @@ pub fn items(name: &str, out: &str, refused: &mut Vec<String>) -> Result<Vec<Ite
         let last = name.rsplit('/').next().unwrap_or(name);
         return Ok(vec![Item { source: format!("aws:{name}"), name: name_of(last), value: text }]);
     };
+    if object.is_empty() {
+        refused.push(format!("aws:{name} (an empty JSON object)"));
+    }
     let mut out = Vec::with_capacity(object.len());
     for (key, field) in object {
         let source = format!("aws:{name}.{key}");
@@ -247,38 +260,47 @@ pub fn items(name: &str, out: &str, refused: &mut Vec<String>) -> Result<Vec<Ite
     Ok(out)
 }
 
-/// `OLD=NEW` pairs, where OLD is a name that the import makes.
+/// `OLD=NEW` pairs. OLD is a name that the import makes, or a source as the mapping prints it (`aws:NAME`,
+/// `aws:NAME.KEY`). Two renames of one OLD are refused.
 pub fn renames(pairs: &[String]) -> Result<Vec<(&str, &str)>> {
-    pairs
-        .iter()
-        .map(|p| {
-            let (old, new) = p.split_once('=').ok_or_else(|| Failure::new(2, "--rename takes OLD=NEW"))?;
-            validate_name(new).map_err(|_| Failure::new(2, format!("{new} is not a valid name")))?;
-            Ok((old, new))
-        })
-        .collect()
+    let mut out: Vec<(&str, &str)> = Vec::with_capacity(pairs.len());
+    for p in pairs {
+        let (old, new) = p.rsplit_once('=').ok_or_else(|| Failure::new(2, "--rename takes OLD=NEW"))?;
+        validate_name(new).map_err(|_| Failure::new(2, format!("{new} is not a valid name")))?;
+        if out.iter().any(|(o, _)| *o == old) {
+            return Err(Failure::new(2, format!("--rename {old} is given twice")));
+        }
+        out.push((old, new));
+    }
+    Ok(out)
 }
 
-/// Applies the renames, and refuses invalid names, renames of names that the import does not make, and two values
-/// with one name.
+/// Applies the renames in one pass to the names that the import makes: a rename of the source first, then of the name.
+/// Refuses a rename that matches nothing, invalid names, and two values with one name.
 pub fn rename(items: &mut [Item], renames: &[(&str, &str)]) -> Result<()> {
-    for (old, new) in renames {
-        let found = items.iter_mut().filter(|i| i.name == *old).fold(0, |n, i| {
-            i.name = (*new).into();
-            n + 1
-        });
-        if found == 0 {
-            return Err(Failure::new(2, format!("--rename {old}: the import makes no secret with this name")));
+    if let Some((old, _)) = renames.iter().find(|(old, _)| !items.iter().any(|i| i.source == *old || i.name == *old)) {
+        return Err(Failure::new(2, format!("--rename {old}: the import makes no secret with this source or name")));
+    }
+    let find = |key: &str| renames.iter().find(|(old, _)| *old == key).map(|(_, new)| *new);
+    for item in items.iter_mut() {
+        if let Some(new) = find(&item.source).or_else(|| find(&item.name)) {
+            item.name = new.into();
         }
     }
     for item in items.iter() {
         validate_name(&item.name).map_err(|_| {
-            Failure::new(2, format!("{} gives the invalid name {}: use --rename", item.source, item.name))
+            Failure::new(
+                2,
+                format!("{} gives the invalid name {}: use --rename {}=NEW", item.source, item.name, item.source),
+            )
         })?;
         if let Some(other) = items.iter().find(|o| o.name == item.name && o.source != item.source) {
             return Err(Failure::new(
                 2,
-                format!("{} and {} both give {}: use --rename", item.source, other.source, item.name),
+                format!(
+                    "{} and {} both give {}: use --rename {}=NEW",
+                    item.source, other.source, item.name, other.source
+                ),
             ));
         }
     }
@@ -306,8 +328,8 @@ pub fn read(aws: &impl Aws, from: Source<'_>, options: &Options<'_>) -> Result<V
         return Err(Failure::new(
             2,
             format!(
-                "these are binary, or JSON values that are not strings, and secrets-chad imports text: {}. Nothing was \
-                 written.",
+                "these cannot be imported (binary, an empty JSON object, or JSON values that are not strings): {}. \
+                 Nothing was written.",
                 refused.join(", ")
             ),
         ));
@@ -381,16 +403,49 @@ mod tests {
     fn renames_and_collisions() {
         let item =
             |source: &str, name: &str| Item { source: source.into(), name: name.into(), value: Zeroizing::default() };
-        let mut list = vec![item("aws:a/key", "KEY"), item("aws:b/key", "KEY")];
-        assert!(rename(&mut list, &[]).unwrap_err().message.contains("both give KEY"));
+        let two = || vec![item("aws:a/key", "KEY"), item("aws:b/key", "KEY")];
+        let e = rename(&mut two(), &[]).unwrap_err();
+        assert!(e.message.contains("both give KEY") && e.message.contains("--rename aws:"), "{}", e.message);
         let pairs = vec!["KEY=OTHER".to_owned()];
-        assert!(rename(&mut list, &renames(&pairs).unwrap()).is_err(), "a rename of a name applies to every source");
-        let mut list = vec![item("aws:a/key", "KEY"), item("aws:b/token", "TOKEN")];
-        rename(&mut list, &[("KEY", "A_KEY")]).unwrap();
-        assert_eq!(list[0].name, "A_KEY");
+        assert!(rename(&mut two(), &renames(&pairs).unwrap()).is_err(), "a rename of a name applies to every source");
+        let mut list = two();
+        let pairs = vec!["aws:b/key=B_KEY".to_owned(), "KEY=A_KEY".to_owned()];
+        rename(&mut list, &renames(&pairs).unwrap()).unwrap();
+        assert_eq!((list[0].name.as_str(), list[1].name.as_str()), ("A_KEY", "B_KEY"), "the source first");
+        let mut list = vec![item("aws:a/x", "A"), item("aws:b/x", "B")];
+        rename(&mut list, &[("A", "B"), ("B", "C")]).unwrap();
+        assert_eq!((list[0].name.as_str(), list[1].name.as_str()), ("B", "C"), "renames do not chain");
         assert_eq!(rename(&mut list, &[("NOPE", "X")]).unwrap_err().code, 2);
         assert_eq!(renames(&["KEY".to_owned()]).unwrap_err().code, 2);
         assert_eq!(renames(&["KEY=1X".to_owned()]).unwrap_err().code, 2);
+        assert_eq!(renames(&["A=B".to_owned(), "A=C".to_owned()]).unwrap_err().code, 2);
+    }
+
+    #[test]
+    fn names_come_from_the_answer() {
+        let mut refused = Vec::new();
+        let arn = "arn:aws:secretsmanager:eu-west-1:111122223333:secret:prod/db-AbCdEf";
+        let out = r#"{"Name":"prod/db","SecretString":"secret-1"}"#;
+        let got = items(arn, out, &mut refused).unwrap();
+        assert_eq!((got[0].source.as_str(), got[0].name.as_str()), ("aws:prod/db", "DB"));
+        items("e", r#"{"Name":"e","SecretString":"{}"}"#, &mut refused).unwrap();
+        assert_eq!(refused, ["aws:e (an empty JSON object)"]);
+    }
+
+    struct Endless(RefCell<usize>);
+
+    impl Aws for Endless {
+        fn run(&self, _: &[&str]) -> Option<Ran> {
+            let n = self.0.replace_with(|n| *n + 1);
+            let out = format!(r#"{{"SecretList":[],"NextToken":"t{n}"}}"#);
+            Some(Ran { ok: true, out: Zeroizing::new(out), err: String::new() })
+        }
+    }
+
+    #[test]
+    fn too_many_pages_is_an_error() {
+        let e = list(&Endless(RefCell::new(0)), "p/", &NONE).unwrap_err();
+        assert!(e.code == 1 && e.message.contains("1000 pages"), "{}", e.message);
     }
 
     #[test]
