@@ -147,7 +147,7 @@ async function screens(page) {
   await page.click("#save-secret"); await page.has("#add-secret"); await page.idle();
   assert.deepEqual(read("HOSTS"), { name: "HOSTS", type: "list", value: ["a.example.com", "b \"quoted\""] }, "the CLI reads a list");
   assert.ok((await page.text(await page.mark("#secrets", "HOSTS"))).includes("List"), "the row shows the type");
-  assert.equal(cli(["-p", "web-made", "-e", "dev", "set", "HOSTS", "--list"], "x.example.com\ny.example.com\n").code, 0);
+  assert.equal(cli(["-p", "web-made", "-e", "dev", "set", "HOSTS", "--type", "list"], "x.example.com\ny.example.com\n").code, 0);
   await page.js("location.reload()"); await sleep(300); await page.has("#secrets li"); await page.idle();
   row = await page.mark("#secrets", "HOSTS"); await page.click(row + ".edit"); await page.has("#list-items .list-text");
   assert.deepEqual(await items(), ["x.example.com", "y.example.com"]);
@@ -160,7 +160,7 @@ async function screens(page) {
   assert.match(await page.text("#secret-invalid"), /not valid JSON/); assert.ok(await page.js(`!!document.querySelector("#save-secret")`), "the editor stays open");
   await page.type("#secret-value", "{\"region\": \"eu\", \"retries\": [1, 2]}"); await page.click("#save-secret"); await page.has("#add-secret"); await page.idle();
   assert.deepEqual(read("CONF"), { name: "CONF", type: "json", value: { region: "eu", retries: [1, 2] } }, "the CLI reads a JSON value");
-  assert.equal(cli(["-p", "web-made", "-e", "dev", "set", "CONF", "--json"], "[true, 3]").code, 0);
+  assert.equal(cli(["-p", "web-made", "-e", "dev", "set", "CONF", "--type", "json"], "[true, 3]").code, 0);
   await page.js("location.reload()"); await sleep(300); await page.has("#secrets li"); await page.idle();
   row = await page.mark("#secrets", "CONF"); assert.ok((await page.text(row + ".name")).includes("JSON"));
   await page.click(row + ".edit"); assert.equal(await page.js(`document.querySelector("#secret-type").value`), "json");

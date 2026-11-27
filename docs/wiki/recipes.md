@@ -29,7 +29,7 @@ Each recipe shows the commands for one task. Find the task in the table, copy th
 | See the changes of a command before you make them | `secrets-chad --dry-run COMMAND` (`--json` for scripts) |
 | See who is logged in | `secrets-chad whoami` |
 | List names, versions and types | `secrets-chad ls` (`--json` for scripts) |
-| Store a list or a JSON value | `secrets-chad set NAME --list` (one item per line on stdin), `secrets-chad set NAME --json` |
+| Store a list or a JSON value | `secrets-chad set NAME --type list` (one item per line on stdin), `secrets-chad set NAME --type json` |
 | Read one value with its type | `secrets-chad get NAME --json` |
 | Run with secrets | `secrets-chad run -- CMD` |
 | Write a file | `secrets-chad export --format env\|json\|docker --out FILE [--merge]` |

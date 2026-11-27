@@ -1199,9 +1199,9 @@ project. The environment variables `SECRETS_PROJECT` and
 | `secrets-chad init` | Write `.secrets.toml` for the project and environment of `-p` and `-e` (an interactive choice is **planned**). |
 | `secrets-chad ls` | Names, versions, time and type. With `--json`: `name`, `type`, `version`, `changed`. |
 | `secrets-chad get NAME` | Print the value to stdout (no trailing newline added when stdout is not a TTY). A `list` or `json` value prints as its JSON text. With `--json`: `{"name":…,"type":…,"value":…}`, where the value of a `list` or `json` is the JSON array or value itself and a `string` is a JSON string. |
-| `secrets-chad set NAME` | Read a `string` value from a hidden prompt, or from stdin when stdin is not a TTY. `secrets-chad set NAME=VALUE` is refused (values in argv leak to shell history and `ps`), unless `--allow-argv` (**planned**). |
-| `secrets-chad set NAME --list` | Read one item per line from stdin and store a `list` of strings. The final newline and a `\r` at the end of a line are removed. An empty line is refused with its line number; empty stdin gives `[]`. |
-| `secrets-chad set NAME --json` | Read a JSON value from stdin, validate it and store a `json` value as written (without the final newline). `--json` with `--dry-run` also prints the plan as JSON. |
+| `secrets-chad set NAME [--type string\|list\|json]` | Read a value of the type (default `string`). A `string` comes from a hidden prompt, or from stdin when stdin is not a TTY. `secrets-chad set NAME=VALUE` is refused (values in argv leak to shell history and `ps`), unless `--allow-argv` (**planned**). |
+| `secrets-chad set NAME --type list` | Read one item per line from stdin (not a TTY) and store a `list` of strings. The final newline and a `\r` at the end of a line are removed. An empty line is refused with its line number; empty stdin gives `[]`. |
+| `secrets-chad set NAME --type json` | Read a JSON value from stdin (not a TTY), validate it and store a `json` value as written (without the final newline). |
 | `secrets-chad rm NAME` | Delete (tombstone). |
 | `secrets-chad history NAME` (**planned**) | Versions, writers, times. `--show` decrypts. |
 | `secrets-chad import FILE [--format env\|json] [--overwrite]` | Write all keys from a file in one atomic request. Without `--overwrite`, existing names are skipped and listed. A JSON file follows [JSON values](#json-values), and takes `--rename`, `--separator` and `--whole`. |
@@ -1387,7 +1387,7 @@ bias by rejection sampling.
 ### 11.9 Output and exit codes
 
 - Human output by default; `--json` gives machine-readable output for `ls`, `get`, `check`, `project ls`, `env ls`,
-  `import --from` and `--dry-run` plans (other commands: **planned**). For `set`, `--json` means a `json` value.
+  `import --from` and `--dry-run` plans (other commands: **planned**).
 - Exit codes: `0` success, `1` generic error, `2` usage error, `3` no host, not logged in or device revoked, `4` permission
   denied, `5` not found, `6` integrity error (verification failed, possible rollback or fork), `7` network or server
   error, `8` rotation required (writes refused).
