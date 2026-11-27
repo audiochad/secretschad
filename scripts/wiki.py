@@ -26,7 +26,7 @@ REPO = "https://github.com/audiochad/secrets/blob/main"
 MERMAID_CLI = "@mermaid-js/mermaid-cli@12.2.0"
 STAGED = ["docs"]
 SKIPPED = ["test-vectors"]
-TITLE = "secrets"
+TITLE = "secretschad"
 SNIPPETS = ROOT / "crates" / "server-app" / "src" / "lib.rs"
 
 THEME = "docs/wiki/theme"
@@ -99,13 +99,14 @@ def mermaid_config(mode):
     }
     css = (f"{SHAPES} {{ stroke-width: 2px !important; }} "
            f".node rect, .node path, rect.actor, .note, .er.entityBox {{ filter: drop-shadow(3px 3px 0 {black}); }} "
-           f".cluster rect {{ stroke-width: 2px !important; stroke-dasharray: 0; }}")
+           f".cluster rect {{ stroke-width: 2px !important; stroke-dasharray: 0; }} "
+           f".node .label text, .node .label tspan {{ fill: {black} !important; }}")
     return {"theme": "base", "themeVariables": variables, "themeCSS": css, "htmlLabels": False,
             "flowchart": {"curve": "linear", "htmlLabels": False}}
 
 
 def render(source, chrome, mode):
-    digest = hashlib.sha256((mode + source).encode()).hexdigest()[:16]
+    digest = hashlib.sha256((json.dumps(mermaid_config(mode)) + source).encode()).hexdigest()[:16]
     out = PICTURES / f"{digest}.svg"
     if not out.exists():
         PICTURES.mkdir(parents=True, exist_ok=True)

@@ -1,10 +1,10 @@
 # Interfaces
 
-> **Summary:** the traits where the parts of secrets meet: the server's ports, the hooks into auth-chad, the client's transport, and the CLI's adapters.\
+> **Summary:** the traits where the parts of secretschad meet: the server's ports, the hooks into auth-chad, the client's transport, and the CLI's adapters.\
 > **Key terms:** port, Ports, Store, ProjectStore, Random, AuditBuffer, Rules, Hooks, Http, KeyDirectory, Gh, Opener.\
 > **Related:** [Map](map.md) · [Data](data.md) · [AGENTS.md](../../AGENTS.md)
 
-Every side effect in secrets is a trait that the caller injects, used through generic parameters. On the server, the
+Every side effect in secretschad is a trait that the caller injects, used through generic parameters. On the server, the
 use cases in `App<P: Ports>` name four ports: a store, a clock, a random source and an audit buffer. The stores and the
 test fakes implement them. auth-chad's account API calls back into this application through its `Hooks` trait, which
 `Rules` implements. Clients reach the server through auth-chad's `Http` trait, so the same client code runs in the CLI
@@ -88,7 +88,7 @@ impl Ports for TestPorts {
 `Rules<P>` in `crates/server-http/src/auth.rs` implements auth-chad's `Hooks`. auth-chad decides the account step;
 `Rules` adds this application's checks and rows to the same transaction.
 
-| Hook | What secrets does there |
+| Hook | What secretschad does there |
 |---|---|
 | `commit_signup` | Reads the identity public keys from the signup's `app` field and stores the profile with auth-chad's writes |
 | `valid_names` | Handle `^[a-z0-9_-]{3,32}$` and a display name |

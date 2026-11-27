@@ -1,6 +1,6 @@
 # 003 One process per database
 
-> **Summary:** why secrets runs one server process per database and leaves high availability to the database and the operator.\
+> **Summary:** why secretschad runs one server process per database and leaves high availability to the database and the operator.\
 > **Key terms:** SQLite, PostgreSQL, writer connection, rate limit, audit buffer, high availability.\
 > **Related:** [Operation](../wiki/operation.md#why-one-process) · [Spec §1](../spec.md#non-goals-v1)
 
@@ -15,7 +15,7 @@
 
 ## Why
 
-- A secrets server has little traffic: a deploy or a CI job reads one environment in one request.
+- A secretschad server has little traffic: a deploy or a CI job reads one environment in one request.
 - One process keeps the server small and its failure modes few. Backups of one SQLite file are simple.
 - Clients detect a server that lies or rolls back; availability is the only property that a second process would add.
 

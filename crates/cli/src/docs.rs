@@ -76,7 +76,7 @@ mod tests {
             assert!(text.contains(name), "{name}");
             assert!(!page(name).unwrap().is_empty(), "{name}");
         }
-        assert!(text.contains("the model behind secrets"), "summaries come from the header");
+        assert!(text.contains("the model behind secretschad"), "summaries come from the header");
         assert_eq!(page("nothing").unwrap_err().code, 5);
     }
 }

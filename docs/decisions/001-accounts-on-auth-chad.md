@@ -1,6 +1,6 @@
 # 001 Accounts on auth-chad
 
-> **Summary:** why secrets uses auth-chad's account API for passkeys, sessions, devices and recovery, and what stays in secrets.\
+> **Summary:** why secretschad uses auth-chad's account API for passkeys, sessions, devices and recovery, and what stays in secretschad.\
 > **Key terms:** auth-chad, account API, hook, e2ee mode, recovery verifier, auth_path.\
 > **Related:** [Interfaces](../wiki/interfaces.md#hooks-into-auth-chad) · [Flows](../wiki/flows.md)
 
@@ -8,7 +8,7 @@
 
 ## Decided
 
-- **The account API is auth-chad's**, mounted at `/v1/auth` (the server's `auth_path`, configurable). secrets' own
+- **The account API is auth-chad's**, mounted at `/v1/auth` (the server's `auth_path`, configurable). secretschad's own
   account routes are gone.
 - **auth-chad's formats.** IDs in the account API are base64url, and errors on every route are `{"error": code}`. The
   web app and the CLI changed in one release (`v0.1.0-alpha.2`).
@@ -18,12 +18,12 @@
   device scopes and kinds, machine grants at approval, rotation marks at revocation and at undo.
 - **Admin invites from the host only.** The `invite_data` hook refuses an admin flag from the API; the server's
   `admin invite --admin` command makes admins.
-- **Rate limits.** auth-chad's shared limits count account calls (`auth_per_minute`, default 20). secrets keeps its own
+- **Rate limits.** auth-chad's shared limits count account calls (`auth_per_minute`, default 20). secretschad keeps its own
   write limit for project routes (`writes_per_minute`, 600).
 - **Extra functions used:** the session list (end one, end all), recovery status with the hold, and recovery undo. The
   device approval page shows the requesting address.
 
-## What stays in secrets
+## What stays in secretschad
 
 Projects, environments and their logs; the profile, user lookup and people routes; identity key replacement; machine
 grants and the choice of machines at a member's removal; discovery, the request log and body limits.
@@ -35,7 +35,7 @@ grants and the choice of machines at a member's removal; discovery, the request 
 | Recovery by email or by an owner | It gives a login without the identity key, which nobody else can restore |
 | View as a user | It conflicts with end-to-end encryption |
 | API keys | Every client is key-bound; a device key does the same without a copyable secret |
-| Mail recovery, external login, tenants, places | No use in secrets |
+| Mail recovery, external login, tenants, places | No use in secretschad |
 
 ## Not now
 
