@@ -1,6 +1,6 @@
 use auth_chad_core::rows::Used;
 use auth_chad_core::{Row, Write};
-use secrets_core::id::{Id, Project};
+use secrets_core::id::{Id, Project, User};
 use secrets_core::log::{EntryBody, RotateReason};
 use secrets_core::ports::UnixTime;
 use secrets_core::record::{Record, Writer};
@@ -363,6 +363,34 @@ pub async fn concurrent_commits_one_wins<S: Store>(store: S) {
     assert_eq!(store.log_entries(&PROJECT).await.unwrap().len(), 4);
 }
 
+async fn counted<S: Store>(store: &S, c: Commit<'_>, user: &Id<User>, seen: usize) -> Result<(), StoreError> {
+    store.commit(Batch { projects: &[c], projects_seen: Some((user, seen)), ..Batch::default() }).await
+}
+
+/// Two new projects that counted the same projects of the user: one commits.
+pub async fn counted_projects_one_wins<S: Store>(store: S) {
+    let owner = Person::new(1);
+    let jane = profile(1);
+    store.put_keys(&owner.public()).await.unwrap();
+    store.commit(Batch { new_profile: Some(&jane), ..Batch::default() }).await.unwrap();
+    let access = [AccessChange { principal: owner.principal(), visible: true }];
+    let ids = [PROJECT, OTHER, Id::from_bytes([12; 16])];
+    let made: Vec<_> = ids.iter().map(|p| new_project(&owner, p)).collect();
+    let c: Vec<Commit<'_>> = ids
+        .iter()
+        .zip(&made)
+        .map(|(p, (entries, wraps))| Commit { entries, wraps, access: &access, ..Commit::new(p, 0) })
+        .collect();
+    let guarded = |c, seen| counted(&store, c, &jane.user, seen);
+    let (a, b) = crate::join(guarded(c[0], 0), guarded(c[1], 0)).await;
+    assert_eq!([a, b].iter().filter(|r| r.is_ok()).count(), 1, "{a:?} {b:?}");
+    assert!([a, b].contains(&Err(StoreError::Conflict(Conflict::Projects))));
+    assert_eq!(store.projects_for(&owner.principal()).await.unwrap().len(), 1);
+    assert_eq!(guarded(c[2], 0).await, Err(StoreError::Conflict(Conflict::Projects)));
+    guarded(c[2], 1).await.unwrap();
+    assert_eq!(store.projects_for(&owner.principal()).await.unwrap().len(), 2);
+}
+
 fn mark(n: u8) -> Used {
     Used { hash: [n; 32], expires: auth_chad_core::UnixTime(1000) }
 }
@@ -589,6 +617,7 @@ macro_rules! conformance {
             wraps_filter_by_recipient_and_env,
             projects_are_isolated,
             concurrent_commits_one_wins,
+            counted_projects_one_wins,
             project_index,
             batches_are_atomic,
             flags_stop_writes_until_a_rotation,

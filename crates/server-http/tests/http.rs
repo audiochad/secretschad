@@ -14,11 +14,11 @@ use secrets_core::keys::SigningKey;
 use secrets_core::log::{EntryBody, SignedEntry};
 use secrets_core::record::{Record, Writer};
 use secrets_core::testing::SeqRng;
-use secrets_server_app::{App, Principal, ProjectStore as _, Wrap};
+use secrets_server_app::{App, CreateProjects, KeyStore as _, Limits, Principal, ProjectStore as _, Wrap};
 use secrets_server_http::router;
 use secrets_store_tests::fixtures::{
-    ENV, ISSUER, MASTER, MemPorts, NOW, PROJECT, Person, RecordSpec, chain, mem_app, new_project, record, secret,
-    seed_session, seed_user, wrap,
+    DEVICE, ENV, ISSUER, MASTER, MemPorts, NOW, PROJECT, Person, RecordSpec, chain, device_keys, limited_app,
+    new_project, nth_project, record, secret, seed_session, seed_user, wrap,
 };
 use serde_json::{Value, json};
 
@@ -50,7 +50,11 @@ fn dpop(seed: u8, key: &SigningKey, method: &str, path: &str, token: Option<&str
 }
 
 async fn world() -> World {
-    let m = mem_app();
+    world_with(Limits::default()).await
+}
+
+async fn world_with(limits: Limits) -> World {
+    let m = limited_app(limits);
     let owner = Person::new(1);
     let outsider = Person::new(2);
     let as_owner = Client { token: "sat_owner".into(), key: SigningKey::from_seed(&[50; 32]) };
@@ -433,6 +437,62 @@ async fn a_machine_approval_gets_the_codes_of_the_project_routes() {
     assert_eq!((r.status, r.body["error"].as_str()), (StatusCode::BAD_REQUEST, Some("integrity_error")), "{}", r.body);
     let r = w.call(&w.as_owner, Method::POST, &path, Some(approve(head)), None).await;
     assert_eq!(r.status, StatusCode::NO_CONTENT, "{}", r.body);
+}
+
+#[tokio::test]
+async fn refusals_of_the_limits() {
+    let w = world_with(Limits { create_projects: CreateProjects::Admins, ..Limits::default() }).await;
+    let r = w.create().await;
+    assert_eq!((r.status, &r.body), (StatusCode::FORBIDDEN, &json!({ "error": "projects_admins_only" })));
+    let r = w.call(&w.as_owner, Method::GET, "/v1/me", None, None).await;
+    let none = json!({ "create_projects": false, "projects_per_account": 0, "envs_per_project": 0,
+        "members_per_project": 0, "machines_per_project": 0 });
+    assert_eq!((r.body["admin"].as_bool(), &r.body["limits"]), (Some(false), &none));
+
+    let w = world_with(Limits { projects_per_account: 1, machines_per_project: 1, ..Limits::default() }).await;
+    let r = w.call(&w.as_owner, Method::GET, "/v1/me", None, None).await;
+    assert_eq!(
+        (r.body["limits"]["create_projects"].as_bool(), r.body["limits"]["projects_per_account"].as_u64()),
+        (Some(true), Some(1))
+    );
+    assert_eq!(w.create().await.status, StatusCode::CREATED);
+    let (_, entries, wraps) = nth_project(&w.owner, 1);
+    let body = CreateProjectRequest { entries, wraps: wraps.iter().map(dto).collect() };
+    let r = w.call(&w.as_owner, Method::POST, "/v1/projects", Some(serde_json::to_value(body).unwrap()), None).await;
+    let full = json!({ "error": "limit_reached", "limit": "projects_per_account", "max": 1 });
+    assert_eq!((r.status, &r.body), (StatusCode::FORBIDDEN, &full));
+
+    let ci = device_keys().public();
+    w.app.store().put_keys(&ci).await.unwrap();
+    let head = w.app.store().log_entries(&PROJECT).await.unwrap().last().unwrap().head().unwrap();
+    let grant = EntryBody::DeviceGrant {
+        device_id: DEVICE,
+        device_fpr: ci.fingerprint(),
+        env_id: ENV,
+        access: secrets_core::log::Access::Read,
+    };
+    let first = chain(&w.owner, &PROJECT, Some(head), vec![grant]);
+    let ci_wrap = wrap(&PROJECT, &ENV, 1, Principal::Device(DEVICE), &ci);
+    w.app.append_log(&w.owner.principal(), &PROJECT, head.seq, &first, &[ci_wrap], &[]).await.unwrap();
+    let device = KeyPair::generate(&mut SeqRng(163));
+    let scope = format!("env:{PROJECT}/{ENV}:read");
+    let body = form_body(&[("scope", &scope), ("device_name", "ci"), ("data", &device_data(&device))]);
+    let r = form(&w, "/oauth/device_authorization", &device.sig, &body, Some(&w.app.nonce())).await;
+    let code = r.body["user_code"].as_str().unwrap().to_owned();
+    let page = w.call(&w.as_owner, Method::GET, &format!("/v1/auth/device/{code}"), None, None).await;
+    let id = auth_chad_core::DeviceId::parse(page.body["device"].as_str().unwrap()).unwrap();
+    let id = secrets_core::id::Id::from_bytes(id.0);
+    let head = first.last().unwrap().head().unwrap();
+    let grant = EntryBody::DeviceGrant {
+        device_id: id,
+        device_fpr: device.public().fingerprint(),
+        env_id: ENV,
+        access: secrets_core::log::Access::Read,
+    };
+    let wraps = [dto(&wrap(&PROJECT, &ENV, 1, Principal::Device(id), &device.public()))];
+    let approve = json!({ "app": { "kind": "machine", "entries": chain(&w.owner, &PROJECT, Some(head), vec![grant]), "wraps": wraps } });
+    let r = w.call(&w.as_owner, Method::POST, &format!("/v1/auth/device/{code}/approve"), Some(approve), None).await;
+    assert_eq!((r.status, r.body["error"].as_str()), (StatusCode::FORBIDDEN, Some("limit_reached")), "{}", r.body);
 }
 
 async fn json_post(w: &World, path: &str, body: &Value, key: Option<&SigningKey>, token: Option<&str>) -> Reply {

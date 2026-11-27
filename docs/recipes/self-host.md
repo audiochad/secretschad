@@ -60,7 +60,7 @@ lower-case DNS name.
 
 | File in `secrets-setup/` | Contents |
 |---|---|
-| `server.toml` | `issuer`, `web_origins`, `rp_id` and `client_ip_header` for the deployment, the default limits, the request log off |
+| `server.toml` | `issuer`, `web_origins`, `rp_id` and `client_ip_header` for the deployment, the default rate limits, the request log off, and a commented `[limits]` block: uncomment it to let only admins create projects or to set maximums |
 | `secrets-server.service` | The systemd unit with the hardening of [spec §14.6](../spec.md#146-process-hardening-recommended-systemd-settings) |
 | `web/config.json`, `web/_headers`, `web/.well-known/secrets-server` | The per-domain files of the web app: the API URL, the page headers with the CSP, the discovery document |
 | `worker/worker.js`, `worker/wrangler.jsonc` | Edge only: the Worker and its route, with the API paths first |

@@ -112,6 +112,13 @@ writes_per_minute = 600
 [audit]
 days    = 365
 ip_days = 30                            # 0 stores no IP addresses
+
+[limits]                                # 0: no limit; the defaults limit nothing
+create_projects      = "everyone"       # or "admins"
+projects_per_account = 0                # projects that the account owns
+envs_per_project     = 0
+members_per_project  = 0
+machines_per_project = 0
 ```
 
 The server refuses to start when `admin_listen` binds a public address, unless `allow_public_admin = true`.
@@ -138,8 +145,17 @@ The server refuses to start when `admin_listen` binds a public address, unless `
 | Writes through project routes, per address and minute | 600 (`writes_per_minute`) |
 | Request time, idle keep-alive | 10 s, 60 s |
 | Request body | 128 KiB; 1 MiB for bulk writes; 8 MiB for identity key replacement |
-| Projects per user, environments per project, secrets per environment | 25, 20, 1,000 |
+| Who creates projects | Everyone (`create_projects`); `"admins"` limits it to accounts with the admin flag |
+| Projects an account owns; environments, members and machines per project | No limit (`[limits]`, 0 is no limit) |
+| Secrets per environment | 1,000 |
 | Value size | 64 KiB |
+
+A change over a `[limits]` maximum gets `403 limit_reached` with the `limit` and `max` fields; a project from a
+non-admin under `create_projects = "admins"` gets `403 projects_admins_only`. The server counts and commits in one
+transaction, so two concurrent changes cannot both pass a maximum. A lower maximum never blocks a change that does not
+make a count grow, so lowering one is safe. The CLI and the web app explain both refusals; a CLI dry run does not know
+the limits. To charge for the service, an operator builds a binary with its own `Entitlements`
+([interfaces](interfaces.md#entitlements)).
 
 ## Logging and metrics
 

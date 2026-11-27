@@ -12,7 +12,9 @@ use secrets_core::keys::KeyPair;
 use secrets_core::log::EntryBody;
 use secrets_core::ports::{Clock, UnixTime};
 use secrets_core::testing::SeqRng;
-use secrets_server_app::{App, Batch, Commit, KeyStore, MemoryAuditBuffer, Ports, ProjectStore, Random, Settings};
+use secrets_server_app::{
+    App, Batch, Commit, CreateProjects, KeyStore, Limits, MemoryAuditBuffer, Ports, ProjectStore, Random, Settings,
+};
 use secrets_server_http::{HttpOptions, NoLog, RateLimits, accounts, router_with};
 use secrets_store_tests::MemStore;
 use secrets_store_tests::fixtures::{Person, chain, seed_device, seed_user};
@@ -38,6 +40,7 @@ impl Ports for TestPorts {
     type Clock = Real;
     type Random = Real;
     type Audit = MemoryAuditBuffer;
+    type Entitlements = Limits;
 }
 
 struct World {
@@ -54,6 +57,10 @@ impl Drop for World {
 }
 
 fn world(name: &str) -> World {
+    world_with(name, Limits::default())
+}
+
+fn world_with(name: &str, limits: Limits) -> World {
     let rt = tokio::runtime::Builder::new_multi_thread().worker_threads(1).enable_all().build().unwrap();
     let store = MemStore::default();
     let listener = rt.block_on(tokio::net::TcpListener::bind("127.0.0.1:0")).unwrap();
@@ -68,7 +75,7 @@ fn world(name: &str) -> World {
     };
     let master = [5; 32];
     let audit = MemoryAuditBuffer::default();
-    let app = Arc::new(App::<TestPorts>::new(settings, &master, store.clone(), Real, Real, audit).unwrap());
+    let app = Arc::new(App::<TestPorts>::new(settings, &master, store.clone(), Real, Real, audit, limits).unwrap());
     let options = HttpOptions {
         rate_limits: RateLimits { auth_per_minute: 10_000, writes_per_minute: 10_000 },
         ..HttpOptions::default()
@@ -217,6 +224,36 @@ fn sharing_and_roles() {
     assert_eq!(w.code(&bob, &with(&["get", "A"]), ""), 5);
     assert_eq!(w.ok(&jane, &with(&["get", "A"]), ""), "1");
     assert_eq!(w.code("sdc1_bogus_credential_that_is_long_enough", &with(&["get", "A"]), ""), 1);
+}
+
+#[cfg(unix)]
+#[test]
+fn limits_of_the_server_are_explained() {
+    let w = world_with(
+        "limits",
+        Limits { envs_per_project: 1, members_per_project: 1, projects_per_account: 1, ..Limits::default() },
+    );
+    let jane = w.device_for(1, "jane");
+    w.device_for(2, "bob");
+    w.ok(&jane, &["project", "create", "shop/production"], "");
+    let refused = |args: &[&str]| {
+        let out = w.run(&jane, args, "");
+        (out.status.code().unwrap(), String::from_utf8(out.stderr).unwrap())
+    };
+    let (code, err) = refused(&["project", "create", "blog/dev"]);
+    assert!(code == 4 && err.contains("projects_per_account"), "{code} {err}");
+    let (code, err) = refused(&["env", "create", "staging", "-p", "shop"]);
+    assert!(code == 4 && err.contains("envs_per_project"), "{code} {err}");
+    let (code, err) = refused(&["share", "@bob", "--role", "reader", "-p", "shop", "--yes"]);
+    assert!(code == 4 && err.contains("members_per_project"), "{code} {err}");
+    let dry = w.ok(&jane, &["--dry-run", "env", "create", "staging", "-p", "shop"], "");
+    assert_eq!(dry, "create env shop/staging\n", "a dry run does not know the limits");
+
+    let w = world_with("admins", Limits { create_projects: CreateProjects::Admins, ..Limits::default() });
+    let bob = w.device_for(2, "bob");
+    let out = w.run(&bob, &["project", "create", "shop/production"], "");
+    let err = String::from_utf8(out.stderr).unwrap();
+    assert!(out.status.code() == Some(4) && err.contains("only admins"), "{err}");
 }
 
 #[cfg(unix)]

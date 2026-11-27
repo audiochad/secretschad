@@ -501,6 +501,16 @@ impl ProjectStore for PostgresStore {
     async fn commit(&self, batch: Batch<'_>) -> Result<(), StoreError> {
         let mut client = self.client().await?;
         let tx = client.transaction().await.map_err(backend)?;
+        if let Some((user, seen)) = batch.projects_seen {
+            let user = user.as_bytes().as_slice();
+            tx.execute("SELECT 1 FROM profiles WHERE owner = $1 FOR UPDATE", &[&user]).await.map_err(backend)?;
+            let visible = "SELECT COUNT(*) FROM project_access WHERE kind = $1 AND principal = $2";
+            let row = tx.query_one(visible, &[&KIND_USER, &user]).await.map_err(backend)?;
+            let projects: i64 = row.try_get(0).map_err(backend)?;
+            if usize::try_from(projects).ok() != Some(seen) {
+                return Err(StoreError::Conflict(Conflict::Projects));
+            }
+        }
         auth_chad_postgres::apply(&tx, &self.inner.sql, batch.auth).await?;
         for c in batch.projects {
             let entries = json_all(c.entries)?;

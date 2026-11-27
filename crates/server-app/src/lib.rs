@@ -3,6 +3,7 @@ mod app;
 mod audit;
 mod auth;
 mod devices;
+mod entitlements;
 mod error;
 pub mod policy;
 pub mod ports;
@@ -12,6 +13,7 @@ pub use app::{App, LIMITS, NAMESPACE, Settings, SettingsError};
 pub use audit::{AUDIT_BUFFER, AUDIT_PAGE, Actor, AuditAction, AuditBuffer, AuditEvent, AuditFull, MemoryAuditBuffer};
 pub use auth::Caller;
 pub use devices::{Approval, DeviceData, MAX_SCOPE_ENVS, MeKeys, device_keys, device_kind, parse_scope, valid_request};
+pub use entitlements::{Ask, CreateProjects, Entitlements, Limit, Limits, Refusal, check, grown, usage};
 pub use error::AppError;
 pub use ports::{
     AccessChange, AuditStore, AuthStore, Batch, Commit, Conflict, DeviceOwner, DeviceRecord, EnvAccess, Health,
