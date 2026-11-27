@@ -122,6 +122,22 @@ async function screens(page) {
   assert.equal(cli(["-p", "web-made", "-e", "dev", "get", "SECOND_ONE"]).out, "2nd");
   for (const n of ["FIRST_ONE", "SECOND_ONE"]) assert.equal(cli(["-p", "web-made", "-e", "dev", "rm", n]).code, 0);
   console.log("requested secrets ok");
+  const pick = (sel, v) => page.js(`{const s=document.querySelector(${JSON.stringify(sel)}); s.value=${JSON.stringify(v)}; s.dispatchEvent(new Event("change",{bubbles:true}))}`);
+  const typed = () => page.js(`document.querySelector("#secret-value").value`);
+  await page.go(askLink.replace(/[?&]add=.*$/, "")); await page.js("location.reload()"); await sleep(300); await page.has("#add-secret"); await page.idle();
+  await page.click("#add-secret"); await page.type("#secret-name", "SIGNER");
+  await page.click("#generate"); assert.match(await typed(), /^[A-Za-z0-9]{32}$/, "a password by default");
+  await pick("#gen-kind", "url"); await page.has("#gen-url"); await page.click("#generate");
+  assert.ok(!(await page.js(`document.querySelector(".generate p").hidden`)), "a missing template is an error");
+  await page.type("#gen-url", "postgres://app@db.example.com/shop"); await page.click("#generate");
+  assert.match(await typed(), /^postgres:\/\/app:[A-Za-z0-9]{32}@db\.example\.com\/shop$/);
+  await pick("#gen-kind", "ed25519"); await page.has("#gen-format"); await page.click("#generate"); await page.has("#gen-public");
+  assert.ok((await typed()).startsWith("-----BEGIN PRIVATE KEY-----"));
+  await page.click("#save-secret"); await page.has("#add-secret"); await page.idle();
+  assert.ok(cli(["-p", "web-made", "-e", "dev", "get", "SIGNER_PUBLIC"]).out.startsWith("-----BEGIN PUBLIC KEY-----"), "the public half is saved");
+  assert.ok(cli(["-p", "web-made", "-e", "dev", "get", "SIGNER"]).out.startsWith("-----BEGIN PRIVATE KEY-----"));
+  for (const n of ["SIGNER", "SIGNER_PUBLIC"]) assert.equal(cli(["-p", "web-made", "-e", "dev", "rm", n]).code, 0);
+  console.log("generated secrets ok");
   console.log("secret screens ok");
 
   const base = page.base = (await page.js("location.hash")).replace(/secrets.*$/, ""), tab = async (p, t) => { await p.go(`${WEB}/${base}${t}`); await p.enter(); await p.idle(); };
