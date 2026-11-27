@@ -89,7 +89,8 @@ async function screens(page) {
   await bob.type("#confirm-key", bobKey); await bob.click("#saved"); await bob.has("#done");
   const bobPrint = await bob.identity();
   await bob.go(WEB + "/#/account"); await bob.enter(); await bob.has("#passkeys li"); await bob.idle(); assert.ok(!(await bob.js("!!document.querySelector('#invites-card')")), "only admins invite");
-  assert.equal(await bob.text("#email"), "Bob@example.com", "the address of the invite, as the admin wrote it"); assert.equal(await bob.text("#name"), "Bob");
+  const written = open.find(([, ok]) => ok)[0] === link ? "Bob@example.com" : "bob@example.com";
+  assert.equal(await bob.text("#email"), written, "the address of the invite that stayed open, as the admin wrote it"); assert.equal(await bob.text("#name"), "Bob");
   await bob.has("#email-admin"); assert.ok(!(await bob.js("!!document.querySelector('#new-email')")), "without mail, only an admin changes an address");
   console.log("invites ok");
 
