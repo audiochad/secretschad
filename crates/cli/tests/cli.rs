@@ -795,9 +795,13 @@ fn a_dry_run_checks_everything_and_changes_nothing() {
     assert_eq!(failing(&bob, &["rotate"]), 4);
     assert_eq!(failing(&bob, &["env", "create", "x"]), 4);
     assert_eq!(failing("", &["set", "A"]), 3);
-    for args in
-        [&["login"][..], &["machine", "create", "m", "--out", "m.key"], &["request", "A"], &["run", "--", "true"]]
-    {
+    for args in [
+        &["login"][..],
+        &["machine", "create", "m", "--out", "m.key"],
+        &["request", "A"],
+        &["run", "--", "true"],
+        &["docs", "--open"],
+    ] {
         let out = w.run(&jane, &[&["--dry-run"], args].concat(), "");
         let text = String::from_utf8(out.stderr).unwrap();
         assert!(out.status.code() == Some(2) && text.contains("--dry-run cannot simulate"), "{args:?}: {text}");

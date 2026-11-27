@@ -35,7 +35,9 @@ setting that receives each one. Do not print a value to find out its shape: the 
 ## Import with a dry run first
 
 A JSON secret gives one secret per key; a plain string gives one secret named after the last part of the AWS name. Names
-become upper case with `[A-Z0-9_]`. Two values with one name are refused; use `--rename`.
+become upper case with `[A-Z0-9_]`. Two values with one name are refused. Rename one of them by its source, as the
+mapping prints it: `--rename aws:myapp/prod/api/key=API_KEY`, or `--rename aws:myapp/prod/db.password=DB_PASSWORD` for a
+JSON key.
 
 ```sh
 secrets-chad --dry-run import --from 'aws:myapp/prod/*' --region eu-west-1
