@@ -10,6 +10,7 @@ use secrets_core::ports::UnixTime;
 use crate::app::App;
 use crate::auth::{from_device, from_user, user_id};
 use crate::error::AppError;
+use crate::mail::{Mail, Notice};
 use crate::ports::{Batch, Ports, Principal, ProfileStore, ProjectStore};
 
 const PAGE: u32 = 500;
@@ -19,7 +20,9 @@ const ADMIN_ACTIONS: [&str; 3] = ["disable", "enable", "device_revoke"];
 /// An account as the host's admin commands show it. It names no project.
 #[derive(Clone, PartialEq, Eq, Debug)]
 pub struct UserSummary {
-    pub handle: String,
+    pub email: Option<String>,
+    /// The handle of an account from before addresses, until it has an address.
+    pub handle: Option<String>,
     pub display_name: String,
     pub created: UnixTime,
     /// The time of the newest account event of the user.
@@ -34,7 +37,8 @@ pub struct UserSummary {
 /// What `disable` or `enable` does, or did.
 #[derive(Clone, PartialEq, Eq, Debug)]
 pub struct AccessPlan {
-    pub handle: String,
+    /// The address of the account, or its old handle while it has none.
+    pub name: String,
     pub disable: bool,
     /// False when the account is in that state already: nothing changes.
     pub changed: bool,
@@ -78,15 +82,20 @@ pub struct AccessOptions {
 #[derive(Clone, PartialEq, Eq, Debug)]
 pub struct Activity {
     pub time: UnixTime,
-    pub handle: Option<String>,
+    /// The address of the account, or its old handle while it has none.
+    pub who: Option<String>,
     pub action: String,
     pub ip: Option<String>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug, thiserror::Error)]
 pub enum AdminError {
-    #[error("no account with this handle")]
+    #[error("no account with this address")]
     NotFound,
+    #[error("not a valid email address")]
+    Address,
+    #[error("another account has this address")]
+    Taken,
     #[error("this is the last enabled admin: give another account the admin flag first")]
     LastAdmin,
     #[error("{0}")]
@@ -166,15 +175,23 @@ impl<P: Ports> App<P> {
         }
     }
 
-    /// Every account, by handle.
+    /// The address of an account, or its old handle while it has none.
+    async fn name_of(&self, account: &Account) -> Result<Option<String>, AppError> {
+        let email = self.store.profile(&from_user(account.id)).await?.and_then(|p| p.email);
+        Ok(email.or_else(|| account.identifier.as_ref().map(|h| format!("@{h}"))))
+    }
+
+    /// Every account, by address.
     pub async fn users(&self) -> Result<Vec<UserSummary>, AppError> {
         let mut out = Vec::new();
         for stored in self.all_accounts().await? {
             let account = stored.row;
             let id = from_user(account.id);
             let profile = self.store.profile(&id).await?;
+            let email = profile.as_ref().and_then(|p| p.email.clone());
             out.push(UserSummary {
-                handle: account.identifier.unwrap_or_default(),
+                handle: if email.is_none() { account.identifier.clone() } else { None },
+                email,
                 display_name: profile.as_ref().map_or_else(String::new, |p| p.display_name.clone()),
                 created: UnixTime(account.created.0),
                 last_seen: self.last_seen(account.id).await?,
@@ -197,21 +214,23 @@ impl<P: Ports> App<P> {
             after: None,
             limit,
         };
-        let mut handles: BTreeMap<UserId, Option<String>> = BTreeMap::new();
+        let mut names: BTreeMap<UserId, Option<String>> = BTreeMap::new();
         let mut out = Vec::new();
         for event in self.store.find::<Event>(query).await? {
             let event = event.row;
-            let handle = match event.user {
-                Some(user) if !handles.contains_key(&user) => {
-                    let found = self.store.get::<Account>(&[user.store()]).await?;
-                    let handle = found.and_then(|a| a.row.identifier);
-                    handles.insert(user, handle.clone());
-                    handle
+            let who = match event.user {
+                Some(user) if !names.contains_key(&user) => {
+                    let name = match self.store.get::<Account>(&[user.store()]).await? {
+                        Some(a) => self.name_of(&a.row).await?,
+                        None => None,
+                    };
+                    names.insert(user, name.clone());
+                    name
                 }
-                Some(user) => handles.get(&user).cloned().flatten(),
+                Some(user) => names.get(&user).cloned().flatten(),
                 None => None,
             };
-            out.push(Activity { time: UnixTime(event.time.0), handle, action: event.action, ip: event.ip });
+            out.push(Activity { time: UnixTime(event.time.0), who, action: event.action, ip: event.ip });
         }
         Ok(out)
     }
@@ -258,12 +277,12 @@ impl<P: Ports> App<P> {
     /// Disables or enables an account, from the host. Disabling ends its sessions and tokens, revokes its user devices
     /// and marks every environment of its projects `rotation_required`, in one transaction. With `revoke_machines`, it
     /// also revokes the machine devices that the user approved and marks the environments of their grants. Enabling
-    /// revokes nothing back. With `apply` false, nothing changes.
-    pub async fn set_access(&self, handle: &str, options: AccessOptions) -> Result<AccessPlan, AdminError> {
+    /// revokes nothing back. With `apply` false, nothing changes. `who` is the address of the account, or its old handle
+    /// while it has none. A disable mails a notice to the account's address.
+    pub async fn set_access(&self, who: &str, options: AccessOptions) -> Result<AccessPlan, AdminError> {
         let AccessOptions { disable, revoke_machines, apply } = options;
-        let handle = handle.to_ascii_lowercase();
-        let found = self.store.find_by::<Account>("identifier", handle.clone().store()).await?;
-        let account = found.into_iter().next().map(|s| s.row).ok_or(AdminError::NotFound)?;
+        let account = self.by_name(who).await?.map(|s| s.row).ok_or(AdminError::NotFound)?;
+        let name = self.name_of(&account).await?.unwrap_or_default();
         let user: Id<User> = from_user(account.id);
         let changed = account.disabled != disable;
         let cuts = disable && changed;
@@ -287,7 +306,7 @@ impl<P: Ports> App<P> {
         flags.sort_unstable();
         flags.dedup();
         let plan = AccessPlan {
-            handle,
+            name,
             disable,
             changed,
             devices: devices.len(),
@@ -321,6 +340,7 @@ impl<P: Ports> App<P> {
         writes.extend(guard);
         if cuts {
             writes.push(Write::delete_where::<Invite>("creator", creator));
+            writes.extend(self.notice(&ctx, &mut dice, &user, Notice::Disabled, Mail::Disabled).await?);
         }
         let envelopes: Vec<_> = devices.iter().map(|d| from_device(d.row.id)).collect();
         let batch = Batch { rotation_flags: &flags, drop_device_envelopes: &envelopes, ..Batch::auth(writes) };

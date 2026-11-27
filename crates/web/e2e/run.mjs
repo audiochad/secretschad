@@ -75,19 +75,22 @@ const SPY = `for (const n of ["create","get"]) { const f = CredentialsContainer.
 async function screens(page) {
   const texts = (sel) => page.js(`[...document.querySelectorAll(${JSON.stringify(sel)})].map((e) => e.textContent)`);
   const bob = await newPage();
-  await page.go(WEB + "/#/account"); await page.enter(); assert.ok((await page.text("#invites-card h2")).includes("Invite people to this server")); await page.click("#invite"); const link = await page.text("#invite-link code"); await page.mark("#invites", "Open until"); await page.idle();
-  assert.ok(link.startsWith(WEB + "/signup?invite=")); await page.click("#invite");
+  await page.go(WEB + "/#/account"); await page.enter(); assert.ok((await page.text("#invites-card h2")).includes("Invite people to this server")); await page.type("#invite-email", "Bob@Example.com"); await page.click("#invite"); const link = await page.text("#invite-link code"); await page.mark("#invites", "bob@example.com"); await page.idle();
+  assert.ok(link.startsWith(WEB + "/signup?invite=")); assert.ok((await page.text("#invite-sent")).includes("sends no mail"));
+  await page.type("#invite-email", "bob@example.com"); await page.click("#invite");
   await until("second link", async () => (await page.js("document.querySelectorAll('#invites li').length")) === 2 && (await page.text("#invite-link code")) !== link); await page.idle();
   const cancelled = await page.text("#invite-link code");
   for (const [l, works] of [[link, true], [cancelled, true]]) assert.equal((await fetch(`${API}/v1/auth/invites/${l.split("=")[1]}`)).ok, works);
   await page.confirm("#invites li:last-child button"); await until("one invite", async () => (await page.js("document.querySelectorAll('#invites li').length")) === 1); await page.idle();
   const open = await Promise.all([link, cancelled].map(async (l) => [l, (await fetch(`${API}/v1/auth/invites/${l.split("=")[1]}`)).ok]));
   assert.equal(open.filter(([, ok]) => ok).length, 1, "one link stays open");
-  await bob.go(open.find(([, ok]) => ok)[0]); await bob.type("#new-handle", "bob"); await bob.type("#new-name", "Bob"); await bob.click("#signup");
+  await bob.go(open.find(([, ok]) => ok)[0]); await bob.type("#new-name", "Bob"); await bob.click("#signup");
   const bobKey = (await bob.has("#recovery"), await bob.js(`document.querySelector("#recovery").dataset.key`));
   await bob.type("#confirm-key", bobKey); await bob.click("#saved"); await bob.has("#done");
   const bobPrint = await bob.identity();
   await bob.go(WEB + "/#/account"); await bob.enter(); await bob.has("#passkeys li"); await bob.idle(); assert.ok(!(await bob.js("!!document.querySelector('#invites-card')")), "only admins invite");
+  assert.equal(await bob.text("#email"), "Bob@example.com", "the address of the invite, as the admin wrote it"); assert.equal(await bob.text("#name"), "Bob");
+  await bob.has("#email-admin"); assert.ok(!(await bob.js("!!document.querySelector('#new-email')")), "without mail, only an admin changes an address");
   console.log("invites ok");
 
   await page.go(WEB + "/"); await page.enter(); await page.has(".tile"); assert.ok((await page.text(".tile")).includes("shop"));
@@ -173,23 +176,24 @@ async function screens(page) {
 
   const base = page.base = (await page.js("location.hash")).replace(/secrets.*$/, ""), tab = async (p, t) => { await p.go(`${WEB}/${base}${t}`); await p.enter(); await p.idle(); };
   await tab(page, "people"); assert.ok((await page.text(".panel h3")).includes("Add member"));
-  await page.type("#share-handle", "@nobody"); await page.click("#share-look");
-  assert.equal(await page.text("#share-missing"), "No account @nobody on this server. They need an account first."); await page.has("#share-invite");
-  await page.type("#share-handle", "@bob"); await page.click("#share-look");
-  assert.equal(await page.text("#share-fingerprint"), bobPrint, "the fingerprint bob sees"); await page.click("#share"); await page.mark("#people", "@bob"); await page.idle();
+  await page.type("#share-email", "nobody@example.com"); await page.click("#share-look");
+  assert.ok((await page.text("#share-missing")).startsWith("No account with the address nobody@example.com on this server.")); await page.has("#share-invite");
+  await page.type("#share-email", "BOB@example.com"); await page.click("#share-look");
+  assert.equal(await page.text("#share-person"), "Bob (Bob@example.com)");
+  assert.equal(await page.text("#share-fingerprint"), bobPrint, "the fingerprint bob sees"); await page.click("#share"); await page.mark("#people", "Bob@example.com"); await page.idle();
   await bob.go(WEB + "/"); await bob.enter(); await bob.click(".tile"); await bob.has("#secrets li"); assert.equal(await bob.text("#role"), "writer");
   row = await bob.mark("#secrets", "WEB_TOKEN"); await bob.click(row + ".reveal"); assert.equal(await bob.text(row + ".value"), "hidden-from-server");
   await bob.click(row + ".edit"); await bob.type("#secret-value", "bob wrote"); await bob.click("#save-secret"); await bob.has("#add-secret"); await bob.idle();
   await bob.click(await bob.mark("#secrets", "WEB_TOKEN") + ".history"); await bob.has("#history"); assert.equal((await bob.js("document.querySelectorAll('#history li').length")), 5);
   await tab(bob, "audit"); assert.ok((await bob.text("main")).includes("Only owners"));
-  await tab(page, "people"); row = await page.mark("#people", "@bob");
+  await tab(page, "people"); row = await page.mark("#people", "Bob@example.com");
   await page.js(`{const e=document.querySelector("[data-at] select"); e.value="reader"; e.dispatchEvent(new Event("change",{bubbles:true}))}`); await page.idle();
   await tab(bob, "secrets"); await bob.js("location.reload()"); await sleep(300); await bob.has("#secrets li"); assert.equal(await bob.text("#role"), "reader"); assert.ok(!(await bob.js("!!document.querySelector('#add-secret, .edit')")), "a reader cannot write");
   await tab(page, "settings"); await page.type("#env-name", "staging"); await page.click("#create-env"); await page.mark("#environments", "staging"); await page.idle();
   row = await page.mark("#environments", "staging"); await page.confirm(row + ".delete-env"); await until("env deleted", async () => !(await page.text("#environments")).includes("staging"));
   row = await page.mark("#environments", "dev"); await page.confirm(row + ".rotate"); await until("rotated", async () => (await page.text("#environments")).includes("key 2"));
   await page.type("#rename-project", "renamed"); await page.click("#rename"); await until("renamed", async () => (await page.text("#project-title")) === "renamed"); await page.idle();
-  await tab(page, "people"); await page.mark("#people", "@bob");
+  await tab(page, "people"); await page.mark("#people", "Bob@example.com");
   await page.js(`{const e=document.querySelector("[data-at] select"); e.value="owner"; e.dispatchEvent(new Event("change",{bubbles:true}))}`); await page.idle();
   const enrolled = async (who, name) => {
     const at = mkdtempSync(join(tmpdir(), "secrets-e2e-machine-")), run = cliLive(["machine", "create", name, "--out", "m.key"], at);
@@ -201,20 +205,20 @@ async function screens(page) {
   };
   const bobs = await enrolled(bob, "bobs-server"), shared = await enrolled(bob, "shared-ci"), janes = await enrolled(page, "janes-server");
   for (const m of [bobs, shared, janes]) assert.equal(m().stdout, "bob wrote");
-  const refused = cli(["-p", "renamed", "--yes", "unshare", "@bob"]); assert.equal(refused.code, 2, refused.err); assert.ok(refused.err.includes("bobs-server, shared-ci") && !refused.err.includes("janes-server"), refused.err);
-  await tab(page, "people"); row = await page.mark("#people", "@bob"); await page.click(row + ".remove-member"); await page.has("#removal-machines li");
+  const refused = cli(["-p", "renamed", "--yes", "unshare", "bob@example.com"]); assert.equal(refused.code, 2, refused.err); assert.ok(refused.err.includes("bobs-server, shared-ci") && !refused.err.includes("janes-server"), refused.err);
+  await tab(page, "people"); row = await page.mark("#people", "Bob@example.com"); await page.click(row + ".remove-member"); await page.has("#removal-machines li");
   const checked = () => page.js(`[...document.querySelectorAll("#removal-machines li")].filter((r) => r.querySelector("input").checked).map((r) => r.querySelector("strong").textContent)`);
   assert.deepEqual(await checked(), ["bobs-server", "shared-ci"], "the machines that bob approved");
   await page.click("#check-all"); await until("all", async () => (await checked()).length === 3); await page.click("#check-none"); await until("none", async () => (await checked()).length === 0);
   await page.click("#keep-member"); await until("panel closed", () => page.js("!document.querySelector('#removal')"));
-  await page.click((await page.mark("#people", "@bob")) + ".remove-member"); await page.click((await page.mark("#removal-machines", "shared-ci")) + "input"); assert.deepEqual(await checked(), ["bobs-server"]);
-  await page.confirm("#removal .coral"); await until("removed", async () => !(await page.text("#people")).includes("@bob")); await until("panel closed", () => page.js("!document.querySelector('#removal')"));
+  await page.click((await page.mark("#people", "Bob@example.com")) + ".remove-member"); await page.click((await page.mark("#removal-machines", "shared-ci")) + "input"); assert.deepEqual(await checked(), ["bobs-server"]);
+  await page.confirm("#removal .coral"); await until("removed", async () => !(await page.text("#people")).includes("Bob@example.com")); await until("panel closed", () => page.js("!document.querySelector('#removal')"));
   assert.notEqual(bobs().status, 0); for (const m of [shared, janes]) assert.equal(m().stdout, "bob wrote", m().stderr);
   await bob.go(WEB + "/#/"); await bob.js("location.reload()"); await sleep(300); await until("no project", async () => (await bob.text("main")).includes("You have no projects yet"));
   await tab(page, "audit"); await page.has("#audit .row"); const rows = (await texts("#audit .row")).join("\n");
-  for (const t of ["Removed a member", "@bob", "Wrote WEB_TOKEN in dev", "Read"]) assert.ok(rows.includes(t), t);
-  await tab(page, "log"); await page.has("#log .row"); assert.ok((await texts("#log .row")).join().includes("Added @bob as writer with identity " + bobPrint));
-  await tab(page, "machines"); await page.mark("#machines", "shared-ci"); assert.ok((await page.text("[data-at]")).includes("Approved by @bob no longer an owner"), await page.text("[data-at]"));
+  for (const t of ["Removed a member", "Bob (Bob@example.com)", "Wrote WEB_TOKEN in dev", "Read"]) assert.ok(rows.includes(t), t);
+  await tab(page, "log"); await page.has("#log .row"); assert.ok((await texts("#log .row")).join().includes("Added Bob (Bob@example.com) as writer with identity " + bobPrint));
+  await tab(page, "machines"); await page.mark("#machines", "shared-ci"); assert.ok((await page.text("[data-at]")).includes("Approved by Bob (Bob@example.com) no longer an owner"), await page.text("[data-at]"));
   await page.mark("#machines", "janes-server"); assert.ok(!(await page.text("[data-at]")).includes("no longer")); assert.ok(!(await page.text("#machines")).includes("bobs-server"));
   for (const m of ["shared-ci", "janes-server"]) { await page.confirm((await page.mark("#machines", m)) + ".revoke-machine"); await until(m + " revoked", () => page.js(`!document.querySelector("#machines").textContent.includes(${JSON.stringify(m)})`)); }
   assert.ok((await page.text("main")).includes("No machine can read this project")); assert.ok((await page.text(".copyable")).includes("machine create my-server --host " + WEB));
@@ -241,9 +245,12 @@ try {
   writeFileSync(config, `public_listen = "127.0.0.1:18470"\ndatabase = "sqlite://${join(dir, "s.db")}"\nissuer = "${API}"\nweb_origins = ["${WEB}"]\n[rate_limits]\nauth_per_minute = 1000\n`);
   children.push(spawn(bin("secrets-server"), ["--config", config], { stdio: "inherit" }));
   await until("server", async () => (await fetch(API + "/healthz")).ok);
-  const newInvite = () => spawnSync(bin("secrets-server"), ["--config", config, "admin", "invite", "--admin"], { encoding: "utf8" }).stdout.trim();
-  const invite = newInvite();
-  assert.ok(invite.startsWith(WEB + "/signup?invite="));
+  const admin = (...args) => spawnSync(bin("secrets-server"), ["--config", config, "admin", ...args], { encoding: "utf8" });
+  const printed = admin("invite", "jane@example.com", "--admin").stdout;
+  const invite = printed.split("\n")[0];
+  assert.ok(invite.startsWith(WEB + "/signup?invite=") && printed.includes("for jane@example.com: send it"), printed);
+  assert.equal(admin("invite", "nope").status, 2, "not an address");
+  const test = admin("mail-test", "jane@example.com"); assert.equal(test.status, 1); assert.ok(test.stderr.includes("sends no mail"), test.stderr);
   const served = await (await fetch(API + "/.well-known/secrets-server")).json();
   assert.deepEqual(await (await fetch(WEB + "/.well-known/secrets-server")).json(), served, "same discovery document at both origins");
 
@@ -265,7 +272,7 @@ try {
   };
   const page = (globalThis.page = await newPage()), auth = page.auth;
   await page.go(invite);
-  await page.type("#new-handle", "jane"); await page.type("#new-name", "Jane Doe"); await page.click("#signup");
+  await page.type("#new-name", "Jane Doe"); await page.click("#signup");
   const key = ((await page.has("#recovery"), await page.js(`document.querySelector("#recovery").dataset.key`)));
   assert.match(key, /^([0-9A-HJKMNP-TV-Z]{4}-){13}[0-9A-HJKMNP-TV-Z]{4}$/);
   assert.equal(await page.js(`document.querySelectorAll("#recovery li").length`), 14, "the key shows as 14 numbered groups");
@@ -416,7 +423,7 @@ try {
 
   await page.identity(); await page.click("#logout"); await page.has("#login");
   await page.send("WebAuthn.clearCredentials", { authenticatorId: auth });
-  await page.go(WEB + "/recover/"); await page.type("#recover-handle", "jane");
+  await page.go(WEB + "/recover/"); await page.type("#recover-email", "JANE@example.com");
   await page.type("#recover-key", recoveryKey.replace(/.$/, (c) => (c === "0" ? "1" : "0"))); await page.click("#recover");
   await until("bad key", async () => (await page.text("#message")).includes("recovery key"));
   await page.type("#recover-key", recoveryKey); await page.click("#recover"); await page.has("#account");

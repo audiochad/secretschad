@@ -2,16 +2,15 @@
 
 use std::sync::Arc;
 
-use auth_chad_axum::{Auth, By, Hooks, Refusal};
+use auth_chad_axum::{Auth, By, Hooks, Mail, Refusal};
 use auth_chad_core::rows::{Device, DeviceKind, DeviceRequest};
-use auth_chad_core::{Authenticated, Clock, Code, Draws, Error, Tenant, UnixTime, Writes};
+use auth_chad_core::{Authenticated, Clock, Code, CommitError, Draws, Error, Tenant, UnixTime, UserId, Writes};
 use auth_chad_signup::Created;
 use secrets_api::{ApproveRequest, SignupApp};
 use secrets_core::keys::PublicKeys;
 use secrets_core::ports::Clock as _;
 use secrets_server_app::{
-    App, AppError, Approval, AuthStore, Caller, Conflict, Ports, Wrap, device_kind, invite_data, valid_names,
-    valid_request,
+    App, AppError, Approval, AuthStore, Caller, Conflict, Ports, Wrap, device_kind, valid_names, valid_request,
 };
 use serde::Deserialize as _;
 
@@ -105,14 +104,34 @@ impl<P: Ports> Hooks<AuthStore<P::Store>> for Rules<P> {
         valid_names(identifier, display_name)
     }
 
+    /// Invites come from `POST /v1/invites` and the host, for one address: the account API makes none.
     fn invite_data(
         &self,
         _: &AuthStore<P::Store>,
         _: &Authenticated,
         _: Tenant,
-        asked: &str,
+        _: &str,
     ) -> impl Future<Output = Option<String>> + Send {
-        core::future::ready(invite_data(asked))
+        core::future::ready(None)
+    }
+
+    async fn find_account(&self, _: &AuthStore<P::Store>, name: &str) -> Option<UserId> {
+        self.0.find_account(name).await
+    }
+
+    async fn commit_recovery(&self, _: &AuthStore<P::Store>, user: UserId, writes: Writes) -> Result<(), CommitError> {
+        self.0.commit_recovery(user, writes).await.map_err(|e| match e {
+            AppError::Conflict(Conflict::Duplicate) => CommitError::Duplicate("recovery"),
+            AppError::Conflict(_) => CommitError::Stale("recovery"),
+            _ => CommitError::Backend,
+        })
+    }
+
+    async fn send(&self, mail: Mail<'_>) -> bool {
+        match mail {
+            Mail::App { kind, to, data } => self.0.deliver(kind, to, data).await,
+            Mail::Link { .. } | Mail::Notice { .. } => true,
+        }
     }
 
     fn may_request_device(&self, scope: &str, data: &str) -> impl Future<Output = bool> + Send {

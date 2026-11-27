@@ -73,7 +73,7 @@ secrets-chad generate SESSION_KEY                    # stores a random value, pr
 
 `--dry-run` makes every check of a command (login, permissions, names, conflicts, options), then prints the changes and
 makes none. Each line is one change: `create NAME`, `replace NAME v3 -> v4`, `delete NAME`, `write .secrets.toml`,
-`rotate myapp/prod`, `share @handle writer`. `--json` prints the plan as JSON. It never prints a value. The exit code is 0
+`rotate myapp/prod`, `share alex@example.com writer`. `--json` prints the plan as JSON. It never prints a value. The exit code is 0
 when the real command would pass every check that the CLI can make.
 
 ```sh

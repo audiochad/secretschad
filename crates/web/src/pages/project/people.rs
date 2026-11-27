@@ -21,14 +21,14 @@ struct Row {
 
 #[derive(Clone)]
 struct Missing {
-    handle: String,
+    email: String,
     admin: bool,
 }
 
 #[derive(Clone)]
 struct Found {
     user: Id<User>,
-    handle: String,
+    email: String,
     display: String,
     keys: PublicKeys,
     fpr: Fingerprint,
@@ -206,19 +206,19 @@ fn Removal(page: Page, user: Id<User>, removing: RwSignal<Option<Id<User>>>) -> 
 #[component]
 fn Share(page: Page) -> impl IntoView {
     let ctx = page.ctx;
-    let handle = RwSignal::new(String::new());
+    let email = RwSignal::new(String::new());
     let role = RwSignal::new("writer".to_owned());
     let found = RwSignal::new(None::<Found>);
     let missing = RwSignal::new(None::<Missing>);
     let look = move || {
-        let handle = handle.get_untracked().trim().trim_start_matches('@').to_lowercase();
+        let email = email.get_untracked().trim().to_owned();
         found.set(None);
         missing.set(None);
         ctx.run(
             async move |l: &mut Login| {
-                let (user, keys) = match l.api.user(&handle).await {
-                    Err(Error::Status { status: 404, .. }) => {
-                        return Ok(Err(Missing { handle, admin: l.api.me().await?.admin }));
+                let (user, keys) = match l.api.user(&email).await {
+                    Err(Error::Status { status: 404, .. } | Error::Invalid(_)) => {
+                        return Ok(Err(Missing { email, admin: l.api.me().await?.admin }));
                     }
                     other => other?,
                 };
@@ -226,7 +226,7 @@ fn Share(page: Page) -> impl IntoView {
                 let changed = l.pins.user(&user.user_id).is_some_and(|p| p != fpr);
                 Ok(Ok(Found {
                     user: user.user_id,
-                    handle: user.handle,
+                    email: user.email.unwrap_or(email),
                     display: user.display_name,
                     keys,
                     fpr,
@@ -251,15 +251,15 @@ fn Share(page: Page) -> impl IntoView {
             move || {
                 found.set(None);
                 missing.set(None);
-                handle.set(String::new());
+                email.set(String::new());
             },
         );
     };
     view! {
             <div class="panel">
                 <h3>"Add member"</h3>
-                <p class="soft">"They need an account on this server first. A member gets every environment."</p>
-                <Field label="Handle" id="share-handle" value=handle hint="jane" />
+                <p class="soft">"Enter the exact email address of their account on this server. A member gets every environment."</p>
+                <Field label="Email address" id="share-email" value=email hint="jane@example.com" />
                 <label>
                     "Role"
                     <select id="share-role" on:change=move |e| role.set(event_target_value(&e))>
@@ -275,13 +275,13 @@ fn Share(page: Page) -> impl IntoView {
                         .map(|m| {
                             view! {
                                 <p class="warn" id="share-missing">
-                                    "No account @" {m.handle} " on this server. They need an account first."
+                                    "No account with the address " {m.email} " on this server. Check the address: it must match exactly. Without an account, they need an invite for this address."
                                 </p>
                                 {m.admin
                                     .then(|| {
                                         view! {
                                             <p class="soft">
-                                                <a href="/#/account" id="share-invite">"Create an invite link"</a>
+                                                <a href="/#/account" id="share-invite">"Create an invite"</a>
                                                 " under Account → Invite people to this server."
                                             </p>
                                         }
@@ -296,7 +296,7 @@ fn Share(page: Page) -> impl IntoView {
                             view! {
                                 <dl class="facts">
                                     <dt>"Person"</dt>
-                                    <dd>"@" {f.handle} " (" {f.display} ")"</dd>
+                                    <dd id="share-person">{f.display} " (" {f.email} ")"</dd>
                                     <dt>"Fingerprint"</dt>
                                     <dd><code id="share-fingerprint">{f.fpr.to_string()}</code></dd>
                                 </dl>

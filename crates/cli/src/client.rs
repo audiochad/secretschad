@@ -144,8 +144,12 @@ impl<'a> Client<'a> {
         Ok(self.api.project_ids().await?)
     }
 
-    pub async fn user(&mut self, handle: &str) -> Result<(UserKeysResponse, PublicKeys)> {
-        Ok(self.api.user(handle).await?)
+    pub async fn user(&mut self, email: &str) -> Result<(UserKeysResponse, PublicKeys)> {
+        Ok(self.api.user(email).await?)
+    }
+
+    pub async fn me(&mut self) -> Result<secrets_api::MeResponse> {
+        Ok(self.api.me().await?)
     }
 
     pub async fn machines(&mut self, project: &Id<ProjectKind>) -> Result<Vec<DeviceDto>> {
@@ -214,7 +218,7 @@ impl<'a> Client<'a> {
     pub async fn share(
         &mut self,
         open: &Open,
-        handle: &str,
+        email: &str,
         user: &Id<User>,
         keys: &PublicKeys,
         role: Role,
@@ -222,7 +226,7 @@ impl<'a> Client<'a> {
         may_own(open, &self.session.identity)?;
         let owner = Owner::of(&self.session.identity)?;
         let req = plan::add_member(&mut self.api.rng(), &self.api.clock(), owner, open.parts(), user, keys, role)?;
-        if self.effects.allow([Change::Share { handle: handle.into(), role: role_name(role) }]) {
+        if self.effects.allow([Change::Share { email: email.into(), role: role_name(role) }]) {
             self.api.append(&open.project, &req).await?;
         }
         Ok(())

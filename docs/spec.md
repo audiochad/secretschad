@@ -18,14 +18,14 @@ The key words MUST, MUST NOT, SHOULD, SHOULD NOT and MAY are used as described i
 4. [Architecture](#4-architecture)
 5. [Cryptography](#5-cryptography)
 6. [The project log](#6-the-project-log)
-7. [Identity and authentication](#7-identity-and-authentication)
+7. [Identity and authentication](#7-identity-and-authentication) (email addresses: [§7.7](#77-email-addresses))
 8. [Authorization](#8-authorization)
 9. [Key lifecycle: members, approval, removal, rotation](#9-key-lifecycle)
 10. [HTTP API](#10-http-api)
 11. [CLI](#11-cli)
 12. [Web app](#12-web-app)
 13. [Instance admin](#13-instance-admin)
-14. [Server operation](#14-server-operation)
+14. [Server operation](#14-server-operation) (mail: [§14.8](#148-mail))
 15. [Repository, build and release](#15-repository-build-and-release)
 16. [Conformance and testing](#16-conformance-and-testing)
 17. [Milestones](#17-milestones)
@@ -65,7 +65,7 @@ server to read a secret does not belong here.
 - Credentials that the server makes or rotates (database users, cloud STS credentials). The server would need admin rights
   at the other system, and would see each credential. A client can make a value and store it, as any other value.
 - Secret values larger than 64 KiB, or binary files. (Encode them as base64 text if you must.)
-- Hiding project names, environment names, user handles, or the number and sizes of secrets from the server. (Secret
+- Hiding project names, environment names, users' email addresses and display names, or the number and sizes of secrets from the server. (Secret
   names and values are encrypted; see [§5.6](#56-secret-names-and-values).)
 - Protection against a client that is compromised while it holds keys.
 - Federation between servers. A user account belongs to one server.
@@ -88,7 +88,7 @@ server to read a secret does not belong here.
 | **Project** | A named container of environments, owned by one or more users. |
 | **Environment** | A named set of secrets inside a project, for example `dev` or `prod`. Each environment has its own key. |
 | **Secret** | A named value (UTF-8 text) in an environment, with a version history. |
-| **Member** | A user with a role on a project: `owner`, `writer` or `reader`. An owner adds an existing account as a member by handle. |
+| **Member** | A user with a role on a project: `owner`, `writer` or `reader`. An owner adds an existing account as a member by its exact email address. |
 | **Device** | A client keypair registered with the server. A **user device** acts as its user. A **machine device** has grants on specific environments only. |
 | **Browser session** | A short-lived, DPoP-bound session created by a passkey login in the web app. |
 | **Grant** | Permission for a machine device to `read` or `read-write` one environment. |
@@ -112,7 +112,7 @@ server to read a secret does not belong here.
 
 | Adversary | Can | Cannot (guaranteed by design) |
 |---|---|---|
-| **Stolen database or backup** (database files or dump, backup replica in object storage, disk snapshot) | Read metadata: user handles and display names, project and environment names, secret IDs and counts, version counts, ciphertext sizes, timestamps, public keys, audit log. | Read any secret name or value, or any private key. Use any credential (tokens are stored hashed; device auth needs private keys the server never has). |
+| **Stolen database or backup** (database files or dump, backup replica in object storage, disk snapshot) | Read metadata: users' email addresses and display names, project and environment names, secret IDs and counts, version counts, ciphertext sizes, timestamps, public keys, audit log. | Read any secret name or value, or any private key. Use any credential (tokens are stored hashed; device auth needs private keys the server never has). |
 | **Network or CDN** (TLS-terminating proxy, tunnel provider) | See the same metadata as above, in transit. Drop or delay requests. | Read secret values. Replay requests (DPoP proofs are bound to method, URL, time, token, and a server nonce). |
 | **Malicious or compromised server** (root on the host) | Everything above. Refuse service. Withhold new versions from a client that has not seen them (freeze). Serve stale data to a client with no local state. Offer a wrong public key for a user being added as a member (mitigated by fingerprints, see below). | Read secret values. Add a member, device or grant (needs an owner signature). Forge or alter a secret value (needs a writer signature). Roll back a client that has seen a newer state (detected by the client's cached log head and versions). |
 | **Compromised web app hosting** (whoever can change the JS/WASM served to browsers) | Steal keys from users who log in, sign up or approve a device while the hosting is compromised. | Read anything through a user who does not open the web app in that time. Every user opens it: to sign up, and for each new device. This is why the hardened deployments keep the web app out of the API server's control; see [§4.3](#43-deployments). |
@@ -640,14 +640,16 @@ The server implements RFC 9449 with these choices:
 - **Relying party ID:** the web origin's host (for example `secrets.example.com`). The server verifies the origin
   against its configured web origin(s).
 - **Signup** is by invite only (see [§13](#13-instance-admin)). Flow:
-  1. The user opens the invite link in the web app and chooses a display name and a handle (unique, `^[a-z0-9_-]{3,32}$`).
+  1. The user opens the invite link in the web app and chooses a display name. The account gets the email address that
+     the invite names ([§7.7](#77-email-addresses)); the signup sends no identifier.
   2. The web app creates a passkey with `residentKey: required`, `userVerification: required`, and the `prf`
      extension. If the create response has no PRF output, it runs one `get` to evaluate PRF, started by a new user
      gesture: some browsers refuse a second passkey prompt without one.
   3. The web app generates the identity key and the recovery key, builds two envelopes (passkey PRF, recovery key), and
      sends them with the recovery verifier and the attestation (`POST {auth}/signup/finish`, field `e2ee`). The public
      keys of the identity key are in the signup's `app` field: `{"identity": {"sig_pub", "enc_pub"}}`. The server stores
-     the profile (handle, display name, fingerprint, and the admin flag of a host's admin invite) in the same commit.
+     the profile (display name, email address, fingerprint, and the admin flag of a host's admin invite) in the same
+     commit. A signup with an invite that names no address is refused.
      Attestation format `none` is accepted.
   4. The web app shows the recovery key once, as 14 numbered groups, with copy, download (`.txt`) and print. The user
      confirms that they saved it by entering the whole key; the web app reads it with the rules of a recovery key
@@ -694,10 +696,11 @@ The server implements RFC 9449 with these choices:
   that is at most 15 minutes old. Otherwise the answer is `401 step_up_required`, and the client asks for the passkey
   with `POST {auth}/step-up/start` and `/finish`, for a named action. A device can never do these things.
 - **More passkeys:** a logged-in user can add passkeys (each with its own PRF envelope) and remove them, as long as one
-  passkey remains.
-- **Recovery** (`auth-chad`'s recovery with the key, end-to-end): `POST {auth}/recovery/key/start` with the handle
-  returns the options of a new passkey and the recovery envelope (for an unknown handle, a decoy of the same shape, the
-  same each time). The web app opens the envelope with the recovery key, signs the challenge with the recovery key's
+  passkey remains. A new passkey's user name is the account's email address; an account without one adds an address
+  first.
+- **Recovery** (`auth-chad`'s recovery with the key, end-to-end): `POST {auth}/recovery/key/start` with the account's
+  email address (any case; the old handle for an account that has no address yet) returns the options of a new passkey
+  and the recovery envelope (for an unknown address, a decoy of the same shape, the same each time). The web app opens the envelope with the recovery key, signs the challenge with the recovery key's
   signer, and finishes (`/recovery/key/finish`) with the new passkey and its envelope. The account is then on hold
   (72 hours): an older passkey can undo the recovery, and the recovery key cannot change. Recovery by email or by an
   owner is refused: it cannot restore the identity key.
@@ -841,6 +844,38 @@ assertion=<JWT>
 A **device credential** export is `sdc1_` followed by base64url of the JCS JSON
 `{issuer, device_id, sig_priv, enc_priv}`. It is a secret; the CLI warns before printing it.
 
+### 7.7 Email addresses
+
+An email address identifies an account ([decision 004](decisions/004-email-identity.md)). It is a contact and a
+lookup key only: it MUST NOT log anyone in and MUST NOT recover an account. Login is a passkey ([§7.3](#73-people-passkeys-webauthn));
+recovery is the recovery key.
+
+- **Validation:** after trimming, one `@`; a local part of 1 to 64 bytes that does not start or end with `.`; a
+  domain with at least one `.`, no empty label, no label that starts or ends with `-`; at most 254 bytes in all; no
+  white space, control character or one of `< > ( ) [ ] , ; : " \`.
+- **Forms:** the **display form** is the trimmed address with a lower-case domain; the profile keeps it, mail goes to
+  it, and the web app and the CLI show it. The **lookup key** is the display form in lower case; it is the account's
+  identifier in the account API and is unique. Lookups and uniqueness ignore case, also in the local part.
+- **Proof at signup:** a server invite names one address ([§13](#13-instance-admin)). The account from it gets that
+  address; the admin who invites vouches for it. With `[mail]` ([§14.8](#148-mail)) the server mails the link to the
+  address.
+- **Change by code:** `POST /v1/me/email/start` `{email}` (a person's session; needs `[mail]`, else `409 mail_off`)
+  mails a six-digit code to the new address and returns `{state, minutes}`. `POST /v1/me/email` `{state, code}` sets
+  the address. The code is an HMAC of a random challenge under the server's ceremony key: it is stored nowhere. The
+  `state` is MAC-protected, names the account and the address, and expires after 10 minutes. A state works once: a
+  wrong code (`400 wrong_code`) uses it up, and a used, expired or forged state is `400 ceremony`. At most 2 codes per
+  minute per account and per address (`429 rate_limited`). An address of another account is `409 duplicate`. The code
+  proves the address and logs no one in.
+- **Change by the host:** `secrets-server admin set-email <address-or-handle> <new-address>` ([§13.1](#131-admin-cli)),
+  for a server without mail and for accounts from before addresses.
+- **Lookups:** `GET /v1/users/{email}` matches the lookup key exactly: no prefix, no listing. At most 30 per minute per
+  account. Members of a project see each other's address (`GET /v1/projects/{p}/people`); a person who is not a member
+  sees only the account that they asked for by its exact address.
+- **Accounts from before addresses** keep their old handle as identifier until they get an address. They log in and
+  use their projects, and a recovery finds them by the handle, but nobody can add them as a member. The web app asks
+  them for an address. `admin set-email` replaces the handle. A later release removes the handle paths, and refuses to
+  start while an account has no address.
+
 ---
 
 ## 8. Authorization
@@ -860,8 +895,8 @@ A **device credential** export is `sdc1_` followed by base64url of the JCS JSON
 | Leave the project | ✓ (not the last owner) | ✓ | ✓ | — | — |
 
 - A user device has exactly its user's rights. A browser session also.
-- Adding a member requires an account on the instance. Owners find users by exact handle;
-  there is no user directory.
+- Adding a member requires an account on the instance. Owners find users by their exact email address
+  ([§7.7](#77-email-addresses)); there is no user directory.
 
 ### 8.2 Instance admin
 
@@ -897,11 +932,13 @@ transaction.
 
 The person needs an account on the instance first: a server invite creates one ([§13](#13-instance-admin)).
 
-1. The owner enters the user's handle. If no account has this handle, the client says so: "No account @handle on this
-   server. They need an account first." The client fetches the user's public keys and shows the fingerprint (with a
-   TOFU warning if it differs from a cached one).
+1. The owner enters the user's email address. If no enabled account has this address, the client says so: "No account
+   with the email address … on this server", and that a person without an account needs an invite for their address.
+   The client fetches the user's public keys and shows the display name, the address and the fingerprint (with a TOFU
+   warning if it differs from a cached one).
 2. The client appends `member_add` and seals the current EK of every environment to the new member.
-3. The server stores the entry and the wraps in one transaction.
+3. The server stores the entry and the wraps in one transaction, with a notice mail to the new member's address
+   ([§14.8](#148-mail)).
 
 ### 9.3 Approve a device
 
@@ -996,7 +1033,7 @@ key and control of the server can replace the key first, as they can sign any ot
 
 **A user who lost every passkey and the recovery key** has no old key to sign with:
 
-1. The admin starts a reset (**planned**). The user signs up again through a reset invite with the same handle.
+1. The admin starts a reset (**planned**). The user signs up again through a reset invite for the same email address.
 2. Each owner of each affected project compares the new fingerprint and re-adds the user (`member_remove` with rotation,
    then `member_add` with the new fingerprint). If the user is the only owner of a project, that project is lost. The UI
    says so before the reset starts.
@@ -1072,14 +1109,14 @@ this application adds:
 
 | Method and path | Purpose |
 |---|---|
-| `POST {auth}/signup/start`, `/signup/finish` | Invite-only signup. Needs a valid handle and display name. `finish` carries the envelopes, the recovery verifier and, in `app`, the identity public keys |
+| `POST {auth}/signup/start`, `/signup/finish` | Invite-only signup. Needs a display name; the identifier comes from the invite's email address (a different one is `403`). `finish` carries the envelopes, the recovery verifier and, in `app`, the identity public keys |
 | `POST {auth}/login/start`, `/login/finish` | Passkey login; the answer has the passkey's envelope |
 | `GET/POST/DELETE {auth}/session` | The session; renewal; logout |
 | `POST {auth}/step-up/start`, `/step-up/finish` | A new passkey assertion in a session, for a named action |
 | `GET/DELETE {auth}/sessions`, `DELETE {auth}/sessions/{id}` | List the sessions (with the passkey that opened each), end all, end one |
 | `GET/POST {auth}/passkeys`, `POST {auth}/passkeys/start`, `DELETE {auth}/passkeys/{id}` | Passkeys and their envelopes |
 | `GET {auth}/recovery`, `PUT {auth}/recovery/key`, `POST {auth}/recovery/key/start`, `/finish`, `POST {auth}/recovery/undo` | Recovery status, a new recovery key, recovery with it, undo ([§7.3](#73-people-passkeys-webauthn)) |
-| `GET/POST {auth}/invites`, `GET/DELETE {auth}/invites/{id}` | Server invites, for users with the admin flag. `GET` with a token checks it. An invite from the API never makes an admin |
+| `GET {auth}/invites`, `GET/DELETE {auth}/invites/{id}` | Server invites, for users with the admin flag: each with its address (`identifier`). `GET` with a token checks it. `POST {auth}/invites` is refused (`403`): invites come from `POST /v1/invites` |
 | `GET {auth}/events?before=` | Own account activity ([§10.3](#103-audit-log)) |
 | `GET {auth}/device/{user_code}`, `POST …/approve`, `POST …/deny` | Device approval ([§7.4](#74-cli-and-machines-device-authorization-grant-rfc-8628)) |
 | `GET {auth}/devices?kind=user`, `DELETE {auth}/devices/{id}` | Own devices; revoking a user device triggers [§9.4](#94-removal-and-mandatory-rotation) |
@@ -1088,10 +1125,12 @@ This application's account routes:
 
 | Method and path | Purpose |
 |---|---|
-| `GET /v1/me` | Profile and admin flag |
+| `GET /v1/me` | Profile (user ID, email address or `null`, display name), admin flag, and `mail`: whether the server sends mail |
+| `POST /v1/me/email/start`, `POST /v1/me/email` | A new email address, proved by a mailed code ([§7.7](#77-email-addresses)); a person's session only |
+| `POST /v1/invites` | `{email}`: a server invite for one address, for users with the admin flag; never an admin invite. Answers `{email, link, expires, mailed}`; with `[mail]`, the server mails the link. An address that has an account is `409 duplicate` |
 | `GET /v1/me/keys` | For a device: its envelope (user device) or nothing (machine device) |
 | `POST /v1/me/identity/start`, `POST /v1/me/identity` | Replace the identity key ([§9.6](#96-account-reset)); browser session and passkey only |
-| `GET /v1/users/{handle}` | Public keys and display name, to add a member. `404` when no enabled account has this handle |
+| `GET /v1/users/{email}` | Public keys, display name and address of the enabled account with exactly this address (percent-encoded), to add a member. `404` otherwise; at most 30 per minute per account ([§7.7](#77-email-addresses)) |
 
 Projects:
 
@@ -1102,7 +1141,7 @@ Projects:
 | `GET /v1/projects/{p}/log?after_seq=` | Project log |
 | `POST /v1/projects/{p}/log` | Append entries, with the EK wraps and re-encrypted records they need, in one transaction (member add/remove/role, env create/rename/delete, device grant/ungrant, rotate) |
 | `GET /v1/projects/{p}/keys` | Every public key set the log pins (members, past members, devices), to verify the log |
-| `GET /v1/projects/{p}/people` | User ID, handle and display name of members and past members (users only). Names only: the log pins the keys |
+| `GET /v1/projects/{p}/people` | User ID, email address and display name of members and past members (users only). Names only: the log pins the keys |
 | `GET /v1/projects/{p}/wraps?env=` | EK wraps for the caller |
 | `GET /v1/projects/{p}/devices` | Machine devices with grants: ID, name, fingerprint (owners) |
 | `GET /v1/projects/{p}/audit?cursor=` | Audit log (owners) |
@@ -1198,8 +1237,8 @@ project. The environment variables `SECRETS_PROJECT` and
 | `secrets-chad login [--host H] [--name N] [--no-browser]` | Device grant with `scope=user` ([§7.4](#74-cli-and-machines-device-authorization-grant-rfc-8628)). Stores the device key in a `0600` file (in the keyring: **planned**). Without a host, it asks a person at a terminal, with `secretschad.com` as the answer for Enter; when stdin is not a TTY, or for a coding agent, it exits `2`. |
 | `secrets-chad default-host [HOST]` | Prints the default host (exit `3` if none), or sets it. A host that the CLI is not logged in to is refused with exit `3` and the `login` command. |
 | `secrets-chad logout [--host H]` | Revokes this user device (with the rotation it requires, see [§9.4](#94-removal-and-mandatory-rotation)) and deletes local keys. `--local` deletes local keys only. |
-| `secrets-chad whoami` | Host, user, device, fingerprints. |
-| `secrets-chad fingerprint [@handle]` (**planned**) | Show own or another user's identity fingerprint, and whether it is pinned. |
+| `secrets-chad whoami` | Host, user and email address, device, fingerprints. |
+| `secrets-chad fingerprint [EMAIL]` (**planned**) | Show own or another user's identity fingerprint, and whether it is pinned. |
 
 ### 11.4 Secret commands
 
@@ -1366,8 +1405,8 @@ first three fails. A missing `gh` is a note, because only `--github` needs it.
 |---|---|
 | `secrets-chad project create NAME[/ENV]` / `ls` / `rename` (**planned**) | Projects. |
 | `secrets-chad env create NAME` / `ls` / `rename`, `rm` (**planned**) | Environments. |
-| `secrets-chad share @handle --role owner\|writer\|reader` | Add a member to the project ([§9.2](#92-add-a-member)). A handle with no account exits with `5` and says that they need an account first, and that an admin creates a server invite in the web app. |
-| `secrets-chad unshare @handle [--revoke MACHINE[,M2] \| --keep-machines]` | Remove a member from the project, with rotation. At a terminal, it shows the machines and asks which to revoke too. Otherwise it refuses if the member approved machines and neither option is given. |
+| `secrets-chad share EMAIL --role owner\|writer\|reader` | Add a member to the project by the exact email address of their account ([§9.2](#92-add-a-member)). An address with no account exits with `5` and says to check the address, and that a person without an account needs an invite for it, which an admin creates in the web app. |
+| `secrets-chad unshare EMAIL [--revoke MACHINE[,M2] \| --keep-machines]` | Remove a member from the project, with rotation. At a terminal, it shows the machines and asks which to revoke too. Otherwise it refuses if the member approved machines and neither option is given. |
 | `secrets-chad approve USER_CODE` | Prints where to approve: a device has no passkey, so it cannot approve another one. |
 | `secrets-chad generate NAME [--kind KIND] [--length N] [--encoding E] [--format F] [--url TEMPLATE] [--overwrite]` | Creates a random value or key pair and stores it without showing it ([kinds](#generated-values)). |
 | `secrets-chad request NAME… [--no-wait] [--timeout S]` | Prints a web app link where a person enters the values, and waits for them. |
@@ -1452,7 +1491,7 @@ server, writes no file and asks no question. Each line of the plan is one change
 | `create NAME`, `replace NAME vN -> vN+1`, `delete NAME` | A secret. ` (list)` or ` (json)` follows a new secret of that type, and a replace that changes the type: `replace NAME v3 -> v4 (list)` |
 | `create project NAME`, `create env PROJECT/ENV` | A project or an environment |
 | `rotate PROJECT/ENV` | A key rotation |
-| `share @handle ROLE`, `unshare @handle` | A member |
+| `share EMAIL ROLE`, `unshare EMAIL` | A member |
 | `revoke machine NAME PROJECT/ENV`, `revoke device ID` | A machine grant or a user device |
 | `write PATH`, `remove PATH` | A local file (`init`, `export --out`, `logout`) |
 | `set default-host HOST` | The default host |
@@ -1558,12 +1597,14 @@ rendering, no third-party scripts, fonts or analytics.
 2. **Login** with passkey; **recovery** with the recovery key.
 3. **Projects**: list, create; per project: environments, secrets (names, types, versions, reveal and copy on demand,
    edit with a type picker: a text field for `string`, an item editor for `list`, a text field validated on save for
-   `json`; history), members (**Add member** by handle, change role, remove; a handle with no account shows "No account @handle on
-   this server. They need an account first." in place, and admins get a link to the server invites), machine devices (grants, revoke), audit log, pending
+   `json`; history), members (**Add member** by exact email address, change role, remove; an address with no account shows "No account
+   with the address … on this server" in place, and admins get a link to the server invites), machine devices (grants, revoke), audit log, pending
    rotations, project log viewer with fingerprints.
 4. **Device approval** at `/device` ([§7.4](#74-cli-and-machines-device-authorization-grant-rfc-8628)).
 5. **Account**: passkeys (the one of this session marked), recovery key (status, a missing key, a hold after a recovery,
-   replace), sessions (end one), own devices, own fingerprint, activity, account reset. For a user with the admin flag:
+   replace), email address (add or change it with a mailed code when the server sends mail; otherwise the page says
+   that an admin sets it; an account without an address is asked for one), sessions (end one), own devices, own
+   fingerprint, activity, account reset. For a user with the admin flag:
    **Invite people to this server** (create, list and cancel server invites). A user without a recovery key, or on hold, sees it on every page.
 
 ### 12.2 Security requirements
@@ -1603,17 +1644,22 @@ The server has no admin listener and no admin web page. Instance admin has two t
 - **The admin CLI** on the host: `secrets-server [--config PATH] admin …`. It reads the server's configuration and works
   on the database directly, with the same store code as the server. Whoever can run it can read the database: it needs
   no passkey.
-- **The web app's server invites**, for a logged-in user with the admin flag (`{auth}/invites`).
+- **The web app's server invites**, for a logged-in user with the admin flag (`POST /v1/invites`, `{auth}/invites`).
 
 ### 13.1 Admin CLI
 
 | Command | Does |
 |---|---|
-| `admin invite [--admin]` | Creates a server invite (valid 7 days, single use) and prints the signup link `<web origin>/signup?invite=<token>`. With `--admin`, the account it creates has the admin flag. Only this command creates such invites. |
-| `admin users [--json]` | Lists every account by handle: handle, display name, created, last seen (the newest account event other than `disable`, `enable` and `device_revoke`, which a disable writes), admin flag, disabled, project count, and count of user devices that are not revoked. It names no project. |
-| `admin disable HANDLE [--revoke-machines] [--dry-run]` | In one transaction: marks the account disabled, ends its sessions, tokens, grants and API keys, deletes the open server invites it created, revokes its user devices and deletes their identity envelopes, and marks every environment of every project of the user `rotation_required` ([§9.4](#94-removal-and-mandatory-rotation)). With `--revoke-machines`, it also revokes every machine device that the user approved and marks the environments of their grants. A second transaction then revokes a user device or marks an environment that was added between the reads and the first commit. Refuses to disable the last enabled admin. An account that is disabled already is not changed. |
-| `admin enable HANDLE [--dry-run]` | Clears the disabled mark: the user can log in with a passkey again. Revoked devices stay revoked; the user approves new ones. |
-| `admin activity [--limit N] [--json]` | Instance-level account events (logins, invites, disables, device approvals and revocations), newest first, default 50, at most 1,000: time, handle, action, and the IP address only when `[audit] ip_days` is not `0`. No project, environment or secret appears. |
+| `admin invite EMAIL [--admin]` | Creates a server invite for one address (valid 7 days, single use) and prints the signup link `<web origin>/signup?invite=<token>`, then whether it was mailed. The account it creates gets that address ([§7.7](#77-email-addresses)). With `[mail]`, the server mails the link to the address. With `--admin`, the account has the admin flag. Only this command creates such invites. An address that has an account is refused. |
+| `admin users [--json]` | Lists every account by address: email address (or `@handle (no email)` for an account from before addresses; JSON has `email` and `handle`), display name, created, last seen (the newest account event other than `disable`, `enable` and `device_revoke`, which a disable writes), admin flag, disabled, project count, and count of user devices that are not revoked. It names no project. |
+| `admin disable EMAIL [--revoke-machines] [--dry-run]` | In one transaction: marks the account disabled, queues a notice to its address (with `[mail]`), ends its sessions, tokens, grants and API keys, deletes the open server invites it created, revokes its user devices and deletes their identity envelopes, and marks every environment of every project of the user `rotation_required` ([§9.4](#94-removal-and-mandatory-rotation)). With `--revoke-machines`, it also revokes every machine device that the user approved and marks the environments of their grants. A second transaction then revokes a user device or marks an environment that was added between the reads and the first commit. Refuses to disable the last enabled admin. An account that is disabled already is not changed. |
+| `admin enable EMAIL [--dry-run]` | Clears the disabled mark: the user can log in with a passkey again. Revoked devices stay revoked; the user approves new ones. |
+| `admin activity [--limit N] [--json]` | Instance-level account events (logins, invites, disables, device approvals and revocations), newest first, default 50, at most 1,000: time, the account's address (or `@handle`), action, and the IP address only when `[audit] ip_days` is not `0`. No project, environment or secret appears. |
+| `admin set-email WHO EMAIL` | Gives the account `WHO` (its address, or its old handle while it has none) the address `EMAIL`, in one transaction with an `email_set` event. For a server without `[mail]` and for the migration of accounts from before addresses. An address of another account is refused (exit `1`); an invalid address exits `2`. |
+| `admin mail-test EMAIL` | Sends one test mail now, without the outbox, and says whether the SMTP server took it. Without `[mail]` it exits `1`. |
+
+An account (`WHO`, `EMAIL` of `disable` and `enable`) is named by its address in any case. While an account has no
+address yet, its old handle also names it (with or without `@`); once it has an address, the handle names nothing.
 
 - The commands are safe while the server runs: SQLite runs in WAL mode with a busy timeout, and PostgreSQL in
   transactions. A change is one transaction, or nothing.
@@ -1624,14 +1670,15 @@ The server has no admin listener and no admin web page. Instance admin has two t
 - A disabled user stays a member of their projects. An owner should remove them as a member, so that later rotations do
   not seal keys to their identity. The output says so.
 - Text output is one tab-separated line per row. `--json` prints one JSON array.
-- Exit codes: `0` success, `1` failure (configuration, database, the last enabled admin), `2` usage error, `5` no account
-  with this handle.
+- Exit codes: `0` success, `1` failure (configuration, database, the last enabled admin, an address of another account,
+  mail), `2` usage error or an invalid address, `5` no account with this address.
 
 ### 13.2 Server invites in the web app
 
-The account page of a user with the admin flag has the card **Invite people to this server**: create, list and cancel
-server invites (single use, 7 days). The server stores a hash of the token, so it shows a link once. An invite from the
-API never gives the admin flag. A signup that started stops when its invite is cancelled.
+The account page of a user with the admin flag has the card **Invite people to this server**: create an invite for one
+email address, list (with each address) and cancel server invites (single use, 7 days). The server stores a hash of the
+token, so it shows a link once; with `[mail]` it also mails the link to the address. An invite from the API never gives
+the admin flag. A signup that started stops when its invite is cancelled.
 
 ### 13.3 Planned admin actions
 
@@ -1678,6 +1725,16 @@ ip_days = 30                            # 0: store no IP addresses
 enabled = false
 format  = "json"                        # "json" or "logfmt"
 fields  = ["time", "method", "route", "status", "duration_ms", "actor"]
+
+[mail]                                  # optional; without it, the server sends nothing. See §14.8
+host          = "smtp.example.com"
+port          = 465                     # default 587
+tls           = "implicit"              # "implicit" (TLS from the first byte) or "starttls" (default); never plaintext
+username      = "secrets@example.com"   # with password_file, or neither
+password_file = "/etc/secrets/smtp-password"   # mode 0600; never the password here
+from          = "secretschad <secrets@example.com>"
+reply_to      = ""                      # optional mailbox
+notices       = ["device", "recovery", "disabled", "member"]   # default: all
 ```
 
 With `serve_web_bundle` set, the server reads the directory into memory at startup and answers `GET` and `HEAD` for
@@ -1696,7 +1753,8 @@ The protocol does not depend on a database engine. A storage backend MUST provid
 2. **Serialized appends per project.** Two concurrent appends to one project's log cannot both commit the same `seq`.
    The losing request gets `409` and retries on the new head.
 3. **Uniqueness:** `(project_id, seq)` for log entries, `(env_id, secret_id, version)` for records,
-   `(env_id, name_hmac)` for the latest record of each live secret, the user handle, and every token, device-code and
+   `(env_id, name_hmac)` for the latest record of each live secret, the account identifier (the address's lookup key),
+   and every token, device-code and
    user-code hash. A violated constraint maps to `409` (or to a new random value, for server-generated codes).
 4. **Durability** of a commit before the server answers.
 5. **Read-your-writes** for a client that reads after its own write.
@@ -1782,7 +1840,8 @@ DPoP verification use public keys. The only sensitive files are the database (me
 
 The one exception is a PostgreSQL password. Prefer authentication without one (a Unix socket with `peer`
 authentication, or a client certificate). With password authentication, put the password in a file named by
-`database_password_file` (mode `0600`), never in the `database` URL or the environment.
+`database_password_file` (mode `0600`), never in the `database` URL or the environment. An SMTP password goes in the
+file named by `[mail] password_file` (mode `0600`), never in `server.toml`.
 
 ### 14.6 Process hardening (recommended systemd settings)
 
@@ -1817,6 +1876,41 @@ file instead of the next commands, and fails with the same message and exit code
 (`crates/server/agent.md`). It covers the choice of deployment, the steps the agent does alone, the steps it asks the
 person to do first, verification, the rules and the exit codes. The server exits with `0` on success and `1` on any
 failure, with one line on stderr.
+
+### 14.8 Mail
+
+Mail is optional. Without `[mail]`, the server queues and sends nothing: an admin sends invite links, and only the host
+changes an address ([§7.7](#77-email-addresses)). With it, the server connects to one SMTP server over TLS: implicit TLS
+or STARTTLS, with the certificate checked against the Web PKI roots; plaintext is refused, and so is a STARTTLS server
+that does not offer TLS. A send has a timeout of 30 seconds. The `from` mailbox is `name <address>` or an address. At
+start, a `[mail]` that is not valid stops the server (exit `1`).
+
+**Delivery.** A mail is an entry in the outbox of the account API, written in the commit of the change it tells about
+(kind `secrets.<mail>`, the recipient, and JSON data with the time). The worker of the account API sends waiting
+entries every few seconds; a failed send waits a minute, at most five attempts; a sent entry is removed, so the invite
+link and the code in it do not stay. A send holds a lease of a minute, longer than its timeout, so an entry is not sent
+twice. `admin mail-test` sends at once, without the outbox.
+
+| Mail | To | When | Can be turned off |
+|---|---|---|---|
+| Server invite | The invited address | `admin invite`, `POST /v1/invites` | No |
+| Email code | The new address | `POST /v1/me/email/start` | No |
+| New device approved | The account | A user device or a machine is approved | `device` |
+| Recovery key used | The account | A recovery with the recovery key | `recovery` |
+| Account disabled | The account | `admin disable` | `disabled` |
+| Added to a project | The new member | `member_add`: who added them, the project's name, the role | `member` |
+| Test | The given address | `admin mail-test` | No |
+
+A notice goes to the account's address; an account without one gets none. A mail MUST NOT contain a secret name or
+value, a login link or a recovery link. The only link is the invite link, besides the server's origin.
+
+**Templates.** Each mail has a subject, a plain-text part and an HTML part. The templates are files in
+`crates/server-app/mail/`: one content file per mail (subject, title, body, action label, "not you" text) and the
+layouts. A pure function fills the placeholders in one pass and escapes each value for HTML. The HTML part uses a table
+layout with inline styles only: no image, no remote asset, no script, no tracking. Every mail names the server's host
+and origin, says what happened and when (UTC), says what to do if it was not the recipient, and ends with a footer that
+names the server and says that secretschad never mails a secret value, a login link or a recovery link. The brand
+(product name, wordmark with its dot, colors, font stack) is one `Brand` value with the secretschad defaults.
 
 ---
 
@@ -1856,7 +1950,8 @@ in-memory fakes without HTTP or a database.
 - `#![forbid(unsafe_code)]` in `core`, `cli` and `web`; `server` allows `unsafe` only through dependencies.
 - Planned dependencies: `axum`, `tokio`, `tower`, `tower-http`, `rusqlite` (bundled), `tokio-postgres`, `rustls`,
   `auth-chad` (accounts, passkeys, sessions, devices), `serde`,
-  `serde_json`, `tracing`, `clap`, `reqwest` (rustls only), `keyring`, `leptos`, crypto crates from
+  `serde_json`, `tracing`, `clap`, `reqwest` (rustls only), `keyring`, `leptos`, `lettre` (SMTP with rustls,
+  `webpki-roots` and `ring` only, for [§14.8](#148-mail)), crypto crates from
   [§5.1](#51-primitives). Any new dependency needs a reason in the PR.
 - `cargo-deny` checks licenses (permissive only: MIT, Apache-2.0, BSD, ISC, Zlib, Unicode, CC0, BSL-1.0, CDLA-Permissive-2.0), advisories and duplicate versions.
 

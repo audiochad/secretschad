@@ -27,7 +27,9 @@ pub use tokio_postgres::Config as PostgresConfig;
 
 const SCHEMA: &str = include_str!("schema.sql");
 /// Versions 1 to 8 were drafts with their own account tables.
-const VERSION: i32 = 100;
+const VERSION: i32 = 101;
+/// From version 100: the address of a profile.
+const TO_101: &str = "ALTER TABLE profiles ADD COLUMN email TEXT;";
 const MIGRATION_LOCK: i64 = 0x7365_6372_6574_7301;
 const KIND_USER: i16 = 0;
 const KIND_DEVICE: i16 = 1;
@@ -108,6 +110,10 @@ async fn migrate(client: &mut Client, schema: &str) -> Result<(), StoreError> {
         0 => {
             tx.batch_execute(SCHEMA).await.map_err(backend)?;
             tx.execute("INSERT INTO schema_version (version) VALUES ($1)", &[&VERSION]).await.map_err(backend)?;
+        }
+        100 => {
+            tx.batch_execute(TO_101).await.map_err(backend)?;
+            tx.execute("UPDATE schema_version SET version = $1", &[&VERSION]).await.map_err(backend)?;
         }
         VERSION => {}
         _ => return Err(StoreError::Backend),
@@ -508,9 +514,9 @@ impl ProjectStore for PostgresStore {
             apply(&tx, c, &entries, &records).await?;
         }
         if let Some(p) = batch.new_profile {
-            let sql = "INSERT INTO profiles (owner, display_name, fpr, admin) VALUES ($1, $2, $3, $4)";
+            let sql = "INSERT INTO profiles (owner, display_name, fpr, admin, email) VALUES ($1, $2, $3, $4, $5)";
             let (owner, fpr) = (p.user.as_bytes().as_slice(), p.fpr.as_bytes().as_slice());
-            tx.execute(sql, &[&owner, &p.display_name, &fpr, &p.admin])
+            tx.execute(sql, &[&owner, &p.display_name, &fpr, &p.admin, &p.email])
                 .await
                 .map_err(on_unique(Conflict::Duplicate))?;
         }
@@ -527,6 +533,12 @@ impl ProjectStore for PostgresStore {
                 return Err(StoreError::Conflict(Conflict::Projects));
             }
             tx.execute("DELETE FROM device_envelopes WHERE owner = $1", &[&user]).await.map_err(backend)?;
+        }
+        if let Some((user, email)) = batch.new_email {
+            let sql = "UPDATE profiles SET email = $1 WHERE owner = $2";
+            if tx.execute(sql, &[&email, &user.as_bytes().as_slice()]).await.map_err(backend)? != 1 {
+                return Err(StoreError::Conflict(Conflict::State));
+            }
         }
         if let Some((device, owner, sealed)) = batch.device_envelope {
             let sql = "INSERT INTO device_envelopes (device, owner, sealed) VALUES ($1, $2, $3)";
@@ -601,7 +613,7 @@ impl Health for PostgresStore {
 impl ProfileStore for PostgresStore {
     async fn profile(&self, user: &Id<User>) -> Result<Option<Profile>, StoreError> {
         let client = self.client().await?;
-        let sql = "SELECT display_name, fpr, admin FROM profiles WHERE owner = $1";
+        let sql = "SELECT display_name, fpr, admin, email FROM profiles WHERE owner = $1";
         let row = client.query_opt(sql, &[&user.as_bytes().as_slice()]).await.map_err(backend)?;
         row.map(|r| {
             Ok(Profile {
@@ -609,6 +621,7 @@ impl ProfileStore for PostgresStore {
                 display_name: r.try_get(0).map_err(backend)?,
                 fpr: Fingerprint::from_bytes(array(&r, 1)?),
                 admin: r.try_get(2).map_err(backend)?,
+                email: r.try_get(3).map_err(backend)?,
             })
         })
         .transpose()
@@ -711,6 +724,37 @@ mod tests {
     }
 
     secrets_store_tests::conformance!(store().await, block_on);
+
+    #[test]
+    fn a_version_100_schema_gets_addresses_and_keeps_its_profiles() {
+        use secrets_server_app::{Batch, Profile, ProfileStore, ProjectStore};
+        block_on(async {
+            let url = std::env::var("SECRETS_TEST_PG").unwrap();
+            let config: super::Config = url.parse().unwrap();
+            let schema = format!("v100_{}_{}", std::process::id(), NEXT.fetch_add(1, Ordering::Relaxed));
+            let jane = secrets_store_tests::fixtures::Person::new(3);
+            let fpr = jane.public().fingerprint();
+            let mut client = super::open(&config).await.unwrap();
+            let tx = client.transaction().await.unwrap();
+            let old = include_str!("schema-100.sql");
+            let setup = format!(
+                "CREATE SCHEMA {schema}; SET LOCAL search_path TO {schema}; {old}
+                 CREATE TABLE schema_version (version INTEGER NOT NULL); INSERT INTO schema_version VALUES (100);"
+            );
+            tx.batch_execute(&setup).await.unwrap();
+            let sql = "INSERT INTO profiles (owner, display_name, fpr, admin) VALUES ($1, 'Jane Doe', $2, TRUE)";
+            tx.execute(sql, &[&jane.id.as_bytes().as_slice(), &fpr.as_bytes().as_slice()]).await.unwrap();
+            tx.commit().await.unwrap();
+            let store = super::PostgresStore::connect(&config, &schema, 1).await.unwrap();
+            let before = Profile { user: jane.id, display_name: "Jane Doe".into(), fpr, admin: true, email: None };
+            assert_eq!(store.profile(&jane.id).await.unwrap(), Some(before.clone()));
+            let batch = Batch { new_email: Some((&jane.id, "Jane@example.com")), ..Batch::default() };
+            store.commit(batch).await.unwrap();
+            let email = Some("Jane@example.com".into());
+            assert_eq!(store.profile(&jane.id).await.unwrap(), Some(Profile { email, ..before }));
+            assert!(super::PostgresStore::connect(&config, &schema, 1).await.is_ok(), "migrates once");
+        });
+    }
 
     #[test]
     fn remote_hosts_require_tls_unless_disabled() {

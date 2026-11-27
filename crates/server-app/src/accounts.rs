@@ -5,7 +5,7 @@ use auth_chad_core::{Authenticated, Code, Reader, SessionId, Write, Writes};
 use auth_chad_e2ee::{self as e2ee, Envelope};
 use auth_chad_keys::PublicKey;
 use auth_chad_passkey::{self as passkey, Assertion, RequestOptions};
-use auth_chad_signup::{self as signup, Created};
+use auth_chad_signup::Created;
 use secrets_core::id::{Id, Project, User};
 use secrets_core::keys::{PublicKeys, Purpose, Signature};
 use secrets_core::log::{EntryBody, SignedEntry};
@@ -15,11 +15,10 @@ use serde::Serialize;
 use crate::app::{App, Change};
 use crate::auth::{Caller, from_user, user_id};
 use crate::error::AppError;
+use crate::identity::{makes_admin, signup_address};
 use crate::policy;
 use crate::ports::{Batch, Commit, Conflict, KeyStore, Ports, Principal, Profile, ProfileStore, ProjectStore, Wrap};
 
-/// The data of an invite whose account gets the admin flag. Only the host makes one.
-const ADMIN_INVITE: &str = "admin";
 const REPLACE_IDENTITY: &str = "replace_identity";
 
 #[derive(Serialize)]
@@ -31,7 +30,6 @@ struct IdentityProofBody<'a> {
 #[derive(Clone, PartialEq, Eq, Debug)]
 pub struct UserRecord {
     pub id: Id<User>,
-    pub handle: String,
     pub profile: Profile,
     pub disabled: bool,
 }
@@ -55,6 +53,7 @@ pub struct NewIdentity<'a> {
     pub projects: &'a [ProjectRekey],
 }
 
+/// A handle of an account from before addresses. It is accepted only to find such an account.
 pub fn valid_handle(handle: &str) -> bool {
     (3..=32).contains(&handle.len())
         && handle.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_' || b == b'-')
@@ -64,14 +63,10 @@ fn valid_display_name(name: &str) -> bool {
     !name.trim().is_empty() && name.chars().count() <= 64 && !name.chars().any(char::is_control)
 }
 
-/// A handle and a display name, for a signup, a passkey or a recovery.
-pub fn valid_names(handle: Option<&str>, display_name: &str) -> bool {
-    handle.is_some_and(valid_handle) && valid_display_name(display_name)
-}
-
-/// The data of an invite that a person makes through the API: never an admin invite.
-pub fn invite_data(asked: &str) -> Option<String> {
-    asked.is_empty().then(String::new)
+/// The names of a signup, a passkey or a recovery. A signup takes its address from its invite, so it can leave the
+/// identifier out. A passkey and a recovery name the account by its address, or by its old handle while it has none.
+pub fn valid_names(identifier: Option<&str>, display_name: &str) -> bool {
+    identifier.is_none_or(|i| crate::email::parse(i).is_some() || valid_handle(i)) && valid_display_name(display_name)
 }
 
 /// The new identity key signs the challenge of the replacement.
@@ -87,37 +82,18 @@ fn check_identity(
 }
 
 impl<P: Ports> App<P> {
-    async fn record(&self, account: Account) -> Result<UserRecord, AppError> {
+    pub(crate) async fn record(&self, account: Account) -> Result<UserRecord, AppError> {
         let id = from_user(account.id);
         let profile = self.store.profile(&id).await?.ok_or(AppError::Backend)?;
-        let handle = account.identifier.unwrap_or_default();
-        Ok(UserRecord { id, handle, profile, disabled: account.disabled })
+        Ok(UserRecord { id, profile, disabled: account.disabled })
     }
 
     async fn account(&self, id: &Id<User>) -> Result<Option<Account>, AppError> {
         Ok(self.store.get::<Account>(&[user_id(id).store()]).await?.map(|s| s.row))
     }
 
-    async fn find(&self, handle: &str) -> Result<UserRecord, AppError> {
-        let found = self.store.find_by::<Account>("identifier", String::from(handle).store()).await?;
-        let account = found.into_iter().next().map(|s| s.row).filter(|u| !u.disabled).ok_or(AppError::NotFound)?;
-        self.record(account).await
-    }
-
-    async fn identity(&self, user: &UserRecord) -> Result<PublicKeys, AppError> {
+    pub(crate) async fn identity(&self, user: &UserRecord) -> Result<PublicKeys, AppError> {
         self.store.keys(&[user.profile.fpr]).await?.into_iter().next().ok_or(AppError::NotFound)
-    }
-
-    /// An invite from the host. Only this can make an admin.
-    pub async fn host_invite(&self, admin: bool) -> Result<String, AppError> {
-        let data = if admin { ADMIN_INVITE } else { "" };
-        let made = signup::create_invite(&self.ctx(None), &mut self.dice(), None, None, data);
-        self.store.commit(Batch::auth(made.writes)).await?;
-        Ok(made.out.token)
-    }
-
-    pub fn makes_admin(data: &str) -> bool {
-        data == ADMIN_INVITE
     }
 
     /// Admins create, list and cancel invites.
@@ -126,22 +102,21 @@ impl<P: Ports> App<P> {
         matches!(self.store.profile(&from_user(user)).await, Ok(Some(p)) if p.admin)
     }
 
-    /// Stores a new account's profile in the commit of its signup. Admin comes from the invite.
+    /// Stores a new account's profile in the commit of its signup. The address and the admin flag come from the
+    /// invite; an invite without an address creates nothing.
     pub async fn commit_signup(&self, created: &Created, keys: &PublicKeys, writes: Writes) -> Result<(), AppError> {
+        let data = created.invite.as_ref().map(|i| i.data.as_str());
+        let address =
+            signup_address(created.user.identifier.as_deref(), data).ok_or(AppError::Auth(Code::InvalidRequest))?;
         let profile = Profile {
             user: from_user(created.user.id),
             display_name: created.display_name.clone(),
             fpr: keys.fingerprint(),
-            admin: created.invite.as_ref().is_some_and(|i| Self::makes_admin(&i.data)),
+            admin: data.is_some_and(makes_admin),
+            email: Some(address.display),
         };
         self.store.put_keys(keys).await?;
         Ok(self.store.commit(Batch { new_profile: Some(&profile), ..Batch::auth(writes) }).await?)
-    }
-
-    pub async fn user_by_handle(&self, handle: &str) -> Result<(UserRecord, PublicKeys), AppError> {
-        let user = self.find(handle).await?;
-        let keys = self.identity(&user).await?;
-        Ok((user, keys))
     }
 
     pub async fn project_people(&self, caller: &Caller, project: &Id<Project>) -> Result<Vec<UserRecord>, AppError> {
