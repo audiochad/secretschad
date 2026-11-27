@@ -1,0 +1,45 @@
+[package]
+name = "secrets-cli"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[[bin]]
+name = "secrets-chad"
+path = "src/main.rs"
+
+[package.metadata.xtask]
+macos = true
+inputs = ["docs/wiki", "docs/recipes", "docs/decisions"]
+
+[dependencies]
+auth-chad-client.workspace = true
+auth-chad-core.workspace = true
+secrets-api.workspace = true
+secrets-client.workspace = true
+secrets-core.workspace = true
+clap.workspace = true
+getrandom.workspace = true
+qrcodegen.workspace = true
+rpassword.workspace = true
+serde.workspace = true
+serde_json = { workspace = true, features = ["std", "preserve_order"] }
+toml = { workspace = true, features = ["display"] }
+ureq.workspace = true
+zeroize.workspace = true
+
+[dev-dependencies]
+auth-chad-testing.workspace = true
+proptest.workspace = true
+secrets-core = { workspace = true, features = ["testing"] }
+secrets-server-app.workspace = true
+secrets-server-http.workspace = true
+secrets-store-tests.workspace = true
+axum.workspace = true
+tokio = { workspace = true, features = ["rt-multi-thread", "net"] }
+
+[lints]
+workspace = true

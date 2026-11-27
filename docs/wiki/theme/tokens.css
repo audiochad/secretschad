@@ -1,0 +1,143 @@
+/* Generated from DESIGN.md by build.ts. */
+@font-face {
+  font-family: 'Geist Pixel Square';
+  src: url('assets/geist-pixel.woff2') format('woff2');
+  font-weight: 400;
+  font-display: swap;
+}
+@font-face {
+  font-family: 'Geist Mono';
+  src: url('assets/geist-mono.woff2') format('woff2');
+  font-weight: 100 900;
+  font-display: swap;
+}
+
+:root {
+  --ac-primary: #3856CE;
+  --ac-acid: #D6F440;
+  --ac-coral: #FF7253;
+  --ac-black: #1A1917;
+  --ac-cream: #F6EFD9;
+  --ac-space-hairline: 1px;
+  --ac-space-edge: 2px;
+  --ac-space-key: 3px;
+  --ac-space-lift: 4px;
+  --ac-space-panel-shadow: 5px;
+  --ac-space-xs: 4px;
+  --ac-space-sm: 8px;
+  --ac-space-pad-gap: 12px;
+  --ac-space-md: 16px;
+  --ac-space-lg: 24px;
+  --ac-space-xl: 32px;
+  --ac-space-inset-min: 18px;
+  --ac-space-inset-max: 66px;
+  --ac-space-content-max: 1440px;
+  --ac-space-auth-max: 1000px;
+  --ac-space-studio-max: 800px;
+  --ac-radius-square: 0px;
+  --ac-radius-circle: 9999px;
+  --ac-type-display: 400 68px/0.98 'Geist Pixel Square', monospace;
+  --ac-size-display: 68px;
+  --ac-track-display: -0.073em;
+  --ac-type-wordmark: 400 39px/1 'Geist Pixel Square', monospace;
+  --ac-size-wordmark: 39px;
+  --ac-track-wordmark: -0.065em;
+  --ac-type-board: 400 57px/1 'Geist Pixel Square', monospace;
+  --ac-size-board: 57px;
+  --ac-track-board: -0.055em;
+  --ac-type-heading: 400 47px/1.1 'Geist Pixel Square', monospace;
+  --ac-size-heading: 47px;
+  --ac-track-heading: -0.055em;
+  --ac-type-title: 400 32px/1.1 'Geist Pixel Square', monospace;
+  --ac-size-title: 32px;
+  --ac-track-title: -0.05em;
+  --ac-type-clip: 400 27px/1.05 'Geist Pixel Square', monospace;
+  --ac-size-clip: 27px;
+  --ac-track-clip: -0.045em;
+  --ac-type-body: 400 16px/1.5 'Geist Mono', monospace;
+  --ac-size-body: 16px;
+  --ac-type-action: 650 14px/1.4 'Geist Mono', monospace;
+  --ac-size-action: 14px;
+  --ac-type-label: 650 13px/1.5 'Geist Mono', monospace;
+  --ac-size-label: 13px;
+  --ac-track-label: 0.085em;
+  --ac-type-caption: 400 12px/1.5 'Geist Mono', monospace;
+  --ac-size-caption: 12px;
+  --ac-type-eyebrow: 650 12px/1.4 'Geist Mono', monospace;
+  --ac-size-eyebrow: 12px;
+  --ac-track-eyebrow: 0.085em;
+  --ac-pixel: 'Geist Pixel Square', monospace;
+  --ac-mono: 'Geist Mono', monospace;
+  --ac-primary-action-background-color: var(--ac-primary);
+  --ac-primary-action-text-color: var(--ac-cream);
+  --ac-primary-action-typography: var(--ac-type-action);
+  --ac-primary-action-rounded: var(--ac-radius-square);
+  --ac-account-action-background-color: var(--ac-acid);
+  --ac-account-action-text-color: var(--ac-black);
+  --ac-account-action-typography: var(--ac-type-action);
+  --ac-secondary-action-background-color: var(--ac-cream);
+  --ac-secondary-action-text-color: var(--ac-black);
+  --ac-pad-lime-background-color: var(--ac-acid);
+  --ac-pad-lime-text-color: var(--ac-black);
+  --ac-pad-lime-typography: var(--ac-type-clip);
+  --ac-pad-coral-background-color: var(--ac-coral);
+  --ac-pad-coral-text-color: var(--ac-black);
+  --ac-pad-coral-typography: var(--ac-type-clip);
+  --ac-pad-cobalt-background-color: var(--ac-primary);
+  --ac-pad-cobalt-text-color: var(--ac-cream);
+  --ac-pad-cobalt-typography: var(--ac-type-clip);
+  --ac-pad-cream-background-color: var(--ac-cream);
+  --ac-pad-cream-text-color: var(--ac-black);
+  --ac-pad-cream-typography: var(--ac-type-clip);
+  --ac-transport-size: 23px;
+  --ac-transport-rounded: var(--ac-radius-circle);
+  --ac-notice-background-color: var(--ac-acid);
+  --ac-notice-text-color: var(--ac-black);
+  --ac-strip-background-color: var(--ac-black);
+  --ac-strip-text-color: var(--ac-cream);
+  --ac-border: var(--ac-space-edge) solid var(--ac-black);
+  --ac-shadow-key: var(--ac-space-key) var(--ac-space-key) 0 var(--ac-black);
+  --ac-shadow-raised: var(--ac-space-lift) var(--ac-space-lift) 0 var(--ac-black);
+  --ac-shadow-panel: var(--ac-space-panel-shadow) var(--ac-space-panel-shadow) 0 var(--ac-black);
+  --ac-shadow-label: var(--ac-space-edge) var(--ac-space-edge) 0 var(--ac-black);
+}
+
+:root, [data-theme=light] {
+  color-scheme: light;
+  --ac-canvas: #ECE7D8;
+  --ac-sheet: #FBF5E6;
+  --ac-ink: #1A1917;
+  --ac-quiet: #5A594E;
+  --ac-rule: #989487;
+  --ac-provider-background-color: var(--ac-sheet);
+  --ac-provider-text-color: var(--ac-ink);
+  --ac-input-background-color: var(--ac-canvas);
+  --ac-input-text-color: var(--ac-ink);
+  --ac-input-rounded: var(--ac-radius-square);
+  --ac-caption-background-color: var(--ac-sheet);
+  --ac-caption-text-color: var(--ac-quiet);
+  --ac-caption-typography: var(--ac-type-caption);
+  --ac-divider-background-color: var(--ac-rule);
+  --ac-divider-height: 1px;
+  --ac-accent-ink: var(--ac-primary);
+}
+
+[data-theme=dark] {
+  color-scheme: dark;
+  --ac-canvas: #1D201F;
+  --ac-sheet: #2A2D29;
+  --ac-ink: #ECEBD9;
+  --ac-quiet: #B6B8A9;
+  --ac-rule: #717368;
+  --ac-provider-background-color: var(--ac-sheet);
+  --ac-provider-text-color: var(--ac-ink);
+  --ac-input-background-color: var(--ac-canvas);
+  --ac-input-text-color: var(--ac-ink);
+  --ac-input-rounded: var(--ac-radius-square);
+  --ac-caption-background-color: var(--ac-sheet);
+  --ac-caption-text-color: var(--ac-quiet);
+  --ac-caption-typography: var(--ac-type-caption);
+  --ac-divider-background-color: var(--ac-rule);
+  --ac-divider-height: 1px;
+  --ac-accent-ink: var(--ac-acid);
+}

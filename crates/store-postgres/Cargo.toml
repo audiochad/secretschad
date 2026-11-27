@@ -1,0 +1,28 @@
+[package]
+name = "secrets-store-postgres"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[package.metadata.xtask]
+services = ["postgres"]
+
+[dependencies]
+auth-chad-core.workspace = true
+auth-chad-postgres.workspace = true
+secrets-core.workspace = true
+secrets-server-app.workspace = true
+serde.workspace = true
+serde_json = { workspace = true, features = ["std"] }
+tokio = { workspace = true, features = ["rt", "sync"] }
+tokio-postgres.workspace = true
+tokio-postgres-rustls.workspace = true
+
+[dev-dependencies]
+secrets-store-tests.workspace = true
+
+[lints]
+workspace = true

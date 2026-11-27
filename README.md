@@ -1,24 +1,47 @@
-# secrets (working name)
+# secrets
 
-A small, self-hostable, end-to-end encrypted secrets manager for projects and the people and machines that run them.
+> **Programs get their secrets from a server that cannot read them.**
 
-- **End-to-end encrypted.** Clients encrypt and decrypt. The server, its backups, and any proxy or CDN in front of it
-  see only ciphertext.
-- **Passkeys for people, keypairs for devices.** People log in with passkeys. The CLI enrolls with the OAuth 2.0 Device
-  Authorization Grant (RFC 8628) and holds a device key. No long-lived bearer tokens.
-- **Projects you can share.** Users own projects, share them with other users, and approve devices for them in the
-  browser. The instance admin manages accounts but cannot read secrets or approve devices.
-- **Easy to use in deploys.** One CLI call runs a command with the secrets set, or writes them to a `.env` or `.json`
-  file (or merges them into one).
-- **Small to run.** One Rust binary, SQLite (Litestream-friendly), and a static web app.
+A self-hosted secrets manager for projects and the people and machines that run them. Clients encrypt and decrypt every
+secret name and value; the server stores ciphertext, checks signatures, and cannot give anyone access. People log in
+with passkeys; servers, CI jobs and coding agents use device keys with access to one environment.
 
-## Status
+**Status: before a first release.** The server, the CLI (`secrets-chad`) and the web app work and are tested. No
+external security review has happened yet.
 
-Specification stage. Nothing is built yet. Read [`docs/spec.md`](docs/spec.md); reviews and issues are welcome.
+**Start here: [the wiki](docs/wiki/index.md).** It covers what secrets is for and not for, the concepts, the crates, the
+data, the flows and the interfaces, with commands and code on each page.
 
-The product and CLI names are not chosen. The spec uses `secrets` as a working name everywhere (binary, environment
-variables, file names, well-known path); all of these change together when the name is chosen.
+| You want | Go to |
+|---|---|
+| To understand it | [Concepts](docs/wiki/concepts.md) |
+| To use the CLI or set up CI | [Recipes](docs/wiki/recipes.md) |
+| To run a server | [Operation](docs/wiki/operation.md) |
+| The exact rules | [docs/spec.md](docs/spec.md) |
+| The reasons for a decision | [docs/decisions/](docs/decisions/README.md) |
+| To work on this repository (agents too) | [AGENTS.md](AGENTS.md) |
+| To use it from a coding agent | [skills/secrets-chad](skills/secrets-chad/SKILL.md) |
+
+```sh
+secrets-chad -e shop/prod run -- ./deploy.sh     # a program with its secrets, and no .env file
+secrets-chad docs --open                         # this wiki, offline
+```
+
+Accounts, passkeys, sessions, recovery and devices come from [auth-chad](https://github.com/audiochad/auth-chad),
+mounted at `/v1/auth`.
+
+## Development
+
+Requires Rust (the version in `rust-toolchain.toml`), `cargo-nextest` and `cargo-deny`.
+
+```sh
+cargo xtask ci           # the checks of CI, for changed crates
+scripts/wiki.py build    # the wiki in target/wiki (needs mdbook 0.5.4, npx and Chromium)
+```
 
 ## License
 
 [MIT](LICENSE), copyright audiochad.com.
+
+The web app and the wiki include the fonts Geist Mono and Geist Pixel under the
+[SIL Open Font License 1.1](crates/web/assets/geist-license.txt).

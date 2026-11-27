@@ -1,0 +1,599 @@
+#![allow(clippy::unwrap_used, clippy::indexing_slicing)]
+
+use std::io::Write;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Output, Stdio};
+use std::sync::Arc;
+
+use auth_chad_core::rows::DeviceRequest;
+use secrets_client::DeviceCredential;
+use secrets_core::id::{Device, Id};
+use secrets_core::keys::KeyPair;
+use secrets_core::log::EntryBody;
+use secrets_core::ports::{Clock, UnixTime};
+use secrets_core::testing::SeqRng;
+use secrets_server_app::{App, Batch, Commit, KeyStore, MemoryAuditBuffer, Ports, ProjectStore, Random, Settings};
+use secrets_server_http::{HttpOptions, NoLog, RateLimits, accounts, router_with};
+use secrets_store_tests::MemStore;
+use secrets_store_tests::fixtures::{Person, chain, seed_device, seed_user};
+
+struct Real;
+
+impl Clock for Real {
+    fn now(&self) -> UnixTime {
+        UnixTime(std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs())
+    }
+}
+
+impl Random for Real {
+    fn fill(&self, buf: &mut [u8]) {
+        getrandom::fill(buf).unwrap();
+    }
+}
+
+struct TestPorts;
+
+impl Ports for TestPorts {
+    type Store = MemStore;
+    type Clock = Real;
+    type Random = Real;
+    type Audit = MemoryAuditBuffer;
+}
+
+struct World {
+    _rt: tokio::runtime::Runtime,
+    store: MemStore,
+    issuer: String,
+    dir: PathBuf,
+}
+
+impl Drop for World {
+    fn drop(&mut self) {
+        std::fs::remove_dir_all(&self.dir).ok();
+    }
+}
+
+fn world(name: &str) -> World {
+    let rt = tokio::runtime::Builder::new_multi_thread().worker_threads(1).enable_all().build().unwrap();
+    let store = MemStore::default();
+    let listener = rt.block_on(tokio::net::TcpListener::bind("127.0.0.1:0")).unwrap();
+    let issuer = format!("http://{}", listener.local_addr().unwrap());
+    let settings = Settings {
+        issuer: issuer.as_str().into(),
+        web_app: issuer.as_str().into(),
+        web_origins: vec![issuer.as_str().into()].into(),
+        rp_id: "127.0.0.1".into(),
+        auth_path: "/v1/auth".into(),
+        server_version: "0",
+    };
+    let master = [5; 32];
+    let audit = MemoryAuditBuffer::default();
+    let app = Arc::new(App::<TestPorts>::new(settings, &master, store.clone(), Real, Real, audit).unwrap());
+    let options = HttpOptions {
+        rate_limits: RateLimits { auth_per_minute: 10_000, writes_per_minute: 10_000 },
+        ..HttpOptions::default()
+    };
+    let accounts = accounts(&app, &master, &options).unwrap();
+    let routes = router_with(app, &accounts, options, NoLog);
+    let service = routes.into_make_service_with_connect_info::<std::net::SocketAddr>();
+    rt.spawn(async move { axum::serve(listener, service).await.is_ok() });
+    let dir = std::env::temp_dir().join(format!("secrets-cli-{name}-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    World { _rt: rt, store, issuer, dir }
+}
+
+impl World {
+    fn device_for(&self, n: u8, handle: &str) -> String {
+        let person = Person::new(n);
+        secrets_store_tests::block_on(seed_user(&self.store, &person, handle, false));
+        self.second_device(n, n)
+    }
+
+    fn second_device(&self, user: u8, n: u8) -> String {
+        let person = Person::new(user);
+        let keys = KeyPair::generate(&mut SeqRng(n.wrapping_mul(31)));
+        let id: Id<Device> = Id::from_bytes([n + 100; 16]);
+        secrets_store_tests::block_on(seed_device(&self.store, &person, &id, &keys));
+        DeviceCredential { issuer: self.issuer.clone(), device: id, keys }.encode().unwrap().to_string()
+    }
+
+    fn run(&self, device: &str, args: &[&str], stdin: &str) -> Output {
+        self.run_with(device, args, stdin, &[])
+    }
+
+    fn run_with(&self, device: &str, args: &[&str], stdin: &str, vars: &[(&str, &str)]) -> Output {
+        let config = self.dir.join(format!(
+            "config-{}",
+            DeviceCredential::decode(device).map_or_else(|_| "none".into(), |d| d.device.to_string())
+        ));
+        let mut child = Command::new(env!("CARGO_BIN_EXE_secrets-chad"))
+            .args(args)
+            .current_dir(&self.dir)
+            .env_clear()
+            .env("PATH", std::env::var("PATH").unwrap_or_default())
+            .env("XDG_CONFIG_HOME", config)
+            .env("SECRETS_DEVICE", device)
+            .env("SECRETS_HOST", &self.issuer)
+            .envs(vars.iter().copied())
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        child.stdin.take().unwrap().write_all(stdin.as_bytes()).ok();
+        child.wait_with_output().unwrap()
+    }
+
+    fn ok(&self, device: &str, args: &[&str], stdin: &str) -> String {
+        let out = self.run(device, args, stdin);
+        assert!(out.status.success(), "{args:?}: {}", String::from_utf8_lossy(&out.stderr));
+        String::from_utf8(out.stdout).unwrap()
+    }
+
+    fn code(&self, device: &str, args: &[&str], stdin: &str) -> i32 {
+        self.run(device, args, stdin).status.code().unwrap()
+    }
+}
+
+fn mode(path: &Path) -> u32 {
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::metadata(path).unwrap().permissions().mode() & 0o777
+}
+
+#[cfg(unix)]
+#[test]
+fn everyday_use() {
+    let w = world("everyday");
+    let jane = w.device_for(1, "jane");
+    let created = w.ok(&jane, &["project", "create", "shop", "--env", "production"], "");
+    let (project, env) = created.trim().split_once('\t').unwrap();
+    assert!(w.ok(&jane, &["project", "ls"], "").starts_with("shop\tprj_"));
+    w.ok(&jane, &["init", "-p", "shop", "-e", "production"], "");
+    let file = std::fs::read_to_string(w.dir.join(".secrets.toml")).unwrap();
+    assert!(file.contains(project) && file.contains(env));
+
+    w.ok(&jane, &["set", "DB_URL"], "postgres://u:p$@h/\"x\"\n");
+    w.ok(&jane, &["set", "API_KEY"], "two\nlines");
+    assert_eq!(w.ok(&jane, &["get", "DB_URL"], ""), "postgres://u:p$@h/\"x\"");
+    assert_eq!(w.code(&jane, &["set", "A=b"], ""), 2);
+    assert_eq!(w.code(&jane, &["get", "NOPE"], ""), 5);
+    assert_eq!(w.code(&jane, &["get", "DB_URL", "-e", "nope"], ""), 5);
+    assert_eq!(w.code(&jane, &["bogus"], ""), 2);
+    let ls = w.ok(&jane, &["ls"], "");
+    assert!(ls.contains("API_KEY\tv1") && !ls.contains("postgres"));
+
+    let env_text = "API_KEY=\"two\\nlines\"\nDB_URL=\"postgres://u:p\\$@h/\\\"x\\\"\"\n";
+    assert_eq!(w.ok(&jane, &["export", "--format", "env"], ""), env_text);
+    let target = w.dir.join(".env");
+    std::fs::write(&target, "# mine\nDB_URL=old # note\nKEEP=1\n").unwrap();
+    w.ok(&jane, &["export", "--format", "env", "--out", ".env", "--merge"], "");
+    let merged = std::fs::read_to_string(&target).unwrap();
+    assert!(
+        merged.starts_with("# mine\nDB_URL=\"postgres://u:p\\$@h/\\\"x\\\"\" # note\nKEEP=1\n# added by secrets-chad ")
+    );
+    assert_eq!(mode(&target), 0o600);
+    std::fs::write(&target, "broken line\n").unwrap();
+    assert_eq!(w.code(&jane, &["export", "--format", "env", "--out", ".env", "--merge"], ""), 1);
+    assert_eq!(std::fs::read_to_string(&target).unwrap(), "broken line\n");
+    assert_eq!(w.code(&jane, &["export", "--format", "docker"], ""), 1);
+    assert_eq!(
+        w.ok(&jane, &["export", "--format", "json", "--only", "API_KEY", "--prefix", "X_"], ""),
+        "{\n  \"X_API_KEY\": \"two\\nlines\"\n}\n"
+    );
+
+    let script = "printf '%s|%s' \"$DB_URL\" \"${SECRETS_DEVICE-unset}\"";
+    assert_eq!(w.ok(&jane, &["run", "--", "sh", "-c", script], ""), "postgres://u:p$@h/\"x\"|unset");
+    assert_eq!(w.code(&jane, &["run", "--", "sh", "-c", "exit 42"], ""), 42);
+
+    std::fs::write(w.dir.join("in.env"), "API_KEY=new\nNEW='v'\n").unwrap();
+    w.ok(&jane, &["import", "in.env"], "");
+    assert_eq!(w.ok(&jane, &["get", "API_KEY"], ""), "two\nlines");
+    w.ok(&jane, &["import", "in.env", "--overwrite"], "");
+    assert_eq!(w.ok(&jane, &["get", "API_KEY"], ""), "new");
+    w.ok(&jane, &["rm", "NEW"], "");
+    assert_eq!(w.code(&jane, &["get", "NEW"], ""), 5);
+    w.ok(&jane, &["set", "NEW"], "again");
+    w.ok(&jane, &["rotate"], "");
+    assert_eq!(w.ok(&jane, &["get", "NEW"], ""), "again");
+    assert!(w.ok(&jane, &["verify"], "").starts_with("OK: 4 log entries, 3 secrets"));
+}
+
+#[cfg(unix)]
+#[test]
+fn sharing_and_roles() {
+    let w = world("sharing");
+    let (jane, bob) = (w.device_for(1, "jane"), w.device_for(2, "bob"));
+    w.ok(&jane, &["project", "create", "shop", "--env", "production"], "");
+    let at = ["-p", "shop", "-e", "production"];
+    let with = |args: &[&'static str]| [args, &at[..]].concat();
+    w.ok(&jane, &with(&["set", "A"]), "1");
+    assert_eq!(w.code(&bob, &with(&["get", "A"]), ""), 5);
+    assert_eq!(w.code(&jane, &with(&["share", "@bob", "--role", "reader"]), ""), 2, "needs a confirmation");
+    w.ok(&jane, &with(&["share", "@bob", "--role", "reader", "--yes"]), "");
+    assert_eq!(w.ok(&bob, &with(&["get", "A"]), ""), "1");
+    assert_eq!(w.code(&bob, &with(&["set", "A"]), "2"), 4);
+    assert_eq!(w.code(&bob, &with(&["env", "create", "x"]), ""), 1);
+    w.ok(&jane, &with(&["unshare", "@bob", "--yes"]), "");
+    assert_eq!(w.code(&bob, &with(&["get", "A"]), ""), 5);
+    assert_eq!(w.ok(&jane, &with(&["get", "A"]), ""), "1");
+    assert_eq!(w.code("sdc1_bogus_credential_that_is_long_enough", &with(&["get", "A"]), ""), 1);
+}
+
+#[cfg(unix)]
+#[test]
+fn revoking_devices() {
+    let w = world("revoke");
+    let jane = w.device_for(1, "jane");
+    let phone = w.second_device(1, 60);
+    w.ok(&jane, &["project", "create", "shop", "--env", "production"], "");
+    let at = ["-p", "shop", "-e", "production"];
+    let with = |args: &[&'static str]| [args, &at[..]].concat();
+    w.ok(&jane, &with(&["set", "A"]), "1");
+    assert_eq!(w.ok(&phone, &with(&["get", "A"]), ""), "1");
+    let list = w.ok(&jane, &["device", "ls"], "");
+    assert_eq!(list.lines().count(), 2);
+    assert!(list.contains("this device"));
+    let id = DeviceCredential::decode(&phone).unwrap().device.to_string();
+    let mine = DeviceCredential::decode(&jane).unwrap().device.to_string();
+    assert_eq!(w.code(&jane, &["device", "revoke", &mine, "--yes"], ""), 2);
+    assert_eq!(w.code(&jane, &["device", "revoke", &id], ""), 2, "needs a confirmation");
+    w.ok(&jane, &["device", "revoke", &id, "--yes"], "");
+    assert_eq!(w.code(&phone, &with(&["get", "A"]), ""), 3);
+    assert!(w.ok(&jane, &["device", "ls"], "").contains("revoked"));
+    w.ok(&jane, &with(&["set", "A"]), "2");
+    assert_eq!(w.ok(&jane, &with(&["get", "A"]), ""), "2");
+
+    let tablet = w.second_device(1, 61);
+    w.ok(&tablet, &["logout", "--yes"], "");
+    assert_eq!(w.code(&tablet, &with(&["get", "A"]), ""), 3);
+    assert!(w.ok(&jane, &["env", "ls", "-p", "shop"], "").contains("rotation required"));
+    assert_eq!(w.code(&jane, &with(&["set", "A"]), "3"), 8);
+    w.ok(&jane, &with(&["rotate"]), "");
+    w.ok(&jane, &with(&["set", "A"]), "3");
+    assert!(!w.ok(&jane, &["env", "ls", "-p", "shop"], "").contains("rotation required"));
+}
+
+#[cfg(unix)]
+#[test]
+fn a_replaced_identity_key_is_reported_once() {
+    let w = world("rekeyed");
+    let (jane, bob) = (w.device_for(1, "jane"), w.device_for(2, "bob"));
+    w.ok(&jane, &["project", "create", "shop", "--env", "production"], "");
+    w.ok(&jane, &["share", "@bob", "--role", "reader", "--yes", "-p", "shop"], "");
+    let list = ["env", "ls", "-p", "shop"];
+    let warned = |device: &str| {
+        let out = w.run(device, &list, "");
+        String::from_utf8(out.stderr).unwrap()
+    };
+    assert!(!warned(&jane).contains("WARNING"));
+    w.ok(&bob, &list, "");
+    let old = Person::new(2);
+    let new = KeyPair::generate(&mut SeqRng(77)).public();
+    secrets_store_tests::block_on(async {
+        let project = w.store.projects_for(&old.principal()).await.unwrap()[0];
+        let head = w.store.log_entries(&project).await.unwrap().last().unwrap().head().unwrap();
+        let body = EntryBody::MemberRekey { user_id: old.id, identity_fpr: new.fingerprint(), rotations: vec![] };
+        let entries = chain(&old, &project, Some(head), vec![body]);
+        w.store.put_keys(&new).await.unwrap();
+        let commit = Commit { entries: &entries, ..Commit::new(&project, head.seq) };
+        w.store.commit(Batch { projects: &[commit], ..Batch::default() }).await.unwrap();
+    });
+    let text = warned(&jane);
+    assert!(text.contains("replaced their identity key"), "{text}");
+    assert!(text.contains(&old.id.to_string()) && text.contains(new.fingerprint().display().as_str()), "{text}");
+    assert!(!warned(&jane).contains("WARNING"), "only once");
+    assert!(!warned(&bob).contains("WARNING"), "not about yourself");
+    assert!(!warned(&w.second_device(1, 60)).contains("WARNING"), "nothing to compare with");
+}
+
+#[cfg(unix)]
+#[test]
+fn the_audit_log_is_readable_for_owners() {
+    let w = world("audit");
+    let (jane, bob) = (w.device_for(1, "jane"), w.device_for(2, "bob"));
+    w.ok(&jane, &["project", "create", "shop", "--env", "production"], "");
+    let at = ["-p", "shop", "-e", "production"];
+    let with = |args: &[&'static str]| [args, &at[..]].concat();
+    w.ok(&jane, &with(&["set", "API_KEY"]), "hunter2");
+    w.ok(&jane, &with(&["share", "@bob", "--role", "reader", "--yes"]), "");
+    w.ok(&bob, &with(&["get", "API_KEY"]), "");
+    let log = w.ok(&jane, &["audit", "-p", "shop"], "");
+    let write = log.lines().find(|l| l.contains("secret_write")).unwrap();
+    let fields: Vec<&str> = write.split('\t').collect();
+    assert_eq!(fields.len(), 8);
+    assert_eq!(fields[1], Person::new(1).id.to_string());
+    assert_eq!(fields[2], DeviceCredential::decode(&jane).unwrap().device.to_string());
+    assert_eq!(fields[3], "127.0.0.1");
+    assert_eq!(&fields[5..], ["production", "API_KEY", "1"]);
+    assert!(!log.contains("hunter2"));
+    assert_eq!(w.ok(&jane, &["audit", "-p", "shop", "--limit", "2"], "").lines().count(), 2);
+    assert_eq!(w.code(&bob, &["audit", "-p", "shop"], ""), 4);
+}
+
+#[cfg(unix)]
+#[test]
+fn the_account_activity_is_readable_for_its_owner() {
+    let w = world("activity");
+    let (jane, other, bob) = (w.device_for(1, "jane"), w.second_device(1, 60), w.device_for(2, "bob"));
+    let target = DeviceCredential::decode(&other).unwrap().device.to_string();
+    assert_eq!(w.ok(&jane, &["activity"], ""), "");
+    w.ok(&jane, &["device", "revoke", &target, "--yes"], "");
+    let log = w.ok(&jane, &["activity"], "");
+    let fields: Vec<&str> = log.trim_end().split('\t').collect();
+    let device = DeviceCredential::decode(&jane).unwrap().device.to_string();
+    assert_eq!(&fields[1..], [device.as_str(), "127.0.0.1", "device_revoke", &target]);
+    assert_eq!(w.ok(&jane, &["activity", "--limit", "0"], ""), "");
+    assert_eq!(w.ok(&bob, &["activity"], ""), "");
+}
+
+#[cfg(unix)]
+#[test]
+fn a_rolled_back_server_gives_exit_code_6() {
+    let w = world("rollback");
+    let jane = w.device_for(1, "jane");
+    w.ok(&jane, &["project", "create", "shop", "--env", "production"], "");
+    let get = ["get", "A", "-p", "shop", "-e", "production"];
+    w.ok(&jane, &["set", "A", "-p", "shop", "-e", "production"], "1");
+    w.ok(&jane, &get, "");
+    let state: Vec<PathBuf> =
+        walk(&w.dir).into_iter().filter(|p| p.to_string_lossy().ends_with(".pins.json")).collect();
+    assert_eq!(state.len(), 1);
+    assert_eq!(mode(&state[0]), 0o600);
+    let pins = std::fs::read_to_string(&state[0]).unwrap();
+    std::fs::write(&state[0], pins.replace("\"seq\":3", "\"seq\":9")).unwrap();
+    assert_eq!(w.code(&jane, &get, ""), 6);
+    std::fs::write(&state[0], pins.replace("\"version\":1", "\"version\":2")).unwrap();
+    assert_eq!(w.code(&jane, &get, ""), 6);
+    std::fs::write(&state[0], "damaged").unwrap();
+    assert_eq!(w.code(&jane, &get, ""), 6);
+}
+
+fn walk(dir: &Path) -> Vec<PathBuf> {
+    let mut out = Vec::new();
+    for e in std::fs::read_dir(dir).unwrap() {
+        let p = e.unwrap().path();
+        if p.is_dir() { out.extend(walk(&p)) } else { out.push(p) }
+    }
+    out
+}
+
+impl World {
+    fn agent(&self, device: &str, args: &[&str], stdin: &str) -> Output {
+        self.run_with(device, args, stdin, &[("CLAUDECODE", "1")])
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn an_agent_uses_secrets_without_seeing_them() {
+    let w = world("agent");
+    let jane = w.device_for(1, "jane");
+    w.ok(&jane, &["project", "create", "shop", "--env", "dev"], "");
+    w.ok(&jane, &["init", "-p", "shop", "-e", "dev"], "");
+    let text = |o: &Output| format!("{}{}", String::from_utf8_lossy(&o.stdout), String::from_utf8_lossy(&o.stderr));
+    let made = w.agent(&jane, &["generate", "TOKEN"], "");
+    assert!(made.status.success(), "{}", text(&made));
+    let value = w.ok(&jane, &["get", "TOKEN"], "");
+    assert_eq!(value.len(), 32);
+    assert!(!text(&made).contains(&value));
+    assert_eq!(w.agent(&jane, &["generate", "TOKEN"], "").status.code(), Some(2), "it exists");
+    assert!(
+        w.agent(&jane, &["generate", "TOKEN", "--overwrite", "--kind", "hex", "--length", "64"], "").status.success()
+    );
+    let next = w.ok(&jane, &["get", "TOKEN"], "");
+    assert!(next != value && next.len() == 64 && next.bytes().all(|b| b.is_ascii_hexdigit()));
+
+    for args in [&["get", "TOKEN"][..], &["export", "--format", "env"], &["export", "--format", "json"]] {
+        let out = w.agent(&jane, args, "");
+        assert_eq!(out.status.code(), Some(9), "{args:?}");
+        assert!(!text(&out).contains(&next));
+    }
+    let script = "echo out $TOKEN; echo err $TOKEN >&2; printf %s \"$TOKEN\" | base64 -w0; exit 7";
+    let ran = w.agent(&jane, &["run", "--", "sh", "-c", script], "");
+    assert_eq!(ran.status.code(), Some(7), "the exit code of the program");
+    let all = text(&ran);
+    assert!(!all.contains(&next), "{all}");
+    assert!(all.contains("out [TOKEN]") && all.contains("err [TOKEN]"), "{all}");
+    assert_eq!(w.ok(&jane, &["run", "--mask", "--", "sh", "-c", "echo $TOKEN"], "").trim(), "[TOKEN]");
+    assert_eq!(w.ok(&jane, &["run", "--", "sh", "-c", "echo $TOKEN"], "").trim(), next, "a person sees it");
+    let listed = w.agent(&jane, &["ls", "--json"], "");
+    let rows: serde_json::Value = serde_json::from_slice(&listed.stdout).unwrap();
+    assert_eq!((&rows[0]["name"], &rows[0]["version"]), (&"TOKEN".into(), &2.into()));
+    assert_eq!(w.agent(&jane, &["share", "@bob", "--role", "reader", "--yes"], "").status.code(), Some(2));
+    let guide = w.ok(&jane, &["agent"], "");
+    assert!(guide.contains("secrets-chad run --"));
+}
+
+/// Starts an enrollment and stops it when it waits. Returns what it asked for.
+fn asked_scope(w: &World, device: &str, args: &[&str]) -> String {
+    use std::io::{BufRead, BufReader};
+    let name = format!("machine-{}", args.join("-").replace(['/', ','], "-"));
+    let name = name.get(..name.len().min(64)).unwrap();
+    let mut child = Command::new(env!("CARGO_BIN_EXE_secrets-chad"))
+        .args(["machine", "create", name, "--out", "m.key"])
+        .args(args)
+        .current_dir(&w.dir)
+        .env_clear()
+        .env("XDG_CONFIG_HOME", w.dir.join("enroll"))
+        .env("SECRETS_DEVICE", device)
+        .env("SECRETS_HOST", &w.issuer)
+        .env("DISPLAY", ":0")
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let lines = BufReader::new(child.stderr.take().unwrap()).lines().map_while(Result::ok);
+    let text: Vec<String> = lines.take_while(|l| !l.contains("Waiting")).collect();
+    child.kill().unwrap();
+    child.wait().unwrap();
+    let text = text.join("\n");
+    assert!(text.contains("enter the code ") && !text.contains('\x1b'), "no picture without a terminal: {text}");
+    secrets_store_tests::block_on(async {
+        use auth_chad_core::{Reader, Value};
+        let found = w.store.find_by::<DeviceRequest>("state", Value::Text("pending".into())).await.unwrap();
+        found.into_iter().map(|r| r.row).find(|r| r.name == name).unwrap().scope
+    })
+}
+
+#[cfg(unix)]
+#[test]
+fn one_argument_names_the_project_and_the_environment() {
+    let w = world("target");
+    let jane = w.device_for(1, "jane");
+    let created = w.ok(&jane, &["project", "create", "shop/production"], "");
+    let (project, env) = created.trim().split_once('\t').unwrap();
+    assert_eq!(w.code(&jane, &["project", "create", "blog/dev", "-e", "dev"], ""), 2);
+    w.ok(&jane, &["project", "create", "blog"], "");
+    w.ok(&jane, &["set", "A", "-e", "shop/production"], "1");
+    w.ok(&jane, &["set", "A", "-e", "blog/default"], "2");
+    assert_eq!(w.ok(&jane, &["get", "A", "-e", "shop/production"], ""), "1");
+    assert_eq!(w.ok(&jane, &["get", "A", "-e", &format!("{project}/{env}")], ""), "1");
+    assert_eq!(w.code(&jane, &["get", "A", "-p", "blog", "-e", "shop/production"], ""), 2);
+    assert_eq!(w.code(&jane, &["get", "A", "-e", "blog/production"], ""), 5);
+    let vars = [("SECRETS_ENV", "shop/production")];
+    assert_eq!(w.run_with(&jane, &["get", "A"], "", &vars).stdout, b"1");
+    assert_eq!(w.run_with(&jane, &["get", "A", "-p", "blog"], "", &vars).status.code(), Some(2));
+    w.ok(&jane, &["init", "-e", "shop/production"], "");
+    assert_eq!(w.ok(&jane, &["get", "A"], ""), "1");
+    assert_eq!(w.ok(&jane, &["get", "A", "-e", "blog/default"], ""), "2", "an argument counts more than the file");
+    assert!(w.ok(&jane, &["env", "ls", "-p", "blog"], "").starts_with("default\t"));
+}
+
+#[cfg(unix)]
+#[test]
+fn a_machine_asks_for_names_ids_or_nothing() {
+    let w = world("enroll");
+    let jane = w.device_for(1, "jane");
+    let created = w.ok(&jane, &["project", "create", "shop/production"], "");
+    let (project, env) = created.trim().split_once('\t').unwrap();
+    let second = w.ok(&jane, &["env", "create", "staging", "-p", "shop"], "");
+    let one = format!("env:{project}/{env}:read");
+    assert_eq!(asked_scope(&w, &jane, &["-e", "shop/production"]), one);
+    assert_eq!(asked_scope(&w, "", &["-e", &format!("{project}/{env}")]), one, "IDs need no login");
+    let both = format!("env:{project}/{env}:read-write env:{project}/{}:read-write", second.trim());
+    assert_eq!(asked_scope(&w, &jane, &["-e", "shop/production,staging", "--access", "read-write"]), both);
+    assert_eq!(asked_scope(&w, "", &[]), "machine");
+    let enroll = |device: &str, args: &[&str]| {
+        let all = [&["machine", "create", "m", "--out", "m.key"], args].concat();
+        w.run(device, &all, "").status.code()
+    };
+    assert_eq!(enroll("", &["--access", "read"]), Some(2));
+    assert_eq!(enroll("", &["-p", "shop"]), Some(2));
+    assert_eq!(enroll("", &["-e", "production"]), Some(2));
+    assert_eq!(enroll("", &["-e", "shop/production"]), Some(3), "a name needs a login");
+    assert_eq!(enroll(&jane, &["-e", "shop/nope"]), Some(5));
+    assert_eq!(enroll(&jane, &["-e", "nope/production"]), Some(5));
+    assert!(!w.dir.join("m.key").exists());
+}
+
+#[cfg(unix)]
+#[test]
+fn check_and_request_name_what_is_missing() {
+    let w = world("check");
+    let jane = w.device_for(1, "jane");
+    w.ok(&jane, &["project", "create", "shop", "--env", "dev"], "");
+    w.ok(&jane, &["init", "-p", "shop", "-e", "dev"], "");
+    assert_eq!(w.code(&jane, &["check"], ""), 2, "no names");
+    let path = w.dir.join(".secrets.toml");
+    let file = std::fs::read_to_string(&path).unwrap();
+    std::fs::write(&path, format!("required = [\"A\", \"B\"]\n{file}")).unwrap();
+    w.ok(&jane, &["set", "A"], "1");
+    let out = w.run(&jane, &["check", "--json"], "");
+    assert_eq!(out.status.code(), Some(1));
+    let body: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(body, serde_json::json!({ "ok": false, "missing": ["B"] }));
+    let link = w.ok(&jane, &["request", "--no-wait", "A", "B"], "");
+    assert!(
+        link.starts_with(&w.issuer) && link.contains("/secrets?env=env_") && link.trim().ends_with("&add=B"),
+        "{link}"
+    );
+    assert_eq!(w.code(&jane, &["request", "--no-wait", "not a name"], ""), 2);
+    assert_eq!(w.code(&jane, &["request", "--timeout", "0", "B"], ""), 1, "nobody came");
+    w.ok(&jane, &["set", "B"], "2");
+    assert_eq!(w.ok(&jane, &["check"], ""), "ok\tA\nok\tB\n");
+    assert_eq!(w.ok(&jane, &["request", "B"], ""), "");
+    w.ok(&jane, &["init", "-p", "shop", "-e", "dev", "--yes"], "");
+    assert!(std::fs::read_to_string(&path).unwrap().contains("required"), "init keeps them");
+    let approve = w.ok(&jane, &["approve", "BCDF-GHJK"], "");
+    assert_eq!(approve.trim(), format!("{}/device?user_code=BCDF-GHJK", w.issuer));
+}
+
+#[cfg(unix)]
+fn fake_gh(w: &World, name: &str, script: &str) -> String {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = w.dir.join(name);
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("gh");
+    std::fs::write(&path, format!("#!/bin/sh\necho \"$*\" >> '{}'\n{script}\n", dir.join("log").display())).unwrap();
+    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+    dir.to_str().unwrap().into()
+}
+
+#[cfg(unix)]
+#[test]
+fn doctor_names_what_is_wrong() {
+    let w = world("doctor");
+    let jane = w.device_for(1, "jane");
+    w.ok(&jane, &["project", "create", "shop/production"], "");
+    let (gh, out) = (fake_gh(&w, "in", "exit 0"), fake_gh(&w, "out", "exit 1"));
+    let doctor = |device: &str, path: &str, args: &[&str]| {
+        let out = w.run_with(device, &[&["doctor"], args].concat(), "", &[("PATH", path)]);
+        (String::from_utf8(out.stdout).unwrap(), out.status.code().unwrap())
+    };
+    let (text, code) = doctor(&jane, &gh, &["-e", "shop/production"]);
+    assert_eq!(code, 0, "{text}");
+    for want in ["ok    server", "ok    login    a person", "ok    project  shop", "ok    gh"] {
+        assert!(text.contains(want), "{want}: {text}");
+    }
+    let (text, code) = doctor(&jane, &out, &[]);
+    assert!(code == 0 && text.contains("note  gh       not logged in") && text.contains("note  project"), "{text}");
+    let (text, code) = doctor(&jane, "/nowhere", &["-e", "shop/nope"]);
+    assert!(code == 1 && text.contains("note  gh       not installed") && text.contains("FAIL  project"), "{text}");
+    let (text, code) = doctor("", &gh, &[]);
+    assert!(code == 1 && text.contains("FAIL  login"), "{text}");
+    let (text, code) = doctor("", &gh, &["--host", "http://127.0.0.1:1"]);
+    assert!(code == 1 && text.contains("FAIL  server"), "{text}");
+}
+
+#[cfg(unix)]
+#[test]
+fn github_is_checked_before_anyone_is_asked() {
+    let w = world("github");
+    let jane = w.device_for(1, "jane");
+    let create = ["machine", "create", "ci", "--github"];
+    let run = |path: &str, args: &[&str]| {
+        let out = w.run_with(&jane, &[&create[..], args].concat(), "", &[("PATH", path)]);
+        (out.status.code().unwrap(), String::from_utf8(out.stderr).unwrap())
+    };
+    let (code, text) = run("/nowhere", &["--yes"]);
+    assert!(code == 2 && text.contains("gh is not installed"), "{text}");
+    assert_eq!(run(&fake_gh(&w, "no", "exit 1"), &["--yes"]).0, 3);
+    let good = fake_gh(&w, "good", "[ \"$1\" = repo ] && echo jane/shop; exit 0");
+    let (code, text) = run(&good, &[]);
+    assert!(code == 2 && text.contains("confirmation"), "{text}");
+    assert_eq!(run(&good, &["--out", "m.key"]).0, 2);
+    assert_eq!(w.code(&jane, &["machine", "create", "ci", "--github-env", "prod", "--out", "m.key"], ""), 2);
+    assert_eq!(w.code(&jane, &["machine", "create", "ci", "--github-env", "prod", "--yes"], ""), 2);
+    assert_eq!(w.code(&jane, &["machine", "create", "ci", "--github=not-a-repo", "--yes"], ""), 2);
+    let log = std::fs::read_to_string(Path::new(&good).join("log")).unwrap();
+    assert!(log.contains("api --silent repos/jane/shop/actions/secrets/public-key") && !log.contains("secret set"));
+    let pending = secrets_store_tests::block_on(async {
+        use auth_chad_core::{Reader, Value};
+        w.store.find_by::<DeviceRequest>("state", Value::Text("pending".into())).await.unwrap().len()
+    });
+    assert_eq!(pending, 0);
+    assert_eq!(w.code(&jane, &["device", "revoke", "dev_00000000000000000000000000", "--yes"], ""), 5);
+}
+
+#[cfg(unix)]
+#[test]
+fn a_user_without_a_recovery_key_is_told_to_make_one() {
+    let w = world("recovery-hint");
+    let jane = w.device_for(1, "jane");
+    let out = w.run(&jane, &["whoami"], "");
+    assert!(out.status.success());
+    let told = String::from_utf8(out.stderr).unwrap();
+    assert!(told.contains("no recovery key") && told.contains("web app"), "{told}");
+    assert!(String::from_utf8(out.stdout).unwrap().contains("fingerprint"));
+}

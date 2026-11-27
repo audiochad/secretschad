@@ -1,0 +1,42 @@
+{
+  "env_key_wrap": {
+    "env_id": "env_040m30e209185gr38e1w8124gk",
+    "env_key_b64": "wMHCw8TFxsfIycrLzM3Oz9DR0tPU1dbX2Nna29zd3t8",
+    "epoch": 2,
+    "project_id": "prj_030g2gc1r81450p30d1r7h048j",
+    "recipient_id": "dev_020c20a1g7104gm2rc1m70y40h",
+    "recipient_secret_b64": "gIGCg4SFhoeIiYqLjI2Oj5CRkpOUlZaXmJmam5ydnp-goaKjpKWmp6ipqqusra6vsLGys7S1tre4ubq7vL2-vw",
+    "sealed_b64": "eAjZgoMmB5S7BfKuaWdMov4uVcFshjAx-QI1V28POw6eFbLgJiuovZPcLupdxzNgbfaxMujIx85EwqiTkjAmnt-_nYXBmocp--n7DNJtrZI"
+  },
+  "identity_envelopes": [
+    {
+      "ciphertext_b64": "nTEZb0M8UXohp-n9Sfwhy_BP5_ibDYkTe8tfEoXF1wHWHrrQ8jYju4EKTUTxozUx5-FXSz9Ke2pRrWA2ECnXLQ",
+      "identity_secret_b64": "QEFCQ0RFRkdISUpLTE1OT1BRUlNUVVZXWFlaW1xdXl9gYWJjZGVmZ2hpamtsbW5vcHFyc3R1dnd4eXp7fH1-fw",
+      "kid": "cred-abc",
+      "method": "prf",
+      "nonce_b64": "MDEyMzQ1Njc4OTo7PD0-P0BBQkNERUZH",
+      "salt_b64": "EBESExQVFhcYGRobHB0eHyAhIiMkJSYnKCkqKywtLi8",
+      "tag_b64": "V6vhy_nTgdEECNtps8N2pA",
+      "unlock_secret_b64": "oKGio6SlpqeoqaqrrK2ur7CxsrO0tba3uLm6u7y9vr8",
+      "user_id": "usr_01081g81860w40j2gb1g6gw3rg"
+    },
+    {
+      "ciphertext_b64": "nTEZb0M8UXohp-n9Sfwhy_BP5_ibDYkTe8tfEoXF1wHWHrrQ8jYju4EKTUTxozUx5-FXSz9Ke2pRrWA2ECnXLQ",
+      "identity_secret_b64": "QEFCQ0RFRkdISUpLTE1OT1BRUlNUVVZXWFlaW1xdXl9gYWJjZGVmZ2hpamtsbW5vcHFyc3R1dnd4eXp7fH1-fw",
+      "kid": "recovery",
+      "method": "recovery",
+      "nonce_b64": "MDEyMzQ1Njc4OTo7PD0-P0BBQkNERUZH",
+      "salt_b64": "EBESExQVFhcYGRobHB0eHyAhIiMkJSYnKCkqKywtLi8",
+      "tag_b64": "sC0l47hJiPtZdcss5DNGAg",
+      "unlock_secret_b64": "oKGio6SlpqeoqaqrrK2ur7CxsrO0tba3uLm6u7y9vr8",
+      "user_id": "usr_01081g81860w40j2gb1g6gw3rg"
+    }
+  ],
+  "identity_to_device": {
+    "device_id": "dev_020c20a1g7104gm2rc1m70y40h",
+    "device_secret_b64": "gIGCg4SFhoeIiYqLjI2Oj5CRkpOUlZaXmJmam5ydnp-goaKjpKWmp6ipqqusra6vsLGys7S1tre4ubq7vL2-vw",
+    "identity_secret_b64": "QEFCQ0RFRkdISUpLTE1OT1BRUlNUVVZXWFlaW1xdXl9gYWJjZGVmZ2hpamtsbW5vcHFyc3R1dnd4eXp7fH1-fw",
+    "sealed_b64": "aTZYJUYw9zrY2nj7Mxv5ds1C-Q4OnJ6D9AxRBypvdBfp_3wtHzBILFKvtvKPnRUBsM-wcUYuoPc7_qMeW5huCfcOXDRpAKJAZYtMCfW9bjxtQiEkCAjdQ9Gybq8eQ9Re8HgEpQxFi0JPgJtUl9_bUQ",
+    "user_id": "usr_01081g81860w40j2gb1g6gw3rg"
+  }
+}

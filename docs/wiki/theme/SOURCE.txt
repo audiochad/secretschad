@@ -1,0 +1,2 @@
+Copied from audiochad/designchad c210b94 (tokens.css, assets/geist-*.woff2, assets/font-license.txt).
+Do not edit these copies: change designchad, then copy again. `scripts/wiki.py check` compares them with ../designchad when it is there.

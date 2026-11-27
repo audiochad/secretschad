@@ -1,0 +1,21 @@
+name: secrets-chad
+description: Install the secrets-chad CLI
+inputs:
+  version:
+    description: "A release, for example 0.1.0. Default: the version of this action"
+    default: ""
+  repository:
+    description: The repository with the releases
+    default: audiochad/secrets
+  token:
+    description: A token that can read the releases
+    default: ${{ github.token }}
+runs:
+  using: composite
+  steps:
+    - shell: bash
+      env:
+        GH_TOKEN: ${{ inputs.token }}
+        VERSION: ${{ inputs.version }}
+        REPOSITORY: ${{ inputs.repository }}
+      run: '"$GITHUB_ACTION_PATH/action/install.sh"'

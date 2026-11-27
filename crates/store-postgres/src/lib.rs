@@ -1,0 +1,749 @@
+use std::net::IpAddr;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
+
+use auth_chad_core::row::Table;
+use auth_chad_core::sql::Sql;
+use auth_chad_core::store::{Query, RawRow};
+use auth_chad_core::{Prefix, Reader, Value};
+use secrets_core::fingerprint::Fingerprint;
+use secrets_core::id::{Device, Env, Id, IdKind, Project, Secret, User};
+use secrets_core::keys::{EncryptionPublic, PublicKeys, VerifyingKey};
+use secrets_core::log::SignedEntry;
+use secrets_core::ports::UnixTime;
+use secrets_core::record::{HASH_LEN, Record};
+use secrets_core::wrap::Sealed;
+use secrets_server_app::{
+    AuditAction, AuditEvent, AuditStore, Batch, Commit, Conflict, Health, KeyStore, Principal, Profile, ProfileStore,
+    ProjectStore, StoreError, Wrap,
+};
+use tokio::sync::{Mutex, MutexGuard};
+use tokio_postgres::config::{Host, SslMode};
+use tokio_postgres::error::SqlState;
+use tokio_postgres::{Client, Config, NoTls, Row, Transaction};
+use tokio_postgres_rustls::MakeRustlsConnect;
+
+pub use tokio_postgres::Config as PostgresConfig;
+
+const SCHEMA: &str = include_str!("schema.sql");
+/// Versions 1 to 8 were drafts with their own account tables.
+const VERSION: i32 = 100;
+const MIGRATION_LOCK: i64 = 0x7365_6372_6574_7301;
+const KIND_USER: i16 = 0;
+const KIND_DEVICE: i16 = 1;
+
+const LATEST: &str = "SELECT r.body FROM secrets s JOIN records r
+    ON r.project = s.project AND r.env = s.env AND r.secret = s.secret AND r.version = s.version";
+
+struct Inner {
+    sql: Sql,
+    clients: Vec<Mutex<Client>>,
+    next: AtomicUsize,
+}
+
+#[derive(Clone)]
+pub struct PostgresStore {
+    inner: Arc<Inner>,
+}
+
+fn backend<E>(_: E) -> StoreError {
+    StoreError::Backend
+}
+
+fn on_unique(conflict: Conflict) -> impl Fn(tokio_postgres::Error) -> StoreError {
+    move |e| {
+        if e.code() == Some(&SqlState::UNIQUE_VIOLATION) { StoreError::Conflict(conflict) } else { StoreError::Backend }
+    }
+}
+
+fn valid_schema(name: &str) -> bool {
+    let b = name.as_bytes();
+    b.first().is_some_and(u8::is_ascii_lowercase)
+        && b.len() <= 63
+        && b.iter().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || *c == b'_')
+}
+
+fn is_local(host: &Host) -> bool {
+    match host {
+        Host::Tcp(name) => name == "localhost" || name.parse::<std::net::IpAddr>().is_ok_and(|ip| ip.is_loopback()),
+        #[cfg(unix)]
+        Host::Unix(_) => true,
+    }
+}
+
+fn effective_ssl_mode(config: &Config) -> SslMode {
+    let local =
+        config.get_hosts().iter().all(is_local) && config.get_hostaddrs().iter().all(std::net::IpAddr::is_loopback);
+    match config.get_ssl_mode() {
+        SslMode::Prefer if local => SslMode::Disable,
+        SslMode::Prefer => SslMode::Require,
+        explicit => explicit,
+    }
+}
+
+async fn open(config: &Config) -> Result<Client, StoreError> {
+    if config.get_ssl_mode() == SslMode::Disable {
+        let (client, connection) = config.connect(NoTls).await.map_err(backend)?;
+        tokio::spawn(async move { connection.await.is_ok() });
+        Ok(client)
+    } else {
+        let (client, connection) = config.connect(MakeRustlsConnect::with_webpki_roots()).await.map_err(backend)?;
+        tokio::spawn(async move { connection.await.is_ok() });
+        Ok(client)
+    }
+}
+
+async fn migrate(client: &mut Client, schema: &str) -> Result<(), StoreError> {
+    let tx = client.transaction().await.map_err(backend)?;
+    tx.execute("SELECT pg_advisory_xact_lock($1)", &[&MIGRATION_LOCK]).await.map_err(backend)?;
+    tx.batch_execute(&format!(
+        "CREATE SCHEMA IF NOT EXISTS {schema}; SET LOCAL search_path TO {schema};
+         CREATE TABLE IF NOT EXISTS schema_version (version INTEGER NOT NULL);"
+    ))
+    .await
+    .map_err(backend)?;
+    let row = tx.query_opt("SELECT version FROM schema_version", &[]).await.map_err(backend)?;
+    let version: i32 = row.map_or(Ok(0), |r| r.try_get(0)).map_err(backend)?;
+    match version {
+        0 => {
+            tx.batch_execute(SCHEMA).await.map_err(backend)?;
+            tx.execute("INSERT INTO schema_version (version) VALUES ($1)", &[&VERSION]).await.map_err(backend)?;
+        }
+        VERSION => {}
+        _ => return Err(StoreError::Backend),
+    }
+    tx.commit().await.map_err(backend)
+}
+
+impl PostgresStore {
+    pub async fn connect(config: &Config, schema: &str, pool: usize) -> Result<Self, StoreError> {
+        if !valid_schema(schema) {
+            return Err(StoreError::Backend);
+        }
+        let sql = auth_chad_postgres::sql(schema, &Prefix::default()).map_err(backend)?;
+        let mut config = config.clone();
+        config.ssl_mode(effective_ssl_mode(&config));
+        let mut clients = Vec::with_capacity(pool.max(1));
+        for i in 0..pool.max(1) {
+            let mut client = open(&config).await?;
+            if i == 0 {
+                migrate(&mut client, schema).await?;
+                auth_chad_postgres::migrate(&mut client, &sql, &[]).await.map_err(backend)?;
+            }
+            client.batch_execute(&format!("SET search_path TO {schema}")).await.map_err(backend)?;
+            clients.push(Mutex::new(client));
+        }
+        Ok(Self { inner: Arc::new(Inner { sql, clients, next: AtomicUsize::new(0) }) })
+    }
+
+    async fn client(&self) -> Result<MutexGuard<'_, Client>, StoreError> {
+        let i = self.inner.next.fetch_add(1, Ordering::Relaxed) % self.inner.clients.len();
+        Ok(self.inner.clients.get(i).ok_or(StoreError::Backend)?.lock().await)
+    }
+}
+
+fn principal_parts(p: &Principal) -> (i16, &[u8]) {
+    match p {
+        Principal::User(u) => (KIND_USER, u.as_bytes()),
+        Principal::Device(d) => (KIND_DEVICE, d.as_bytes()),
+    }
+}
+
+fn array<const N: usize>(row: &Row, i: usize) -> Result<[u8; N], StoreError> {
+    row.try_get::<_, &[u8]>(i).map_err(backend)?.try_into().map_err(backend)
+}
+
+fn id<K: IdKind>(row: &Row, i: usize) -> Result<Id<K>, StoreError> {
+    array(row, i).map(Id::from_bytes)
+}
+
+fn principal(row: &Row, kind: usize, who: usize) -> Result<Principal, StoreError> {
+    match row.try_get::<_, i16>(kind).map_err(backend)? {
+        KIND_USER => id::<User>(row, who).map(Principal::User),
+        KIND_DEVICE => id::<Device>(row, who).map(Principal::Device),
+        _ => Err(StoreError::Backend),
+    }
+}
+
+fn bodies<T: serde::de::DeserializeOwned>(rows: &[Row]) -> Result<Vec<T>, StoreError> {
+    rows.iter().map(|r| serde_json::from_str(r.try_get::<_, &str>(0).map_err(backend)?).map_err(backend)).collect()
+}
+
+fn big(n: u64) -> Result<i64, StoreError> {
+    i64::try_from(n).map_err(backend)
+}
+
+fn unsigned(n: i64) -> Result<u64, StoreError> {
+    u64::try_from(n).map_err(backend)
+}
+
+fn ip_bytes(ip: IpAddr) -> Vec<u8> {
+    match ip {
+        IpAddr::V4(v4) => v4.octets().to_vec(),
+        IpAddr::V6(v6) => v6.octets().to_vec(),
+    }
+}
+
+fn ip_from(bytes: &[u8]) -> Result<IpAddr, StoreError> {
+    match (<[u8; 4]>::try_from(bytes), <[u8; 16]>::try_from(bytes)) {
+        (Ok(v4), _) => Ok(v4.into()),
+        (_, Ok(v6)) => Ok(v6.into()),
+        _ => Err(StoreError::Backend),
+    }
+}
+
+async fn insert_audit(tx: &Transaction<'_>, events: &[AuditEvent]) -> Result<(), StoreError> {
+    if events.is_empty() {
+        return Ok(());
+    }
+    let insert = tx
+        .prepare(
+            "INSERT INTO audit (time, kind, actor, device, ip, action, project, env, secret, number)
+             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)",
+        )
+        .await
+        .map_err(backend)?;
+    for e in events {
+        let (kind, actor) = e.actor.as_ref().map(principal_parts).unzip();
+        let params: [&(dyn tokio_postgres::types::ToSql + Sync); 10] = [
+            &big(e.time.0)?,
+            &kind,
+            &actor,
+            &e.device.as_ref().map(|d| d.as_bytes().as_slice()),
+            &e.ip.map(ip_bytes),
+            &e.action.as_str(),
+            &e.project.as_ref().map(|p| p.as_bytes().as_slice()),
+            &e.env.as_ref().map(|v| v.as_bytes().as_slice()),
+            &e.secret.as_ref().map(|s| s.as_bytes().as_slice()),
+            &e.number.map(big).transpose()?,
+        ];
+        tx.execute(&insert, &params).await.map_err(backend)?;
+    }
+    Ok(())
+}
+
+async fn apply_access(tx: &Transaction<'_>, c: &Commit<'_>, project: &[u8]) -> Result<(), StoreError> {
+    insert_audit(tx, c.audit).await?;
+    if c.entries.is_empty() {
+        for r in c.records {
+            let env = r.body.env_id.as_bytes().as_slice();
+            let sql = "SELECT 1 FROM rotation_required WHERE project = $1 AND env = $2";
+            if tx.query_opt(sql, &[&project, &env]).await.map_err(backend)?.is_some() {
+                return Err(StoreError::Conflict(Conflict::RotationRequired));
+            }
+        }
+    }
+    for env in c.rotated {
+        let env = env.as_bytes().as_slice();
+        tx.execute("DELETE FROM rotation_required WHERE project = $1 AND env = $2", &[&project, &env])
+            .await
+            .map_err(backend)?;
+    }
+    for change in c.access {
+        let (kind, who) = principal_parts(&change.principal);
+        let sql = if change.visible {
+            "INSERT INTO project_access (project, kind, principal) VALUES ($1, $2, $3) ON CONFLICT DO NOTHING"
+        } else {
+            "DELETE FROM project_access WHERE project = $1 AND kind = $2 AND principal = $3"
+        };
+        tx.execute(sql, &[&project, &kind, &who]).await.map_err(backend)?;
+    }
+    Ok(())
+}
+
+async fn apply(tx: &Transaction<'_>, c: &Commit<'_>, entries: &[String], records: &[String]) -> Result<(), StoreError> {
+    let conflict = |k| Err(StoreError::Conflict(k));
+    let project = c.project.as_bytes().as_slice();
+    let row = tx.query_opt("SELECT head FROM projects WHERE id = $1 FOR UPDATE", &[&project]).await.map_err(backend)?;
+    let head = row.as_ref().map_or(Ok(0), |r| r.try_get::<_, i64>(0)).map_err(backend)?;
+    if unsigned(head)? != c.expected_seq {
+        return conflict(Conflict::Head);
+    }
+    if !c.entries.is_empty() {
+        let new_head = big(c.expected_seq + c.entries.len() as u64)?;
+        if row.is_some() {
+            tx.execute("UPDATE projects SET head = $2 WHERE id = $1", &[&project, &new_head]).await.map_err(backend)?;
+        } else {
+            tx.execute("INSERT INTO projects (id, head) VALUES ($1, $2)", &[&project, &new_head])
+                .await
+                .map_err(on_unique(Conflict::Head))?;
+        }
+        let insert =
+            tx.prepare("INSERT INTO log_entries (project, seq, body) VALUES ($1, $2, $3)").await.map_err(backend)?;
+        for (i, (e, body)) in c.entries.iter().zip(entries).enumerate() {
+            if e.entry.project_id != *c.project || e.entry.seq != c.expected_seq + 1 + i as u64 {
+                return conflict(Conflict::Head);
+            }
+            tx.execute(&insert, &[&project, &big(e.entry.seq)?, body]).await.map_err(on_unique(Conflict::Head))?;
+        }
+    }
+    if let Some(who) = &c.rewrapped {
+        let (kind, recipient) = principal_parts(who);
+        let sql = "DELETE FROM wraps WHERE project = $1 AND kind = $2 AND recipient = $3";
+        tx.execute(sql, &[&project, &kind, &recipient]).await.map_err(backend)?;
+    }
+    let insert_wrap = tx
+        .prepare("INSERT INTO wraps (project, env, epoch, kind, recipient, sealed) VALUES ($1, $2, $3, $4, $5, $6)")
+        .await
+        .map_err(backend)?;
+    for w in c.wraps {
+        let (kind, who) = principal_parts(&w.recipient);
+        let params: [&(dyn tokio_postgres::types::ToSql + Sync); 6] =
+            [&project, &w.env.as_bytes().as_slice(), &i64::from(w.epoch), &kind, &who, &w.sealed.to_vec()];
+        tx.execute(&insert_wrap, &params).await.map_err(on_unique(Conflict::Duplicate))?;
+    }
+    let current = tx
+        .prepare("SELECT version FROM secrets WHERE project = $1 AND env = $2 AND secret = $3 FOR UPDATE")
+        .await
+        .map_err(backend)?;
+    let clear = tx
+        .prepare("UPDATE secrets SET name_hmac = NULL WHERE project = $1 AND env = $2 AND secret = $3")
+        .await
+        .map_err(backend)?;
+    let insert_record = tx
+        .prepare("INSERT INTO records (project, env, secret, version, body) VALUES ($1, $2, $3, $4, $5)")
+        .await
+        .map_err(backend)?;
+    for (r, body) in c.records.iter().zip(records) {
+        let b = &r.body;
+        if b.project_id != *c.project {
+            return conflict(Conflict::Version);
+        }
+        let (env, secret) = (b.env_id.as_bytes().as_slice(), b.secret_id.as_bytes().as_slice());
+        let row = tx.query_opt(&current, &[&project, &env, &secret]).await.map_err(backend)?;
+        let latest = row.map_or(Ok(0), |r| r.try_get::<_, i64>(0)).map_err(backend)?;
+        if unsigned(latest)? + 1 != b.version {
+            return conflict(Conflict::Version);
+        }
+        tx.execute(&clear, &[&project, &env, &secret]).await.map_err(backend)?;
+        tx.execute(&insert_record, &[&project, &env, &secret, &big(b.version)?, body])
+            .await
+            .map_err(on_unique(Conflict::Version))?;
+    }
+    let owner = tx
+        .prepare("SELECT secret FROM secrets WHERE project = $1 AND env = $2 AND name_hmac = $3")
+        .await
+        .map_err(backend)?;
+    let upsert = tx
+        .prepare(
+            "INSERT INTO secrets (project, env, secret, version, name_hmac) VALUES ($1, $2, $3, $4, $5)
+             ON CONFLICT (project, env, secret) DO UPDATE SET version = EXCLUDED.version, name_hmac = EXCLUDED.name_hmac",
+        )
+        .await
+        .map_err(backend)?;
+    for r in c.records {
+        let b = &r.body;
+        let (env, secret, hmac) =
+            (b.env_id.as_bytes().as_slice(), b.secret_id.as_bytes().as_slice(), b.name_hmac.as_slice());
+        if let Some(row) = tx.query_opt(&owner, &[&project, &env, &hmac]).await.map_err(backend)? {
+            let other: Id<Secret> = id(&row, 0)?;
+            if other != b.secret_id {
+                return conflict(Conflict::Name(other));
+            }
+        }
+        tx.execute(&upsert, &[&project, &env, &secret, &big(b.version)?, &hmac])
+            .await
+            .map_err(on_unique(Conflict::Duplicate))?;
+    }
+    apply_access(tx, c, project).await
+}
+
+impl KeyStore for PostgresStore {
+    async fn keys(&self, fingerprints: &[Fingerprint]) -> Result<Vec<PublicKeys>, StoreError> {
+        let fprs: Vec<&[u8]> = fingerprints.iter().map(|f| f.as_bytes().as_slice()).collect();
+        let client = self.client().await?;
+        let rows =
+            client.query("SELECT sig, enc FROM public_keys WHERE fpr = ANY($1)", &[&fprs]).await.map_err(backend)?;
+        rows.iter()
+            .map(|r| {
+                Ok(PublicKeys {
+                    sig: VerifyingKey::from_bytes(&array(r, 0)?).map_err(backend)?,
+                    enc: EncryptionPublic(array(r, 1)?),
+                })
+            })
+            .collect()
+    }
+
+    async fn put_keys(&self, keys: &PublicKeys) -> Result<(), StoreError> {
+        let (fpr, sig, enc) = (*keys.fingerprint().as_bytes(), keys.sig.to_bytes(), keys.enc.0);
+        let client = self.client().await?;
+        client
+            .execute(
+                "INSERT INTO public_keys (fpr, sig, enc) VALUES ($1, $2, $3) ON CONFLICT (fpr) DO NOTHING",
+                &[&fpr.as_slice(), &sig.as_slice(), &enc.as_slice()],
+            )
+            .await
+            .map(|_| ())
+            .map_err(backend)
+    }
+}
+
+impl ProjectStore for PostgresStore {
+    async fn log_entries(&self, project: &Id<Project>) -> Result<Vec<SignedEntry>, StoreError> {
+        let client = self.client().await?;
+        let rows = client
+            .query("SELECT body FROM log_entries WHERE project = $1 ORDER BY seq", &[&project.as_bytes().as_slice()])
+            .await
+            .map_err(backend)?;
+        bodies(&rows)
+    }
+
+    async fn wraps(
+        &self,
+        project: &Id<Project>,
+        recipient: &Principal,
+        env: Option<&Id<Env>>,
+    ) -> Result<Vec<Wrap>, StoreError> {
+        let (kind, who) = principal_parts(recipient);
+        let env = env.map(|e| e.as_bytes().as_slice());
+        let client = self.client().await?;
+        let rows = client
+            .query(
+                "SELECT env, epoch, kind, recipient, sealed FROM wraps
+                 WHERE project = $1 AND kind = $2 AND recipient = $3 AND ($4::BYTEA IS NULL OR env = $4)
+                 ORDER BY env, epoch",
+                &[&project.as_bytes().as_slice(), &kind, &who, &env],
+            )
+            .await
+            .map_err(backend)?;
+        rows.iter()
+            .map(|r| {
+                Ok(Wrap {
+                    env: id(r, 0)?,
+                    epoch: u32::try_from(r.try_get::<_, i64>(1).map_err(backend)?).map_err(backend)?,
+                    recipient: principal(r, 2, 3)?,
+                    sealed: Sealed::from_slice(r.try_get::<_, &[u8]>(4).map_err(backend)?).map_err(backend)?,
+                })
+            })
+            .collect()
+    }
+
+    async fn wrap_recipients(
+        &self,
+        project: &Id<Project>,
+        env: &Id<Env>,
+        epoch: u32,
+    ) -> Result<Vec<Principal>, StoreError> {
+        let client = self.client().await?;
+        let rows = client
+            .query(
+                "SELECT kind, recipient FROM wraps WHERE project = $1 AND env = $2 AND epoch = $3",
+                &[&project.as_bytes().as_slice(), &env.as_bytes().as_slice(), &i64::from(epoch)],
+            )
+            .await
+            .map_err(backend)?;
+        rows.iter().map(|r| principal(r, 0, 1)).collect()
+    }
+
+    async fn latest_records(&self, project: &Id<Project>, env: &Id<Env>) -> Result<Vec<Record>, StoreError> {
+        let client = self.client().await?;
+        let rows = client
+            .query(
+                &format!("{LATEST} WHERE s.project = $1 AND s.env = $2 ORDER BY s.secret"),
+                &[&project.as_bytes().as_slice(), &env.as_bytes().as_slice()],
+            )
+            .await
+            .map_err(backend)?;
+        bodies(&rows)
+    }
+
+    async fn latest_record(
+        &self,
+        project: &Id<Project>,
+        env: &Id<Env>,
+        secret: &Id<Secret>,
+    ) -> Result<Option<Record>, StoreError> {
+        let client = self.client().await?;
+        let rows = client
+            .query(
+                &format!("{LATEST} WHERE s.project = $1 AND s.env = $2 AND s.secret = $3"),
+                &[&project.as_bytes().as_slice(), &env.as_bytes().as_slice(), &secret.as_bytes().as_slice()],
+            )
+            .await
+            .map_err(backend)?;
+        Ok(bodies(&rows)?.pop())
+    }
+
+    async fn record_by_name(
+        &self,
+        project: &Id<Project>,
+        env: &Id<Env>,
+        name_hmac: &[u8; HASH_LEN],
+    ) -> Result<Option<Record>, StoreError> {
+        let client = self.client().await?;
+        let rows = client
+            .query(
+                &format!("{LATEST} WHERE s.project = $1 AND s.env = $2 AND s.name_hmac = $3"),
+                &[&project.as_bytes().as_slice(), &env.as_bytes().as_slice(), &name_hmac.as_slice()],
+            )
+            .await
+            .map_err(backend)?;
+        Ok(bodies(&rows)?.pop())
+    }
+
+    async fn record_versions(
+        &self,
+        project: &Id<Project>,
+        env: &Id<Env>,
+        secret: &Id<Secret>,
+    ) -> Result<Vec<Record>, StoreError> {
+        let client = self.client().await?;
+        let rows = client
+            .query(
+                "SELECT body FROM records WHERE project = $1 AND env = $2 AND secret = $3 ORDER BY version",
+                &[&project.as_bytes().as_slice(), &env.as_bytes().as_slice(), &secret.as_bytes().as_slice()],
+            )
+            .await
+            .map_err(backend)?;
+        bodies(&rows)
+    }
+
+    async fn commit(&self, batch: Batch<'_>) -> Result<(), StoreError> {
+        let mut client = self.client().await?;
+        let tx = client.transaction().await.map_err(backend)?;
+        auth_chad_postgres::apply(&tx, &self.inner.sql, batch.auth).await?;
+        for c in batch.projects {
+            let entries = json_all(c.entries)?;
+            let records = json_all(c.records)?;
+            apply(&tx, c, &entries, &records).await?;
+        }
+        if let Some(p) = batch.new_profile {
+            let sql = "INSERT INTO profiles (owner, display_name, fpr, admin) VALUES ($1, $2, $3, $4)";
+            let (owner, fpr) = (p.user.as_bytes().as_slice(), p.fpr.as_bytes().as_slice());
+            tx.execute(sql, &[&owner, &p.display_name, &fpr, &p.admin])
+                .await
+                .map_err(on_unique(Conflict::Duplicate))?;
+        }
+        if let Some((user, fpr)) = batch.new_fingerprint {
+            let (user, fpr) = (user.as_bytes().as_slice(), fpr.as_bytes().as_slice());
+            let sql = "UPDATE profiles SET fpr = $1 WHERE owner = $2";
+            if tx.execute(sql, &[&fpr, &user]).await.map_err(backend)? != 1 {
+                return Err(StoreError::Conflict(Conflict::State));
+            }
+            let visible = "SELECT COUNT(*) FROM project_access WHERE kind = $1 AND principal = $2";
+            let row = tx.query_one(visible, &[&KIND_USER, &user]).await.map_err(backend)?;
+            let projects: i64 = row.try_get(0).map_err(backend)?;
+            if usize::try_from(projects).ok() != Some(batch.projects.len()) {
+                return Err(StoreError::Conflict(Conflict::Projects));
+            }
+            tx.execute("DELETE FROM device_envelopes WHERE owner = $1", &[&user]).await.map_err(backend)?;
+        }
+        if let Some((device, owner, sealed)) = batch.device_envelope {
+            let sql = "INSERT INTO device_envelopes (device, owner, sealed) VALUES ($1, $2, $3)";
+            let (device, owner) = (device.as_bytes().as_slice(), owner.as_bytes().as_slice());
+            tx.execute(sql, &[&device, &owner, &sealed.to_vec()]).await.map_err(on_unique(Conflict::Duplicate))?;
+        }
+        for device in batch.drop_device_envelopes {
+            let device = device.as_bytes().as_slice();
+            tx.execute("DELETE FROM device_envelopes WHERE device = $1", &[&device]).await.map_err(backend)?;
+        }
+        for (project, env) in batch.rotation_flags {
+            let sql = "INSERT INTO rotation_required (project, env) VALUES ($1, $2) ON CONFLICT DO NOTHING";
+            let (project, env) = (project.as_bytes().as_slice(), env.as_bytes().as_slice());
+            tx.execute(sql, &[&project, &env]).await.map_err(backend)?;
+        }
+        tx.commit().await.map_err(on_unique(Conflict::Head))
+    }
+
+    async fn rotation_required(&self, project: &Id<Project>) -> Result<Vec<Id<Env>>, StoreError> {
+        let client = self.client().await?;
+        let rows = client
+            .query(
+                "SELECT env FROM rotation_required WHERE project = $1 ORDER BY env",
+                &[&project.as_bytes().as_slice()],
+            )
+            .await
+            .map_err(backend)?;
+        rows.iter().map(|r| id(r, 0)).collect()
+    }
+
+    async fn projects_for(&self, who: &Principal) -> Result<Vec<Id<Project>>, StoreError> {
+        let (kind, principal) = principal_parts(who);
+        let client = self.client().await?;
+        let rows = client
+            .query(
+                "SELECT project FROM project_access WHERE kind = $1 AND principal = $2 ORDER BY project",
+                &[&kind, &principal],
+            )
+            .await
+            .map_err(backend)?;
+        rows.iter().map(|r| id(r, 0)).collect()
+    }
+}
+
+fn json_all<T: serde::Serialize>(items: &[T]) -> Result<Vec<String>, StoreError> {
+    items.iter().map(|i| serde_json::to_string(i).map_err(backend)).collect()
+}
+
+impl Reader for PostgresStore {
+    async fn get_raw(
+        &self,
+        table: &'static Table,
+        key: &[Value],
+    ) -> Result<Option<RawRow>, auth_chad_core::StoreError> {
+        let client = self.client().await.map_err(|_| auth_chad_core::StoreError)?;
+        auth_chad_postgres::get(&*client, &self.inner.sql, table, key).await
+    }
+
+    async fn find_raw(&self, query: &Query) -> Result<Vec<RawRow>, auth_chad_core::StoreError> {
+        let client = self.client().await.map_err(|_| auth_chad_core::StoreError)?;
+        auth_chad_postgres::find(&*client, &self.inner.sql, query).await
+    }
+}
+
+impl Health for PostgresStore {
+    async fn ping(&self) -> Result<(), StoreError> {
+        let client = self.client().await?;
+        client.query_one("SELECT 1", &[]).await.map(|_| ()).map_err(backend)
+    }
+}
+
+impl ProfileStore for PostgresStore {
+    async fn profile(&self, user: &Id<User>) -> Result<Option<Profile>, StoreError> {
+        let client = self.client().await?;
+        let sql = "SELECT display_name, fpr, admin FROM profiles WHERE owner = $1";
+        let row = client.query_opt(sql, &[&user.as_bytes().as_slice()]).await.map_err(backend)?;
+        row.map(|r| {
+            Ok(Profile {
+                user: *user,
+                display_name: r.try_get(0).map_err(backend)?,
+                fpr: Fingerprint::from_bytes(array(&r, 1)?),
+                admin: r.try_get(2).map_err(backend)?,
+            })
+        })
+        .transpose()
+    }
+
+    async fn device_envelope(&self, device: &Id<Device>) -> Result<Option<Sealed<64>>, StoreError> {
+        let client = self.client().await?;
+        let sql = "SELECT sealed FROM device_envelopes WHERE device = $1";
+        let row = client.query_opt(sql, &[&device.as_bytes().as_slice()]).await.map_err(backend)?;
+        row.map(|r| Sealed::from_slice(r.try_get::<_, &[u8]>(0).map_err(backend)?).map_err(backend)).transpose()
+    }
+
+    async fn prune_expired(&self, now: UnixTime) -> Result<u64, StoreError> {
+        let client = self.client().await?;
+        let now = auth_chad_core::UnixTime(now.0);
+        Ok(auth_chad_postgres::prune(&*client, &self.inner.sql, now).await?)
+    }
+}
+
+fn optional_id<K: IdKind>(r: &Row, i: usize) -> Result<Option<Id<K>>, StoreError> {
+    let bytes: Option<&[u8]> = r.try_get(i).map_err(backend)?;
+    bytes.map(|b| b.try_into().map(Id::from_bytes).map_err(backend)).transpose()
+}
+
+const AUDIT_COLUMNS: &str = "SELECT id, time, kind, actor, device, ip, action, project, env, secret, number FROM audit";
+
+fn audit_from(r: &Row) -> Result<(u64, AuditEvent), StoreError> {
+    let kind: Option<i16> = r.try_get(2).map_err(backend)?;
+    let ip: Option<&[u8]> = r.try_get(5).map_err(backend)?;
+    let number: Option<i64> = r.try_get(10).map_err(backend)?;
+    let event = AuditEvent {
+        time: UnixTime(unsigned(r.try_get(1).map_err(backend)?)?),
+        actor: kind.map(|_| principal(r, 2, 3)).transpose()?,
+        device: optional_id(r, 4)?,
+        ip: ip.map(ip_from).transpose()?,
+        action: AuditAction::parse(r.try_get(6).map_err(backend)?).ok_or(StoreError::Backend)?,
+        project: optional_id(r, 7)?,
+        env: optional_id(r, 8)?,
+        secret: optional_id(r, 9)?,
+        number: number.map(unsigned).transpose()?,
+    };
+    Ok((unsigned(r.try_get(0).map_err(backend)?)?, event))
+}
+
+impl AuditStore for PostgresStore {
+    async fn append_audit(&self, events: &[AuditEvent]) -> Result<(), StoreError> {
+        let mut client = self.client().await?;
+        let tx = client.transaction().await.map_err(backend)?;
+        insert_audit(&tx, events).await?;
+        tx.commit().await.map_err(backend)
+    }
+
+    async fn audit(
+        &self,
+        project: &Id<Project>,
+        before: Option<u64>,
+        limit: u32,
+    ) -> Result<Vec<(u64, AuditEvent)>, StoreError> {
+        let of = project.as_bytes().as_slice();
+        let before = before.and_then(|b| i64::try_from(b).ok()).unwrap_or(i64::MAX);
+        let client = self.client().await?;
+        let rows = client
+            .query(
+                &format!("{AUDIT_COLUMNS} WHERE project = $1 AND id < $2 ORDER BY id DESC LIMIT $3"),
+                &[&of, &before, &i64::from(limit)],
+            )
+            .await
+            .map_err(backend)?;
+        rows.iter().map(audit_from).collect()
+    }
+
+    async fn prune_audit(&self, events: UnixTime, ips: UnixTime) -> Result<(), StoreError> {
+        let client = self.client().await?;
+        client.execute("DELETE FROM audit WHERE time < $1", &[&big(events.0)?]).await.map_err(backend)?;
+        let sql = "UPDATE audit SET ip = NULL WHERE ip IS NOT NULL AND time < $1";
+        client.execute(sql, &[&big(ips.0)?]).await.map_err(backend)?;
+        let time = |t: UnixTime| auth_chad_core::UnixTime(t.0);
+        Ok(auth_chad_postgres::prune_events(&*client, &self.inner.sql, time(events), time(ips)).await?)
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+mod tests {
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    static NEXT: AtomicU64 = AtomicU64::new(0);
+
+    async fn store() -> super::PostgresStore {
+        let url = std::env::var("SECRETS_TEST_PG").unwrap();
+        let config: super::Config = url.parse().unwrap();
+        let schema = format!("t{}_{}", std::process::id(), NEXT.fetch_add(1, Ordering::Relaxed));
+        super::PostgresStore::connect(&config, &schema, 2).await.unwrap()
+    }
+
+    fn block_on<F: Future<Output = ()>>(f: F) {
+        if std::env::var("SECRETS_TEST_PG").is_ok_and(|v| !v.is_empty()) {
+            tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap().block_on(f);
+        }
+    }
+
+    secrets_store_tests::conformance!(store().await, block_on);
+
+    #[test]
+    fn remote_hosts_require_tls_unless_disabled() {
+        use tokio_postgres::config::SslMode;
+        let mode = |url: &str| super::effective_ssl_mode(&url.parse().unwrap());
+        assert_eq!(mode("postgres://u@db.example.com/s"), SslMode::Require);
+        assert_eq!(mode("postgres://u@203.0.113.5/s"), SslMode::Require);
+        assert_eq!(mode("postgres://u@db.example.com/s?sslmode=disable"), SslMode::Disable);
+        assert_eq!(mode("postgres://u@localhost,db.example.com/s"), SslMode::Require);
+        assert_eq!(mode("postgres://u@localhost/s"), SslMode::Disable);
+        assert_eq!(mode("postgres://u@127.0.0.1/s"), SslMode::Disable);
+        assert_eq!(mode("postgres://u@localhost/s?sslmode=require"), SslMode::Require);
+        assert_eq!(mode("postgres:///s?host=/run/postgresql"), SslMode::Disable);
+        assert_eq!(mode("postgres:///s?hostaddr=203.0.113.5"), SslMode::Require);
+        assert_eq!(mode("postgres://u@localhost/s?hostaddr=203.0.113.5"), SslMode::Require);
+    }
+
+    #[test]
+    fn required_tls_never_falls_back_to_plaintext() {
+        block_on(async {
+            let mut config: super::Config = std::env::var("SECRETS_TEST_PG").unwrap().parse().unwrap();
+            config.ssl_mode(tokio_postgres::config::SslMode::Require);
+            let opened = super::PostgresStore::connect(&config, "tls_test", 1).await;
+            assert_eq!(opened.err(), Some(secrets_server_app::StoreError::Backend));
+        });
+    }
+
+    #[test]
+    fn schema_names_are_validated() {
+        assert!(super::valid_schema("secrets"));
+        assert!(super::valid_schema("t123_4"));
+        for bad in ["", "1abc", "Secrets", "a;drop", "a b", &"a".repeat(64)] {
+            assert!(!super::valid_schema(bad), "{bad}");
+        }
+    }
+}

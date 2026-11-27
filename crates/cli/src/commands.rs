@@ -1,0 +1,1240 @@
+use std::collections::{BTreeSet, HashMap};
+use std::io::{IsTerminal, Read, Write};
+use std::path::Path;
+use std::time::Duration;
+
+use secrets_api::{AuditEventDto, EnvRefDto};
+use secrets_client::plan::Trigger;
+use secrets_client::{Api, DeviceCredential, DeviceParams, Identity, Machine, Pins, Poll, Secret, Session, Workspace};
+use secrets_core::fingerprint::Fingerprint;
+use secrets_core::id::{Device, Env, Id, Project as ProjectKind, User};
+use secrets_core::log::{Access, EnvStatus, Role};
+use secrets_core::ports::UnixTime;
+use secrets_core::record::{Writer, validate_name};
+use secrets_core::time::rfc3339;
+use zeroize::Zeroizing;
+
+use crate::adapters::{Net, OsEntropy, SystemBrowser, SystemClock, SystemGh};
+use crate::agent;
+use crate::args::{
+    AccessArg, Cli, Command, DeviceCommand, EnvCommand, Kind, MachineCommand, ProjectCommand, RoleArg, Select,
+};
+use crate::doctor;
+use crate::dotenv;
+use crate::error::Failure;
+use crate::export::{self, Format};
+use crate::files::{self, HostConfig, PROJECT_FILE, ProjectFile, Store};
+use crate::github;
+use crate::machines;
+use crate::show::{self, Screen};
+use crate::target::{self, Conflict, Level};
+
+type Result<T> = std::result::Result<T, Failure>;
+type CliApi = Api<Net, SystemClock, OsEntropy>;
+
+fn say(text: &str) {
+    writeln!(std::io::stderr(), "{text}").ok();
+}
+
+fn print(text: &str) -> Result<()> {
+    let mut out = std::io::stdout().lock();
+    out.write_all(text.as_bytes()).and_then(|()| out.flush()).map_err(|_| Failure::new(1, "cannot write to stdout"))
+}
+
+struct Ctx<'a, F> {
+    cli: &'a Cli,
+    env: &'a F,
+    store: Store,
+    file: ProjectFile,
+}
+
+impl<F: Fn(&str) -> Option<String>> Ctx<'_, F> {
+    fn var(&self, name: &str) -> Option<String> {
+        (self.env)(name).filter(|v| !v.is_empty())
+    }
+
+    fn host(&self) -> Result<String> {
+        let file = Some(self.file.host.clone()).filter(|h| !h.is_empty());
+        let default = self.store.config()?.default_host;
+        self.cli
+            .host
+            .clone()
+            .or_else(|| self.var("SECRETS_HOST"))
+            .or(file)
+            .or_else(|| Some(default).filter(|h| !h.is_empty()))
+            .ok_or_else(|| {
+                Failure::new(2, format!("no host: use --host, SECRETS_HOST, host in {PROJECT_FILE}, or log in once"))
+            })
+    }
+
+    fn pick(
+        &self,
+        which: for<'a> fn(&[Level<'a>]) -> std::result::Result<Option<&'a str>, Conflict>,
+    ) -> Result<Option<String>> {
+        let vars = (self.var("SECRETS_PROJECT"), self.var("SECRETS_ENV"));
+        let file = |text: &'_ String| Some(text.clone()).filter(|v| !v.is_empty());
+        let files = (file(&self.file.project), file(&self.file.env));
+        let levels = [
+            Level { project: self.cli.project.as_deref(), env: self.cli.env.as_deref() },
+            Level { project: vars.0.as_deref(), env: vars.1.as_deref() },
+            Level { project: files.0.as_deref(), env: files.1.as_deref() },
+        ];
+        let twice = |Conflict| Failure::new(2, "two projects: give --project, or a project in --env, not both");
+        Ok(which(&levels).map_err(twice)?.map(Into::into))
+    }
+
+    fn project_name(&self) -> Result<String> {
+        self.pick(target::project)?.ok_or_else(|| {
+            Failure::new(2, "no project: use --env PROJECT/ENV, --project, SECRETS_PROJECT, or `secrets-chad init`")
+        })
+    }
+
+    fn env_name(&self) -> Result<String> {
+        self.pick(target::env)?.ok_or_else(|| {
+            Failure::new(2, "no environment: use --env PROJECT/ENV, SECRETS_ENV, or `secrets-chad init`")
+        })
+    }
+
+    fn screen(&self, no_browser: bool) -> Screen {
+        show::screen(self.env, std::io::stderr().is_terminal(), self.agent(), no_browser)
+    }
+
+    fn credential(&self) -> Result<DeviceCredential> {
+        if let Some(text) = self.var("SECRETS_DEVICE") {
+            return Ok(DeviceCredential::decode(&Zeroizing::new(text))?);
+        }
+        let host = self.host()?;
+        let missing = || Failure::new(3, format!("not logged in to {host}: run `secrets-chad login --host {host}`"));
+        let entry = self.store.config()?.hosts.get(&host).cloned().ok_or_else(missing)?;
+        let text = self.store.device(&entry.device)?.ok_or_else(missing)?;
+        let credential = DeviceCredential::decode(&text)?;
+        if credential.issuer != entry.issuer {
+            return Err(Failure::new(6, "the stored device belongs to another server"));
+        }
+        Ok(credential)
+    }
+
+    async fn connect(&self) -> Result<Client<'_>> {
+        let credential = self.credential()?;
+        let mut api =
+            Api::new(Net::new(), SystemClock, OsEntropy, credential.issuer.clone(), &credential.copy_signing_key());
+        let session = api.open_session(&credential).await?;
+        let pins = self.store.pins(&credential.issuer)?;
+        Ok(Client { api, session, pins, store: &self.store })
+    }
+
+    /// A coding agent reads what this command prints.
+    fn agent(&self) -> bool {
+        agent::detect(self.env)
+    }
+
+    fn confirm(&self, question: &str) -> Result<()> {
+        if self.cli.yes {
+            return Ok(());
+        }
+        if !std::io::stdin().is_terminal() {
+            return Err(Failure::new(2, "this needs a confirmation: use --yes"));
+        }
+        write!(std::io::stderr(), "{question} [y/N] ").ok();
+        let mut line = String::new();
+        std::io::stdin().read_line(&mut line).map_err(|_| Failure::new(1, "cannot read the answer"))?;
+        if matches!(line.trim(), "y" | "Y" | "yes") { Ok(()) } else { Err(Failure::new(1, "cancelled")) }
+    }
+}
+
+impl<F: Fn(&str) -> Option<String>> Ctx<'_, F> {
+    /// A person chooses the machines that lose access with this member.
+    fn choose_machines(&self, open: &Open, all: &[Machine], user: &Id<User>, handle: &str) -> Result<Vec<Id<Device>>> {
+        let theirs = machines::approved(all, user);
+        if self.cli.yes || self.agent() || !std::io::stdin().is_terminal() {
+            if theirs.is_empty() {
+                return Ok(Vec::new());
+            }
+            let list = theirs.join(", ");
+            return Err(Failure::new(
+                2,
+                format!(
+                    "{handle} approved machines that keep working: {list}. Use --revoke MACHINE, or --keep-machines"
+                ),
+            ));
+        }
+        if all.is_empty() {
+            return Ok(Vec::new());
+        }
+        say("Machines of this project:");
+        let state = &open.project.state;
+        for (n, m) in (1..).zip(all) {
+            let envs: Vec<&str> = m.grants.iter().filter_map(|(e, _)| state.env(e)).map(|e| e.name.as_str()).collect();
+            let note = if m.approved_by(user) { format!(", approved by {handle}") } else { String::new() };
+            say(&format!("  {n}. {} ({}{note}) {}", m.name, envs.join(", "), m.fpr));
+        }
+        let usual = if theirs.is_empty() { "none" } else { &format!("those that {handle} approved") };
+        loop {
+            write!(std::io::stderr(), "Revoke which? Numbers, all or none [{usual}]: ").ok();
+            let mut line = String::new();
+            let read = std::io::stdin().read_line(&mut line);
+            if read.map_err(|_| Failure::new(1, "cannot read the answer"))? == 0 {
+                return Err(Failure::new(1, "cancelled"));
+            }
+            if let Some(chosen) = machines::pick(&line, all, |m| m.approved_by(user)) {
+                return Ok(chosen);
+            }
+        }
+    }
+}
+
+struct Client<'a> {
+    api: CliApi,
+    session: Session,
+    pins: Pins,
+    store: &'a Store,
+}
+
+type Open = Workspace;
+
+fn find_env(open: &Open, name: &str) -> Result<Id<Env>> {
+    open.project.env_by_name(name).ok_or_else(|| Failure::new(5, format!("no environment {name}")))
+}
+
+impl Client<'_> {
+    fn save(&self) -> Result<()> {
+        self.store.save_pins(self.api.issuer(), &self.pins)
+    }
+
+    async fn load(&mut self, id: &Id<ProjectKind>) -> Result<Open> {
+        let project = self.api.project(id, &mut self.pins).await?;
+        for r in &project.rekeyed {
+            if self.session.identity.writer() != Writer::User(r.user) {
+                say(&format!("WARNING: member {} of project {id} replaced their identity key.", r.user));
+                say(&format!("Compare the new fingerprint with them over another channel: {}", r.fpr));
+            }
+        }
+        let keys = self.api.env_keys(&project, &self.session.identity).await?;
+        self.save()?;
+        Ok(Open { project, keys })
+    }
+
+    async fn open(&mut self, name: &str) -> Result<Open> {
+        if let Ok(id) = Id::<ProjectKind>::parse(name) {
+            return self.load(&id).await;
+        }
+        let mut found = None;
+        for id in self.api.project_ids().await? {
+            let open = self.load(&id).await?;
+            if open.project.state.name() == name {
+                if found.is_some() {
+                    return Err(Failure::new(1, format!("two projects are named {name}: use the project ID")));
+                }
+                found = Some(open);
+            }
+        }
+        found.ok_or_else(|| Failure::new(5, format!("no project {name}")))
+    }
+
+    async fn secrets(&mut self, open: &Open, env: &Id<Env>) -> Result<Vec<Secret>> {
+        let list = self.api.secrets(&open.project, env, &open.keys, &mut self.pins).await?;
+        self.save()?;
+        Ok(list)
+    }
+
+    async fn write(
+        &mut self,
+        open: &Open,
+        env: &Id<Env>,
+        existing: &[Secret],
+        changes: &[(&str, Option<&str>)],
+    ) -> Result<()> {
+        Ok(self.api.set(open, &self.session.identity, env, existing, changes).await?)
+    }
+
+    async fn rotate(&mut self, open: &Open, trigger: Trigger<'_>) -> Result<()> {
+        let latest = self.api.rotate(open, &self.session.identity, trigger, &mut self.pins).await?;
+        self.save()?;
+        let names: Vec<&str> = latest.iter().filter(|s| s.value.is_some()).map(|s| s.name.as_str()).collect();
+        say("Keys rotated. Rotating keys does not change secret values: someone who could read them may have copies.");
+        if !names.is_empty() {
+            say(&format!("Change these at their source if needed: {}", names.join(", ")));
+        }
+        Ok(())
+    }
+}
+
+fn selected<'a>(list: &'a [Secret], select: &Select) -> Result<Vec<(String, &'a str)>> {
+    let live: Vec<(&str, &str)> =
+        list.iter().filter_map(|s| s.value.as_ref().map(|v| (s.name.as_str(), v.as_str()))).collect();
+    if let Some(missing) = select.only.iter().find(|n| !live.iter().any(|(k, _)| k == n)) {
+        return Err(Failure::new(5, format!("no secret {missing}")));
+    }
+    let out: Vec<(String, &str)> = live
+        .into_iter()
+        .filter(|(k, _)| select.only.is_empty() || select.only.iter().any(|n| n == k))
+        .map(|(k, v)| (format!("{}{k}", select.prefix), v))
+        .collect();
+    if out.iter().any(|(k, _)| validate_name(k).is_err()) {
+        return Err(Failure::new(2, "--prefix gives an invalid variable name"));
+    }
+    Ok(out)
+}
+
+fn read_value(name: &str) -> Result<Zeroizing<String>> {
+    if std::io::stdin().is_terminal() {
+        return rpassword::prompt_password(format!("Value for {name}: "))
+            .map(Zeroizing::new)
+            .map_err(|_| Failure::new(1, "cannot read the value"));
+    }
+    let mut text = Zeroizing::new(String::new());
+    std::io::stdin().read_to_string(&mut text).map_err(|_| Failure::new(1, "stdin is not UTF-8 text"))?;
+    let len = text.strip_suffix('\n').map_or(text.len(), |t| t.strip_suffix('\r').unwrap_or(t).len());
+    text.truncate(len);
+    Ok(text)
+}
+
+async fn wait(api: &mut CliApi, pending: &secrets_client::PendingLogin) -> Result<Id<Device>> {
+    let mut interval = pending.authorization.interval.max(1);
+    loop {
+        std::thread::sleep(Duration::from_secs(interval));
+        match api.poll_login(pending).await? {
+            Poll::Done(device) => return Ok(device),
+            Poll::Wait { slow_down } => interval += if slow_down { 5 } else { 0 },
+        }
+    }
+}
+
+fn announce(started: &Started, screen: Screen) {
+    let Started { pending, web, .. } = started;
+    let fingerprint = pending.fingerprint().to_string();
+    let mut out = std::io::stderr();
+    show::announce(&mut out, &SystemBrowser, &pending.authorization, &fingerprint, web, screen).ok();
+}
+
+fn client_info() -> String {
+    format!("secrets-chad/{} {}-{}", env!("CARGO_PKG_VERSION"), std::env::consts::OS, std::env::consts::ARCH)
+}
+
+struct Started {
+    api: CliApi,
+    pending: secrets_client::PendingLogin,
+    web: String,
+}
+
+async fn begin(host: &str, scope: &str, name: &str) -> Result<Started> {
+    let net = Net::new();
+    let doc = secrets_client::discover(&net, host).await?;
+    let info = client_info();
+    let params = DeviceParams { scope, name, client_info: &info };
+    let web = doc.web_app.into_owned();
+    let (api, pending) = Api::begin_login(net, SystemClock, OsEntropy, doc.issuer.into_owned(), params).await?;
+    Ok(Started { api: api.with_mount(&doc.auth_path), pending, web })
+}
+
+fn check_identity(received: &Fingerprint) -> Result<()> {
+    say("This device received an identity key. To be sure that it is yours and not one the server made,");
+    say("copy the identity fingerprint that the browser shows.");
+    for _ in 0..3 {
+        write!(std::io::stderr(), "Identity fingerprint from the browser: ").ok();
+        let mut line = String::new();
+        let read = std::io::stdin().read_line(&mut line).map_err(|_| Failure::new(1, "cannot read the answer"))?;
+        if received.matches_text(&line) {
+            return Ok(());
+        }
+        if read == 0 {
+            break;
+        }
+        say("It does not match.");
+    }
+    Err(Failure::new(
+        6,
+        "the identity fingerprint does not match. Nothing was stored. Do not use this device until you know why.",
+    ))
+}
+
+async fn login<F: Fn(&str) -> Option<String>>(ctx: &Ctx<'_, F>, name: Option<&str>, no_browser: bool) -> Result<()> {
+    let host = ctx.host()?;
+    let fallback = ctx.var("HOSTNAME").unwrap_or_else(|| "device".into());
+    let started = begin(&host, "user", name.unwrap_or(&fallback)).await?;
+    announce(&started, ctx.screen(no_browser));
+    let Started { mut api, pending, .. } = started;
+    let device = wait(&mut api, &pending).await?;
+    let credential = api.credential(pending, device);
+    let session = api.open_session(&credential).await?;
+    let Identity::User { .. } = &session.identity else {
+        return Err(Failure::new(6, "the server did not log in a user"));
+    };
+    check_identity(&session.identity.keys().public().fingerprint())?;
+    ctx.store.save_device(&device.to_string(), &credential.encode()?)?;
+    let mut config = ctx.store.config()?;
+    config.hosts.insert(host.clone(), HostConfig { issuer: credential.issuer.clone(), device: device.to_string() });
+    if config.default_host.is_empty() {
+        config.default_host.clone_from(&host);
+    }
+    ctx.store.save_config(&config)?;
+    say(&format!("Logged in to {host} as device {device}."));
+    recovery_hint(&mut api).await;
+    Ok(())
+}
+
+/// IDs need no login. Names need one, to look them up.
+async fn wanted<F: Fn(&str) -> Option<String>>(
+    ctx: &Ctx<'_, F>,
+    project: &str,
+    envs: &str,
+) -> Result<(Id<ProjectKind>, Vec<Id<Env>>)> {
+    let ids: std::result::Result<Vec<_>, _> = envs.split(',').map(Id::<Env>::parse).collect();
+    if let (Ok(project), Ok(envs)) = (Id::parse(project), ids) {
+        return Ok((project, envs));
+    }
+    let mut c = ctx.connect().await.map_err(|e| match e.code {
+        3 => Failure::new(
+            3,
+            "not logged in, so names cannot be looked up: leave out the project and choose it when you approve, \
+             or use IDs",
+        ),
+        _ => e,
+    })?;
+    let open = c.open(project).await?;
+    let envs = envs.split(',').map(|e| find_env(&open, e)).collect::<Result<_>>()?;
+    Ok((*open.project.state.project(), envs))
+}
+
+async fn machine_scope<F: Fn(&str) -> Option<String>>(ctx: &Ctx<'_, F>, access: Option<AccessArg>) -> Result<String> {
+    let half = || Failure::new(2, "give a project and an environment (--env PROJECT/ENV), or neither");
+    let (project, envs) = match (ctx.pick(target::project)?, ctx.pick(target::env)?) {
+        (Some(project), Some(envs)) => wanted(ctx, &project, &envs).await?,
+        (None, None) if access.is_none() => return Ok("machine".into()),
+        (None, None) => {
+            return Err(Failure::new(
+                2,
+                "--access needs --env PROJECT/ENV: without it, the approver chooses the access",
+            ));
+        }
+        _ => return Err(half()),
+    };
+    let access = match access.unwrap_or(AccessArg::Read) {
+        AccessArg::Read => "read",
+        AccessArg::ReadWrite => "read-write",
+    };
+    let items: Vec<String> = envs.iter().map(|env| format!("env:{project}/{env}:{access}")).collect();
+    Ok(items.join(" "))
+}
+
+/// What the approver gave to this machine: `project/environment` and the access. The project log is verified.
+async fn given(api: &mut CliApi, device: &Id<Device>) -> Result<Vec<(String, &'static str)>> {
+    let mut pins = Pins::default();
+    let mut out = Vec::new();
+    for id in api.project_ids().await? {
+        let project = api.project(&id, &mut pins).await?;
+        for grant in project.state.grants().iter().filter(|g| g.device == *device) {
+            let env = project.state.env(&grant.env).map_or("", |e| e.name.as_str());
+            let access = if grant.access == Access::Read { "read" } else { "read and write" };
+            out.push((format!("{}/{env}", project.state.name()), access));
+        }
+    }
+    Ok(out)
+}
+
+/// Where the key of a new machine goes.
+enum Keep<'a> {
+    File(&'a Path),
+    GitHub(github::Place),
+    Stdout,
+}
+
+fn keep<'a, F: Fn(&str) -> Option<String>>(
+    ctx: &Ctx<'_, F>,
+    out: Option<&'a Path>,
+    github: Option<&str>,
+    env: Option<&str>,
+) -> Result<Keep<'a>> {
+    if github.is_none() && env.is_some() {
+        return Err(Failure::new(2, "--github-env needs --github"));
+    }
+    if let Some(repo) = github {
+        let place = github::find(&SystemGh, repo, env)?;
+        let secret = github::SECRET;
+        ctx.confirm(&if place.taken {
+            format!("Replace {secret} in {place}? The machine of the old key keeps its access until you revoke it.")
+        } else {
+            format!("Store the key as {secret} in {place}?")
+        })?;
+        return Ok(Keep::GitHub(place));
+    }
+    match out {
+        Some(path) => Ok(Keep::File(path)),
+        None if ctx.agent() => Err(agent::refuse("printing a machine key", "Use --github or --out FILE.")),
+        None if std::io::stdout().is_terminal() && !ctx.cli.yes => {
+            Err(Failure::new(2, "this prints a key: use --github, --out FILE, a pipe, or --yes"))
+        }
+        None => Ok(Keep::Stdout),
+    }
+}
+
+async fn create_machine<F: Fn(&str) -> Option<String>>(
+    ctx: &Ctx<'_, F>,
+    name: &str,
+    access: Option<AccessArg>,
+    no_browser: bool,
+    keep: Keep<'_>,
+) -> Result<()> {
+    let scope = machine_scope(ctx, access).await?;
+    let started = begin(&ctx.host()?, &scope, name).await?;
+    announce(&started, ctx.screen(no_browser));
+    let Started { mut api, pending, .. } = started;
+    let device = wait(&mut api, &pending).await?;
+    let text = api.credential(pending, device).encode()?;
+    match &keep {
+        Keep::File(path) => files::write_private(path, text.as_bytes())?,
+        Keep::Stdout => print(&format!("{}\n", *text))?,
+        Keep::GitHub(place) if github::store(&SystemGh, place, &text) => {
+            say(&format!("Stored as {} in {place}.", github::SECRET));
+        }
+        Keep::GitHub(place) => {
+            return Err(Failure::new(
+                1,
+                format!(
+                    "gh did not store the key in {place}. The machine has access, and its key is gone: revoke it with \
+                     `secrets-chad machine revoke {device}`"
+                ),
+            ));
+        }
+    }
+    say(&format!("Machine {name} is {device}."));
+    match given(&mut api, &device).await {
+        Ok(list) => {
+            let text: Vec<String> = list.iter().map(|(path, access)| format!("{path} ({access})")).collect();
+            say(&format!("It can use: {}", text.join(", ")));
+            if let (Keep::GitHub(place), Some((path, _))) = (&keep, list.first()) {
+                say("In the job of the workflow:\n");
+                print(&github::workflow(place, path, env!("CARGO_PKG_VERSION")))?;
+            }
+        }
+        Err(e) => say(&format!("The key is stored, but it did not work yet: {e}")),
+    }
+    Ok(())
+}
+
+async fn doctor<F: Fn(&str) -> Option<String>>(ctx: &Ctx<'_, F>) -> Result<u8> {
+    use doctor::Level::{Bad, Good, Note};
+    use doctor::line;
+    let mut lines = vec![line(Good, "version", env!("CARGO_PKG_VERSION"))];
+    let host = ctx.host().or_else(|e| ctx.credential().map(|c| c.issuer).map_err(|_| e));
+    let found = match &host {
+        Ok(host) => secrets_client::discover(&Net::new(), host).await.map_err(Failure::from),
+        Err(e) => Err(Failure::new(e.code, e.message.clone())),
+    };
+    let client = match found {
+        Ok(doc) => {
+            lines.push(line(Good, "server", format!("{} answers", doc.issuer)));
+            match ctx.connect().await {
+                Ok(c) => {
+                    let who =
+                        if matches!(c.session.identity, Identity::User { .. }) { "a person" } else { "a machine" };
+                    let name = clean(&c.session.device_name);
+                    lines.push(line(Good, "login", format!("{who}, on {name} ({})", c.session.device)));
+                    Some(c)
+                }
+                Err(e) => {
+                    lines.push(line(Bad, "login", e.message));
+                    None
+                }
+            }
+        }
+        Err(e) => {
+            lines.push(line(Bad, "server", e.message));
+            None
+        }
+    };
+    lines.extend(match (client, ctx.pick(target::project), ctx.pick(target::env)) {
+        (_, Err(e), _) | (_, _, Err(e)) => Some(line(Bad, "project", e.message)),
+        (_, Ok(None), _) => Some(line(Note, "project", "none chosen: --env PROJECT/ENV, or `secrets-chad init`")),
+        (None, ..) => None,
+        (Some(mut c), Ok(Some(project)), Ok(env)) => Some(match c.open(&project).await {
+            Err(e) => line(Bad, "project", e.message),
+            Ok(open) => match env.map(|e| find_env(&open, &e)).transpose() {
+                Err(e) => line(Bad, "project", e.message),
+                Ok(_) => line(Good, "project", format!("{}, the log is valid", open.project.state.name())),
+            },
+        }),
+    });
+    lines.push(doctor::gh(&github::state(&SystemGh)));
+    print(&doctor::render(&lines))?;
+    Ok(doctor::code(&lines))
+}
+
+async fn web_app<F: Fn(&str) -> Option<String>>(ctx: &Ctx<'_, F>) -> Result<String> {
+    let host = match ctx.host() {
+        Ok(host) => host,
+        Err(e) => ctx.credential().map(|c| c.issuer).map_err(|_| e)?,
+    };
+    Ok(secrets_client::api::discover(&Net::new(), &host).await?.web_app.into_owned())
+}
+
+/// A device has no passkey, so it cannot approve another one. A person does it in the browser.
+async fn approve<F: Fn(&str) -> Option<String>>(ctx: &Ctx<'_, F>, code: &str) -> Result<()> {
+    let code: String = code.chars().filter(|c| c.is_ascii_alphanumeric() || *c == '-').collect();
+    let web = web_app(ctx).await?;
+    say("Approve devices in the browser, with your passkey. Compare the fingerprint there.");
+    print(&format!("{web}/device?user_code={code}\n"))
+}
+
+fn random_value(kind: Kind, length: u16) -> Result<Zeroizing<String>> {
+    let alphabet: &[u8] = match kind {
+        Kind::Alnum => b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789",
+        Kind::Hex => b"0123456789abcdef",
+        Kind::Base64url => b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_",
+    };
+    let limit = 256 - 256 % alphabet.len();
+    let mut out = Zeroizing::new(String::with_capacity(length.into()));
+    while out.len() < usize::from(length) {
+        let mut bytes = Zeroizing::new([0u8; 64]);
+        getrandom::fill(bytes.as_mut()).map_err(|_| Failure::new(1, "no randomness"))?;
+        for b in bytes.iter().map(|b| usize::from(*b)).filter(|b| *b < limit) {
+            if out.len() < usize::from(length) {
+                out.extend(alphabet.get(b % alphabet.len()).map(|c| char::from(*c)));
+            }
+        }
+    }
+    Ok(out)
+}
+
+async fn generate<F: Fn(&str) -> Option<String>>(
+    ctx: &Ctx<'_, F>,
+    name: &str,
+    kind: Kind,
+    length: u16,
+    overwrite: bool,
+) -> Result<()> {
+    validate_name(name).map_err(|_| Failure::new(2, "not a valid name"))?;
+    let mut c = ctx.connect().await?;
+    let open = c.open(&ctx.project_name()?).await?;
+    let env = find_env(&open, &ctx.env_name()?)?;
+    let list = c.secrets(&open, &env).await?;
+    if !overwrite && list.iter().any(|s| s.name.as_str() == name && s.value.is_some()) {
+        return Err(Failure::new(2, format!("{name} exists: use --overwrite to replace it")));
+    }
+    let value = random_value(kind, length)?;
+    c.write(&open, &env, &list, &[(name, Some(&value))]).await?;
+    say(&format!("Stored a random {name}."));
+    Ok(())
+}
+
+fn missing_names<'a>(list: &[Secret], names: &'a [String]) -> Vec<&'a str> {
+    let there = |n: &str| list.iter().any(|s| s.name.as_str() == n && s.value.is_some());
+    names.iter().map(String::as_str).filter(|n| !there(n)).collect()
+}
+
+async fn check<F: Fn(&str) -> Option<String>>(ctx: &Ctx<'_, F>, names: &[String]) -> Result<u8> {
+    let names = if names.is_empty() { &ctx.file.required[..] } else { names };
+    if names.is_empty() {
+        return Err(Failure::new(2, format!("no names: give some, or add required = [...] to {PROJECT_FILE}")));
+    }
+    let mut c = ctx.connect().await?;
+    let open = c.open(&ctx.project_name()?).await?;
+    let env = find_env(&open, &ctx.env_name()?)?;
+    let list = c.secrets(&open, &env).await?;
+    let missing = missing_names(&list, names);
+    if ctx.cli.json {
+        let body = serde_json::json!({ "ok": missing.is_empty(), "missing": missing });
+        print(&format!("{body}\n"))?;
+    } else {
+        for n in names {
+            print(&format!("{}\t{n}\n", if missing.contains(&n.as_str()) { "missing" } else { "ok" }))?;
+        }
+    }
+    Ok(u8::from(!missing.is_empty()))
+}
+
+async fn request<F: Fn(&str) -> Option<String>>(
+    ctx: &Ctx<'_, F>,
+    names: &[String],
+    no_wait: bool,
+    timeout: u64,
+) -> Result<()> {
+    for n in names {
+        validate_name(n).map_err(|_| Failure::new(2, format!("{n} is not a valid name")))?;
+    }
+    let mut c = ctx.connect().await?;
+    let open = c.open(&ctx.project_name()?).await?;
+    let env = find_env(&open, &ctx.env_name()?)?;
+    let list = c.secrets(&open, &env).await?;
+    let missing = missing_names(&list, names);
+    if missing.is_empty() {
+        say("All of them are set.");
+        return Ok(());
+    }
+    let (web, project) = (web_app(ctx).await?, *open.project.state.project());
+    say("A person opens this link, logs in and enters the values:");
+    print(&format!("{web}/#/p/{project}/secrets?env={env}&add={}\n", missing.join(",")))?;
+    if no_wait {
+        return Ok(());
+    }
+    say(&format!("Waiting for {}...", missing.join(", ")));
+    let start = std::time::Instant::now();
+    while start.elapsed() < Duration::from_secs(timeout) {
+        std::thread::sleep(Duration::from_secs(5));
+        let list = c.secrets(&open, &env).await?;
+        if missing_names(&list, names).is_empty() {
+            say("All of them are set.");
+            return Ok(());
+        }
+    }
+    Err(Failure::new(1, "nobody entered the values in time: run this again"))
+}
+
+async fn share<F: Fn(&str) -> Option<String>>(ctx: &Ctx<'_, F>, handle: &str, role: RoleArg) -> Result<()> {
+    if ctx.agent() {
+        return Err(Failure::new(2, "a person must compare the fingerprint: ask them to share in the web app"));
+    }
+    let handle = handle.trim_start_matches('@');
+    let mut c = ctx.connect().await?;
+    let open = c.open(&ctx.project_name()?).await?;
+    let (user, keys) = c.api.user(handle).await?;
+    let fpr = keys.fingerprint();
+    if c.pins.user(&user.user.user_id).is_some_and(|p| p != fpr) {
+        say(&format!("WARNING: the identity key of @{handle} CHANGED since you last saw it."));
+    }
+    say(&format!("@{handle} fingerprint: {fpr}"));
+    ctx.confirm("Compare it with them over another channel. Share?")?;
+    let role = match role {
+        RoleArg::Owner => Role::Owner,
+        RoleArg::Writer => Role::Writer,
+        RoleArg::Reader => Role::Reader,
+    };
+    c.api.share(&open, &c.session.identity, &user.user.user_id, &keys, role).await?;
+    c.pins.set_user(&user.user.user_id, fpr);
+    c.save()
+}
+
+fn clean(text: &str) -> String {
+    text.chars().filter(|c| !c.is_control()).collect()
+}
+
+async fn events(c: &mut Client<'_>, project: &Id<ProjectKind>, limit: usize) -> Result<Vec<AuditEventDto>> {
+    let mut events = Vec::new();
+    let mut cursor = None;
+    while events.len() < limit {
+        let page = c.api.audit(project, cursor).await?;
+        events.extend(page.events);
+        match page.next {
+            Some(next) if cursor.is_none_or(|last| next < last) => cursor = Some(next),
+            _ => break,
+        }
+    }
+    events.truncate(limit);
+    Ok(events)
+}
+
+async fn activity<F: Fn(&str) -> Option<String>>(ctx: &Ctx<'_, F>, limit: usize) -> Result<()> {
+    let mut c = ctx.connect().await?;
+    let mut events = Vec::new();
+    let mut next: Option<String> = None;
+    while events.len() < limit {
+        let page = c.api.account_events(next.as_deref()).await?;
+        events.extend(page.events);
+        if page.next.is_none() || page.next == next {
+            break;
+        }
+        next = page.next;
+    }
+    events.truncate(limit);
+    for e in events {
+        let device = e.device.map_or_else(|| "browser".into(), |d| Id::<Device>::from_bytes(d.0).to_string());
+        let ip = e.ip.as_deref().map_or_else(|| "-".into(), clean);
+        let target = e.target.as_deref().and_then(auth_chad_core::DeviceId::parse);
+        let target = target.map_or_else(|| "-".into(), |d| Id::<Device>::from_bytes(d.0).to_string());
+        let (time, action) = (rfc3339(UnixTime(e.time.0)), clean(&e.action));
+        print(&format!("{}\n", [time.as_str(), &device, &ip, &action, &target].join("\t")))?;
+    }
+    Ok(())
+}
+
+async fn audit(c: &mut Client<'_>, open: &Open, limit: usize) -> Result<()> {
+    let events = events(c, open.project.state.project(), limit).await?;
+    let mut names = HashMap::new();
+    let envs: BTreeSet<Id<Env>> = events.iter().filter(|e| e.secret_id.is_some()).filter_map(|e| e.env_id).collect();
+    for env in envs {
+        let live = open.project.state.env(&env).is_some_and(|e| e.status != EnvStatus::Deleted);
+        if live {
+            for s in c.secrets(open, &env).await? {
+                names.insert(s.record.body.secret_id, s.name);
+            }
+        }
+    }
+    for e in &events {
+        let actor = match e.actor {
+            Some(Writer::User(u)) => u.to_string(),
+            Some(Writer::Device(d)) => d.to_string(),
+            None => "-".into(),
+        };
+        let device = e.device_id.map_or_else(|| "browser".into(), |d| d.to_string());
+        let ip = e.ip.as_deref().map_or_else(|| "-".into(), clean);
+        let env = e.env_id.map_or_else(
+            || "-".into(),
+            |id| open.project.state.env(&id).map_or_else(|| id.to_string(), |env| env.name.clone()),
+        );
+        let secret = e
+            .secret_id
+            .map_or_else(|| "-".into(), |id| names.get(&id).map_or_else(|| id.to_string(), |n| n.to_string()));
+        let number = e.number.map_or_else(|| "-".into(), |n| n.to_string());
+        let (time, action) = (rfc3339(UnixTime(e.time)), clean(&e.action));
+        let line = [time.as_str(), &actor, &device, &ip, &action, &env, &secret, &number].join("\t");
+        print(&format!("{line}\n"))?;
+    }
+    Ok(())
+}
+
+fn exec(command: &[String], pairs: &[(String, &str)], no_override: bool, mask: bool) -> Result<u8> {
+    let (program, rest) = command.split_first().ok_or_else(|| Failure::new(2, "no command"))?;
+    let mut cmd = std::process::Command::new(program);
+    cmd.args(rest).env_remove("SECRETS_DEVICE");
+    for (k, v) in pairs {
+        if !no_override || std::env::var_os(k).is_none() {
+            cmd.env(k, v);
+        }
+    }
+    let failed = |_| Failure::new(1, format!("cannot run {program}"));
+    if mask {
+        return agent::run_masked(cmd, pairs).map_err(failed);
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        Err(failed(cmd.exec()))
+    }
+    #[cfg(not(unix))]
+    {
+        let status = cmd.status().map_err(failed)?;
+        Ok(status.code().and_then(|c| u8::try_from(c).ok()).unwrap_or(1))
+    }
+}
+
+async fn import<F: Fn(&str) -> Option<String>>(
+    ctx: &Ctx<'_, F>,
+    file: &Path,
+    format: Format,
+    overwrite: bool,
+) -> Result<()> {
+    let text = files::read_optional(file)?.ok_or_else(|| Failure::new(5, format!("no file {}", file.display())))?;
+    let text = Zeroizing::new(text);
+    let pairs: Vec<(String, Zeroizing<String>)> = match format {
+        Format::Env => dotenv::parse(&text)
+            .map_err(|n| Failure::new(1, format!("line {n} is not a valid .env line")))?
+            .into_iter()
+            .map(|l| (l.key, Zeroizing::new(l.value)))
+            .collect(),
+        Format::Json => serde_json::from_str::<std::collections::BTreeMap<String, String>>(&text)
+            .map_err(|_| Failure::new(1, "the file is not a JSON object of strings"))?
+            .into_iter()
+            .map(|(k, v)| (k, Zeroizing::new(v)))
+            .collect(),
+        Format::Docker => return Err(Failure::new(2, "import supports env and json")),
+    };
+    let mut c = ctx.connect().await?;
+    let open = c.open(&ctx.project_name()?).await?;
+    let env = find_env(&open, &ctx.env_name()?)?;
+    let existing = c.secrets(&open, &env).await?;
+    let mut changes = Vec::new();
+    let mut skipped = Vec::new();
+    for (k, v) in &pairs {
+        let old = existing.iter().find(|s| s.name.as_str() == k).and_then(|s| s.value.as_ref());
+        if old.is_some() && !overwrite {
+            skipped.push(k.as_str());
+        } else if old.map(|o| o.as_str()) != Some(v.as_str()) {
+            changes.push((k.as_str(), Some(v.as_str())));
+        }
+    }
+    if !changes.is_empty() {
+        c.write(&open, &env, &existing, &changes).await?;
+    }
+    say(&format!("Imported {}.", changes.len()));
+    if !skipped.is_empty() {
+        say(&format!("Skipped (already set, use --overwrite): {}", skipped.join(", ")));
+    }
+    Ok(())
+}
+
+async fn init<F: Fn(&str) -> Option<String>>(ctx: &Ctx<'_, F>) -> Result<()> {
+    let mut c = ctx.connect().await?;
+    let open = c.open(&ctx.project_name()?).await?;
+    let env = find_env(&open, &ctx.env_name()?)?;
+    let file = ProjectFile {
+        host: ctx.host()?,
+        project: open.project.state.project().to_string(),
+        env: env.to_string(),
+        required: ctx.file.required.clone(),
+    };
+    let path = Path::new(PROJECT_FILE);
+    if path.exists() {
+        ctx.confirm(&format!("Replace {PROJECT_FILE}?"))?;
+    }
+    let text = toml::to_string(&file).map_err(|_| Failure::new(1, "cannot write the project file"))?;
+    std::fs::write(path, text).map_err(|_| Failure::new(1, format!("cannot write {PROJECT_FILE}")))
+}
+
+async fn secret_command<F: Fn(&str) -> Option<String>>(ctx: &Ctx<'_, F>) -> Result<u8> {
+    let mut c = ctx.connect().await?;
+    let open = c.open(&ctx.project_name()?).await?;
+    let env = find_env(&open, &ctx.env_name()?)?;
+    let list = c.secrets(&open, &env).await?;
+    let find = |name: &str| list.iter().find(|s| s.name.as_str() == name && s.value.is_some());
+    let missing = |name: &str| Failure::new(5, format!("no secret {name}"));
+    match &ctx.cli.command {
+        Command::Ls => {
+            let mut out = String::new();
+            let live = || list.iter().filter(|s| s.value.is_some());
+            if ctx.cli.json {
+                let row = |s: &Secret| serde_json::json!({ "name": s.name.as_str(), "version": s.record.body.version, "changed": s.record.body.created_at });
+                return print(&format!("{}\n", live().map(row).collect::<serde_json::Value>())).map(|()| 0);
+            }
+            for s in live() {
+                use std::fmt::Write as _;
+                writeln!(out, "{}\tv{}\t{}", s.name.as_str(), s.record.body.version, s.record.body.created_at).ok();
+            }
+            print(&out)?;
+        }
+        Command::Get { .. } if ctx.agent() => {
+            return Err(agent::refuse("get", "Use `secrets-chad run -- COMMAND`."));
+        }
+        Command::Export { out: None, .. } if ctx.agent() => {
+            return Err(agent::refuse("export to the terminal", "Use `secrets-chad run -- COMMAND`."));
+        }
+        Command::Get { name } => {
+            let value = find(name).and_then(|s| s.value.as_ref()).ok_or_else(|| missing(name))?;
+            let end = if std::io::stdout().is_terminal() { "\n" } else { "" };
+            print(&format!("{}{end}", value.as_str()))?;
+        }
+        Command::Set { name } => {
+            validate_name(name).map_err(|_| {
+                Failure::new(2, "not a valid name (NAME=VALUE is not accepted: pass the value on stdin)")
+            })?;
+            let value = read_value(name)?;
+            c.write(&open, &env, &list, &[(name, Some(&value))]).await?;
+        }
+        Command::Rm { name } => {
+            find(name).ok_or_else(|| missing(name))?;
+            c.write(&open, &env, &list, &[(name, None)]).await?;
+        }
+        Command::Export { format, out, merge, select } => {
+            let chosen = selected(&list, select)?;
+            let pairs: Vec<(&str, &str)> = chosen.iter().map(|(k, v)| (k.as_str(), *v)).collect();
+            let existing = match out {
+                Some(p) if *merge => files::read_optional(p)?.map(Zeroizing::new),
+                _ => None,
+            };
+            let time = rfc3339(secrets_core::ports::Clock::now(&SystemClock));
+            let text =
+                Zeroizing::new(export::render(*format, &pairs, existing.as_ref().map(|t| t.as_str()), time.as_str())?);
+            match out {
+                Some(path) => files::write_private(path, text.as_bytes())?,
+                None => print(&text)?,
+            }
+        }
+        Command::Run { select, no_override, mask, command } => {
+            return exec(command, &selected(&list, select)?, *no_override, *mask || ctx.agent());
+        }
+        _ => return Err(Failure::new(2, "not a secret command")),
+    }
+    Ok(0)
+}
+
+async fn list_machines(c: &mut Client<'_>, open: &Open) -> Result<()> {
+    let state = &open.project.state;
+    for m in secrets_client::machines(state, &c.api.machines(state.project()).await?) {
+        let envs = m.grants.iter().map(|(e, access)| {
+            let name = state.env(e).map_or("", |e| e.name.as_str());
+            format!("{name} ({})", if *access == Access::Read { "read" } else { "read and write" })
+        });
+        let envs: Vec<String> = envs.collect();
+        print(&format!("{}\t{}\t{}\t{}\n", clean(&m.name), envs.join(", "), m.device, m.fpr))?;
+    }
+    Ok(())
+}
+
+async fn revoke_machine<F: Fn(&str) -> Option<String>>(
+    ctx: &Ctx<'_, F>,
+    c: &mut Client<'_>,
+    open: &Open,
+    machine: &String,
+) -> Result<()> {
+    let id = *open.project.state.project();
+    let all = secrets_client::machines(&open.project.state, &c.api.machines(&id).await?);
+    let wanted = std::slice::from_ref(machine);
+    let found = machines::find(wanted, &all)
+        .map_err(|m| Failure::new(5, format!("no machine {m}, or several have this name: use the ID")))?;
+    let m = found.first().and_then(|d| all.iter().find(|m| m.device == *d));
+    let m = m.ok_or_else(|| Failure::new(5, "no such machine"))?;
+    let only = ctx.cli.env.is_some().then(|| ctx.env_name().and_then(|e| find_env(open, &e))).transpose()?;
+    let envs: Vec<Id<Env>> = m.grants.iter().map(|g| g.0).filter(|e| only.is_none_or(|o| o == *e)).collect();
+    let names: Vec<&str> = envs.iter().filter_map(|e| open.project.state.env(e)).map(|e| e.name.as_str()).collect();
+    if envs.is_empty() {
+        return Err(Failure::new(5, "this machine has no access there"));
+    }
+    ctx.confirm(&format!("Revoke {} in {}, and rotate?", clean(&m.name), names.join(", ")))?;
+    for env in &envs {
+        let open = c.load(&id).await?;
+        c.rotate(&open, Trigger::RevokeGrant(&m.device, env)).await?;
+    }
+    Ok(())
+}
+
+async fn owner_command<F: Fn(&str) -> Option<String>>(ctx: &Ctx<'_, F>) -> Result<()> {
+    let mut c = ctx.connect().await?;
+    let open = c.open(&ctx.project_name()?).await?;
+    match &ctx.cli.command {
+        Command::Unshare { handle, revoke, keep_machines } => {
+            let (user, _) = c.api.user(handle.trim_start_matches('@')).await?;
+            let state = &open.project.state;
+            let named = if state.grants().is_empty() { Vec::new() } else { c.api.machines(state.project()).await? };
+            let all = secrets_client::machines(state, &named);
+            let ended = if *keep_machines {
+                Vec::new()
+            } else if revoke.is_empty() {
+                ctx.choose_machines(&open, &all, &user.user.user_id, handle)?
+            } else {
+                machines::find(revoke, &all)
+                    .map_err(|m| Failure::new(5, format!("no machine {m}, or several have this name: use the ID")))?
+            };
+            let too = match ended.len() {
+                0 => String::new(),
+                1 => ", revoke 1 machine".into(),
+                n => format!(", revoke {n} machines"),
+            };
+            ctx.confirm(&format!("Remove {handle}{too} and rotate every environment?"))?;
+            c.rotate(&open, Trigger::RemoveMember(&user.user.user_id, &ended)).await
+        }
+        Command::Rotate { all } => {
+            let envs: Vec<Id<Env>> = if *all {
+                open.project.state.envs().iter().filter(|e| e.status != EnvStatus::Deleted).map(|e| e.id).collect()
+            } else {
+                vec![find_env(&open, &ctx.env_name()?)?]
+            };
+            for env in envs {
+                let open = c.load(open.project.state.project()).await?;
+                c.rotate(&open, Trigger::Manual(&env)).await?;
+            }
+            Ok(())
+        }
+        Command::Machine(MachineCommand::Ls) => list_machines(&mut c, &open).await,
+        Command::Machine(MachineCommand::Revoke { machine }) => revoke_machine(ctx, &mut c, &open, machine).await,
+        Command::Env(EnvCommand::Create { name }) => {
+            let env = c.api.create_env(&open, &c.session.identity, name).await?;
+            print(&format!("{env}\n"))
+        }
+        Command::Env(EnvCommand::Ls) => {
+            let pending = c.api.pending_rotations(open.project.state.project()).await?;
+            let envs = || open.project.state.envs().iter().filter(|e| e.status != EnvStatus::Deleted);
+            if ctx.cli.json {
+                let row = |e: &secrets_core::log::Environment| serde_json::json!({ "name": e.name, "id": e.id });
+                return print(&format!("{}\n", envs().map(row).collect::<serde_json::Value>()));
+            }
+            for e in envs() {
+                let due = e.status == EnvStatus::RotationRequired || pending.contains(&e.id);
+                let note = if due { "\trotation required" } else { "" };
+                print(&format!("{}\t{}{note}\n", e.name, e.id))?;
+            }
+            Ok(())
+        }
+        Command::Audit { limit } => audit(&mut c, &open, *limit).await,
+        Command::Verify => {
+            let mut count = 0;
+            for e in open.project.state.envs().iter().filter(|e| e.status != EnvStatus::Deleted) {
+                if open.keys.get(&e.id, e.epoch).is_some() {
+                    count += c.secrets(&open, &e.id).await?.len();
+                }
+            }
+            print(&format!("OK: {} log entries, {count} secrets\n", open.project.state.head().seq))
+        }
+        _ => Err(Failure::new(2, "not an owner command")),
+    }
+}
+
+fn report_flagged(flagged: &[EnvRefDto]) {
+    if !flagged.is_empty() {
+        say("Device revoked. Writes are blocked until an owner rotates these environments:");
+        for f in flagged {
+            say(&format!("  secrets-chad rotate -p {} -e {}", f.project_id, f.env_id));
+        }
+    }
+}
+
+async fn own_device<F: Fn(&str) -> Option<String>>(ctx: &Ctx<'_, F>, device: &str) -> Result<bool> {
+    let mut c = ctx.connect().await?;
+    if !matches!(c.session.identity, Identity::User { .. }) {
+        return Ok(false);
+    }
+    Ok(c.api.my_devices().await?.iter().any(|d| d.device_id.to_string() == device))
+}
+
+async fn revoke_own<F: Fn(&str) -> Option<String>>(ctx: &Ctx<'_, F>, device: &str) -> Result<()> {
+    let id = Id::<Device>::parse(device).map_err(|_| Failure::new(2, "not a device ID"))?;
+    if !own_device(ctx, device).await? {
+        return Err(Failure::new(5, "not one of your devices. For a machine: `secrets-chad machine revoke`"));
+    }
+    let device = id;
+    let mut c = ctx.connect().await?;
+    if device == c.session.device {
+        return Err(Failure::new(2, "this is the device you are using: use `secrets-chad logout`"));
+    }
+    ctx.confirm("Revoke this device and rotate every environment you own?")?;
+    let mut left = c.api.revoke_my_device(&device).await?;
+    let mut done = Vec::new();
+    for f in &left {
+        let open = c.load(&f.project_id).await?;
+        let Identity::User { id: me, .. } = &c.session.identity else { continue };
+        if open.project.state.member(me).is_some_and(|m| m.role == Role::Owner) {
+            c.rotate(&open, Trigger::Manual(&f.env_id)).await?;
+            done.push(*f);
+        }
+    }
+    left.retain(|f| !done.contains(f));
+    say(&format!("Device revoked, {} environments rotated.", done.len()));
+    say("The device keeps a copy of your identity key. If you lost control of it, replace the key in the web app.");
+    report_flagged(&left);
+    Ok(())
+}
+
+/// An account from before the recovery keys of the account API has none: the person makes a new one in the web app.
+/// A recovery puts the account on hold for a while: the person sees it.
+async fn recovery_hint(api: &mut CliApi) {
+    let Ok(status) = api.recovery_status().await else { return };
+    if !status.has_key {
+        say(
+            "Your account has no recovery key. Make a new one in the web app (Account, Recovery key), and keep it safe.",
+        );
+    }
+    if let Some(until) = status.hold_until {
+        say(&format!(
+            "Your account was recovered. Until {}, an older passkey can undo it.",
+            rfc3339(UnixTime(until.0)).as_str()
+        ));
+    }
+}
+
+async fn whoami<F: Fn(&str) -> Option<String>>(ctx: &Ctx<'_, F>) -> Result<()> {
+    let mut c = ctx.connect().await?;
+    if matches!(c.session.identity, Identity::User { .. }) {
+        recovery_hint(&mut c.api).await;
+    }
+    let who = match &c.session.identity {
+        Identity::User { id, .. } => format!("user {id}"),
+        Identity::Machine { .. } => "machine device".into(),
+    };
+    let fpr = c.session.identity.keys().public().fingerprint();
+    print(&format!(
+        "server {}\n{who}\ndevice {} ({})\nfingerprint {fpr}\n",
+        c.api.issuer(),
+        c.session.device,
+        c.session.device_name
+    ))
+}
+
+async fn create_project<F: Fn(&str) -> Option<String>>(ctx: &Ctx<'_, F>, name: &str) -> Result<()> {
+    let (name, env) = match (name.split_once('/'), ctx.cli.env.as_deref()) {
+        (Some(_), Some(_)) => return Err(Failure::new(2, "two environments: give NAME/ENVIRONMENT or --env")),
+        (Some((name, env)), None) => (name, env),
+        (None, env) => (name, env.unwrap_or("default")),
+    };
+    let mut c = ctx.connect().await?;
+    let new = c.api.create_project(&c.session.identity, name, env).await?;
+    print(&format!("{}\t{}\n", new.id, new.env))
+}
+
+pub async fn run<F: Fn(&str) -> Option<String>>(cli: Cli, env: &F) -> Result<u8> {
+    let cwd = std::env::current_dir().map_err(|_| Failure::new(1, "cannot read the current directory"))?;
+    let ctx = Ctx { store: Store::new(env)?, file: files::project_file(&cwd)?, cli: &cli, env };
+    match &cli.command {
+        Command::Login { name, no_browser } => login(&ctx, name.as_deref(), *no_browser).await?,
+        Command::Logout { local } => {
+            if !*local {
+                let mut c = ctx.connect().await?;
+                if !matches!(c.session.identity, Identity::User { .. }) {
+                    return Err(Failure::new(2, "a machine device is revoked by an owner: use --local here"));
+                }
+                ctx.confirm("Revoke this device? Writes stop in your projects until an owner rotates their keys.")?;
+                let mut flagged = Vec::new();
+                for project_id in c.api.project_ids().await? {
+                    let open = c.load(&project_id).await?;
+                    let live = open.project.state.envs().iter().filter(|e| e.status != EnvStatus::Deleted);
+                    flagged.extend(live.map(|e| EnvRefDto { project_id, env_id: e.id }));
+                }
+                c.api.revoke_my_device(&c.session.device).await?;
+                report_flagged(&flagged);
+            }
+            let host = ctx.host()?;
+            let mut config = ctx.store.config()?;
+            if let Some(entry) = config.hosts.remove(&host) {
+                ctx.store.remove_device(&entry.device)?;
+                ctx.store.save_config(&config)?;
+            }
+            if *local {
+                say("Local keys deleted. The server still trusts this device until it is revoked.");
+            }
+        }
+        Command::Whoami => whoami(&ctx).await?,
+        Command::Activity { limit } => activity(&ctx, *limit).await?,
+        Command::Init => init(&ctx).await?,
+        Command::Project(ProjectCommand::Create { name }) => create_project(&ctx, name).await?,
+        Command::Project(ProjectCommand::Ls) => {
+            let mut c = ctx.connect().await?;
+            let mut rows = Vec::new();
+            for id in c.api.project_ids().await? {
+                let open = c.load(&id).await?;
+                rows.push((open.project.state.name().to_owned(), id));
+            }
+            if cli.json {
+                let row = |(name, id): &(String, Id<ProjectKind>)| serde_json::json!({ "name": name, "id": id });
+                print(&format!("{}\n", rows.iter().map(row).collect::<serde_json::Value>()))?;
+            } else {
+                for (name, id) in rows {
+                    print(&format!("{name}\t{id}\n"))?;
+                }
+            }
+        }
+        Command::Share { handle, role } => share(&ctx, handle, *role).await?,
+        Command::Approve { user_code } => approve(&ctx, user_code).await?,
+        Command::Agent | Command::Docs { .. } => print(&crate::docs::reference(&cli.command)?)?,
+        Command::Generate { name, length, kind, overwrite } => {
+            generate(&ctx, name, *kind, *length, *overwrite).await?;
+        }
+        Command::Request { names, no_wait, timeout } => request(&ctx, names, *no_wait, *timeout).await?,
+        Command::Check { names } => return check(&ctx, names).await,
+        Command::Device(DeviceCommand::Ls) => {
+            let mut c = ctx.connect().await?;
+            let here = c.session.device;
+            for d in c.api.my_devices().await? {
+                let name: String = d.device_name.chars().filter(|ch| !ch.is_control()).collect();
+                let note = if d.revoked {
+                    "\trevoked"
+                } else if d.device_id == here {
+                    "\tthis device"
+                } else {
+                    ""
+                };
+                print(&format!("{}\t{name}\t{}{note}\n", d.device_id, d.fingerprint))?;
+            }
+        }
+        Command::Device(DeviceCommand::Revoke { device }) => revoke_own(&ctx, device).await?,
+        Command::Machine(MachineCommand::Create { name, access, no_browser, out, github, github_env }) => {
+            let keep = keep(&ctx, out.as_deref(), github.as_deref(), github_env.as_deref())?;
+            create_machine(&ctx, name, *access, *no_browser, keep).await?;
+        }
+        Command::Doctor => return doctor(&ctx).await,
+        Command::Import { file, format, overwrite } => import(&ctx, file, *format, *overwrite).await?,
+        Command::Ls
+        | Command::Get { .. }
+        | Command::Set { .. }
+        | Command::Rm { .. }
+        | Command::Export { .. }
+        | Command::Run { .. } => {
+            return secret_command(&ctx).await;
+        }
+        Command::Unshare { .. }
+        | Command::Rotate { .. }
+        | Command::Machine(_)
+        | Command::Env(_)
+        | Command::Audit { .. }
+        | Command::Verify => {
+            owner_command(&ctx).await?;
+        }
+    }
+    Ok(0)
+}

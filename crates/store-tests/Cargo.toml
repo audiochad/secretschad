@@ -1,0 +1,18 @@
+[package]
+name = "secrets-store-tests"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[dependencies]
+auth-chad-core.workspace = true
+auth-chad-keys.workspace = true
+auth-chad-testing.workspace = true
+secrets-core = { workspace = true, features = ["testing"] }
+secrets-server-app.workspace = true
+
+[lints]
+workspace = true

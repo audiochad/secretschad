@@ -1,0 +1,119 @@
+[workspace]
+resolver = "3"
+members = ["crates/*", "xtask"]
+default-members = ["crates/core", "crates/server", "crates/cli", "crates/test-vectors"]
+
+[workspace.package]
+version = "0.1.0-alpha.2"
+edition = "2024"
+rust-version = "1.100"
+license = "MIT"
+repository = "https://github.com/audiochad/secrets"
+publish = false
+
+[workspace.dependencies]
+secrets-core = { path = "crates/core" }
+secrets-api = { path = "crates/api" }
+secrets-client = { path = "crates/client" }
+secrets-server-app = { path = "crates/server-app" }
+secrets-store-tests = { path = "crates/store-tests" }
+secrets-server-http = { path = "crates/server-http" }
+secrets-store-sqlite = { path = "crates/store-sqlite" }
+secrets-store-postgres = { path = "crates/store-postgres" }
+
+auth-chad-core = { git = "https://github.com/audiochad/auth-chad", rev = "bf07bcd02ad9e879e2b896018cd31ad7e036d053" }
+auth-chad-dpop = { git = "https://github.com/audiochad/auth-chad", rev = "bf07bcd02ad9e879e2b896018cd31ad7e036d053" }
+auth-chad-e2ee = { git = "https://github.com/audiochad/auth-chad", rev = "bf07bcd02ad9e879e2b896018cd31ad7e036d053" }
+auth-chad-keys = { git = "https://github.com/audiochad/auth-chad", rev = "bf07bcd02ad9e879e2b896018cd31ad7e036d053" }
+auth-chad-passkey = { git = "https://github.com/audiochad/auth-chad", rev = "bf07bcd02ad9e879e2b896018cd31ad7e036d053" }
+auth-chad-recovery = { git = "https://github.com/audiochad/auth-chad", rev = "bf07bcd02ad9e879e2b896018cd31ad7e036d053" }
+auth-chad-signup = { git = "https://github.com/audiochad/auth-chad", rev = "bf07bcd02ad9e879e2b896018cd31ad7e036d053" }
+auth-chad-sqlite = { git = "https://github.com/audiochad/auth-chad", rev = "bf07bcd02ad9e879e2b896018cd31ad7e036d053" }
+auth-chad-postgres = { git = "https://github.com/audiochad/auth-chad", rev = "bf07bcd02ad9e879e2b896018cd31ad7e036d053" }
+auth-chad-testing = { git = "https://github.com/audiochad/auth-chad", rev = "bf07bcd02ad9e879e2b896018cd31ad7e036d053" }
+auth-chad-axum = { git = "https://github.com/audiochad/auth-chad", rev = "bf07bcd02ad9e879e2b896018cd31ad7e036d053" }
+auth-chad-client = { git = "https://github.com/audiochad/auth-chad", rev = "bf07bcd02ad9e879e2b896018cd31ad7e036d053" }
+
+base64 = { version = "0.23", default-features = false, features = ["alloc"] }
+chacha20poly1305 = { version = "0.11", default-features = false, features = ["zeroize"] }
+ed25519-dalek = { version = "3", default-features = false, features = ["fast", "zeroize"] }
+hkdf = { version = "0.13", default-features = false }
+hmac = { version = "0.13", default-features = false }
+hpke = { version = "0.15", default-features = false, features = ["alloc", "x25519", "chacha", "hkdfsha2"] }
+rand_core = { version = "0.10", default-features = false }
+serde = { version = "1", default-features = false, features = ["derive", "alloc"] }
+sha2 = { version = "0.11", default-features = false }
+thiserror = { version = "2", default-features = false }
+x25519-dalek = { version = "3", default-features = false, features = ["static_secrets", "zeroize"] }
+zeroize = { version = "1.9", default-features = false, features = ["alloc", "derive"] }
+
+serde_json = { version = "1", default-features = false, features = ["alloc"] }
+
+rusqlite = { version = "0.43", features = ["bundled"] }
+tokio = { version = "1.54", default-features = false }
+axum = { version = "0.8", default-features = false, features = ["http1", "json", "tokio", "query", "form", "matched-path"] }
+tower = { version = "0.5", default-features = false }
+tower-http = { version = "0.7", default-features = false }
+http-body-util = "0.1"
+toml = { version = "1", default-features = false, features = ["parse", "serde"] }
+getrandom = "0.4"
+clap = { version = "4.6", default-features = false, features = ["std", "derive", "help", "usage", "error-context"] }
+ureq = { version = "3.5", default-features = false, features = ["rustls"] }
+rpassword = "7.5"
+qrcodegen = { version = "1.8", default-features = false }
+tokio-postgres = { version = "0.7", default-features = false, features = ["runtime"] }
+tokio-postgres-rustls = { version = "0.14", default-features = false, features = ["ring", "webpki-roots"] }
+
+proptest = { version = "1.12", default-features = false, features = ["std"] }
+js-sys = "0.3"
+wasm-bindgen = "0.2"
+wasm-bindgen-futures = "0.4"
+web-sys = "0.3"
+futures-channel = { version = "0.3", default-features = false, features = ["std"] }
+futures-util = { version = "0.3", default-features = false, features = ["std"] }
+leptos = { version = "0.8", default-features = false, features = ["csr"] }
+
+[workspace.lints.rust]
+unsafe_code = "forbid"
+unused_must_use = "deny"
+missing_debug_implementations = "allow"
+
+[workspace.lints.clippy]
+all = { level = "deny", priority = -1 }
+pedantic = { level = "warn", priority = -1 }
+dbg_macro = "deny"
+print_stdout = "deny"
+print_stderr = "deny"
+todo = "deny"
+unwrap_used = "deny"
+expect_used = "deny"
+panic = "deny"
+indexing_slicing = "warn"
+redundant_clone = "deny"
+clone_on_ref_ptr = "deny"
+inefficient_to_string = "deny"
+large_types_passed_by_value = "deny"
+needless_pass_by_value = "deny"
+trivially_copy_pass_by_ref = "deny"
+module_name_repetitions = "allow"
+must_use_candidate = "allow"
+missing_errors_doc = "allow"
+missing_panics_doc = "allow"
+
+[profile.release]
+opt-level = 3
+lto = "fat"
+codegen-units = 1
+panic = "abort"
+strip = true
+
+[profile.release-wasm]
+inherits = "release"
+opt-level = "z"
+strip = "none"
+
+[profile.test]
+opt-level = 1
+
+[profile.dev.package."*"]
+opt-level = 2

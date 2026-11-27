@@ -1,0 +1,156 @@
+name: ci
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: 0
+  RUST_TOOLCHAIN: "1.100.0"
+  GITHUB_HOST_KEY: "github.com ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIOMqqnkVzrm0SdG6UOoqKLsabgH5C9okWi0dh2l9GKJl"
+
+jobs:
+  plan:
+    runs-on: ubuntu-latest
+    outputs:
+      matrix: ${{ steps.affected.outputs.matrix }}
+      deny: ${{ steps.affected.outputs.deny }}
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          fetch-depth: 0
+      # auth-chad is private for now: a read-only deploy key. Remove this step and the secret when it is public.
+      - env:
+          KEY: ${{ secrets.AUTH_CHAD_READ }}
+        run: |
+          [ -n "$KEY" ] || exit 0
+          ssh-agent -a "$RUNNER_TEMP/agent.sock" > /dev/null
+          export SSH_AUTH_SOCK="$RUNNER_TEMP/agent.sock"
+          printf '%s\n' "$KEY" | ssh-add -q -
+          printf '%s\n' "$GITHUB_HOST_KEY" > "$RUNNER_TEMP/known_hosts"
+          echo "SSH_AUTH_SOCK=$SSH_AUTH_SOCK" >> "$GITHUB_ENV"
+          git config --global core.sshCommand "ssh -o UserKnownHostsFile=$RUNNER_TEMP/known_hosts"
+          git config --global url."ssh://git@github.com/audiochad/auth-chad".insteadOf \
+            "https://github.com/audiochad/auth-chad"
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: ${{ env.RUST_TOOLCHAIN }}
+          components: rustfmt
+      - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: xtask
+      - run: cargo xtask fmt
+      - id: affected
+        env:
+          BASE: ${{ github.event.pull_request.base.sha || github.event.before }}
+          # macOS minutes are limited on private repos: main only until the repo is public.
+          TARGETS: ${{ github.event_name == 'push' && '' || '--linux-only' }}
+        run: |
+          if git cat-file -e "$BASE^{commit}" 2>/dev/null; then
+            cargo xtask affected $TARGETS --base "$BASE" >> "$GITHUB_OUTPUT"
+          else
+            cargo xtask affected $TARGETS --all >> "$GITHUB_OUTPUT"
+          fi
+          cat "$GITHUB_OUTPUT"
+
+  check:
+    needs: plan
+    if: needs.plan.outputs.matrix != '[]'
+    strategy:
+      fail-fast: false
+      matrix:
+        include: ${{ fromJSON(needs.plan.outputs.matrix) }}
+    name: ${{ matrix.package }} (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    services:
+      postgres:
+        image: ${{ matrix.postgres && 'postgres:17-alpine' || '' }}
+        env:
+          POSTGRES_PASSWORD: test
+          POSTGRES_DB: secrets_test
+        ports:
+          - 5432:5432
+        options: --health-cmd pg_isready --health-interval 2s --health-timeout 5s --health-retries 15
+    env:
+      SECRETS_TEST_PG: ${{ matrix.postgres && 'postgres://postgres:test@localhost:5432/secrets_test' || '' }}
+    steps:
+      - uses: actions/checkout@v5
+      # auth-chad is private for now: a read-only deploy key. Remove this step and the secret when it is public.
+      - env:
+          KEY: ${{ secrets.AUTH_CHAD_READ }}
+        run: |
+          [ -n "$KEY" ] || exit 0
+          ssh-agent -a "$RUNNER_TEMP/agent.sock" > /dev/null
+          export SSH_AUTH_SOCK="$RUNNER_TEMP/agent.sock"
+          printf '%s\n' "$KEY" | ssh-add -q -
+          printf '%s\n' "$GITHUB_HOST_KEY" > "$RUNNER_TEMP/known_hosts"
+          echo "SSH_AUTH_SOCK=$SSH_AUTH_SOCK" >> "$GITHUB_ENV"
+          git config --global core.sshCommand "ssh -o UserKnownHostsFile=$RUNNER_TEMP/known_hosts"
+          git config --global url."ssh://git@github.com/audiochad/auth-chad".insteadOf \
+            "https://github.com/audiochad/auth-chad"
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: ${{ env.RUST_TOOLCHAIN }}
+          components: clippy
+          targets: ${{ matrix.wasm && 'wasm32-unknown-unknown' || '' }}
+      - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: ${{ matrix.package }}
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-nextest
+      - if: matrix.os == 'ubuntu-latest'
+        run: cargo xtask check ${{ matrix.package }}
+      - if: matrix.os != 'ubuntu-latest'
+        run: cargo xtask check --native-only ${{ matrix.package }}
+
+  deny:
+    needs: plan
+    if: needs.plan.outputs.deny == 'true'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+      # auth-chad is private for now: a read-only deploy key. Remove this step and the secret when it is public.
+      - env:
+          KEY: ${{ secrets.AUTH_CHAD_READ }}
+        run: |
+          [ -n "$KEY" ] || exit 0
+          ssh-agent -a "$RUNNER_TEMP/agent.sock" > /dev/null
+          export SSH_AUTH_SOCK="$RUNNER_TEMP/agent.sock"
+          printf '%s\n' "$KEY" | ssh-add -q -
+          printf '%s\n' "$GITHUB_HOST_KEY" > "$RUNNER_TEMP/known_hosts"
+          echo "SSH_AUTH_SOCK=$SSH_AUTH_SOCK" >> "$GITHUB_ENV"
+          git config --global core.sshCommand "ssh -o UserKnownHostsFile=$RUNNER_TEMP/known_hosts"
+          git config --global url."ssh://git@github.com/audiochad/auth-chad".insteadOf \
+            "https://github.com/audiochad/auth-chad"
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-deny
+      - run: cargo deny check
+
+  wiki:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: mdbook@0.5.4
+      - run: python3 scripts/wiki.py check
+      - run: CHROMIUM=google-chrome python3 scripts/wiki.py build
+
+  ci-ok:
+    if: always()
+    needs: [plan, check, deny, wiki]
+    runs-on: ubuntu-latest
+    steps:
+      - if: contains(needs.*.result, 'failure') || contains(needs.*.result, 'cancelled')
+        run: exit 1

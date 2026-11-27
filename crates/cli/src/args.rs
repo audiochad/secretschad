@@ -1,0 +1,256 @@
+use std::path::PathBuf;
+
+use clap::{Args, Parser, Subcommand, ValueEnum};
+
+use crate::export::Format;
+
+#[derive(Parser)]
+#[command(name = "secrets-chad", version, about = "End-to-end encrypted secrets")]
+pub struct Cli {
+    /// Server host
+    #[arg(long, global = true)]
+    pub host: Option<String>,
+    /// Project ID or name
+    #[arg(long, short, global = true)]
+    pub project: Option<String>,
+    /// Environment ID or name, or project/environment
+    #[arg(long, short, global = true)]
+    pub env: Option<String>,
+    /// Answer yes to every question
+    #[arg(long, global = true)]
+    pub yes: bool,
+    /// JSON output, for ls, check, project ls and env ls
+    #[arg(long, global = true)]
+    pub json: bool,
+    #[command(subcommand)]
+    pub command: Command,
+}
+
+#[derive(Clone, Copy, ValueEnum)]
+pub enum RoleArg {
+    Owner,
+    Writer,
+    Reader,
+}
+
+#[derive(Clone, Copy, ValueEnum)]
+pub enum AccessArg {
+    Read,
+    ReadWrite,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, ValueEnum)]
+pub enum Kind {
+    /// Letters and digits
+    Alnum,
+    Hex,
+    /// Base64url. The length is in characters
+    Base64url,
+}
+
+#[derive(Args)]
+pub struct Select {
+    /// Only these names, separated by commas
+    #[arg(long, value_delimiter = ',')]
+    pub only: Vec<String>,
+    /// Prefix for every key in the output
+    #[arg(long, default_value = "")]
+    pub prefix: String,
+}
+
+#[derive(Subcommand)]
+pub enum Command {
+    /// Log this device in
+    Login {
+        #[arg(long)]
+        name: Option<String>,
+        /// Do not open a browser
+        #[arg(long)]
+        no_browser: bool,
+    },
+    /// Revoke this device and delete its keys
+    Logout {
+        /// Only delete the local keys; the server keeps trusting them
+        #[arg(long)]
+        local: bool,
+    },
+    /// Show who is logged in
+    Whoami,
+    /// Show logins, device and passkey changes of your account
+    Activity {
+        #[arg(long, default_value_t = 50)]
+        limit: usize,
+    },
+    /// Write .secrets.toml for a project and environment
+    Init,
+    /// Manage projects
+    #[command(subcommand)]
+    Project(ProjectCommand),
+    /// Manage environments
+    #[command(subcommand)]
+    Env(EnvCommand),
+    /// List secrets
+    Ls,
+    /// Print one value
+    Get { name: String },
+    /// Set one value from a prompt or stdin
+    Set { name: String },
+    /// Create a random value and store it, without showing it
+    Generate {
+        name: String,
+        #[arg(long, default_value_t = 32, value_parser = clap::value_parser!(u16).range(8..=1024))]
+        length: u16,
+        #[arg(long, default_value = "alnum")]
+        kind: Kind,
+        /// Replace an existing value
+        #[arg(long)]
+        overwrite: bool,
+    },
+    /// Ask a person to enter values in the web app, and wait for them
+    Request {
+        #[arg(required = true)]
+        names: Vec<String>,
+        /// Only print the link
+        #[arg(long)]
+        no_wait: bool,
+        /// Seconds to wait
+        #[arg(long, default_value_t = 900)]
+        timeout: u64,
+    },
+    /// Check that secrets exist: these names, or `required` in .secrets.toml
+    Check { names: Vec<String> },
+    /// Show how a coding agent works with secrets
+    Agent,
+    /// List the wiki pages and recipes, print one, or open the wiki in a browser
+    Docs {
+        page: Option<String>,
+        /// Open the wiki in a browser
+        #[arg(long, conflicts_with = "page")]
+        open: bool,
+    },
+    /// Delete a secret
+    Rm { name: String },
+    /// Write all keys of a file
+    Import {
+        file: PathBuf,
+        #[arg(long, default_value = "env")]
+        format: Format,
+        #[arg(long)]
+        overwrite: bool,
+    },
+    /// Write secrets to stdout or a file
+    Export {
+        #[arg(long)]
+        format: Format,
+        #[arg(long)]
+        out: Option<PathBuf>,
+        #[arg(long, requires = "out")]
+        merge: bool,
+        #[command(flatten)]
+        select: Select,
+    },
+    /// Run a command with secrets in its environment
+    Run {
+        #[command(flatten)]
+        select: Select,
+        #[arg(long)]
+        no_override: bool,
+        /// Replace values in the output with their names. Always on for agents
+        #[arg(long)]
+        mask: bool,
+        #[arg(trailing_var_arg = true, required = true, allow_hyphen_values = true)]
+        command: Vec<String>,
+    },
+    /// Add a member
+    Share {
+        handle: String,
+        #[arg(long)]
+        role: RoleArg,
+    },
+    /// Remove a member and rotate keys
+    Unshare {
+        handle: String,
+        /// Revoke these machines too: a name or an ID
+        #[arg(long, value_name = "MACHINE", value_delimiter = ',')]
+        revoke: Vec<String>,
+        /// Let every machine keep its access
+        #[arg(long, conflicts_with = "revoke")]
+        keep_machines: bool,
+    },
+    /// Rotate the keys of an environment
+    Rotate {
+        #[arg(long)]
+        all: bool,
+    },
+    /// Show where a person approves a device
+    Approve { user_code: String },
+    /// Manage machines: servers and CI jobs, each with its own key
+    #[command(subcommand)]
+    Machine(MachineCommand),
+    /// Manage your own devices
+    #[command(subcommand)]
+    Device(DeviceCommand),
+    /// Check this computer: server, login, project and the GitHub CLI
+    Doctor,
+    /// Show who read and changed a project (owners)
+    Audit {
+        #[arg(long, default_value_t = 50)]
+        limit: usize,
+    },
+    /// Verify the project log and every secret
+    Verify,
+}
+
+#[derive(Subcommand)]
+pub enum ProjectCommand {
+    /// Create a project with one environment: NAME, or NAME/ENVIRONMENT
+    Create { name: String },
+    /// List projects
+    Ls,
+}
+
+#[derive(Subcommand)]
+pub enum EnvCommand {
+    /// Create an environment
+    Create { name: String },
+    /// List environments
+    Ls,
+}
+
+#[derive(Subcommand)]
+pub enum MachineCommand {
+    /// Make a key for a machine and wait for an owner to approve it. Without a project, the approver chooses one
+    Create {
+        name: String,
+        /// Only with a project [default: read]
+        #[arg(long)]
+        access: Option<AccessArg>,
+        /// Do not open a browser
+        #[arg(long)]
+        no_browser: bool,
+        /// Write the key to this file instead of stdout
+        #[arg(long, conflicts_with = "github")]
+        out: Option<PathBuf>,
+        /// Store the key as the secret `SECRETS_DEVICE` of a GitHub repository [default: the one of this folder]
+        #[arg(long, value_name = "OWNER/REPO", num_args = 0..=1, require_equals = true, default_missing_value = "")]
+        github: Option<String>,
+        /// Store it in this GitHub environment
+        #[arg(long, value_name = "NAME", conflicts_with = "out")]
+        github_env: Option<String>,
+    },
+    /// List the machines of a project (owners)
+    Ls,
+    /// Revoke a machine, and rotate: in one environment with --env, or in the whole project
+    Revoke {
+        /// A name or an ID
+        machine: String,
+    },
+}
+
+#[derive(Subcommand)]
+pub enum DeviceCommand {
+    /// List your own devices
+    Ls,
+    /// Revoke one of your devices, and rotate
+    Revoke { device: String },
+}
