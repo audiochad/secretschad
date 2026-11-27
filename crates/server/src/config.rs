@@ -33,6 +33,98 @@ pub struct Config {
     pub rate_limits: RateLimits,
     #[serde(default)]
     pub audit: Audit,
+    /// Without it, the server never sends mail.
+    #[serde(default)]
+    pub mail: Option<Mail>,
+}
+
+/// How the connection to the SMTP server is encrypted. Plaintext is refused.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Tls {
+    /// TLS from the first byte, usually port 465.
+    Implicit,
+    /// A plain connection that must switch to TLS before anything else, usually port 587.
+    Starttls,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Mail {
+    pub host: String,
+    #[serde(default = "default_smtp_port")]
+    pub port: u16,
+    #[serde(default = "default_tls")]
+    pub tls: Tls,
+    #[serde(default)]
+    pub username: String,
+    /// A file with the SMTP password: never the password in this file.
+    #[serde(default)]
+    pub password_file: String,
+    /// `secretschad <secrets@example.com>` or `secrets@example.com`.
+    pub from: String,
+    #[serde(default)]
+    pub reply_to: String,
+    #[serde(default = "default_notices")]
+    pub notices: Vec<String>,
+}
+
+/// A mailbox from the configuration: an optional display name and an address.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Mailbox {
+    pub name: Option<String>,
+    pub address: String,
+}
+
+impl Mailbox {
+    pub fn parse(text: &str) -> Option<Self> {
+        let text = text.trim();
+        let (name, address) = match text.strip_suffix('>').and_then(|t| t.rsplit_once('<')) {
+            Some((name, address)) => {
+                (Some(name.trim().trim_matches('"').to_owned()).filter(|n| !n.is_empty()), address)
+            }
+            None => (None, text),
+        };
+        if name.as_deref().is_some_and(|n| n.chars().any(|c| c.is_control() || c == '"' || c == '<' || c == '>')) {
+            return None;
+        }
+        let address = secrets_server_app::email::parse(address)?.display;
+        Some(Self { name, address })
+    }
+}
+
+const fn default_smtp_port() -> u16 {
+    587
+}
+
+const fn default_tls() -> Tls {
+    Tls::Starttls
+}
+
+fn default_notices() -> Vec<String> {
+    secrets_server_app::Notice::ALL.iter().map(|n| n.name().into()).collect()
+}
+
+impl Mail {
+    pub fn notices(&self) -> secrets_server_app::Notices {
+        self.notices
+            .iter()
+            .filter_map(|n| secrets_server_app::Notice::parse(n))
+            .fold(secrets_server_app::Notices::NONE, secrets_server_app::Notices::with)
+    }
+
+    fn check(&self) -> Result<(), ConfigError> {
+        let host_ok = !self.host.is_empty() && !self.host.contains(['/', ':', ' ', '@']);
+        let known = self.notices.iter().all(|n| secrets_server_app::Notice::parse(n).is_some());
+        let login_ok = self.username.is_empty() == self.password_file.is_empty()
+            && (self.password_file.is_empty() || self.password_file.starts_with('/'));
+        let reply_ok = self.reply_to.is_empty() || Mailbox::parse(&self.reply_to).is_some();
+        if host_ok && self.port != 0 && known && login_ok && Mailbox::parse(&self.from).is_some() && reply_ok {
+            Ok(())
+        } else {
+            Err(ConfigError::Mail)
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize)]
@@ -140,6 +232,10 @@ pub enum ConfigError {
     WebBundle,
     #[error("database must start with sqlite:// or postgres://")]
     DatabaseScheme,
+    #[error(
+        "[mail] needs host, from (\"name <address>\" or an address), username with an absolute password_file or neither, a valid reply_to, tls = \"implicit\" or \"starttls\", and notices from device, recovery, disabled, member"
+    )]
+    Mail,
     #[error("this build has no {0} support")]
     NotBuilt(&'static str),
 }
@@ -213,12 +309,15 @@ pub fn load(text: &str, env: impl Fn(&str) -> Option<String>) -> Result<Config, 
     if !config.serve_web_bundle.is_empty() && !config.serve_web_bundle.starts_with('/') {
         return Err(ConfigError::WebBundle);
     }
+    if let Some(mail) = &config.mail {
+        mail.check()?;
+    }
     Ok(config)
 }
 
 /// A path of its own: not the root, and not a path of this application's routes.
 fn auth_path_ok(path: &str) -> bool {
-    let taken = ["/v1/me", "/v1/users", "/v1/projects", "/oauth", "/.well-known", "/healthz"];
+    let taken = ["/v1/me", "/v1/users", "/v1/invites", "/v1/projects", "/oauth", "/.well-known", "/healthz"];
     let under = |p: &str, of: &str| p == of || p.strip_prefix(of).is_some_and(|r| r.starts_with('/'));
     let chars = path.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b"-_/".contains(&b));
     path.len() > 1
@@ -389,6 +488,42 @@ mod tests {
         assert_eq!(with("http://localhost.evil.com", ok_origins).err(), Some(ConfigError::Issuer));
         assert_eq!(with("https://a.example.com", "[]").err(), Some(ConfigError::WebOrigins));
         assert_eq!(with("https://a.example.com", r#"["http://b.example.com"]"#).err(), Some(ConfigError::WebOrigins));
+    }
+
+    #[test]
+    fn mail_is_optional_and_strict() {
+        assert_eq!(load(MINIMAL, no_env).unwrap().mail, None);
+        let base = "[mail]\nhost = \"smtp.example.com\"\nfrom = \"secretschad <secrets@example.com>\"";
+        let with = |extra: &str| load(&format!("{MINIMAL}\n{base}\n{extra}"), no_env);
+        let m = with("").unwrap().mail.unwrap();
+        assert_eq!((m.port, m.tls, m.notices()), (587, Tls::Starttls, secrets_server_app::Notices::ALL));
+        let m = with(
+            "port = 465\ntls = \"implicit\"\nnotices = [\"device\"]\nusername = \"u\"\npassword_file = \"/etc/p\"",
+        )
+        .unwrap()
+        .mail
+        .unwrap();
+        let device = secrets_server_app::Notices::NONE.with(secrets_server_app::Notice::Device);
+        assert_eq!((m.port, m.tls, m.notices()), (465, Tls::Implicit, device));
+        assert_eq!(with("notices = []").unwrap().mail.unwrap().notices(), secrets_server_app::Notices::NONE);
+        for bad in [
+            "tls = \"none\"",
+            "password = \"x\"",
+            "username = \"u\"",
+            "username = \"u\"\npassword_file = \"p\"",
+            "notices = [\"devices\"]",
+            "reply_to = \"not an address\"",
+            "port = 0",
+        ] {
+            assert!(with(bad).is_err(), "{bad}");
+        }
+        let bad_from = load(&format!("{MINIMAL}\n[mail]\nhost = \"smtp.example.com\"\nfrom = \"x\""), no_env);
+        assert_eq!(bad_from.err(), Some(ConfigError::Mail));
+        assert_eq!(
+            Mailbox::parse("\"secrets chad\" <S@Example.com>"),
+            Some(Mailbox { name: Some("secrets chad".into()), address: "S@example.com".into() })
+        );
+        assert_eq!(Mailbox::parse("s@example.com").map(|m| m.name), Some(None));
     }
 
     #[test]

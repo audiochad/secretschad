@@ -15,7 +15,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::json;
 use zeroize::Zeroizing;
 
-use crate::accounts::segment;
+use crate::accounts::{address_segment, segment};
 use crate::api::{Api, Call};
 use crate::plan::{self, NewProject, Owner};
 use crate::ports::{Clock, Draws, Http, Rng};
@@ -278,10 +278,13 @@ impl<H: Http, C: Clock, D: Draws + Clone> Api<H, C, D> {
         Ok(list.devices)
     }
 
-    pub async fn user(&mut self, handle: &str) -> Result<(UserKeysResponse, PublicKeys), Error> {
-        let user: UserKeysResponse = self.fetch(Call::get(&format!("/v1/users/{}", segment(handle)?))).await?;
+    /// The account with exactly this email address, and its identity key.
+    pub async fn user(&mut self, email: &str) -> Result<(UserKeysResponse, PublicKeys), Error> {
+        let email = email.trim();
+        let user: UserKeysResponse = self.fetch(Call::get(&format!("/v1/users/{}", address_segment(email)?))).await?;
         let keys = PublicKeys::try_from(&user.keys)?;
-        if user.user.handle != handle || user.fingerprint != keys.fingerprint().display().as_str() {
+        let same = user.user.email.as_deref().is_some_and(|e| e.to_lowercase() == email.to_lowercase());
+        if !same || user.fingerprint != keys.fingerprint().display().as_str() {
             return Err(Error::Integrity("the server sent inconsistent user keys"));
         }
         Ok((user, keys))

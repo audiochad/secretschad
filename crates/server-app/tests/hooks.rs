@@ -8,12 +8,11 @@ use secrets_core::id::{Device as DeviceKindId, Env, Id};
 use secrets_core::keys::KeyPair;
 use secrets_core::log::{Access, EntryBody, Role};
 use secrets_server_app::{
-    App, AppError, Approval, Caller, LIMITS, Principal, ProfileStore, ProjectStore, invite_data, valid_names,
+    AppError, Approval, Caller, LIMITS, Principal, ProfileStore, ProjectStore, makes_admin, valid_names,
 };
 use secrets_store_tests::block_on;
 use secrets_store_tests::fixtures::{
-    DEVICE, ENV, MemApp, MemPorts, PROJECT, Person, SeqRng, caller, chain, device_keys, mem_app, new_project,
-    seed_user, wrap,
+    DEVICE, ENV, MemApp, PROJECT, Person, SeqRng, caller, chain, device_keys, mem_app, new_project, seed_user, wrap,
 };
 
 struct World {
@@ -88,14 +87,14 @@ impl World {
 #[test]
 fn names_invites_and_limits() {
     assert_eq!((LIMITS.browser_idle, LIMITS.browser_absolute, LIMITS.device_code), (3600, 43_200, 600));
-    assert!(valid_names(Some("jane"), "Jane Doe"));
-    assert!(!valid_names(None, "Jane Doe"), "a handle is needed");
+    assert!(valid_names(None, "Jane Doe"), "a signup takes its address from the invite");
+    assert!(valid_names(Some("jane@example.com"), "Jane Doe"));
+    assert!(valid_names(Some("jane"), "Jane Doe"), "an account from before addresses");
+    assert!(!valid_names(Some("Jane Doe"), "Jane Doe"));
     assert!(!valid_names(Some("jane"), " "));
     assert!(!valid_names(Some("jane"), &"x".repeat(65)));
     assert!(!valid_names(Some("jane"), "a\u{7}b"));
-    assert_eq!(invite_data(""), Some(String::new()));
-    assert_eq!(invite_data("admin"), None, "an invite from the API never makes an admin");
-    assert!(App::<MemPorts>::makes_admin("admin") && !App::<MemPorts>::makes_admin(""));
+    assert!(!makes_admin("admin") && !makes_admin(""), "an invite from before addresses");
 }
 
 #[test]
@@ -145,8 +144,11 @@ fn a_user_device_gets_the_identity_envelope_in_its_approval() {
     let wrong =
         block_on(app.commit_approve(&caller(w.bob.principal()), &machine, Approval::User(&sealed), writes())).err();
     assert_eq!(wrong, Some(AppError::Forbidden), "a machine gets no identity");
+    assert_eq!(secrets_store_tests::fixtures::queued(&w.m.store), vec![], "a refused approval mails nothing");
     block_on(app.commit_approve(&caller(w.bob.principal()), &r, Approval::User(&sealed), writes())).unwrap();
     assert_eq!(block_on(app.store().device_envelope(&DEVICE)).unwrap(), Some(sealed));
+    let notice = secrets_server_app::Mail::Device { name: "laptop".into(), machine: false };
+    assert_eq!(secrets_store_tests::fixtures::queued(&w.m.store), vec![("bob@example.com".into(), notice)]);
     let device = Caller { who: device_of(&w.bob, DeviceId(*DEVICE.as_bytes())), ip: None };
     let me = block_on(app.me_keys(&device)).unwrap();
     assert_eq!((me.device.fpr, me.envelope), (keys.public().fingerprint(), Some(sealed)));

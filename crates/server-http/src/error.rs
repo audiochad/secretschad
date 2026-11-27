@@ -63,6 +63,9 @@ fn describe(f: Failure) -> Shape {
             Shape { head: Some(head), ..shape(StatusCode::PRECONDITION_FAILED, "log_head_mismatch") }
         }
         Failure::App(AppError::Backend) => shape(StatusCode::SERVICE_UNAVAILABLE, "backend"),
+        Failure::App(AppError::MailOff) => shape(StatusCode::CONFLICT, "mail_off"),
+        Failure::App(AppError::MailFailed) => shape(StatusCode::BAD_GATEWAY, "mail_failed"),
+        Failure::App(AppError::WrongCode) => shape(StatusCode::BAD_REQUEST, "wrong_code"),
         Failure::App(AppError::Auth(code)) => shape(auth_chad_axum::status(code), code.as_str()),
         Failure::BadRequest => shape(StatusCode::BAD_REQUEST, "invalid_request"),
         Failure::PayloadTooLarge => shape(StatusCode::PAYLOAD_TOO_LARGE, "payload_too_large"),

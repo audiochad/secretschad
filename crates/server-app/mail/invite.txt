@@ -1,0 +1,11 @@
+Your invite to {{product}} on {{host}}
+---
+You are invited
+---
+{{by}} invited you to create an account on the {{product}} server at {{host}}.
+
+Your account will use this address: {{address}}. The link works once, until {{expires}}. On the page, you choose a name and create a passkey. There is no password.
+---
+Create your account
+---
+Ignore this mail. Nothing happens without the link.

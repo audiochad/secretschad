@@ -601,7 +601,8 @@ fn user_input_cannot_change_the_path() {
         let mut a = w.user(&Person::new(1)).await;
         for bad in ["", "../me", "a/b", "a?b", "a%2fb", "a b"] {
             assert!(matches!(a.api.device_request(bad).await, Err(Error::Invalid(_))), "{bad}");
-            assert!(matches!(a.api.user(bad).await, Err(Error::Invalid(_))), "{bad}");
+            let found = a.api.user(bad).await;
+            assert!(matches!(found, Err(Error::Invalid(_) | Error::Status { status: 404, .. })), "{bad}");
         }
     });
 }
@@ -809,15 +810,13 @@ fn signup_and_login_with_a_passkey() {
         let api = |n: u8| {
             Api::new(w.wire.clone(), w.clocked(), w.random.clone(), ISSUER.into(), &SigningKey::from_seed(&[n; 32]))
         };
-        let invite = w.app.host_invite(false).await.unwrap();
+        let invite = token(&w.app.host_invite("Jane@example.com", false).await.unwrap());
         let mut browser = api(70);
-        let bad = browser.signup(&keys, &invite, "Jane Doe", "Jane Doe").await;
-        assert!(matches!(bad, Err(Error::Status { status: 400, .. })), "a handle: {:?}", bad.err());
-        let (me, _) = browser.signup(&keys, &invite, "jane", "Jane Doe").await.unwrap();
-        assert_eq!(browser.me().await.unwrap().user.handle, "jane");
+        let (me, _) = browser.signup(&keys, &invite, "Jane Doe").await.unwrap();
+        assert_eq!(browser.me().await.unwrap().user.email.as_deref(), Some("Jane@example.com"), "the invite's address");
         assert!(!browser.me().await.unwrap().admin);
         let new = browser.create_project(&me, "shop", "production").await.unwrap();
-        let again = api(72).signup(&keys, &invite, "joe", "Joe").await;
+        let again = api(72).signup(&keys, &invite, "Joe").await;
         assert!(
             matches!(again, Err(Error::Status { status: 403 | 404, .. })),
             "one account per invite: {:?}",
@@ -960,12 +959,15 @@ fn recovery_with_the_recovery_key() {
             Api::new(w.wire.clone(), w.clocked(), w.random.clone(), ISSUER.into(), &SigningKey::from_seed(&[71; 32]));
         let other = RecoveryKey::from_bytes([1; 32]).display().as_str().to_owned();
         assert!(
-            matches!(later.recover(&keys, "nobody", "Nobody", &jane.recovery).await, Err(Error::Invalid(_))),
+            matches!(
+                later.recover(&keys, "nobody@example.com", "Nobody", &jane.recovery).await,
+                Err(Error::Invalid(_))
+            ),
             "a decoy"
         );
-        assert!(matches!(later.recover(&keys, "jane", "Jane", &other).await, Err(Error::Invalid(_))));
-        assert!(matches!(later.recover(&keys, "jane", "Jane", "nonsense").await, Err(Error::Invalid(_))));
-        let identity = later.recover(&keys, "jane", "Jane", &jane.recovery.to_lowercase()).await.unwrap();
+        assert!(matches!(later.recover(&keys, "jane@example.com", "Jane", &other).await, Err(Error::Invalid(_))));
+        assert!(matches!(later.recover(&keys, "jane@example.com", "Jane", "nonsense").await, Err(Error::Invalid(_))));
+        let identity = later.recover(&keys, "jane@example.com", "Jane", &jane.recovery.to_lowercase()).await.unwrap();
         assert_eq!(identity.keys().public(), first.identity.keys().public());
         assert!(
             matches!(first.api.project_ids().await, Err(Error::LoggedOut)),
@@ -988,13 +990,18 @@ struct Account {
     recovery: String,
 }
 
+/// The token of an invite link.
+fn token(made: &secrets_server_app::NewInvite) -> String {
+    made.link.rsplit('=').next().unwrap().to_owned()
+}
+
 impl Account {
     async fn new(w: &World, n: u8, handle: &str) -> Self {
         let keys = Soft::new(n);
         let key = SigningKey::from_seed(&[n; 32]);
         let mut api = Api::new(w.wire.clone(), w.clocked(), w.random.clone(), ISSUER.into(), &key);
-        let invite = w.app.host_invite(false).await.unwrap();
-        let (identity, recovery) = api.signup(&keys, &invite, handle, "Jane Doe").await.unwrap();
+        let invite = token(&w.app.host_invite(&format!("{handle}@example.com"), false).await.unwrap());
+        let (identity, recovery) = api.signup(&keys, &invite, "Jane Doe").await.unwrap();
         let recovery = recovery.display().as_str().to_owned();
         Self { user: User { api, identity, pins: Pins::default() }, keys, recovery }
     }
@@ -1086,8 +1093,11 @@ fn replacing_the_identity_key_keeps_the_secrets_and_locks_out_the_old_key() {
         let lost = Soft::new(90);
         let mut api =
             Api::new(w.wire.clone(), w.clocked(), w.random.clone(), ISSUER.into(), &SigningKey::from_seed(&[73; 32]));
-        assert!(api.recover(&lost, "jane", "Jane", &jane.recovery).await.is_err(), "the old recovery key is dead");
-        let recovered = api.recover(&lost, "jane", "Jane", &recovery).await.unwrap();
+        assert!(
+            api.recover(&lost, "jane@example.com", "Jane", &jane.recovery).await.is_err(),
+            "the old recovery key is dead"
+        );
+        let recovered = api.recover(&lost, "jane@example.com", "Jane", &recovery).await.unwrap();
         assert_eq!(recovered.keys().public().fingerprint(), fpr, "the new one opens the new key");
         w.clock.advance(73 * 3600);
         jane.user = jane.log_in(&w, 74).await.unwrap();
@@ -1454,9 +1464,9 @@ fn passkeys_sessions_and_the_recovery_key_change() {
         let w = world();
         let mut jane = Account::new(&w, 70, "jane").await;
         let u = &mut jane.user;
-        let refused = u.api.add_passkey(&jane.keys, &u.identity, "jane", "").await;
+        let refused = u.api.add_passkey(&jane.keys, &u.identity, "jane@example.com", "").await;
         assert!(matches!(refused, Err(Error::Status { status: 400, .. })), "a display name: {refused:?}");
-        u.api.add_passkey(&jane.keys, &u.identity, "jane", "Jane Doe").await.unwrap();
+        u.api.add_passkey(&jane.keys, &u.identity, "jane@example.com", "Jane Doe").await.unwrap();
         let passkeys = u.api.passkeys().await.unwrap();
         assert_eq!(passkeys.len(), 2);
         jane.keys.using.set(71);
@@ -1489,8 +1499,8 @@ fn passkeys_sessions_and_the_recovery_key_change() {
         let lost = Soft::new(90);
         let mut api =
             Api::new(w.wire.clone(), w.clocked(), w.random.clone(), ISSUER.into(), &SigningKey::from_seed(&[77; 32]));
-        assert!(api.recover(&lost, "jane", "Jane", &jane.recovery).await.is_err(), "the old key stopped");
-        assert!(api.recover(&lost, "jane", "Jane", recovery.display().as_str()).await.is_ok());
+        assert!(api.recover(&lost, "jane@example.com", "Jane", &jane.recovery).await.is_err(), "the old key stopped");
+        assert!(api.recover(&lost, "jane@example.com", "Jane", recovery.display().as_str()).await.is_ok());
     });
 }
 
@@ -1499,26 +1509,66 @@ fn only_admins_invite_and_only_the_host_makes_admins() {
     run(async {
         let w = world();
         let mut jane = Account::new(&w, 70, "jane").await;
-        assert!(matches!(jane.user.api.create_invite().await, Err(Error::Status { status: 403, .. })));
-        let invite = w.app.host_invite(true).await.unwrap();
+        let refused = jane.user.api.create_invite("x@example.com").await;
+        assert!(matches!(refused, Err(Error::Status { status: 403, .. })));
+        let invite = token(&w.app.host_invite("root@example.com", true).await.unwrap());
         let keys = Soft::new(80);
         let mut api =
             Api::new(w.wire.clone(), w.clocked(), w.random.clone(), ISSUER.into(), &SigningKey::from_seed(&[80; 32]));
-        api.signup(&keys, &invite, "root", "Root").await.unwrap();
+        api.signup(&keys, &invite, "Root").await.unwrap();
         assert!(api.me().await.unwrap().admin);
-        let made = api.create_invite().await.unwrap();
+        let made = api.create_invite(" Late@Example.com ").await.unwrap();
+        assert_eq!((made.email.as_str(), made.mailed), ("Late@example.com", true));
+        let taken = api.create_invite("root@example.com").await;
+        assert!(matches!(taken, Err(Error::Status { status: 409, .. })), "an address with an account");
         let list = api.invites().await.unwrap();
-        assert_eq!((list.len(), list[0].data.as_str()), (1, ""), "an invite from the API makes no admin");
+        assert_eq!((list.len(), list[0].identifier.as_deref()), (1, Some("late@example.com")));
+        assert!(!secrets_server_app::makes_admin(&list[0].data), "an invite from the web makes no admin");
         assert!(matches!(jane.user.api.invites().await, Err(Error::Status { status: 403, .. })));
-        let asked = api.submit(Call::post("/v1/auth/invites"), &json!({ "data": "admin" })).await;
-        assert!(matches!(asked, Err(Error::Status { status: 403, .. })));
+        for body in [json!({ "data": "admin" }), json!({ "identifier": "x@example.com" })] {
+            let asked = api.submit(Call::post("/v1/auth/invites"), &body).await;
+            assert!(matches!(asked, Err(Error::Status { status: 403, .. })), "invites come from /v1/invites");
+        }
         api.cancel_invite(&list[0].id).await.unwrap();
         let used =
             Api::new(w.wire.clone(), w.clocked(), w.random.clone(), ISSUER.into(), &SigningKey::from_seed(&[81; 32]))
-                .signup(&Soft::new(81), &made.token, "late", "Late")
+                .signup(&Soft::new(81), made.link.rsplit('=').next().unwrap(), "Late")
                 .await;
         assert!(used.is_err(), "a cancelled invite");
         let _ = &mut jane;
+    });
+}
+
+#[test]
+fn a_new_address_needs_the_mailed_code() {
+    run(async {
+        let w = world();
+        let mut jane = Account::new(&w, 70, "jane").await;
+        let api = &mut jane.user.api;
+        assert!(api.me().await.unwrap().mail);
+        let started = api.email_start("Jane.Doe@example.com").await.unwrap();
+        assert_eq!(started.minutes, 10);
+        let mailed = secrets_store_tests::fixtures::queued(w.app.store())
+            .into_iter()
+            .any(|(to, m)| matches!(m, secrets_server_app::Mail::Code { .. }) && to == "Jane.Doe@example.com");
+        assert!(mailed, "the code goes to the new address");
+        let wrong = api.email_finish(&started.state, "abcdef").await;
+        assert!(matches!(wrong, Err(Error::Status { status: 400, .. })), "{wrong:?}");
+        let started = api.email_start("Jane.Doe@example.com").await.unwrap();
+        let code = secrets_store_tests::fixtures::queued(w.app.store())
+            .into_iter()
+            .rev()
+            .find_map(|(_, m)| match m {
+                secrets_server_app::Mail::Code { code, .. } => Some(code),
+                _ => None,
+            })
+            .unwrap();
+        api.email_finish(&started.state, &code).await.unwrap();
+        assert_eq!(api.me().await.unwrap().user.email.as_deref(), Some("Jane.Doe@example.com"));
+        let bob = Account::new(&w, 80, "bob").await;
+        let mut bob_api = bob.user.api;
+        assert!(bob_api.user("jane.doe@example.com").await.is_ok());
+        assert!(matches!(bob_api.user("jane@example.com").await, Err(Error::Status { status: 404, .. })));
     });
 }
 
@@ -1570,14 +1620,14 @@ fn members_see_the_people_of_a_project() {
         assert!(matches!(bob.user.api.people(&id).await, Err(Error::Status { status: 404, .. })));
         let u = &mut jane.user;
         let ws = u.api.open(&id, &u.identity, &mut u.pins).await.unwrap();
-        let (found, keys) = u.api.user("bob").await.unwrap();
+        let (found, keys) = u.api.user("BOB@example.com").await.unwrap();
         u.api.share(&ws, &u.identity, &found.user.user_id, &keys, Role::Writer).await.unwrap();
         let handles = |list: Vec<secrets_api::UserDto>| {
-            let mut names: Vec<_> = list.into_iter().map(|p| p.handle).collect();
+            let mut names: Vec<_> = list.into_iter().filter_map(|p| p.email).collect();
             names.sort();
             names
         };
-        assert_eq!(handles(bob.user.api.people(&id).await.unwrap()), ["bob", "jane"]);
+        assert_eq!(handles(bob.user.api.people(&id).await.unwrap()), ["bob@example.com", "jane@example.com"]);
         let ws = u.api.open(&id, &u.identity, &mut u.pins).await.unwrap();
         let role = EntryBody::MemberRole { user_id: found.user.user_id, role: Role::Reader };
         u.api.change(&ws, &u.identity, role).await.unwrap();
@@ -1589,7 +1639,11 @@ fn members_see_the_people_of_a_project() {
         assert_eq!(u.api.log(&ws.project).await.unwrap().len() as u64, ws.project.state.head().seq);
         u.api.rotate(&ws, &u.identity, Trigger::RemoveMember(&found.user.user_id, &[]), &mut u.pins).await.unwrap();
         assert_eq!(u.pairs(&id, &stage).await.unwrap(), vec![pair("A", "1")]);
-        assert_eq!(handles(u.api.people(&id).await.unwrap()), ["bob", "jane"], "the log still names bob");
+        assert_eq!(
+            handles(u.api.people(&id).await.unwrap()),
+            ["bob@example.com", "jane@example.com"],
+            "the log still names bob"
+        );
         assert!(matches!(bob.user.api.people(&id).await, Err(Error::Status { status: 404, .. })));
         assert_eq!(u.pairs(&id, &env).await.unwrap(), vec![]);
     });

@@ -125,10 +125,32 @@ Add `secrets-setup/Caddyfile` to the Caddy configuration and reload Caddy. Caddy
 ## Create the first account
 
 ```sh
-sudo -u secrets /usr/local/bin/secrets-server --config /etc/secrets/server.toml admin invite --admin
+sudo -u secrets /usr/local/bin/secrets-server --config /etc/secrets/server.toml admin invite you@example.com --admin
 ```
 
-Open the printed link, register a passkey, and store the recovery key. The invite is valid for 7 days and works once.
+Use your own email address: the account gets it. Open the printed link, register a passkey, and store the recovery key.
+The invite is valid for 7 days and works once.
+
+## Send mail (optional)
+
+Without `[mail]`, the server sends nothing, and you send invite links yourself. To let the server mail invite links,
+codes for new addresses and security notices, add an SMTP account to `/etc/secrets/server.toml`. TLS is required:
+
+```toml
+[mail]
+host          = "smtp.example.com"
+port          = 465
+tls           = "implicit"              # or "starttls" with port 587
+username      = "secrets@example.com"
+password_file = "/etc/secrets/smtp-password"
+from          = "secretschad <secrets@example.com>"
+```
+
+Write the password to `/etc/secrets/smtp-password` (owned by `secrets`, mode `0600`), restart the server, and check:
+
+```sh
+sudo -u secrets /usr/local/bin/secrets-server --config /etc/secrets/server.toml admin mail-test you@example.com
+```
 
 ## Manage accounts
 
@@ -137,15 +159,18 @@ server runs.
 
 ```sh
 sudo -u secrets /usr/local/bin/secrets-server --config /etc/secrets/server.toml admin users
-sudo -u secrets /usr/local/bin/secrets-server --config /etc/secrets/server.toml admin disable alex --dry-run
-sudo -u secrets /usr/local/bin/secrets-server --config /etc/secrets/server.toml admin disable alex
-sudo -u secrets /usr/local/bin/secrets-server --config /etc/secrets/server.toml admin enable alex
+sudo -u secrets /usr/local/bin/secrets-server --config /etc/secrets/server.toml admin invite alex@example.com
+sudo -u secrets /usr/local/bin/secrets-server --config /etc/secrets/server.toml admin disable alex@example.com --dry-run
+sudo -u secrets /usr/local/bin/secrets-server --config /etc/secrets/server.toml admin disable alex@example.com
+sudo -u secrets /usr/local/bin/secrets-server --config /etc/secrets/server.toml admin enable alex@example.com
+sudo -u secrets /usr/local/bin/secrets-server --config /etc/secrets/server.toml admin set-email alex@example.com alex@example.org
 sudo -u secrets /usr/local/bin/secrets-server --config /etc/secrets/server.toml admin activity --limit 20
 ```
 
 `disable` ends the account's sessions and tokens, revokes its user devices, and marks every environment of its projects
-for rotation. `enable` lets the account log in again; revoked devices stay revoked. An admin also creates server invites
-in the web app, under Account. See [instance admin](../wiki/operation.md#instance-admin).
+for rotation. `enable` lets the account log in again; revoked devices stay revoked. `set-email` changes an account's
+address; an account from before addresses (`@handle (no email)` in `users`) is named by its handle until then. An admin
+also creates server invites in the web app, under Account. See [instance admin](../wiki/operation.md#instance-admin).
 
 ## Back up the database
 
@@ -194,7 +219,7 @@ docker run -d --name secrets-server --restart unless-stopped \
   -v "$PWD/secrets-setup/server.toml:/etc/secrets/server.toml:ro" \
   -v secrets-data:/var/lib/secrets \
   secrets-server:0.1.0
-docker exec secrets-server /secrets-server --config /etc/secrets/server.toml admin invite --admin
+docker exec secrets-server /secrets-server --config /etc/secrets/server.toml admin invite you@example.com --admin
 ```
 
 - The root file system is read-only. The database is in the volume `secrets-data`.

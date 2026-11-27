@@ -56,7 +56,7 @@ fn App() -> impl IntoView {
                     ></button>
                     <div id="links" class:open=menu on:click=move |_| menu.set(false)>
                         <a href="/#/">"Projects"</a>
-                        <a href="/#/account" id="account">"@" {move || ctx.who.get().map(|w| w.handle)}</a>
+                        <a href="/#/account" id="account">{move || ctx.who.get().map(|w| w.label())}</a>
                     </div>
                 </Show>
                 <button id="theme" aria-label="Switch between light and dark"></button>

@@ -5,6 +5,7 @@ use auth_chad_core::store::{Query, RawRow};
 use auth_chad_core::{CommitError, Reader, Writes};
 
 use crate::audit::{AuditBuffer, AuditEvent};
+use crate::mail::Message;
 use secrets_core::fingerprint::Fingerprint;
 use secrets_core::id::{Device, Env, Id, Project, Secret, User};
 use secrets_core::keys::PublicKeys;
@@ -181,6 +182,8 @@ pub struct Profile {
     pub display_name: String,
     pub fpr: Fingerprint,
     pub admin: bool,
+    /// The address of the account as written, for display and mail. Its lookup key is the account's identifier.
+    pub email: Option<String>,
 }
 
 /// One transaction: projects, account and profile. All or nothing.
@@ -196,6 +199,8 @@ pub struct Batch<'a> {
     pub device_envelope: Option<(&'a Id<Device>, &'a Id<User>, &'a Sealed<64>)>,
     pub drop_device_envelopes: &'a [Id<Device>],
     pub rotation_flags: &'a [(Id<Project>, Id<Env>)],
+    /// A new address of a user, with the write of its key in `auth`.
+    pub new_email: Option<(&'a Id<User>, &'a str)>,
 }
 
 impl Batch<'_> {
@@ -295,11 +300,27 @@ pub trait Random: Send + Sync {
     fn fill(&self, buf: &mut [u8]);
 }
 
+#[derive(Clone, Copy, PartialEq, Eq, Debug, thiserror::Error)]
+#[error("the mail server did not take the message")]
+pub struct MailError;
+
+/// Sends one message, for example over SMTP. An error tries again later.
+pub trait MailTransport: Send + Sync {
+    fn send(&self, message: &Message) -> impl Future<Output = Result<(), MailError>> + Send;
+}
+
+impl<T: MailTransport> MailTransport for std::sync::Arc<T> {
+    fn send(&self, message: &Message) -> impl Future<Output = Result<(), MailError>> + Send {
+        (**self).send(message)
+    }
+}
+
 pub trait Ports: Send + Sync + 'static {
     type Store: Store + Clone + 'static;
     type Clock: Clock + Send + Sync + 'static;
     type Random: Random + 'static;
     type Audit: AuditBuffer + 'static;
+    type Mail: MailTransport + 'static;
 }
 
 pub trait Store: Health + KeyStore + ProjectStore + ProfileStore + AuditStore + Reader {}

@@ -7,8 +7,11 @@ use auth_chad_core::{SessionId, UserId};
 use auth_chad_e2ee::{self as e2ee, Context, Envelope, Method, RECOVERY_KID};
 pub use auth_chad_e2ee::{RecoveryError, RecoveryKey};
 pub use auth_chad_passkey::RequestOptions;
-use secrets_api::auth::{Event, Invite, NewInvite, Passkey, RecoveryStatus, Session};
-use secrets_api::{MeResponse, ProjectRekeyDto, PublicKeysDto, ReplaceIdentityRequest, SignupApp};
+use secrets_api::auth::{Event, Invite, Passkey, RecoveryStatus, Session};
+use secrets_api::{
+    EmailFinishRequest, EmailStartRequest, EmailStartResponse, InviteRequest, InviteResponse, MeResponse,
+    ProjectRekeyDto, PublicKeysDto, ReplaceIdentityRequest, SignupApp,
+};
 use secrets_core::fingerprint::Fingerprint;
 use secrets_core::id::{Id, User};
 use secrets_core::keys::{KeyPair, Purpose};
@@ -116,19 +119,18 @@ impl NewIdentity {
 }
 
 impl<H: Http, C: Clock, D: Draws + Clone> Api<H, C, D> {
-    /// Creates an account with an invite and a new passkey. The identity key is made here, so that its public part is
-    /// in the signup. Show the recovery key once.
+    /// Creates an account with an invite and a new passkey. The account gets the email address of the invite. The
+    /// identity key is made here, so that its public part is in the signup. Show the recovery key once.
     pub async fn signup(
         &mut self,
         passkeys: &impl Passkeys,
         invite: &str,
-        handle: &str,
         display_name: &str,
     ) -> Result<(Identity, RecoveryKey), Error> {
         let keys = KeyPair::generate(&mut self.rng());
         let secret = keys.secret_bytes();
         let app = json!(SignupApp { identity: PublicKeysDto::from(&keys.public()) });
-        let ask = Signup { invite: Some(invite), identifier: Some(handle), display_name, app, secret: Some(&secret) };
+        let ask = Signup { invite: Some(invite), identifier: None, display_name, app, secret: Some(&secret) };
         let (session, made) = self.client.signup(passkeys, ask, true).await?;
         let made = made.ok_or(Error::Response)?;
         Ok((Identity::User { id: Id::from_bytes(session.user.0), keys }, made.recovery))
@@ -143,16 +145,18 @@ impl<H: Http, C: Clock, D: Draws + Clone> Api<H, C, D> {
         Ok(identity(back.session.user, &secret))
     }
 
-    /// Logs in with the recovery key and a new passkey. The account is on hold for a while after it.
+    /// Logs in with the recovery key and a new passkey. `account` is the email address of the account. The account is
+    /// on hold for a while after it.
     pub async fn recover(
         &mut self,
         passkeys: &impl Passkeys,
-        handle: &str,
+        account: &str,
         display_name: &str,
         typed: &str,
     ) -> Result<Identity, Error> {
         let key = RecoveryKey::parse(typed).map_err(|_| Error::Invalid("that is not a valid recovery key"))?;
-        let back = self.client.recover(passkeys, handle, display_name, &key).await.map_err(|e| match e {
+        let account = account.trim();
+        let back = self.client.recover(passkeys, account, display_name, &key).await.map_err(|e| match e {
             auth_chad_client::Error::Key => Error::Invalid("this recovery key does not belong to this account"),
             e => e.into(),
         })?;
@@ -169,16 +173,17 @@ impl<H: Http, C: Clock, D: Draws + Clone> Api<H, C, D> {
         self.account_get("/passkeys").await
     }
 
-    /// Adds a passkey with its envelope of the identity key.
+    /// Adds a passkey with its envelope of the identity key. `user_name` is the account's email address, which the
+    /// passkey manager shows.
     pub async fn add_passkey(
         &mut self,
         passkeys: &impl Passkeys,
         identity: &Identity,
-        handle: &str,
+        user_name: &str,
         display_name: &str,
     ) -> Result<(), Error> {
         let secret = Owner::of(identity)?.keys.secret_bytes();
-        Ok(self.client.add_passkey(passkeys, handle, display_name, Some(&secret)).await?)
+        Ok(self.client.add_passkey(passkeys, user_name, display_name, Some(&secret)).await?)
     }
 
     /// Removes a passkey, by the ID of the list.
@@ -220,10 +225,21 @@ impl<H: Http, C: Clock, D: Draws + Clone> Api<H, C, D> {
         self.fetch(Call::get("/v1/me")).await
     }
 
-    /// An invite for one account. Admins only. The token is shown once.
-    pub async fn create_invite(&mut self) -> Result<NewInvite, Error> {
-        let res = self.account_send("POST", "/invites", Some(&json!({}))).await?;
-        serde_json::from_slice(&res.body).map_err(|_| Error::Response)
+    /// An invite for one account with this email address. Admins only. The link is shown once; with mail, the server
+    /// mails it to the address too.
+    pub async fn create_invite(&mut self, email: &str) -> Result<InviteResponse, Error> {
+        self.answer(Call::post("/v1/invites"), &InviteRequest { email: email.trim().into() }).await
+    }
+
+    /// Mails a code to a new email address of the account. Needs a server with mail.
+    pub async fn email_start(&mut self, email: &str) -> Result<EmailStartResponse, Error> {
+        self.answer(Call::post("/v1/me/email/start"), &EmailStartRequest { email: email.trim().into() }).await
+    }
+
+    /// Gives the account the new address, with the code from the mail. A wrong code needs a new one.
+    pub async fn email_finish(&mut self, state: &str, code: &str) -> Result<(), Error> {
+        self.submit(Call::post("/v1/me/email"), &EmailFinishRequest { state: state.into(), code: code.trim().into() })
+            .await
     }
 
     pub async fn invites(&mut self) -> Result<Vec<Invite>, Error> {
@@ -303,6 +319,26 @@ impl<H: Http, C: Clock, D: Draws + Clone> Api<H, C, D> {
         };
         self.submit(Call::post("/v1/me/identity"), &body).await
     }
+}
+
+/// An email address as a path segment: every byte except letters, digits, `-`, `.`, `_` and `~` percent-encoded. The
+/// server checks the address.
+pub(crate) fn address_segment(text: &str) -> Result<String, Error> {
+    if text.is_empty() || text.len() > 254 {
+        return Err(Error::Invalid("not a valid email address"));
+    }
+    let mut out = String::with_capacity(text.len() * 3);
+    for b in text.bytes() {
+        if b.is_ascii_alphanumeric() || b"-._~".contains(&b) {
+            out.push(char::from(b));
+        } else {
+            out.push('%');
+            for nibble in [b >> 4, b & 15] {
+                out.push(char::from_digit(u32::from(nibble), 16).unwrap_or('0').to_ascii_uppercase());
+            }
+        }
+    }
+    Ok(out)
 }
 
 /// A path segment from the server or a person: letters, digits, `-` and `_` only.

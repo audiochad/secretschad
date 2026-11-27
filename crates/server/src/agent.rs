@@ -6,7 +6,7 @@ pub const GUIDE: &str = include_str!("../agent.md");
 mod tests {
     use super::GUIDE;
 
-    const PLACEHOLDERS: [(&str, &str); 7] = [
+    const PLACEHOLDERS: [(&str, &str); 8] = [
         ("<deployment>", "edge"),
         ("<domain>", "secrets.example.com"),
         ("<api-domain>", "secrets-api.example.com"),
@@ -14,6 +14,7 @@ mod tests {
         ("<database>", "postgres:///secrets?host=/run/postgresql"),
         ("<listen>", "127.0.0.1:9000"),
         ("<handle>", "alex"),
+        ("<email>", "alex@example.com"),
     ];
 
     fn server_commands() -> Vec<String> {
@@ -37,7 +38,7 @@ mod tests {
     #[test]
     fn every_command_in_the_guide_parses() {
         let commands = server_commands();
-        assert_eq!(commands.len(), 9);
+        assert_eq!(commands.len(), 11);
         for line in commands {
             assert!(!line.contains('<') && !line.contains('>'), "{line}");
             let args: Vec<String> = line.split_whitespace().skip(1).map(str::to_owned).collect();
@@ -50,7 +51,9 @@ mod tests {
         for text in [
             "setup",
             "--dry-run",
-            "admin invite --admin",
+            "admin invite <email> --admin",
+            "admin set-email",
+            "admin mail-test",
             "admin disable",
             "SHA256SUMS",
             "/healthz",

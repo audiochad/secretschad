@@ -16,6 +16,7 @@ use crate::app::App;
 use crate::audit::Actor;
 use crate::auth::{Caller, from_device, from_user};
 use crate::error::AppError;
+use crate::mail::{Mail, Notice};
 use crate::ports::{
     Batch, DeviceOwner, DeviceRecord, EnvAccess, KeyStore, Ports, Principal, ProfileStore, ProjectStore, Scope, Wrap,
 };
@@ -187,6 +188,10 @@ impl<P: Ports> App<P> {
         let keys = device_keys(&request.public_key, &request.data).ok_or(AppError::Forbidden)?;
         let device = from_device(request.device);
         self.store.put_keys(&keys).await?;
+        let (ctx, mut dice) = (self.ctx(None), self.dice());
+        let mail = Mail::Device { name: request.name.clone(), machine: scope != Scope::User };
+        let mut writes = writes;
+        writes.extend(self.notice(&ctx, &mut dice, &user, Notice::Device, mail).await?);
         match approval {
             Approval::User(envelope) if scope == Scope::User => {
                 let envelope = Some((&device, &user, envelope));

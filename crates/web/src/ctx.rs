@@ -13,8 +13,21 @@ use crate::route::Route;
 
 #[derive(Clone, PartialEq, Eq)]
 pub struct Who {
-    pub handle: String,
+    /// `None` for an account from before addresses: the account page asks for one.
+    pub email: Option<String>,
+    pub name: String,
     pub fingerprint: String,
+}
+
+impl Who {
+    pub fn of(login: &Login) -> Self {
+        Self { email: login.email.clone(), name: login.name.clone(), fingerprint: login.fingerprint() }
+    }
+
+    /// The address, or the display name while there is none.
+    pub fn label(&self) -> String {
+        self.email.clone().unwrap_or_else(|| self.name.clone())
+    }
 }
 
 type Shared = Rc<Mutex<Option<Login>>>;
@@ -78,7 +91,7 @@ impl Ctx {
     }
 
     pub async fn enter(self, mut login: Login) {
-        let who = Who { handle: login.handle.clone(), fingerprint: login.fingerprint() };
+        let who = Who::of(&login);
         login.keep().await;
         if let Ok(status) = login.api.recovery_status().await {
             if !status.has_key {
@@ -159,7 +172,10 @@ impl Ctx {
 
     pub fn refresh_who(self) {
         self.run(
-            async |login: &mut Login| Ok(Who { handle: login.handle.clone(), fingerprint: login.fingerprint() }),
+            async |login: &mut Login| {
+                login.reload_me().await?;
+                Ok(Who::of(login))
+            },
             move |who| self.who.set(Some(who)),
         );
     }

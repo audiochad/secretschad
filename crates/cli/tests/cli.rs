@@ -12,7 +12,9 @@ use secrets_core::keys::KeyPair;
 use secrets_core::log::EntryBody;
 use secrets_core::ports::{Clock, UnixTime};
 use secrets_core::testing::SeqRng;
-use secrets_server_app::{App, Batch, Commit, KeyStore, MemoryAuditBuffer, Ports, ProjectStore, Random, Settings};
+use secrets_server_app::{
+    App, Batch, Commit, KeyStore, MemoryAuditBuffer, MemoryMail, Ports, ProjectStore, Random, Settings,
+};
 use secrets_server_http::{HttpOptions, NoLog, RateLimits, accounts, router_with};
 use secrets_store_tests::MemStore;
 use secrets_store_tests::fixtures::{Person, chain, seed_device, seed_machine, seed_user};
@@ -38,6 +40,7 @@ impl Ports for TestPorts {
     type Clock = Real;
     type Random = Real;
     type Audit = MemoryAuditBuffer;
+    type Mail = MemoryMail;
 }
 
 struct World {
@@ -65,10 +68,13 @@ fn world(name: &str) -> World {
         rp_id: "127.0.0.1".into(),
         auth_path: "/v1/auth".into(),
         server_version: "0",
+        mail: None,
     };
     let master = [5; 32];
     let audit = MemoryAuditBuffer::default();
-    let app = Arc::new(App::<TestPorts>::new(settings, &master, store.clone(), Real, Real, audit).unwrap());
+    let app = Arc::new(
+        App::<TestPorts>::new(settings, &master, store.clone(), Real, Real, audit, MemoryMail::default()).unwrap(),
+    );
     let options = HttpOptions {
         rate_limits: RateLimits { auth_per_minute: 10_000, writes_per_minute: 10_000 },
         ..HttpOptions::default()
@@ -212,12 +218,12 @@ fn sharing_and_roles() {
     let with = |args: &[&'static str]| [args, &at[..]].concat();
     w.ok(&jane, &with(&["set", "A"]), "1");
     assert_eq!(w.code(&bob, &with(&["get", "A"]), ""), 5);
-    assert_eq!(w.code(&jane, &with(&["share", "@bob", "--role", "reader"]), ""), 2, "needs a confirmation");
-    w.ok(&jane, &with(&["share", "@bob", "--role", "reader", "--yes"]), "");
+    assert_eq!(w.code(&jane, &with(&["share", "bob@example.com", "--role", "reader"]), ""), 2, "needs a confirmation");
+    w.ok(&jane, &with(&["share", "bob@example.com", "--role", "reader", "--yes"]), "");
     assert_eq!(w.ok(&bob, &with(&["get", "A"]), ""), "1");
     assert_eq!(w.code(&bob, &with(&["set", "A"]), "2"), 4);
     assert_eq!(w.code(&bob, &with(&["env", "create", "x"]), ""), 4);
-    w.ok(&jane, &with(&["unshare", "@bob", "--yes"]), "");
+    w.ok(&jane, &with(&["unshare", "bob@example.com", "--yes"]), "");
     assert_eq!(w.code(&bob, &with(&["get", "A"]), ""), 5);
     assert_eq!(w.ok(&jane, &with(&["get", "A"]), ""), "1");
     assert_eq!(w.code("sdc1_bogus_credential_that_is_long_enough", &with(&["get", "A"]), ""), 1);
@@ -263,7 +269,7 @@ fn a_replaced_identity_key_is_reported_once() {
     let w = world("rekeyed");
     let (jane, bob) = (w.device_for(1, "jane"), w.device_for(2, "bob"));
     w.ok(&jane, &["project", "create", "shop", "--env", "production"], "");
-    w.ok(&jane, &["share", "@bob", "--role", "reader", "--yes", "-p", "shop"], "");
+    w.ok(&jane, &["share", "bob@example.com", "--role", "reader", "--yes", "-p", "shop"], "");
     let list = ["env", "ls", "-p", "shop"];
     let warned = |device: &str| {
         let out = w.run(device, &list, "");
@@ -299,7 +305,7 @@ fn the_audit_log_is_readable_for_owners() {
     let at = ["-p", "shop", "-e", "production"];
     let with = |args: &[&'static str]| [args, &at[..]].concat();
     w.ok(&jane, &with(&["set", "API_KEY"]), "hunter2");
-    w.ok(&jane, &with(&["share", "@bob", "--role", "reader", "--yes"]), "");
+    w.ok(&jane, &with(&["share", "bob@example.com", "--role", "reader", "--yes"]), "");
     w.ok(&bob, &with(&["get", "API_KEY"]), "");
     let log = w.ok(&jane, &["audit", "-p", "shop"], "");
     let write = log.lines().find(|l| l.contains("secret_write")).unwrap();
@@ -432,7 +438,7 @@ fn an_agent_uses_secrets_without_seeing_them() {
     let listed = w.agent(&jane, &["ls", "--json"], "");
     let rows: serde_json::Value = serde_json::from_slice(&listed.stdout).unwrap();
     assert_eq!((&rows[0]["name"], &rows[0]["version"]), (&"TOKEN".into(), &2.into()));
-    assert_eq!(w.agent(&jane, &["share", "@bob", "--role", "reader", "--yes"], "").status.code(), Some(2));
+    assert_eq!(w.agent(&jane, &["share", "bob@example.com", "--role", "reader", "--yes"], "").status.code(), Some(2));
     let guide = w.ok(&jane, &["agent"], "");
     assert!(guide.contains("secrets-chad run --"));
 }
@@ -750,7 +756,7 @@ fn a_dry_run_checks_everything_and_changes_nothing() {
     w.ok(&jane, &["init", "-e", "shop/production"], "");
     w.ok(&jane, &["set", "A"], "value-1");
     w.ok(&jane, &["set", "B"], "value-2");
-    w.ok(&jane, &["share", "@bob", "--role", "reader", "--yes"], "");
+    w.ok(&jane, &["share", "bob@example.com", "--role", "reader", "--yes"], "");
     let machine = granted_machine(&w, &jane, project, env);
     std::fs::write(w.dir.join("in.env"), "A=value-3\nC=value-4\n").unwrap();
     let before = w.snapshot(&jane);
@@ -780,8 +786,8 @@ fn a_dry_run_checks_everything_and_changes_nothing() {
         (&["init", "-e", "shop/production"], "", "write .secrets.toml\n".into()),
         (&["project", "create", "blog/dev"], "", "create project blog\ncreate env blog/dev\n".into()),
         (&["env", "create", "staging"], "", "create env shop/staging\n".into()),
-        (&["share", "@carol", "--role", "writer"], "", "share @carol writer\n".into()),
-        (&["unshare", "@bob"], "", format!("unshare @bob\n{rotate}")),
+        (&["share", "carol@example.com", "--role", "writer"], "", "share carol@example.com writer\n".into()),
+        (&["unshare", "bob@example.com"], "", format!("unshare bob@example.com\n{rotate}")),
         (&["rotate"], "", rotate.into()),
         (&["rotate", "--all"], "", rotate.into()),
         (&["machine", "revoke", &machine], "", format!("revoke machine {machine} shop/production\n{rotate}")),
@@ -810,11 +816,11 @@ fn a_dry_run_checks_everything_and_changes_nothing() {
     assert_eq!(failing(&jane, &["generate", "X", "--kind", "key", "--length", "16"]), 2);
     assert_eq!(failing(&jane, &["rm", "NOPE"]), 5);
     assert_eq!(failing(&jane, &["set", "A", "-e", "shop/nope"]), 5);
-    assert_eq!(failing(&jane, &["share", "@nobody", "--role", "reader"]), 5);
-    let missing = w.run(&jane, &["share", "@nobody", "--role", "reader"], "");
+    assert_eq!(failing(&jane, &["share", "nobody@example.com", "--role", "reader"]), 5);
+    let missing = w.run(&jane, &["share", "nobody@example.com", "--role", "reader"], "");
     assert!(
         String::from_utf8_lossy(&missing.stderr)
-            .contains("No account @nobody on this server. They need an account first.")
+            .contains("No account with the email address nobody@example.com on this server.")
     );
     assert_eq!(failing(&jane, &["machine", "revoke", "nope"]), 5);
     assert_eq!(failing(&bob, &["set", "A"]), 4);

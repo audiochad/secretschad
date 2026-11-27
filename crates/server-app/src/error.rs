@@ -22,6 +22,12 @@ pub enum AppError {
     Auth(Code),
     #[error("storage backend failed")]
     Backend,
+    #[error("this server sends no mail")]
+    MailOff,
+    #[error("the mail server did not take the message")]
+    MailFailed,
+    #[error("wrong code")]
+    WrongCode,
 }
 
 impl From<StoreError> for AppError {

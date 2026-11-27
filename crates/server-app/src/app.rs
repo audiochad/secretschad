@@ -3,16 +3,18 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use auth_chad_core::config::ConfigError;
 use auth_chad_core::policy::Policy;
 use auth_chad_core::{Config, Keys, Limits, Writes};
+use secrets_core::id::User;
 use secrets_core::id::{Env, Id, Project, Secret};
 use secrets_core::keys::PublicKeys;
-use secrets_core::log::{EntryBody, Head, ProjectState, SignedEntry, replay};
+use secrets_core::log::{EntryBody, Head, ProjectState, Role, SignedEntry, replay};
 use secrets_core::ports::Clock as _;
 use secrets_core::record::{HASH_LEN, Record};
 
 use crate::audit::{Actor, AuditEvent};
 use crate::error::AppError;
+use crate::mail::{Mail, MailSettings, Notice};
 use crate::policy::{self, EnvRecords, StoredWraps};
-use crate::ports::{AccessChange, Batch, Commit, KeyStore, Ports, Principal, ProjectStore, Random, Wrap};
+use crate::ports::{AccessChange, Batch, Commit, KeyStore, Ports, Principal, ProfileStore, ProjectStore, Random, Wrap};
 
 #[derive(Clone, Debug)]
 pub struct Settings {
@@ -23,6 +25,8 @@ pub struct Settings {
     /// Where the account API is, for example `/v1/auth`.
     pub auth_path: Box<str>,
     pub server_version: &'static str,
+    /// `None`: the server sends no mail.
+    pub mail: Option<MailSettings>,
 }
 
 pub const NAMESPACE: &str = "secrets/v1";
@@ -44,6 +48,7 @@ pub struct App<P: Ports> {
     pub(crate) clock: P::Clock,
     pub(crate) random: P::Random,
     pub(crate) audit: P::Audit,
+    pub(crate) mail: P::Mail,
     pub(crate) settings: Settings,
     pub(crate) config: Config,
     pub(crate) keys: Keys,
@@ -87,6 +92,7 @@ pub(crate) struct Loaded {
 
 impl<P: Ports> App<P> {
     /// `master` is the key of ceremonies, nonces and links. The account API must use the same one.
+    #[allow(clippy::too_many_arguments)]
     pub fn new(
         settings: Settings,
         master: &[u8; 32],
@@ -94,13 +100,14 @@ impl<P: Ports> App<P> {
         clock: P::Clock,
         random: P::Random,
         audit: P::Audit,
+        mail: P::Mail,
     ) -> Result<Self, SettingsError> {
         let keys = Keys::new(master, NAMESPACE).map_err(|_| SettingsError::Keys)?;
         let origins: Vec<&str> = settings.web_origins.iter().map(AsRef::as_ref).collect();
         let config = Config::new(NAMESPACE, &settings.issuer, &settings.rp_id, &settings.rp_id, &origins)?
             .with_limits(LIMITS)
             .with_policy(Policy { key_bound: true, ..Policy::invite_only() });
-        Ok(Self { store, clock, random, audit, settings, config, keys, ticks: AtomicU64::new(0) })
+        Ok(Self { store, clock, random, audit, mail, settings, config, keys, ticks: AtomicU64::new(0) })
     }
 
     /// Orders the account events of one second.
@@ -204,9 +211,44 @@ impl<P: Ports> App<P> {
         }
         let change = Change { project, entries, wraps, records };
         let prepared = self.prepare(&actor, expected_seq, change, &[]).await?;
+        let mut auth = auth;
+        auth.extend(self.member_notices(&actor, &prepared.after, entries).await?);
         let commit = prepared.commit(change);
         self.store.commit(Batch { projects: &[commit], ..Batch::auth(auth) }).await?;
         Ok(prepared.after.head())
+    }
+
+    /// A notice to each person that these entries add as a member.
+    async fn member_notices(
+        &self,
+        actor: &Actor,
+        after: &ProjectState,
+        entries: &[SignedEntry],
+    ) -> Result<Writes, AppError> {
+        let added: Vec<(Id<User>, Role)> = entries
+            .iter()
+            .filter_map(|e| match &e.entry.body {
+                EntryBody::MemberAdd { user_id, role, .. } => Some((*user_id, *role)),
+                _ => None,
+            })
+            .collect();
+        let Principal::User(by) = &actor.principal else { return Ok(Vec::new()) };
+        if added.is_empty() {
+            return Ok(Vec::new());
+        }
+        let by = self.store.profile(by).await?.map_or_default(|p| p.display_name);
+        let (ctx, mut dice) = (self.ctx(None), self.dice());
+        let mut writes = Vec::new();
+        for (user, role) in added {
+            let role = match role {
+                Role::Owner => "owner",
+                Role::Writer => "writer",
+                Role::Reader => "reader",
+            };
+            let mail = Mail::Member { by: by.clone(), project: after.name().into(), role: role.into() };
+            writes.extend(self.notice(&ctx, &mut dice, &user, Notice::Member, mail).await?);
+        }
+        Ok(writes)
     }
 
     pub(crate) async fn prepare(
