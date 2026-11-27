@@ -1,7 +1,7 @@
 # Recipes
 
 > **Summary:** one short page per task, from a first login to CI, machines, coding agents and your own server.\
-> **Key terms:** recipe, login, project, machine device, SECRETS_DEVICE, GitHub Action, agent, self-host.\
+> **Key terms:** recipe, login, host, project, machine device, SECRETS_DEVICE, GitHub Action, agent, self-host, migration.\
 > **Related:** [Flows](flows.md) · [Operation](operation.md) · [agent skill](../../skills/secrets-chad/SKILL.md)
 
 Each recipe shows the commands for one task. Find the task in the table, copy the commands, and adapt the names. The
@@ -17,12 +17,15 @@ Each recipe shows the commands for one task. Find the task in the table, copy th
 | A GitHub Actions workflow with secrets | [github-actions](../recipes/github-actions.md) |
 | A coding agent that uses secrets without seeing them | [agents](../recipes/agents.md) |
 | Your own server | [self-host](../recipes/self-host.md) |
+| Secrets that are in AWS Secrets Manager now | [migrate](../recipes/migrate.md) |
 
 ## Common commands
 
 | Task | Command |
 |---|---|
 | Check the setup | `secrets-chad doctor` |
+| Show or set the default host | `secrets-chad default-host [HOST]` |
+| See the changes of a command before you make them | `secrets-chad --dry-run COMMAND` (`--json` for scripts) |
 | See who is logged in | `secrets-chad whoami` |
 | List names and versions | `secrets-chad ls` (`--json` for scripts) |
 | Run with secrets | `secrets-chad run -- CMD` |
@@ -37,7 +40,7 @@ Each recipe shows the commands for one task. Find the task in the table, copy th
 |---|---|
 | 1 | Other error, or `check` found missing names |
 | 2 | Wrong arguments, or a person must act |
-| 3 | Not logged in, or the device was revoked |
+| 3 | No host, not logged in, or the device was revoked |
 | 4 | Not allowed |
 | 5 | Not found |
 | 6 | Integrity error: a signature or a check failed, and the server may be lying. Stop |

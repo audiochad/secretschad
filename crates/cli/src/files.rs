@@ -5,6 +5,7 @@ use std::path::{Path, PathBuf};
 use serde::{Deserialize, Serialize};
 use zeroize::Zeroizing;
 
+use crate::effects::{Change, Effects};
 use crate::error::Failure;
 
 type Result<T> = std::result::Result<T, Failure>;
@@ -72,12 +73,13 @@ pub struct HostConfig {
     pub device: String,
 }
 
-pub struct Store {
+pub struct Store<'a> {
     root: PathBuf,
+    effects: &'a Effects,
 }
 
-impl Store {
-    pub fn new(env: &impl Fn(&str) -> Option<String>) -> Result<Self> {
+impl<'a> Store<'a> {
+    pub fn new(env: &impl Fn(&str) -> Option<String>, effects: &'a Effects) -> Result<Self> {
         let root = if let Some(d) = env("XDG_CONFIG_HOME").filter(|d| !d.is_empty()) {
             PathBuf::from(d)
         } else if cfg!(target_os = "macos") {
@@ -90,7 +92,7 @@ impl Store {
         if !root.is_absolute() {
             return Err(Failure::new(1, "cannot find the configuration directory (set HOME or XDG_CONFIG_HOME)"));
         }
-        Ok(Self { root: root.join("secrets-chad") })
+        Ok(Self { root: root.join("secrets-chad"), effects })
     }
 
     fn ensure(&self, sub: &str) -> Result<PathBuf> {
@@ -114,10 +116,16 @@ impl Store {
         }
     }
 
+    fn put(&self, sub: &str, name: &str, text: &[u8]) -> Result<()> {
+        if self.effects.allow([Change::Write(self.root.join(sub).join(name).display().to_string())]) {
+            write_private(&self.ensure(sub)?.join(name), text)?;
+        }
+        Ok(())
+    }
+
     pub fn save_config(&self, config: &Config) -> Result<()> {
-        let path = self.ensure("")?.join("config.toml");
-        let text = toml::to_string(config).map_err(|_| io(&path, "write"))?;
-        write_private(&path, text.as_bytes())
+        let text = toml::to_string(config).map_err(|_| io(&self.root.join("config.toml"), "write"))?;
+        self.put("", "config.toml", text.as_bytes())
     }
 
     pub fn device(&self, device: &str) -> Result<Option<Zeroizing<String>>> {
@@ -125,15 +133,11 @@ impl Store {
     }
 
     pub fn save_device(&self, device: &str, credential: &str) -> Result<()> {
-        write_private(&self.ensure("devices")?.join(format!("{device}.key")), credential.as_bytes())
+        self.put("devices", &format!("{device}.key"), credential.as_bytes())
     }
 
     pub fn remove_device(&self, device: &str) -> Result<()> {
-        let path = self.root.join("devices").join(format!("{device}.key"));
-        match fs::remove_file(&path) {
-            Err(e) if e.kind() != ErrorKind::NotFound => Err(io(&path, "delete")),
-            _ => Ok(()),
-        }
+        self.effects.remove(&self.root.join("devices").join(format!("{device}.key")))
     }
 
     fn pins_path(issuer: &str, dir: &Path) -> PathBuf {
@@ -150,7 +154,11 @@ impl Store {
         }
     }
 
+    /// Pins record what was read. A dry run keeps none.
     pub fn save_pins(&self, issuer: &str, pins: &secrets_client::Pins) -> Result<()> {
+        if self.effects.dry() {
+            return Ok(());
+        }
         let path = Self::pins_path(issuer, &self.ensure("state")?);
         let text = serde_json::to_vec(pins).map_err(|_| io(&path, "write"))?;
         write_private(&path, &text)

@@ -6,7 +6,7 @@ use std::time::Duration;
 use secrets_api::{AuditEventDto, EnvRefDto};
 use secrets_client::plan::Trigger;
 use secrets_client::ports::Rng;
-use secrets_client::{Api, DeviceCredential, DeviceParams, Identity, Machine, Pins, Poll, Secret, Session, Workspace};
+use secrets_client::{Api, DeviceCredential, DeviceParams, Identity, Machine, Pins, Poll, Secret};
 use secrets_core::fingerprint::Fingerprint;
 use secrets_core::generate::{Kind, Options};
 use secrets_core::id::{Device, Env, Id, Project as ProjectKind, User};
@@ -16,13 +16,15 @@ use secrets_core::record::{Writer, validate_name};
 use secrets_core::time::rfc3339;
 use zeroize::Zeroizing;
 
-use crate::adapters::{Net, OsEntropy, SystemBrowser, SystemClock, SystemGh};
+use crate::adapters::{Net, OsEntropy, SystemAws, SystemBrowser, SystemClock, SystemGh};
 use crate::agent;
 use crate::args::{
     AccessArg, Cli, Command, DeviceCommand, EnvCommand, MachineCommand, ProjectCommand, RoleArg, Select,
 };
+use crate::client::{CliApi, Client, Open, find_env};
 use crate::doctor;
 use crate::dotenv;
+use crate::effects::{self, Change, DryRun, Effects};
 use crate::error::Failure;
 use crate::export::{self, Format};
 use crate::files::{self, HostConfig, PROJECT_FILE, ProjectFile, Store};
@@ -32,9 +34,30 @@ use crate::show::{self, Screen};
 use crate::target::{self, Conflict, Level};
 
 type Result<T> = std::result::Result<T, Failure>;
-type CliApi = Api<Net, SystemClock, OsEntropy>;
 
-fn say(text: &str) {
+pub const HOSTED: &str = "secretschad.com";
+const SELF_HOST: &str = "https://github.com/audiochad/secrets/blob/main/docs/recipes/self-host.md";
+
+/// What a person or an agent does when no host is known.
+pub fn first_use() -> String {
+    format!(
+        "no host. Choose where your secrets live:\n  \
+         the hosted service:  secrets-chad login --host {HOSTED}\n  \
+         your team's server:  secrets-chad login --host <host>\n  \
+         your own server:     run `secrets-server setup`, see {SELF_HOST}\n\
+         After a login, --host, SECRETS_HOST, host in {PROJECT_FILE} or `secrets-chad default-host HOST` choose the host."
+    )
+}
+
+/// The answer to the host question: Enter takes the hosted service.
+pub fn answered_host(line: &str) -> &str {
+    match line.trim() {
+        "" => HOSTED,
+        host => host,
+    }
+}
+
+pub fn say(text: &str) {
     writeln!(std::io::stderr(), "{text}").ok();
 }
 
@@ -46,8 +69,9 @@ fn print(text: &str) -> Result<()> {
 struct Ctx<'a, F> {
     cli: &'a Cli,
     env: &'a F,
-    store: Store,
+    store: Store<'a>,
     file: ProjectFile,
+    effects: &'a Effects,
 }
 
 impl<F: Fn(&str) -> Option<String>> Ctx<'_, F> {
@@ -64,9 +88,7 @@ impl<F: Fn(&str) -> Option<String>> Ctx<'_, F> {
             .or_else(|| self.var("SECRETS_HOST"))
             .or(file)
             .or_else(|| Some(default).filter(|h| !h.is_empty()))
-            .ok_or_else(|| {
-                Failure::new(2, format!("no host: use --host, SECRETS_HOST, host in {PROJECT_FILE}, or log in once"))
-            })
+            .ok_or_else(|| Failure::new(3, first_use()))
     }
 
     fn pick(
@@ -122,7 +144,7 @@ impl<F: Fn(&str) -> Option<String>> Ctx<'_, F> {
             Api::new(Net::new(), SystemClock, OsEntropy, credential.issuer.clone(), &credential.copy_signing_key());
         let session = api.open_session(&credential).await?;
         let pins = self.store.pins(&credential.issuer)?;
-        Ok(Client { api, session, pins, store: &self.store })
+        Ok(Client::new(api, session, pins, &self.store, self.effects))
     }
 
     /// A coding agent reads what this command prints.
@@ -130,8 +152,9 @@ impl<F: Fn(&str) -> Option<String>> Ctx<'_, F> {
         agent::detect(self.env)
     }
 
+    /// A dry run asks nothing: a person decides on the real run.
     fn confirm(&self, question: &str) -> Result<()> {
-        if self.cli.yes {
+        if self.cli.yes || self.effects.dry() {
             return Ok(());
         }
         if !std::io::stdin().is_terminal() {
@@ -148,7 +171,7 @@ impl<F: Fn(&str) -> Option<String>> Ctx<'_, F> {
     /// A person chooses the machines that lose access with this member.
     fn choose_machines(&self, open: &Open, all: &[Machine], user: &Id<User>, handle: &str) -> Result<Vec<Id<Device>>> {
         let theirs = machines::approved(all, user);
-        if self.cli.yes || self.agent() || !std::io::stdin().is_terminal() {
+        if self.cli.yes || self.effects.dry() || self.agent() || !std::io::stdin().is_terminal() {
             if theirs.is_empty() {
                 return Ok(Vec::new());
             }
@@ -182,82 +205,6 @@ impl<F: Fn(&str) -> Option<String>> Ctx<'_, F> {
                 return Ok(chosen);
             }
         }
-    }
-}
-
-struct Client<'a> {
-    api: CliApi,
-    session: Session,
-    pins: Pins,
-    store: &'a Store,
-}
-
-type Open = Workspace;
-
-fn find_env(open: &Open, name: &str) -> Result<Id<Env>> {
-    open.project.env_by_name(name).ok_or_else(|| Failure::new(5, format!("no environment {name}")))
-}
-
-impl Client<'_> {
-    fn save(&self) -> Result<()> {
-        self.store.save_pins(self.api.issuer(), &self.pins)
-    }
-
-    async fn load(&mut self, id: &Id<ProjectKind>) -> Result<Open> {
-        let project = self.api.project(id, &mut self.pins).await?;
-        for r in &project.rekeyed {
-            if self.session.identity.writer() != Writer::User(r.user) {
-                say(&format!("WARNING: member {} of project {id} replaced their identity key.", r.user));
-                say(&format!("Compare the new fingerprint with them over another channel: {}", r.fpr));
-            }
-        }
-        let keys = self.api.env_keys(&project, &self.session.identity).await?;
-        self.save()?;
-        Ok(Open { project, keys })
-    }
-
-    async fn open(&mut self, name: &str) -> Result<Open> {
-        if let Ok(id) = Id::<ProjectKind>::parse(name) {
-            return self.load(&id).await;
-        }
-        let mut found = None;
-        for id in self.api.project_ids().await? {
-            let open = self.load(&id).await?;
-            if open.project.state.name() == name {
-                if found.is_some() {
-                    return Err(Failure::new(1, format!("two projects are named {name}: use the project ID")));
-                }
-                found = Some(open);
-            }
-        }
-        found.ok_or_else(|| Failure::new(5, format!("no project {name}")))
-    }
-
-    async fn secrets(&mut self, open: &Open, env: &Id<Env>) -> Result<Vec<Secret>> {
-        let list = self.api.secrets(&open.project, env, &open.keys, &mut self.pins).await?;
-        self.save()?;
-        Ok(list)
-    }
-
-    async fn write(
-        &mut self,
-        open: &Open,
-        env: &Id<Env>,
-        existing: &[Secret],
-        changes: &[(&str, Option<&str>)],
-    ) -> Result<()> {
-        Ok(self.api.set(open, &self.session.identity, env, existing, changes).await?)
-    }
-
-    async fn rotate(&mut self, open: &Open, trigger: Trigger<'_>) -> Result<()> {
-        let latest = self.api.rotate(open, &self.session.identity, trigger, &mut self.pins).await?;
-        self.save()?;
-        let names: Vec<&str> = latest.iter().filter(|s| s.value.is_some()).map(|s| s.name.as_str()).collect();
-        say("Keys rotated. Rotating keys does not change secret values: someone who could read them may have copies.");
-        if !names.is_empty() {
-            say(&format!("Change these at their source if needed: {}", names.join(", ")));
-        }
-        Ok(())
     }
 }
 
@@ -350,8 +297,29 @@ fn check_identity(received: &Fingerprint) -> Result<()> {
     ))
 }
 
+/// The host to log in to. Without one, a person at a terminal is asked; an agent must give `--host`.
+fn login_host<F: Fn(&str) -> Option<String>>(ctx: &Ctx<'_, F>) -> Result<String> {
+    match ctx.host() {
+        Err(e) if e.code == 3 => {}
+        other => return other,
+    }
+    if ctx.agent() || !std::io::stdin().is_terminal() {
+        return Err(Failure::new(
+            2,
+            format!("login needs a host: use --host HOST, for example --host {HOSTED} or the server of your team"),
+        ));
+    }
+    say(&format!(
+        "Which server keeps your secrets? {HOSTED} is the hosted service. For your own server, see {SELF_HOST}"
+    ));
+    write!(std::io::stderr(), "Host [{HOSTED}]: ").ok();
+    let mut line = String::new();
+    std::io::stdin().read_line(&mut line).map_err(|_| Failure::new(1, "cannot read the answer"))?;
+    Ok(answered_host(&line).to_owned())
+}
+
 async fn login<F: Fn(&str) -> Option<String>>(ctx: &Ctx<'_, F>, name: Option<&str>, no_browser: bool) -> Result<()> {
-    let host = ctx.host()?;
+    let host = login_host(ctx)?;
     let fallback = ctx.var("HOSTNAME").unwrap_or_else(|| "device".into());
     let started = begin(&host, "user", name.unwrap_or(&fallback)).await?;
     announce(&started, ctx.screen(no_browser));
@@ -366,11 +334,17 @@ async fn login<F: Fn(&str) -> Option<String>>(ctx: &Ctx<'_, F>, name: Option<&st
     ctx.store.save_device(&device.to_string(), &credential.encode()?)?;
     let mut config = ctx.store.config()?;
     config.hosts.insert(host.clone(), HostConfig { issuer: credential.issuer.clone(), device: device.to_string() });
-    if config.default_host.is_empty() {
+    let first = config.default_host.is_empty();
+    if first {
         config.default_host.clone_from(&host);
     }
     ctx.store.save_config(&config)?;
     say(&format!("Logged in to {host} as device {device}."));
+    if first {
+        say(&format!("{host} is the default host now."));
+    } else if config.default_host != host {
+        say(&format!("The default host stays {}: `secrets-chad default-host {host}` changes it.", config.default_host));
+    }
     recovery_hint(&mut api).await;
     Ok(())
 }
@@ -484,7 +458,7 @@ async fn create_machine<F: Fn(&str) -> Option<String>>(
     let device = wait(&mut api, &pending).await?;
     let text = api.credential(pending, device).encode()?;
     match &keep {
-        Keep::File(path) => files::write_private(path, text.as_bytes())?,
+        Keep::File(path) => ctx.effects.write(path, text.as_bytes(), true)?,
         Keep::Stdout => print(&format!("{}\n", *text))?,
         Keep::GitHub(place) if github::store(&SystemGh, place, &text) => {
             say(&format!("Stored as {} in {place}.", github::SECRET));
@@ -605,6 +579,9 @@ async fn generate<F: Fn(&str) -> Option<String>>(
     let values = core::iter::once(Some(made.value.as_str())).chain(made.public.as_deref().map(Some));
     let changes: Vec<(&str, Option<&str>)> = names.zip(values).collect();
     c.write(&open, &env, &list, &changes).await?;
+    if ctx.effects.dry() {
+        return Ok(());
+    }
     match &public_name {
         Some(p) => say(&format!("Stored a new {} in {name}, and its public key in {p}.", kind.label())),
         None => say(&format!("Stored a new {} in {name}.", kind.label())),
@@ -682,7 +659,7 @@ async fn share<F: Fn(&str) -> Option<String>>(ctx: &Ctx<'_, F>, handle: &str, ro
     let handle = handle.trim_start_matches('@');
     let mut c = ctx.connect().await?;
     let open = c.open(&ctx.project_name()?).await?;
-    let (user, keys) = c.api.user(handle).await?;
+    let (user, keys) = c.user(handle).await?;
     let fpr = keys.fingerprint();
     if c.pins.user(&user.user.user_id).is_some_and(|p| p != fpr) {
         say(&format!("WARNING: the identity key of @{handle} CHANGED since you last saw it."));
@@ -694,7 +671,7 @@ async fn share<F: Fn(&str) -> Option<String>>(ctx: &Ctx<'_, F>, handle: &str, ro
         RoleArg::Writer => Role::Writer,
         RoleArg::Reader => Role::Reader,
     };
-    c.api.share(&open, &c.session.identity, &user.user.user_id, &keys, role).await?;
+    c.share(&open, handle, &user.user.user_id, &keys, role).await?;
     c.pins.set_user(&user.user.user_id, fpr);
     c.save()
 }
@@ -707,7 +684,7 @@ async fn events(c: &mut Client<'_>, project: &Id<ProjectKind>, limit: usize) -> 
     let mut events = Vec::new();
     let mut cursor = None;
     while events.len() < limit {
-        let page = c.api.audit(project, cursor).await?;
+        let page = c.audit(project, cursor).await?;
         events.extend(page.events);
         match page.next {
             Some(next) if cursor.is_none_or(|last| next < last) => cursor = Some(next),
@@ -723,7 +700,7 @@ async fn activity<F: Fn(&str) -> Option<String>>(ctx: &Ctx<'_, F>, limit: usize)
     let mut events = Vec::new();
     let mut next: Option<String> = None;
     while events.len() < limit {
-        let page = c.api.account_events(next.as_deref()).await?;
+        let page = c.account_events(next.as_deref()).await?;
         events.extend(page.events);
         if page.next.is_none() || page.next == next {
             break;
@@ -802,12 +779,7 @@ fn exec(command: &[String], pairs: &[(String, &str)], no_override: bool, mask: b
     }
 }
 
-async fn import<F: Fn(&str) -> Option<String>>(
-    ctx: &Ctx<'_, F>,
-    file: &Path,
-    format: Format,
-    overwrite: bool,
-) -> Result<()> {
+fn file_pairs(file: &Path, format: Format) -> Result<Vec<(String, String, Zeroizing<String>)>> {
     let text = files::read_optional(file)?.ok_or_else(|| Failure::new(5, format!("no file {}", file.display())))?;
     let text = Zeroizing::new(text);
     let pairs: Vec<(String, Zeroizing<String>)> = match format {
@@ -823,23 +795,98 @@ async fn import<F: Fn(&str) -> Option<String>>(
             .collect(),
         Format::Docker => return Err(Failure::new(2, "import supports env and json")),
     };
+    Ok(pairs.into_iter().map(|(k, v)| (String::new(), k, v)).collect())
+}
+
+/// What an import does with one name.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Outcome {
+    /// It exists, and the import does not overwrite.
+    Skipped,
+    Unchanged(u64),
+    Written(u64),
+}
+
+fn outcome(existing: &[Secret], name: &str, value: &str, overwrite: bool) -> Outcome {
+    let prev = existing.iter().find(|s| s.name.as_str() == name);
+    match prev.map(|s| (s.record.body.version, s.value.as_ref())) {
+        Some((_, Some(_))) if !overwrite => Outcome::Skipped,
+        Some((version, Some(old))) if old.as_str() == value => Outcome::Unchanged(version),
+        Some((version, _)) => Outcome::Written(version + 1),
+        None => Outcome::Written(1),
+    }
+}
+
+fn mapping(source: &str, name: &str, outcome: Outcome) -> String {
+    match outcome {
+        Outcome::Skipped => format!("{source} -> {name} skipped: it exists, use --overwrite\n"),
+        Outcome::Unchanged(v) => format!("{source} -> {name} v{v} unchanged\n"),
+        Outcome::Written(v) => format!("{source} -> {name} v{v}\n"),
+    }
+}
+
+async fn import<F: Fn(&str) -> Option<String>>(ctx: &Ctx<'_, F>, aws: &impl crate::aws::Aws) -> Result<()> {
+    let Command::Import { file, format, from, overwrite, rename, region, profile } = &ctx.cli.command else {
+        return Err(Failure::new(2, "not an import"));
+    };
+    let options = crate::aws::Options { region: region.as_deref(), profile: profile.as_deref() };
+    let (source, renames) = match from {
+        Some(from) => (Some(crate::aws::source(from)?), crate::aws::renames(rename)?),
+        None if !rename.is_empty() || region.is_some() || profile.is_some() => {
+            return Err(Failure::new(2, "--rename, --region and --profile need --from"));
+        }
+        None => (None, Vec::new()),
+    };
+    options.check()?;
+    let pairs = match file {
+        Some(file) if source.is_none() => file_pairs(file, *format)?,
+        _ => Vec::new(),
+    };
     let mut c = ctx.connect().await?;
     let open = c.open(&ctx.project_name()?).await?;
     let env = find_env(&open, &ctx.env_name()?)?;
     let existing = c.secrets(&open, &env).await?;
-    let mut changes = Vec::new();
-    let mut skipped = Vec::new();
-    for (k, v) in &pairs {
-        let old = existing.iter().find(|s| s.name.as_str() == k).and_then(|s| s.value.as_ref());
-        if old.is_some() && !overwrite {
-            skipped.push(k.as_str());
-        } else if old.map(|o| o.as_str()) != Some(v.as_str()) {
-            changes.push((k.as_str(), Some(v.as_str())));
+    let pairs = match source {
+        Some(source) => {
+            let mut items = crate::aws::read(aws, source, &options)?;
+            crate::aws::rename(&mut items, &renames)?;
+            items.into_iter().map(|i| (i.source, i.name, i.value)).collect()
         }
-    }
+        None => pairs,
+    };
+    let outcomes: Vec<Outcome> = pairs.iter().map(|(_, k, v)| outcome(&existing, k, v, *overwrite)).collect();
+    let changes: Vec<(&str, Option<&str>)> = pairs
+        .iter()
+        .zip(&outcomes)
+        .filter(|(_, o)| matches!(o, Outcome::Written(_)))
+        .map(|((_, k, v), _)| (k.as_str(), Some(v.as_str())))
+        .collect();
     if !changes.is_empty() {
         c.write(&open, &env, &existing, &changes).await?;
     }
+    if source.is_some() {
+        let lines: String = pairs.iter().zip(&outcomes).map(|((s, k, _), o)| mapping(s, k, *o)).collect();
+        if ctx.cli.json && !ctx.effects.dry() {
+            let row = |((s, k, _), o): (&(String, String, Zeroizing<String>), &Outcome)| match o {
+                Outcome::Skipped => serde_json::json!({ "source": s, "name": k, "version": null, "status": "skipped" }),
+                Outcome::Unchanged(v) => {
+                    serde_json::json!({ "source": s, "name": k, "version": v, "status": "unchanged" })
+                }
+                Outcome::Written(v) => serde_json::json!({ "source": s, "name": k, "version": v, "status": "written" }),
+            };
+            return print(&format!("{}\n", pairs.iter().zip(&outcomes).map(row).collect::<serde_json::Value>()));
+        }
+        if ctx.cli.json {
+            say(lines.trim_end());
+            return Ok(());
+        }
+        return print(&lines);
+    }
+    if ctx.effects.dry() {
+        return Ok(());
+    }
+    let skipped: Vec<&str> =
+        pairs.iter().zip(&outcomes).filter(|(_, o)| **o == Outcome::Skipped).map(|((_, k, _), _)| k.as_str()).collect();
     say(&format!("Imported {}.", changes.len()));
     if !skipped.is_empty() {
         say(&format!("Skipped (already set, use --overwrite): {}", skipped.join(", ")));
@@ -862,7 +909,7 @@ async fn init<F: Fn(&str) -> Option<String>>(ctx: &Ctx<'_, F>) -> Result<()> {
         ctx.confirm(&format!("Replace {PROJECT_FILE}?"))?;
     }
     let text = toml::to_string(&file).map_err(|_| Failure::new(1, "cannot write the project file"))?;
-    std::fs::write(path, text).map_err(|_| Failure::new(1, format!("cannot write {PROJECT_FILE}")))
+    ctx.effects.write(path, text.as_bytes(), false)
 }
 
 async fn secret_command<F: Fn(&str) -> Option<String>>(ctx: &Ctx<'_, F>) -> Result<u8> {
@@ -919,7 +966,7 @@ async fn secret_command<F: Fn(&str) -> Option<String>>(ctx: &Ctx<'_, F>) -> Resu
             let text =
                 Zeroizing::new(export::render(*format, &pairs, existing.as_ref().map(|t| t.as_str()), time.as_str())?);
             match out {
-                Some(path) => files::write_private(path, text.as_bytes())?,
+                Some(path) => ctx.effects.write(path, text.as_bytes(), true)?,
                 None => print(&text)?,
             }
         }
@@ -933,7 +980,7 @@ async fn secret_command<F: Fn(&str) -> Option<String>>(ctx: &Ctx<'_, F>) -> Resu
 
 async fn list_machines(c: &mut Client<'_>, open: &Open) -> Result<()> {
     let state = &open.project.state;
-    for m in secrets_client::machines(state, &c.api.machines(state.project()).await?) {
+    for m in secrets_client::machines(state, &c.machines(state.project()).await?) {
         let envs = m.grants.iter().map(|(e, access)| {
             let name = state.env(e).map_or("", |e| e.name.as_str());
             format!("{name} ({})", if *access == Access::Read { "read" } else { "read and write" })
@@ -951,7 +998,7 @@ async fn revoke_machine<F: Fn(&str) -> Option<String>>(
     machine: &String,
 ) -> Result<()> {
     let id = *open.project.state.project();
-    let all = secrets_client::machines(&open.project.state, &c.api.machines(&id).await?);
+    let all = secrets_client::machines(&open.project.state, &c.machines(&id).await?);
     let wanted = std::slice::from_ref(machine);
     let found = machines::find(wanted, &all)
         .map_err(|m| Failure::new(5, format!("no machine {m}, or several have this name: use the ID")))?;
@@ -966,7 +1013,8 @@ async fn revoke_machine<F: Fn(&str) -> Option<String>>(
     ctx.confirm(&format!("Revoke {} in {}, and rotate?", clean(&m.name), names.join(", ")))?;
     for env in &envs {
         let open = c.load(&id).await?;
-        c.rotate(&open, Trigger::RevokeGrant(&m.device, env)).await?;
+        let cause = vec![Change::RevokeMachine(format!("{} {}", clean(&m.name), crate::client::env_path(&open, env)))];
+        c.rotate(&open, Trigger::RevokeGrant(&m.device, env), cause).await?;
     }
     Ok(())
 }
@@ -976,9 +1024,10 @@ async fn owner_command<F: Fn(&str) -> Option<String>>(ctx: &Ctx<'_, F>) -> Resul
     let open = c.open(&ctx.project_name()?).await?;
     match &ctx.cli.command {
         Command::Unshare { handle, revoke, keep_machines } => {
-            let (user, _) = c.api.user(handle.trim_start_matches('@')).await?;
+            let handle = handle.trim_start_matches('@');
+            let (user, _) = c.user(handle).await?;
             let state = &open.project.state;
-            let named = if state.grants().is_empty() { Vec::new() } else { c.api.machines(state.project()).await? };
+            let named = if state.grants().is_empty() { Vec::new() } else { c.machines(state.project()).await? };
             let all = secrets_client::machines(state, &named);
             let ended = if *keep_machines {
                 Vec::new()
@@ -993,8 +1042,11 @@ async fn owner_command<F: Fn(&str) -> Option<String>>(ctx: &Ctx<'_, F>) -> Resul
                 1 => ", revoke 1 machine".into(),
                 n => format!(", revoke {n} machines"),
             };
-            ctx.confirm(&format!("Remove {handle}{too} and rotate every environment?"))?;
-            c.rotate(&open, Trigger::RemoveMember(&user.user.user_id, &ended)).await
+            ctx.confirm(&format!("Remove @{handle}{too} and rotate every environment?"))?;
+            let revoked =
+                all.iter().filter(|m| ended.contains(&m.device)).map(|m| Change::RevokeMachine(clean(&m.name)));
+            let cause = core::iter::once(Change::Unshare(handle.into())).chain(revoked).collect();
+            c.rotate(&open, Trigger::RemoveMember(&user.user.user_id, &ended), cause).await
         }
         Command::Rotate { all } => {
             let envs: Vec<Id<Env>> = if *all {
@@ -1004,18 +1056,18 @@ async fn owner_command<F: Fn(&str) -> Option<String>>(ctx: &Ctx<'_, F>) -> Resul
             };
             for env in envs {
                 let open = c.load(open.project.state.project()).await?;
-                c.rotate(&open, Trigger::Manual(&env)).await?;
+                c.rotate(&open, Trigger::Manual(&env), Vec::new()).await?;
             }
             Ok(())
         }
         Command::Machine(MachineCommand::Ls) => list_machines(&mut c, &open).await,
         Command::Machine(MachineCommand::Revoke { machine }) => revoke_machine(ctx, &mut c, &open, machine).await,
-        Command::Env(EnvCommand::Create { name }) => {
-            let env = c.api.create_env(&open, &c.session.identity, name).await?;
-            print(&format!("{env}\n"))
-        }
+        Command::Env(EnvCommand::Create { name }) => match c.create_env(&open, name).await? {
+            Some(env) => print(&format!("{env}\n")),
+            None => Ok(()),
+        },
         Command::Env(EnvCommand::Ls) => {
-            let pending = c.api.pending_rotations(open.project.state.project()).await?;
+            let pending = c.pending_rotations(open.project.state.project()).await?;
             let envs = || open.project.state.envs().iter().filter(|e| e.status != EnvStatus::Deleted);
             if ctx.cli.json {
                 let row = |e: &secrets_core::log::Environment| serde_json::json!({ "name": e.name, "id": e.id });
@@ -1056,7 +1108,7 @@ async fn own_device<F: Fn(&str) -> Option<String>>(ctx: &Ctx<'_, F>, device: &st
     if !matches!(c.session.identity, Identity::User { .. }) {
         return Ok(false);
     }
-    Ok(c.api.my_devices().await?.iter().any(|d| d.device_id.to_string() == device))
+    Ok(c.my_devices().await?.iter().any(|d| d.device_id.to_string() == device))
 }
 
 async fn revoke_own<F: Fn(&str) -> Option<String>>(ctx: &Ctx<'_, F>, device: &str) -> Result<()> {
@@ -1070,17 +1122,20 @@ async fn revoke_own<F: Fn(&str) -> Option<String>>(ctx: &Ctx<'_, F>, device: &st
         return Err(Failure::new(2, "this is the device you are using: use `secrets-chad logout`"));
     }
     ctx.confirm("Revoke this device and rotate every environment you own?")?;
-    let mut left = c.api.revoke_my_device(&device).await?;
+    let mut left = c.revoke_device(&device).await?;
     let mut done = Vec::new();
     for f in &left {
         let open = c.load(&f.project_id).await?;
         let Identity::User { id: me, .. } = &c.session.identity else { continue };
         if open.project.state.member(me).is_some_and(|m| m.role == Role::Owner) {
-            c.rotate(&open, Trigger::Manual(&f.env_id)).await?;
+            c.rotate(&open, Trigger::Manual(&f.env_id), Vec::new()).await?;
             done.push(*f);
         }
     }
     left.retain(|f| !done.contains(f));
+    if ctx.effects.dry() {
+        return Ok(());
+    }
     say(&format!("Device revoked, {} environments rotated.", done.len()));
     say("The device keeps a copy of your identity key. If you lost control of it, replace the key in the web app.");
     report_flagged(&left);
@@ -1089,7 +1144,7 @@ async fn revoke_own<F: Fn(&str) -> Option<String>>(ctx: &Ctx<'_, F>, device: &st
 
 /// An account from before the recovery keys of the account API has none: the person makes a new one in the web app.
 /// A recovery puts the account on hold for a while: the person sees it.
-async fn recovery_hint(api: &mut CliApi) {
+pub async fn recovery_hint(api: &mut CliApi) {
     let Ok(status) = api.recovery_status().await else { return };
     if !status.has_key {
         say(
@@ -1107,7 +1162,7 @@ async fn recovery_hint(api: &mut CliApi) {
 async fn whoami<F: Fn(&str) -> Option<String>>(ctx: &Ctx<'_, F>) -> Result<()> {
     let mut c = ctx.connect().await?;
     if matches!(c.session.identity, Identity::User { .. }) {
-        recovery_hint(&mut c.api).await;
+        c.recovery_hint().await;
     }
     let who = match &c.session.identity {
         Identity::User { id, .. } => format!("user {id}"),
@@ -1116,7 +1171,7 @@ async fn whoami<F: Fn(&str) -> Option<String>>(ctx: &Ctx<'_, F>) -> Result<()> {
     let fpr = c.session.identity.keys().public().fingerprint();
     print(&format!(
         "server {}\n{who}\ndevice {} ({})\nfingerprint {fpr}\n",
-        c.api.issuer(),
+        c.issuer(),
         c.session.device,
         c.session.device_name
     ))
@@ -1129,49 +1184,97 @@ async fn create_project<F: Fn(&str) -> Option<String>>(ctx: &Ctx<'_, F>, name: &
         (None, env) => (name, env.unwrap_or("default")),
     };
     let mut c = ctx.connect().await?;
-    let new = c.api.create_project(&c.session.identity, name, env).await?;
-    print(&format!("{}\t{}\n", new.id, new.env))
+    match c.create_project(name, env).await? {
+        Some(new) => print(&format!("{}\t{}\n", new.id, new.env)),
+        None => Ok(()),
+    }
+}
+
+async fn logout<F: Fn(&str) -> Option<String>>(ctx: &Ctx<'_, F>, local: bool) -> Result<()> {
+    if !local {
+        let mut c = ctx.connect().await?;
+        if !matches!(c.session.identity, Identity::User { .. }) {
+            return Err(Failure::new(2, "a machine device is revoked by an owner: use --local here"));
+        }
+        ctx.confirm("Revoke this device? Writes stop in your projects until an owner rotates their keys.")?;
+        let mut flagged = Vec::new();
+        for project_id in c.project_ids().await? {
+            let open = c.load(&project_id).await?;
+            let live = open.project.state.envs().iter().filter(|e| e.status != EnvStatus::Deleted);
+            flagged.extend(live.map(|e| EnvRefDto { project_id, env_id: e.id }));
+        }
+        let device = c.session.device;
+        c.revoke_device(&device).await?;
+        if !ctx.effects.dry() {
+            report_flagged(&flagged);
+        }
+    }
+    let host = ctx.host()?;
+    let mut config = ctx.store.config()?;
+    if let Some(entry) = config.hosts.remove(&host) {
+        if config.default_host == host {
+            config.default_host.clear();
+        }
+        ctx.store.remove_device(&entry.device)?;
+        ctx.store.save_config(&config)?;
+    }
+    if local && !ctx.effects.dry() {
+        say("Local keys deleted. The server still trusts this device until it is revoked.");
+    }
+    Ok(())
+}
+
+fn default_host<F: Fn(&str) -> Option<String>>(ctx: &Ctx<'_, F>, host: Option<&str>) -> Result<()> {
+    let mut config = ctx.store.config()?;
+    let Some(host) = host else {
+        if config.default_host.is_empty() {
+            return Err(Failure::new(3, "no default host: `secrets-chad default-host HOST` sets one"));
+        }
+        return print(&format!("{}\n", config.default_host));
+    };
+    if !config.hosts.contains_key(host) {
+        return Err(Failure::new(
+            3,
+            format!("this computer is not logged in to {host}: run `secrets-chad login --host {host}` first"),
+        ));
+    }
+    if ctx.effects.allow([Change::DefaultHost(host.into())]) {
+        config.default_host = host.into();
+        ctx.store.save_config(&config)?;
+    }
+    Ok(())
 }
 
 pub async fn run<F: Fn(&str) -> Option<String>>(cli: Cli, env: &F) -> Result<u8> {
+    let mode = if cli.dry_run { effects::dry_run(&cli.command) } else { DryRun::Reads };
+    if let DryRun::Refuses(why) = mode {
+        return Err(Failure::new(2, format!("--dry-run cannot simulate this command: {why}")));
+    }
+    let effects = Effects::new(mode == DryRun::Plans);
     let cwd = std::env::current_dir().map_err(|_| Failure::new(1, "cannot read the current directory"))?;
-    let ctx = Ctx { store: Store::new(env)?, file: files::project_file(&cwd)?, cli: &cli, env };
+    let ctx =
+        Ctx { store: Store::new(env, &effects)?, file: files::project_file(&cwd)?, cli: &cli, env, effects: &effects };
+    let code = execute(&ctx).await?;
+    if effects.dry() {
+        print(&effects::render(&effects.planned(), cli.json))?;
+    }
+    Ok(code)
+}
+
+async fn execute<F: Fn(&str) -> Option<String>>(ctx: &Ctx<'_, F>) -> Result<u8> {
+    let cli = ctx.cli;
     match &cli.command {
-        Command::Login { name, no_browser } => login(&ctx, name.as_deref(), *no_browser).await?,
-        Command::Logout { local } => {
-            if !*local {
-                let mut c = ctx.connect().await?;
-                if !matches!(c.session.identity, Identity::User { .. }) {
-                    return Err(Failure::new(2, "a machine device is revoked by an owner: use --local here"));
-                }
-                ctx.confirm("Revoke this device? Writes stop in your projects until an owner rotates their keys.")?;
-                let mut flagged = Vec::new();
-                for project_id in c.api.project_ids().await? {
-                    let open = c.load(&project_id).await?;
-                    let live = open.project.state.envs().iter().filter(|e| e.status != EnvStatus::Deleted);
-                    flagged.extend(live.map(|e| EnvRefDto { project_id, env_id: e.id }));
-                }
-                c.api.revoke_my_device(&c.session.device).await?;
-                report_flagged(&flagged);
-            }
-            let host = ctx.host()?;
-            let mut config = ctx.store.config()?;
-            if let Some(entry) = config.hosts.remove(&host) {
-                ctx.store.remove_device(&entry.device)?;
-                ctx.store.save_config(&config)?;
-            }
-            if *local {
-                say("Local keys deleted. The server still trusts this device until it is revoked.");
-            }
-        }
-        Command::Whoami => whoami(&ctx).await?,
-        Command::Activity { limit } => activity(&ctx, *limit).await?,
-        Command::Init => init(&ctx).await?,
-        Command::Project(ProjectCommand::Create { name }) => create_project(&ctx, name).await?,
+        Command::Login { name, no_browser } => login(ctx, name.as_deref(), *no_browser).await?,
+        Command::Logout { local } => logout(ctx, *local).await?,
+        Command::Whoami => whoami(ctx).await?,
+        Command::DefaultHost { host } => default_host(ctx, host.as_deref())?,
+        Command::Activity { limit } => activity(ctx, *limit).await?,
+        Command::Init => init(ctx).await?,
+        Command::Project(ProjectCommand::Create { name }) => create_project(ctx, name).await?,
         Command::Project(ProjectCommand::Ls) => {
             let mut c = ctx.connect().await?;
             let mut rows = Vec::new();
-            for id in c.api.project_ids().await? {
+            for id in c.project_ids().await? {
                 let open = c.load(&id).await?;
                 rows.push((open.project.state.name().to_owned(), id));
             }
@@ -1184,18 +1287,18 @@ pub async fn run<F: Fn(&str) -> Option<String>>(cli: Cli, env: &F) -> Result<u8>
                 }
             }
         }
-        Command::Share { handle, role } => share(&ctx, handle, *role).await?,
-        Command::Approve { user_code } => approve(&ctx, user_code).await?,
+        Command::Share { handle, role } => share(ctx, handle, *role).await?,
+        Command::Approve { user_code } => approve(ctx, user_code).await?,
         Command::Agent | Command::Docs { .. } => print(&crate::docs::reference(&cli.command)?)?,
         Command::Generate { name, kind, options, overwrite } => {
-            generate(&ctx, name, kind.0, &options.get(), *overwrite).await?;
+            generate(ctx, name, kind.0, &options.get(), *overwrite).await?;
         }
-        Command::Request { names, no_wait, timeout } => request(&ctx, names, *no_wait, *timeout).await?,
-        Command::Check { names } => return check(&ctx, names).await,
+        Command::Request { names, no_wait, timeout } => request(ctx, names, *no_wait, *timeout).await?,
+        Command::Check { names } => return check(ctx, names).await,
         Command::Device(DeviceCommand::Ls) => {
             let mut c = ctx.connect().await?;
             let here = c.session.device;
-            for d in c.api.my_devices().await? {
+            for d in c.my_devices().await? {
                 let name: String = d.device_name.chars().filter(|ch| !ch.is_control()).collect();
                 let note = if d.revoked {
                     "\trevoked"
@@ -1207,20 +1310,20 @@ pub async fn run<F: Fn(&str) -> Option<String>>(cli: Cli, env: &F) -> Result<u8>
                 print(&format!("{}\t{name}\t{}{note}\n", d.device_id, d.fingerprint))?;
             }
         }
-        Command::Device(DeviceCommand::Revoke { device }) => revoke_own(&ctx, device).await?,
+        Command::Device(DeviceCommand::Revoke { device }) => revoke_own(ctx, device).await?,
         Command::Machine(MachineCommand::Create { name, access, no_browser, out, github, github_env }) => {
-            let keep = keep(&ctx, out.as_deref(), github.as_deref(), github_env.as_deref())?;
-            create_machine(&ctx, name, *access, *no_browser, keep).await?;
+            let keep = keep(ctx, out.as_deref(), github.as_deref(), github_env.as_deref())?;
+            create_machine(ctx, name, *access, *no_browser, keep).await?;
         }
-        Command::Doctor => return doctor(&ctx).await,
-        Command::Import { file, format, overwrite } => import(&ctx, file, *format, *overwrite).await?,
+        Command::Doctor => return doctor(ctx).await,
+        Command::Import { .. } => import(ctx, &SystemAws).await?,
         Command::Ls
         | Command::Get { .. }
         | Command::Set { .. }
         | Command::Rm { .. }
         | Command::Export { .. }
         | Command::Run { .. } => {
-            return secret_command(&ctx).await;
+            return secret_command(ctx).await;
         }
         Command::Unshare { .. }
         | Command::Rotate { .. }
@@ -1228,8 +1331,27 @@ pub async fn run<F: Fn(&str) -> Option<String>>(cli: Cli, env: &F) -> Result<u8>
         | Command::Env(_)
         | Command::Audit { .. }
         | Command::Verify => {
-            owner_command(&ctx).await?;
+            owner_command(ctx).await?;
         }
     }
     Ok(0)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn enter_takes_the_hosted_service() {
+        assert_eq!(answered_host("\n"), HOSTED);
+        assert_eq!(answered_host("  secrets.example.com \n"), "secrets.example.com");
+    }
+
+    #[test]
+    fn the_first_use_names_three_choices() {
+        let text = first_use();
+        for want in ["login --host secretschad.com", "login --host <host>", "secrets-server setup", SELF_HOST] {
+            assert!(text.contains(want), "{want}");
+        }
+    }
 }

@@ -21,9 +21,12 @@ pub struct Cli {
     /// Answer yes to every question
     #[arg(long, global = true)]
     pub yes: bool,
-    /// JSON output, for ls, check, project ls and env ls
+    /// JSON output, for ls, check, project ls, env ls and --dry-run plans
     #[arg(long, global = true)]
     pub json: bool,
+    /// Check everything and print the changes, without making them
+    #[arg(long, global = true)]
+    pub dry_run: bool,
     #[command(subcommand)]
     pub command: Command,
 }
@@ -97,6 +100,8 @@ pub enum Command {
     },
     /// Show who is logged in
     Whoami,
+    /// Print the default host, or set it to a host that this computer is logged in to
+    DefaultHost { host: Option<String> },
     /// Show logins, device and passkey changes of your account
     Activity {
         #[arg(long, default_value_t = 50)]
@@ -153,13 +158,26 @@ pub enum Command {
     },
     /// Delete a secret
     Rm { name: String },
-    /// Write all keys of a file
+    /// Write all keys of a file, or the secrets of AWS Secrets Manager
     Import {
-        file: PathBuf,
+        #[arg(required_unless_present = "from", conflicts_with = "from")]
+        file: Option<PathBuf>,
         #[arg(long, default_value = "env")]
         format: Format,
+        /// aws:NAME for one secret, aws:PREFIX/* for every secret with this prefix. Needs the aws CLI
+        #[arg(long, value_name = "SOURCE")]
+        from: Option<String>,
         #[arg(long)]
         overwrite: bool,
+        /// Store the secret that would be OLD as NEW
+        #[arg(long, value_name = "OLD=NEW")]
+        rename: Vec<String>,
+        /// For aws
+        #[arg(long)]
+        region: Option<String>,
+        /// For aws
+        #[arg(long)]
+        profile: Option<String>,
     },
     /// Write secrets to stdout or a file
     Export {

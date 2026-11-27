@@ -22,6 +22,15 @@ secrets-chad request DATABASE_URL STRIPE_KEY     # prints a link; a person enter
 secrets-chad run -- npm test
 ```
 
+Before a change, the agent runs it with `--dry-run` and shows a large plan to the person:
+
+```sh
+secrets-chad --dry-run import .env               # create DATABASE_URL, replace SESSION_KEY v3 -> v4
+```
+
+Without a host, commands exit 3 and name the choices; a person logs in. To move secrets from AWS Secrets Manager, see
+[migrate](migrate.md).
+
 The masking prevents accidents; an agent that wants to can transform a value to get around it. The real boundary is
 access: give the agent's machine a device with read access to one environment ([machines](machines.md)).
 
