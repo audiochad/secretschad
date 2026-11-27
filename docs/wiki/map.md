@@ -61,7 +61,7 @@ flowchart TB
 | `secrets-core` | shared | All cryptography, encodings, IDs, records, the project log and its validation. `no_std` with `alloc`, no I/O |
 | `secrets-api` | shared | The JSON request and response types of the HTTP API |
 | `secrets-client` | client | Everything a client checks and plans: discovery, login, pins, log verification, keys, records, changes. Generic over `Http`, `Clock` and `Draws`; runs on auth-chad's client |
-| `secrets-cli` | client | The `secrets-chad` binary: commands, export and run, files, GitHub, agent mode |
+| `secrets-cli` | client | The `secrets-chad` binary: commands, export and run, the sidecar (`serve`), files, GitHub, agent mode |
 | `secrets-web` | client | The web app (Leptos, client-side rendered, wasm) |
 | `secrets-server-app` | server | Use cases (`App`), policy functions, and the ports they need (`Store`, `Random`, `AuditBuffer`). No I/O |
 | `secrets-server-http` | server | The axum routes, auth-chad's account API at `/v1/auth` with this application's hooks (`Rules`), errors, limits, the request log, the web bundle of `serve_web_bundle` |

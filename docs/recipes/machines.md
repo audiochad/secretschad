@@ -11,7 +11,8 @@ secrets-chad machine create worker -e shop/prod --access read-write --out worker
 secrets-chad machine create box1 --out box1.key                         # the approver chooses the environments
 ```
 
-Copy the key file to the machine (mode `0600`), and point `SECRETS_DEVICE` at its content, or keep it as the device file.
+Copy the key file to the machine (mode `0600`). Point `SECRETS_DEVICE_FILE` at the file, or give its content in
+`SECRETS_DEVICE`.
 Then, on the machine:
 
 ```sh
@@ -29,6 +30,7 @@ secrets-chad -e shop/prod machine revoke web1    # removes the grant and rotates
 - With IDs (from `.secrets.toml`), `machine create` needs no login on the computer that runs it.
 - A machine keeps its grants when the person who approved it leaves; see [members and rotation](sharing.md).
 - How a program on the machine reads secrets, picks up a rotated value, and parses lists and JSON values:
-  [fetch at run time](runtime.md).
+  [fetch at run time](runtime.md). Several programs on one host can share one machine key through the sidecar:
+  [run the sidecar](sidecar.md).
 
 Wiki: [Machine device](../wiki/flows.md#machine-device). Spec: [§7.4](../spec.md#74-cli-and-machines-device-authorization-grant-rfc-8628).

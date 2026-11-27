@@ -230,6 +230,18 @@ pub enum Command {
         #[arg(trailing_var_arg = true, required = true, allow_hyphen_values = true)]
         command: Vec<String>,
     },
+    /// Serve the secrets of one environment to programs on this host, over a Unix socket
+    Serve {
+        /// The socket to create. Its directory must exist
+        #[arg(long, value_name = "PATH")]
+        socket: PathBuf,
+        /// Seconds before a request fetches the secrets again: 5 to 3600
+        #[arg(long, value_name = "SECONDS", default_value_t = 30, value_parser = clap::value_parser!(u64).range(5..=3600))]
+        ttl: u64,
+        /// Let the members of this group connect: a name or a numeric ID. The socket gets mode 0660
+        #[arg(long, value_name = "GROUP")]
+        group: Option<String>,
+    },
     /// Add a member to the project
     Share {
         handle: String,

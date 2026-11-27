@@ -118,6 +118,7 @@ fn same_person(sig_pub: &[u8; 32], enc_pub: &[u8; 32], shown_elsewhere: &str) ->
 | **User device** | A CLI login that acts as its user and holds the user's identity key | `DeviceOwner::User` |
 | **Machine device** | A device with grants on specific environments only, for servers, CI and agents | `DeviceOwner::Machine` |
 | **Grant** | Permission for a machine device to `read` or `read-write` one environment | `device_grant`, `Access` |
+| **Sidecar** | `secrets-chad serve`: a local process that holds a machine key and gives the values of one environment to programs on the host over a Unix socket, with a cache of one TTL | `serve.rs`, `sidecar.rs` |
 | **Project log** | The hash-chained, owner-signed entries that define a project's access | `SignedEntry`, `ProjectState` |
 | **Log head** | The sequence number and hash of the newest verified entry | `Head` |
 | **Identity key** | A user's long-term Ed25519 and X25519 key pair | `PublicKeys` |
