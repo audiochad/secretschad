@@ -43,9 +43,12 @@ secrets-chad generate JWT_SECRET --kind signing  # 64 random bytes for HS256
 secrets-chad generate DATABASE_URL --kind url --url postgres://app@db.example.com/app
 secrets-chad generate JWT_KEY --kind ed25519     # JWT_KEY and JWT_KEY_PUBLIC
 printf %s "$VALUE" | secrets-chad set DATABASE_URL
+printf 'a.example.com\nb.example.com\n' | secrets-chad set ALLOWED_HOSTS --list   # a list: ["a.example.com","b.example.com"]
+secrets-chad set SERVICE_CONFIG --json < config.json                            # a JSON value, checked before it is stored
 secrets-chad import .env                         # every key of a file, in one request
 secrets-chad check                               # exit 1 if a required name is missing
-secrets-chad ls
+secrets-chad ls                                  # names, versions, times and types
+secrets-chad get SERVICE_CONFIG --json           # {"name":…,"type":"json","value":{…}}
 secrets-chad run -- ./server                     # values in this one process's environment
 secrets-chad export --format env --out .env --merge
 ```
@@ -54,6 +57,11 @@ secrets-chad export --format env --out .env --merge
 secret.
 
 `set NAME=VALUE` is refused: a value in a command line ends up in shell history and in `ps`.
+
+Each secret has a type: `string` (the default), `list` or `json`. The program gets every type as text in its
+environment; [fetch at run time](runtime.md) shows how to parse a list or a JSON value. `--list` refuses an empty
+line, and `--json` refuses text that is not JSON or nests deeper than 32 levels. The web app has a type picker in the
+editor.
 
 ## See changes before you make them
 

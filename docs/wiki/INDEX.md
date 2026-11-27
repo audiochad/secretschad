@@ -10,7 +10,7 @@ all of them. Exact rules are in `docs/spec.md`; task commands are in `docs/recip
 - [flows.md](flows.md): requests, signup, login, device and machine approval, GitHub Actions, sharing, secrets, removal, revocation, recovery, known gaps. Terms: DPoP, user code, device grant, integrity error, hold.
 - [interfaces.md](interfaces.md): traits: Ports, Store, Health, KeyStore, ProjectStore, ProfileStore, AuditStore, Random, AuditBuffer, Fail, LogSink, Clock, KeyDirectory, IdKind, Http, Draws, Gh, Opener; auth-chad hooks in Rules.
 - [operation.md](operation.md): deployment, origins, configuration, storage and backups, limits, logging, hardening, why one process. Terms: web origin, API origin, admin listener, server.toml.
-- [recipes.md](recipes.md): the task index, common commands, exit codes.
+- [recipes.md](recipes.md): the task index, common commands, exit codes. Run-time access, lists and JSON values: `../recipes/runtime.md`.
 - [../decisions/README.md](../decisions/README.md): decisions and their reasons.
 - [../spec.md](../spec.md): the normative spec.
 

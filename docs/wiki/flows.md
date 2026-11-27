@@ -162,12 +162,13 @@ unreadable to B.
 
 ## Write and read a secret
 
-1. The writer's client derives the subkeys of the current epoch, encrypts the name and the value, and signs the record
+1. The writer's client checks the value against its type (`string`, `list` or `json`), derives the subkeys of the
+   current epoch, encrypts the name and the value (the type selects the domain of the value AAD), and signs the record
    with the log head it verified.
 2. The server checks the signature, the writer's role, the version (latest + 1) and the name lookup hash, and writes an
    audit row.
 3. A reader's client checks the signature, the writer's role at `log_seq`, the chain hash and the version, then
-   decrypts and compares the name lookup hash.
+   decrypts, compares the name lookup hash, and gets the type from the AAD domain that opens the value.
 
 ```rust
 use secrets_core::keys::PublicKeys;
