@@ -1,10 +1,12 @@
 mod adapters;
 mod agent;
 mod args;
+mod client;
 mod commands;
 mod docs;
 mod doctor;
 mod dotenv;
+mod effects;
 mod error;
 mod export;
 mod files;

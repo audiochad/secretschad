@@ -212,7 +212,7 @@ fn sharing_and_roles() {
     w.ok(&jane, &with(&["share", "@bob", "--role", "reader", "--yes"]), "");
     assert_eq!(w.ok(&bob, &with(&["get", "A"]), ""), "1");
     assert_eq!(w.code(&bob, &with(&["set", "A"]), "2"), 4);
-    assert_eq!(w.code(&bob, &with(&["env", "create", "x"]), ""), 1);
+    assert_eq!(w.code(&bob, &with(&["env", "create", "x"]), ""), 4);
     w.ok(&jane, &with(&["unshare", "@bob", "--yes"]), "");
     assert_eq!(w.code(&bob, &with(&["get", "A"]), ""), 5);
     assert_eq!(w.ok(&jane, &with(&["get", "A"]), ""), "1");
@@ -625,4 +625,182 @@ fn a_user_without_a_recovery_key_is_told_to_make_one() {
     let told = String::from_utf8(out.stderr).unwrap();
     assert!(told.contains("no recovery key") && told.contains("web app"), "{told}");
     assert!(String::from_utf8(out.stdout).unwrap().contains("fingerprint"));
+}
+
+struct TestNet(ureq::Agent);
+
+impl secrets_client::Http for TestNet {
+    fn send(
+        &self,
+        r: secrets_client::Request,
+    ) -> impl std::future::Future<Output = Result<secrets_client::Response, auth_chad_client::Error>> {
+        let mut builder = ureq::http::Request::builder().method(r.method).uri(&r.url);
+        for (k, v) in &r.headers {
+            builder = builder.header(*k, v);
+        }
+        let mut res = self.0.run(builder.body(r.body).unwrap()).unwrap();
+        let status = res.status().as_u16();
+        let dpop_nonce = res.headers().get("dpop-nonce").map(|v| v.to_str().unwrap().to_owned());
+        let body = res.body_mut().read_to_vec().unwrap();
+        std::future::ready(Ok(secrets_client::Response { status, dpop_nonce, body }))
+    }
+}
+
+impl secrets_client::Clock for Real {
+    fn now(&self) -> auth_chad_core::UnixTime {
+        auth_chad_core::UnixTime(Clock::now(self).0)
+    }
+}
+
+#[derive(Clone)]
+struct TestDraws;
+
+impl secrets_client::Draws for TestDraws {
+    fn fill(&mut self, _: &'static str, buf: &mut [u8]) {
+        getrandom::fill(buf).unwrap();
+    }
+}
+
+/// A machine with read access to `project/env`, granted by `owner`. The server has no name for it: its name is its ID.
+fn granted_machine(w: &World, owner: &str, project: &str, env: &str) -> String {
+    use secrets_client::plan::{Owner, grant_device};
+    use secrets_server_app::AccessChange;
+    let credential = DeviceCredential::decode(owner).unwrap();
+    let agent: ureq::Agent = ureq::Agent::config_builder().http_status_as_error(false).build().into();
+    let key = credential.copy_signing_key();
+    let mut api = secrets_client::Api::new(TestNet(agent), Real, TestDraws, credential.issuer.clone(), &key);
+    let machine = KeyPair::generate(&mut SeqRng(201));
+    let device: Id<Device> = Id::from_bytes([201; 16]);
+    let project = Id::parse(project).unwrap();
+    secrets_store_tests::block_on(async {
+        let session = api.open_session(&credential).await.unwrap();
+        let ws = api.open(&project, &session.identity, &mut secrets_client::Pins::default()).await.unwrap();
+        let envs = [(Id::parse(env).unwrap(), secrets_core::log::Access::Read)];
+        let owner = Owner::of(&session.identity).unwrap();
+        let req = grant_device(&mut api.rng(), &api.clock(), owner, ws.parts(), &device, &machine.public(), &envs);
+        let req = req.unwrap();
+        let wraps: Vec<secrets_server_app::Wrap> = req
+            .wraps
+            .iter()
+            .map(|w| secrets_server_app::Wrap {
+                env: w.env_id,
+                epoch: w.epoch,
+                recipient: secrets_server_app::Principal::Device(device),
+                sealed: w.sealed,
+            })
+            .collect();
+        w.store.put_keys(&machine.public()).await.unwrap();
+        let access = [AccessChange { principal: secrets_server_app::Principal::Device(device), visible: true }];
+        let at = ws.project.state.head().seq;
+        let commit = Commit { entries: &req.entries, wraps: &wraps, access: &access, ..Commit::new(&project, at) };
+        w.store.commit(Batch { projects: &[commit], ..Batch::default() }).await.unwrap();
+    });
+    device.to_string()
+}
+
+impl World {
+    /// What the server holds for `device`, and the files in the folder.
+    fn snapshot(&self, device: &str) -> String {
+        let mut text = String::new();
+        for args in [
+            &["project", "ls", "--json"][..],
+            &["env", "ls", "-p", "shop"],
+            &["ls", "--json", "-e", "shop/production"],
+            &["verify", "-p", "shop"],
+            &["device", "ls"],
+            &["machine", "ls", "-p", "shop"],
+        ] {
+            text += &self.ok(device, args, "");
+        }
+        let mut names: Vec<String> = std::fs::read_dir(&self.dir)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .filter(|n| !n.starts_with("config-") && n != "enroll")
+            .collect();
+        names.sort();
+        text += &names.join("\n");
+        text + &std::fs::read_to_string(self.dir.join(".secrets.toml")).unwrap_or_default()
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn a_dry_run_checks_everything_and_changes_nothing() {
+    let w = world("dry-run");
+    let (jane, bob) = (w.device_for(1, "jane"), w.device_for(2, "bob"));
+    w.device_for(3, "carol");
+    let phone = w.second_device(1, 60);
+    let created = w.ok(&jane, &["project", "create", "shop/production"], "");
+    let (project, env) = created.trim().split_once('\t').unwrap();
+    w.ok(&jane, &["init", "-e", "shop/production"], "");
+    w.ok(&jane, &["set", "A"], "value-1");
+    w.ok(&jane, &["set", "B"], "value-2");
+    w.ok(&jane, &["share", "@bob", "--role", "reader", "--yes"], "");
+    let machine = granted_machine(&w, &jane, project, env);
+    std::fs::write(w.dir.join("in.env"), "A=value-3\nC=value-4\n").unwrap();
+    let before = w.snapshot(&jane);
+    let jane_id = DeviceCredential::decode(&jane).unwrap().device.to_string();
+    let phone_id = DeviceCredential::decode(&phone).unwrap().device.to_string();
+    let values = ["value-1", "value-2", "value-3", "value-4", "value-5"];
+    let dry = |device: &str, args: &[&str], stdin: &str| {
+        let out = w.run(device, &[&["--dry-run"], args].concat(), stdin);
+        let all = format!("{}{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
+        assert!(out.status.success(), "{args:?}: {all}");
+        assert!(!values.iter().any(|v| all.contains(v)), "{args:?}: {all}");
+        String::from_utf8(out.stdout).unwrap()
+    };
+    let rotate = "rotate shop/production\n";
+    for (args, stdin, want) in [
+        (&["set", "A"][..], "value-5", "replace A v1 -> v2\n".to_owned()),
+        (&["set", "NEW"], "value-5", "create NEW\n".into()),
+        (&["rm", "B"], "", "delete B\n".into()),
+        (&["generate", "TOKEN"], "", "create TOKEN\n".into()),
+        (&["generate", "SIGNER", "--kind", "ed25519"], "", "create SIGNER\ncreate SIGNER_PUBLIC\n".into()),
+        (&["generate", "A", "--overwrite"], "", "replace A v1 -> v2\n".into()),
+        (&["import", "in.env"], "", "create C\n".into()),
+        (&["import", "in.env", "--overwrite"], "", "replace A v1 -> v2\ncreate C\n".into()),
+        (&["export", "--format", "env", "--out", "out.env"], "", "write out.env\n".into()),
+        (&["init", "-e", "shop/production"], "", "write .secrets.toml\n".into()),
+        (&["project", "create", "blog/dev"], "", "create project blog\ncreate env blog/dev\n".into()),
+        (&["env", "create", "staging"], "", "create env shop/staging\n".into()),
+        (&["share", "@carol", "--role", "writer"], "", "share @carol writer\n".into()),
+        (&["unshare", "@bob"], "", format!("unshare @bob\n{rotate}")),
+        (&["rotate"], "", rotate.into()),
+        (&["rotate", "--all"], "", rotate.into()),
+        (&["machine", "revoke", &machine], "", format!("revoke machine {machine} shop/production\n{rotate}")),
+        (&["device", "revoke", &phone_id], "", format!("revoke device {phone_id}\n{rotate}")),
+        (&["logout"], "", format!("revoke device {jane_id}\n")),
+        (&["logout", "--local"], "", "nothing to change\n".into()),
+    ] {
+        assert_eq!(dry(&jane, args, stdin), want, "{args:?}");
+    }
+    let json: serde_json::Value = serde_json::from_str(&dry(&jane, &["--json", "set", "A"], "value-5")).unwrap();
+    let change = serde_json::json!({ "action": "replace", "target": "A", "from": 1, "to": 2 });
+    assert_eq!(json, serde_json::json!({ "dry_run": true, "changes": [change] }));
+    let json: serde_json::Value = serde_json::from_str(&dry(&jane, &["--json", "rotate"], "")).unwrap();
+    assert_eq!(json["changes"][0], serde_json::json!({ "action": "rotate", "target": "shop/production" }));
+    assert_eq!(dry(&jane, &["ls", "--json"], ""), w.ok(&jane, &["ls", "--json"], ""), "a read runs as usual");
+    assert_eq!(dry(&jane, &["check", "A", "B"], ""), "ok\tA\nok\tB\n");
+    assert_eq!(w.snapshot(&jane), before, "nothing changed");
+    assert!(!w.dir.join("out.env").exists());
+
+    let failing = |device: &str, args: &[&str]| w.code(device, &[&["--dry-run"], args].concat(), "value-5");
+    assert_eq!(failing(&jane, &["generate", "A"]), 2, "it exists");
+    assert_eq!(failing(&jane, &["generate", "X", "--kind", "key", "--length", "16"]), 2);
+    assert_eq!(failing(&jane, &["rm", "NOPE"]), 5);
+    assert_eq!(failing(&jane, &["set", "A", "-e", "shop/nope"]), 5);
+    assert_eq!(failing(&jane, &["share", "@nobody", "--role", "reader"]), 5);
+    assert_eq!(failing(&jane, &["machine", "revoke", "nope"]), 5);
+    assert_eq!(failing(&bob, &["set", "A"]), 4);
+    assert_eq!(failing(&bob, &["rotate"]), 4);
+    assert_eq!(failing(&bob, &["env", "create", "x"]), 4);
+    assert_eq!(failing("", &["set", "A"]), 3);
+    for args in
+        [&["login"][..], &["machine", "create", "m", "--out", "m.key"], &["request", "A"], &["run", "--", "true"]]
+    {
+        let out = w.run(&jane, &[&["--dry-run"], args].concat(), "");
+        let text = String::from_utf8(out.stderr).unwrap();
+        assert!(out.status.code() == Some(2) && text.contains("--dry-run cannot simulate"), "{args:?}: {text}");
+    }
+    assert_eq!(w.snapshot(&jane), before, "nothing changed");
 }
