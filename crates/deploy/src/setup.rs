@@ -433,13 +433,21 @@ mod tests {
         assert!(file(&files(&o), "Caddyfile").contains("reverse_proxy [::1]:9000 {"));
     }
 
-    #[test]
-    fn worker_matches_the_recipe() {
+    fn fenced(lang: &str) -> String {
         let recipe = include_str!("../../../docs/recipes/self-host.md");
-        let (head, rest) = recipe.split_once("```js\n").unwrap();
+        let (head, rest) = recipe.split_once(&format!("```{lang}\n")).unwrap();
         let indent = head.len() - head.trim_end_matches(' ').len();
         let (block, _) = rest.split_once("```").unwrap();
-        let code: String = block.lines().flat_map(|l| [l.get(indent..).unwrap_or_default(), "\n"]).collect();
-        assert_eq!(code.trim_end(), WORKER.trim_end());
+        block.lines().flat_map(|l| [l.get(indent..).unwrap_or_default(), "\n"]).collect()
+    }
+
+    #[test]
+    fn worker_matches_the_recipe() {
+        assert_eq!(fenced("js").trim_end(), WORKER.trim_end());
+    }
+
+    #[test]
+    fn dockerfile_matches_the_recipe() {
+        assert_eq!(fenced("dockerfile").trim_end(), include_str!("../assets/Dockerfile").trim_end());
     }
 }

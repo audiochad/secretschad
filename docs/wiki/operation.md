@@ -1,7 +1,7 @@
 # Operation
 
 > **Summary:** how to deploy and run a secretschad server: the three origins, the three deployments, configuration, storage and backups, limits, logging, hardening, and the capacity of one process.\
-> **Key terms:** web origin, API origin, admin origin, edge proxy, discovery, server.toml, SQLite, PostgreSQL, backup, request log, one process per database.\
+> **Key terms:** web origin, API origin, admin origin, edge proxy, discovery, setup, server.toml, serve_web_bundle, SQLite, PostgreSQL, backup, request log, one process per database.\
 > **Related:** [Self-host recipe](../recipes/self-host.md) · [Data](data.md) · [Spec §14](../spec.md#14-server-operation)
 
 A secretschad deployment is one `secrets-server` process, one database (SQLite or PostgreSQL), and a static web app. The
@@ -65,8 +65,26 @@ and a sandbox policy. A compromised server then has no way to run code on the we
 
 The server single origin suits a server for yourself or a small team that trusts the operator. In it, the server
 machine also controls the web app's origin, so a compromised server can serve a page there and read what the web app
-stored in the browser. The steps for all three are in the [self-host recipe](../recipes/self-host.md); the reasons are
-in [decision 002](../decisions/002-deployments.md).
+stored in the browser. `secrets-server setup` writes the files of each deployment, and the steps for all three are in
+the [self-host recipe](../recipes/self-host.md); the reasons are in [decision 002](../decisions/002-deployments.md).
+
+## Setup
+
+`secrets-server setup --deployment separate|edge|server --domain NAME [--api-domain NAME] --out DIR` writes
+`server.toml`, a hardened systemd unit, the web app's per-domain files (`config.json`, `_headers`, the discovery
+document), and the front: a Cloudflare Worker project for the edge single origin, a Caddyfile for the server single
+origin. It never overwrites a file and prints the next commands. The files come from pure functions in
+`secrets-deploy` ([spec §14.7](../spec.md#147-setup)).
+
+| Deployment | `issuer` | `client_ip_header` | Web app |
+|---|---|---|---|
+| `separate` | `https://<api-domain>` | `X-Real-IP` | Any static host, with the headers of `_headers` |
+| `edge` | `https://<domain>` | `CF-Connecting-IP` | The Worker's static assets |
+| `server` | `https://<domain>` | `X-Real-IP` | The server, from `serve_web_bundle` |
+
+With `serve_web_bundle`, the server reads the bundle into memory at startup and answers `GET` and `HEAD` for its files
+outside the API paths, with the headers of its `_headers` file. It never lists a directory and refuses dot,
+underscore, encoded and `..` paths. Restart the server after a change to the bundle.
 
 ## Configuration
 
@@ -128,7 +146,7 @@ The server refuses to start when `admin_listen` binds a public address, unless `
 
 ## Process hardening
 
-Run the server under systemd as its own user with a strict sandbox: `NoNewPrivileges=yes`, `ProtectSystem=strict`,
+`setup` writes a systemd unit that runs the server as its own user with a strict sandbox: `NoNewPrivileges=yes`, `ProtectSystem=strict`,
 `ReadWritePaths=/var/lib/secrets`, `PrivateTmp=yes`, `PrivateDevices=yes`, `IPAddressAllow=localhost`,
 `IPAddressDeny=any`, `MemoryDenyWriteExecute=yes`, `SystemCallFilter=@system-service`, `LimitCORE=0`,
 `MemoryMax=256M`. The full list is in [spec §14.6](../spec.md#146-process-hardening-recommended-systemd-settings).
@@ -136,8 +154,11 @@ Run the server under systemd as its own user with a strict sandbox: `NoNewPrivil
 ## Releases
 
 - Server and CLI share a version and are tagged `vX.Y.Z`.
-- A release has the binaries for each platform and the web bundle as `.tar.gz` with its SHA-256 ([spec §15.4](../spec.md#154-releases)).
-- `cargo xtask web --issuer URL --web URL [--auth-path PATH]` writes a web bundle with its `config.json`.
+- A release has `secrets-server` for `x86_64` and `aarch64` Linux, the CLI for each platform, the generic web bundle
+  `secrets-web.tar.gz` and `SHA256SUMS` ([spec §15.4](../spec.md#154-releases)). No container image is published;
+  the [self-host recipe](../recipes/self-host.md#run-the-server-in-a-container) has a Dockerfile.
+- `cargo xtask web` writes the generic bundle to `target/web`. With `--issuer URL --web URL [--auth-path PATH]`, it
+  also writes the per-domain files, as `setup` does.
 
 ## Where the details are
 
