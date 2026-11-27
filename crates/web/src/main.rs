@@ -40,7 +40,7 @@ fn App() -> impl IntoView {
     let route = Memo::new(move |_| ctx.route.get());
     view! {
         <header>
-            <a class="brand" href="/"><span>"secrets"<b>"."</b></span></a>
+            <a class="brand" href="/"><span>"secretschad"<b>"."</b></span></a>
             <nav>
                 <Show when=move || inside() && !on_signup>
                     <a href="/#/">"Projects"</a>
