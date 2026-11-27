@@ -3,7 +3,7 @@ use std::time::Duration;
 
 use leptos::prelude::*;
 
-use crate::ctx::Ctx;
+use crate::ctx::{Ctx, Place};
 
 const ARMED: Duration = Duration::from_secs(6);
 
@@ -95,5 +95,15 @@ pub fn Copyable(text: String) -> impl IntoView {
             <code>{shown}</code>
             <button type="button" class="small plain" on:click=copy>{move || if copied.get() { "Copied" } else { "Copy" }}</button>
         </span>
+    }
+}
+
+/// The refusal of an action, next to it.
+#[component]
+pub fn Refused(place: Place, id: &'static str) -> impl IntoView {
+    view! {
+        <Show when=move || !place.text().is_empty()>
+            <p class="warn" role="alert" id=id>{move || place.text()}</p>
+        </Show>
     }
 }

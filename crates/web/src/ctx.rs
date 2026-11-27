@@ -19,6 +19,30 @@ pub struct Who {
 
 type Shared = Rc<Mutex<Option<Login>>>;
 
+/// Where a refusal of the server's limits shows, next to its action, and what `limit_reached` means there. Other
+/// failures, and every failure with the default place, show in the message of the page.
+#[derive(Clone, Copy, Default)]
+pub struct Place {
+    pub out: Option<RwSignal<String>>,
+    pub full: RwSignal<String>,
+}
+
+impl Place {
+    pub fn new(full: &str) -> Self {
+        Self { out: Some(RwSignal::new(String::new())), full: RwSignal::new(full.into()) }
+    }
+
+    /// What `limit_reached` means for the next action.
+    pub fn meaning(self, full: String) -> Self {
+        self.full.set(full);
+        self
+    }
+
+    pub fn text(self) -> String {
+        self.out.map_or_else(String::new, |o| o.get())
+    }
+}
+
 /// An account from before the recovery keys of the account API has none.
 const NO_RECOVERY_KEY: &str = "Your account has no recovery key. Make a new one under Account, Recovery key, and keep it safe: it is your way back in.";
 type Answer = Rc<RefCell<Option<oneshot::Sender<bool>>>>;
@@ -43,6 +67,13 @@ fn explain(e: &Error) -> String {
             "Not possible for 72 hours after a recovery of the account.".into()
         }
         Error::Status { code, .. } if code == "last_passkey" => "Your account keeps one passkey.".into(),
+        Error::Status { code, .. } if code == "projects_admins_only" => {
+            "Only admins of this server can create projects.".into()
+        }
+        Error::Status { code, .. } if code == "limit_reached" => "This server allows no more of these.".into(),
+        Error::Status { code, .. } if code == "payment_required" => {
+            "This server needs a payment before this change.".into()
+        }
         Error::Network => "Cannot reach the server.".into(),
         Error::Status { status: 429, .. } => "Too many requests. Wait a minute and try again.".into(),
         Error::Status { status: 409 | 412, .. } => {
@@ -122,11 +153,27 @@ impl Ctx {
     }
 
     pub fn task(self, work: impl Future<Output = Result<(), Error>> + 'static) {
+        self.task_at(Place::default(), work);
+    }
+
+    fn task_at(self, place: Place, work: impl Future<Output = Result<(), Error>> + 'static) {
         self.message.set(String::new());
+        if let Some(out) = place.out {
+            out.set(String::new());
+        }
         self.busy.update(|n| *n += 1);
         spawn_local(async move {
             if let Err(e) = work.await {
-                self.message.set(explain(&e));
+                let code = match &e {
+                    Error::Status { code, .. } => code.as_str(),
+                    _ => "",
+                };
+                let limited = ["limit_reached", "projects_admins_only", "payment_required"].contains(&code);
+                match place.out.filter(|_| limited) {
+                    Some(out) if code == "limit_reached" => out.try_set(place.full.get_untracked()),
+                    Some(out) => out.try_set(explain(&e)),
+                    None => self.message.try_set(explain(&e)),
+                };
             }
             self.busy.update(|n| *n = n.saturating_sub(1));
         });
@@ -137,7 +184,17 @@ impl Ctx {
         op: impl AsyncFnOnce(&mut Login) -> Result<T, Error> + 'static,
         done: impl FnOnce(T) + 'static,
     ) {
-        self.task(async move {
+        self.run_at(Place::default(), op, done);
+    }
+
+    /// Like [`Ctx::run`], with the refusal shown at `place`.
+    pub fn run_at<T: 'static>(
+        self,
+        place: Place,
+        op: impl AsyncFnOnce(&mut Login) -> Result<T, Error> + 'static,
+        done: impl FnOnce(T) + 'static,
+    ) {
+        self.task_at(place, async move {
             let shared = self.login.get_value();
             let mut guard = shared.lock().await;
             let result = match guard.as_mut() {

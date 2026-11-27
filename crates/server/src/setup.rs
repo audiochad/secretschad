@@ -255,6 +255,11 @@ mod tests {
             assert_eq!(c.public_listen.to_string(), DEFAULT_LISTEN);
             assert_ne!(c.client_ip_header, "");
             assert_eq!(c.serve_web_bundle.is_empty(), deployment != Deployment::Server);
+            assert_eq!(c.limits, config::LimitsConfig::default());
+            let (head, block) = toml.split_once("# [limits]").unwrap();
+            let block: Vec<&str> = block.lines().map(|l| l.strip_prefix("# ").unwrap_or(l)).collect();
+            let uncommented = format!("{head}[limits]{}", block.join("\n"));
+            assert_eq!(config::load(&uncommented, |_| None).unwrap().limits, config::LimitsConfig::default());
         }
     }
 }

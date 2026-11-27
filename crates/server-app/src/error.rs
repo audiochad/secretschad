@@ -1,5 +1,8 @@
 use auth_chad_core::Code;
 
+use secrets_core::id::{Id, User};
+
+use crate::entitlements::Refusal;
 use crate::ports::{Conflict, StoreError};
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug, thiserror::Error)]
@@ -22,6 +25,11 @@ pub enum AppError {
     Auth(Code),
     #[error("storage backend failed")]
     Backend,
+    #[error("refused by the entitlements")]
+    Refused(Refusal),
+    /// The change would make this user own more projects than the entitlements allow.
+    #[error("refused by the entitlements of another account")]
+    RefusedFor(Id<User>, Refusal),
 }
 
 impl From<StoreError> for AppError {

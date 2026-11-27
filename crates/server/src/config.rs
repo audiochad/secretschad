@@ -1,6 +1,7 @@
 use std::net::SocketAddr;
 use std::path::PathBuf;
 
+use secrets_server_app::{CreateProjects, Limits};
 use serde::Deserialize;
 
 pub const DEFAULT_PATH: &str = "/etc/secrets/server.toml";
@@ -33,6 +34,47 @@ pub struct Config {
     pub rate_limits: RateLimits,
     #[serde(default)]
     pub audit: Audit,
+    #[serde(default)]
+    pub limits: LimitsConfig,
+}
+
+/// Who creates projects, and how many of each thing an account or a project has. 0 is no limit.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct LimitsConfig {
+    #[serde(default)]
+    pub create_projects: CreateProjectsConfig,
+    #[serde(default)]
+    pub projects_per_account: u32,
+    #[serde(default)]
+    pub envs_per_project: u32,
+    #[serde(default)]
+    pub members_per_project: u32,
+    #[serde(default)]
+    pub machines_per_project: u32,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum CreateProjectsConfig {
+    #[default]
+    Everyone,
+    Admins,
+}
+
+impl LimitsConfig {
+    pub const fn limits(&self) -> Limits {
+        Limits {
+            create_projects: match self.create_projects {
+                CreateProjectsConfig::Everyone => CreateProjects::Everyone,
+                CreateProjectsConfig::Admins => CreateProjects::Admins,
+            },
+            projects_per_account: self.projects_per_account,
+            envs_per_project: self.envs_per_project,
+            members_per_project: self.members_per_project,
+            machines_per_project: self.machines_per_project,
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize)]
@@ -338,6 +380,32 @@ mod tests {
         let bad = load(&format!("{MINIMAL}\n[rate_limits]\nauth_per_minute = 0"), no_env);
         assert_eq!(bad.err(), Some(ConfigError::RateLimits));
         assert!(matches!(load(&format!("{MINIMAL}\n[request_log]\nlevel = 1"), no_env), Err(ConfigError::Parse(_))));
+    }
+
+    #[test]
+    fn limits() {
+        assert_eq!(load(MINIMAL, no_env).unwrap().limits.limits(), Limits::default());
+        let text = "[limits]\ncreate_projects = \"admins\"\nprojects_per_account = 2\nenvs_per_project = 3\n\
+                    members_per_project = 4\nmachines_per_project = 5";
+        let c = load(&format!("{MINIMAL}\n{text}"), no_env).unwrap();
+        let want = Limits {
+            create_projects: CreateProjects::Admins,
+            projects_per_account: 2,
+            envs_per_project: 3,
+            members_per_project: 4,
+            machines_per_project: 5,
+        };
+        assert_eq!(c.limits.limits(), want);
+        let everyone = load(&format!("{MINIMAL}\n[limits]\ncreate_projects = \"everyone\""), no_env).unwrap();
+        assert_eq!(everyone.limits.limits(), Limits::default());
+        for bad in
+            ["create_projects = \"owners\"", "projects_per_account = -1", "projects = 1", "envs_per_project = \"2\""]
+        {
+            assert!(
+                matches!(load(&format!("{MINIMAL}\n[limits]\n{bad}"), no_env), Err(ConfigError::Parse(_))),
+                "{bad}"
+            );
+        }
     }
 
     #[test]
