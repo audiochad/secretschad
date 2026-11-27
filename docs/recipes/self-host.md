@@ -56,7 +56,8 @@ Then run one of these three commands:
 
 `--database URL` (default `sqlite:///var/lib/secrets/secrets.db`) and `--listen ADDR` (default `127.0.0.1:8470`,
 loopback only) are optional. A PostgreSQL URL must not hold a password. `setup` refuses a domain that is not a
-lower-case DNS name.
+lower-case DNS name. To show your own name, logo and accent color, add the options of the
+[branding recipe](branding.md).
 
 | File in `secrets-setup/` | Contents |
 |---|---|

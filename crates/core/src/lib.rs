@@ -6,6 +6,7 @@ extern crate alloc;
 extern crate std;
 
 pub mod aead;
+pub mod brand;
 pub mod encoding;
 pub mod envelope;
 mod error;

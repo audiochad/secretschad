@@ -25,7 +25,7 @@ serde.workspace = true
 serde_json = { workspace = true, features = ["std"] }
 wasm-bindgen.workspace = true
 wasm-bindgen-futures.workspace = true
-web-sys = { workspace = true, features = ["Headers", "Location", "Request", "RequestInit", "RequestMode", "RequestRedirect", "RequestCredentials", "Response", "Window"] }
+web-sys = { workspace = true, features = ["Document", "Element", "Headers", "HtmlHeadElement", "Node", "Location", "Request", "RequestInit", "RequestMode", "RequestRedirect", "RequestCredentials", "Response", "Window"] }
 zeroize.workspace = true
 leptos.workspace = true
 

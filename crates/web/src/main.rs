@@ -1,3 +1,4 @@
+mod brand;
 mod browser;
 mod ctx;
 mod js;
@@ -41,9 +42,22 @@ fn App() -> impl IntoView {
     let outside = move || ctx.ready.get() && !inside();
     let screen = Memo::new(move |_| ctx.route.get().screen());
     let tab = Memo::new(move |_| ctx.route.get().tab());
+    let brand = RwSignal::new(None::<brand::Brand>);
+    leptos::task::spawn_local(async move {
+        let (found, css) = brand::load().await;
+        brand::apply(&found, css);
+        brand.set(Some(found));
+    });
+    let logo = move || brand.get().and_then(|b| b.logo);
     view! {
         <header>
-            <a class="brand" href="/"><span>"secretschad"<b>"."</b></span></a>
+            <a class="brand" class:logo=move || logo().is_some() href="/">
+                {move || logo().map(|src| view! { <img src=src alt="" /> })}
+                <span id="wordmark">
+                    {move || brand.get().map(|b| b.name)}
+                    <Show when=move || brand.get().is_some_and(|b| b.dot)><b>"."</b></Show>
+                </span>
+            </a>
             <nav>
                 <Show when=move || inside() && !on_signup>
                     <button

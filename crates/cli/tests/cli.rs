@@ -75,6 +75,7 @@ fn world_with(name: &str, limits: Limits) -> World {
         auth_path: "/v1/auth".into(),
         server_version: "0",
         mail: None,
+        brand: secrets_server_app::Brand::SECRETSCHAD,
     };
     let master = [5; 32];
     let audit = MemoryAuditBuffer::default();

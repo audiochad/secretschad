@@ -1,5 +1,6 @@
 use std::net::SocketAddr;
 
+use crate::brand::{self, BrandError, BrandOptions};
 use crate::{AUTH_PATH, Site, web_files};
 
 pub const WORKER: &str = include_str!("../assets/worker.js");
@@ -45,11 +46,12 @@ pub struct Options<'a> {
     pub api_domain: Option<&'a str>,
     pub database: &'a str,
     pub listen: &'a str,
+    pub brand: BrandOptions<'a>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Setup {
-    pub files: Vec<(&'static str, String)>,
+    pub files: Vec<(&'static str, Vec<u8>)>,
     pub next: String,
 }
 
@@ -71,6 +73,8 @@ pub enum SetupError {
     Database,
     #[error("--listen must be a loopback address with a port, such as 127.0.0.1:8470")]
     Listen,
+    #[error(transparent)]
+    Brand(#[from] BrandError),
 }
 
 /// Every file of a deployment, as paths below the output directory, and the commands that install them.
@@ -91,20 +95,29 @@ pub fn setup(o: &Options<'_>, out: &str) -> Result<Setup, SetupError> {
     if !listen.ip().is_loopback() {
         return Err(SetupError::Listen);
     }
+    let checked = brand::check(&o.brand)?;
     let issuer = format!("https://{api}");
     let web = format!("https://{}", o.domain);
     let site = Site { issuer: &issuer, web: &web, auth_path: AUTH_PATH };
-    let mut files = vec![("server.toml", server_toml(o, &issuer, &web)), ("secrets-server.service", unit(store))];
-    for (name, text) in web_files(&site) {
-        files.push((web_path(name), text));
+    let toml = server_toml(o, &issuer, &web, &brand::toml_section(&checked));
+    let mut files = vec![("server.toml", toml.into_bytes()), ("secrets-server.service", unit(store).into_bytes())];
+    for (name, text) in web_files(&site, &brand::web_brand(&checked)) {
+        files.push((web_path(name), text.into_bytes()));
+    }
+    if let Some(accent) = checked.accent {
+        files.push(("web/brand.css", brand::brand_css(accent).into_bytes()));
+    }
+    if let Some((path, bytes)) = checked.logo {
+        let web_path = if path == "brand/logo.svg" { "web/brand/logo.svg" } else { "web/brand/logo.png" };
+        files.push((web_path, bytes.to_vec()));
     }
     match o.deployment {
         Deployment::Separate => {}
         Deployment::Edge => {
             files.push(("worker/worker.js", WORKER.into()));
-            files.push(("worker/wrangler.jsonc", wrangler(o.domain)));
+            files.push(("worker/wrangler.jsonc", wrangler(o.domain).into_bytes()));
         }
-        Deployment::Server => files.push(("Caddyfile", caddyfile(o.domain, listen))),
+        Deployment::Server => files.push(("Caddyfile", caddyfile(o.domain, listen).into_bytes())),
     }
     Ok(Setup { files, next: next_steps(o, out, api) })
 }
@@ -124,7 +137,7 @@ fn client_ip_header(deployment: Deployment) -> &'static str {
     }
 }
 
-fn server_toml(o: &Options<'_>, issuer: &str, web: &str) -> String {
+fn server_toml(o: &Options<'_>, issuer: &str, web: &str, brand: &str) -> String {
     let header_note = match o.deployment {
         Deployment::Separate => {
             "# The header in which your proxy or tunnel puts the client address: X-Real-IP for Caddy or nginx,\n# CF-Connecting-IP for a Cloudflare Tunnel. The proxy must replace a value the client sent.\n"
@@ -133,7 +146,7 @@ fn server_toml(o: &Options<'_>, issuer: &str, web: &str) -> String {
         Deployment::Server => "# Set by the Caddyfile from the client address.\n",
     };
     format!(
-        "# Written by secrets-server setup for the {name} deployment. The keys are in spec section 14.1.\npublic_listen = \"{listen}\"\ndatabase = \"{database}\"\nissuer = \"{issuer}\"\nweb_origins = [\"{web}\"]\nrp_id = \"{domain}\"\nauth_path = \"{AUTH_PATH}\"\n{header_note}client_ip_header = \"{header}\"\n{bundle}\n[rate_limits]\nauth_per_minute = 20\nwrites_per_minute = 600\n\n[audit]\ndays = 365\nip_days = 30\n\n[request_log]\nenabled = false\n\n# Who creates projects, and how many of each an account or a project has (0: no limit). See spec section 14.3.\n# [limits]\n# create_projects = \"everyone\"   # or \"admins\"\n# projects_per_account = 0\n# envs_per_project = 0\n# members_per_project = 0\n# machines_per_project = 0\n",
+        "# Written by secrets-server setup for the {name} deployment. The keys are in spec section 14.1.\npublic_listen = \"{listen}\"\ndatabase = \"{database}\"\nissuer = \"{issuer}\"\nweb_origins = [\"{web}\"]\nrp_id = \"{domain}\"\nauth_path = \"{AUTH_PATH}\"\n{header_note}client_ip_header = \"{header}\"\n{bundle}\n[rate_limits]\nauth_per_minute = 20\nwrites_per_minute = 600\n\n[audit]\ndays = 365\nip_days = 30\n\n[request_log]\nenabled = false\n\n{brand}\n# Who creates projects, and how many of each an account or a project has (0: no limit). See spec section 14.3.\n# [limits]\n# create_projects = \"everyone\"   # or \"admins\"\n# projects_per_account = 0\n# envs_per_project = 0\n# members_per_project = 0\n# machines_per_project = 0\n",
         name = o.deployment.name(),
         listen = o.listen,
         database = o.database,
@@ -239,6 +252,7 @@ fn domain_ok(name: &str) -> bool {
 #[allow(clippy::unwrap_used, clippy::indexing_slicing)]
 mod tests {
     use super::*;
+    use crate::Logo;
 
     const OUT: &str = "/tmp/out";
 
@@ -249,18 +263,19 @@ mod tests {
             api_domain,
             database: DEFAULT_DATABASE,
             listen: DEFAULT_LISTEN,
+            brand: BrandOptions::default(),
         }
     }
 
-    fn files(o: &Options<'_>) -> Vec<(&'static str, String)> {
+    fn files(o: &Options<'_>) -> Vec<(&'static str, Vec<u8>)> {
         setup(o, OUT).unwrap().files
     }
 
-    fn file<'a>(files: &'a [(&'static str, String)], name: &str) -> &'a str {
-        files.iter().find(|(n, _)| *n == name).map(|(_, t)| t.as_str()).unwrap()
+    fn file<'a>(files: &'a [(&'static str, Vec<u8>)], name: &str) -> &'a str {
+        files.iter().find(|(n, _)| *n == name).and_then(|(_, t)| std::str::from_utf8(t).ok()).unwrap()
     }
 
-    fn names(files: &[(&'static str, String)]) -> Vec<&'static str> {
+    fn names(files: &[(&'static str, Vec<u8>)]) -> Vec<&'static str> {
         files.iter().map(|(n, _)| *n).collect()
     }
 
@@ -345,10 +360,10 @@ mod tests {
             assert!(unit.lines().any(|l| l == line), "{line}");
         }
         let other = Options { database: "sqlite:///srv/db/s.db", ..options(Deployment::Edge, None) };
-        let unit = files(&other).swap_remove(1).1;
+        let unit = file(&files(&other), "secrets-server.service").to_owned();
         assert!(unit.contains("ReadWritePaths=/srv/db\n") && !unit.contains("StateDirectory"));
         let pg = Options { database: "postgres:///secrets?host=/run/postgresql", ..options(Deployment::Edge, None) };
-        assert!(!files(&pg).swap_remove(1).1.contains("ReadWritePaths"));
+        assert!(!file(&files(&pg), "secrets-server.service").contains("ReadWritePaths"));
     }
 
     #[test]
@@ -431,6 +446,77 @@ mod tests {
         }
         let o = Options { listen: "[::1]:9000", ..options(Deployment::Server, None) };
         assert!(file(&files(&o), "Caddyfile").contains("reverse_proxy [::1]:9000 {"));
+    }
+
+    const SVG: &str = "<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 1 1\"><path d=\"M0 0h1v1H0z\"/></svg>";
+
+    fn branded(brand: BrandOptions<'_>) -> Result<Setup, SetupError> {
+        setup(&Options { brand, ..options(Deployment::Edge, None) }, OUT)
+    }
+
+    #[test]
+    fn no_brand_writes_no_brand_file() {
+        let f = files(&options(Deployment::Edge, None));
+        assert!(!file(&f, "web/config.json").contains("brand"));
+        assert!(file(&f, "server.toml").contains("\n# [brand]\n# name = \"secretschad\"\n"));
+        assert!(!names(&f).iter().any(|n| n.contains("brand")));
+    }
+
+    #[test]
+    fn brand_name_goes_to_config_and_server_toml() {
+        let f = branded(BrandOptions { name: Some("Example Vault"), ..BrandOptions::default() }).unwrap().files;
+        assert!(file(&f, "web/config.json").contains("\"brand\":{\"name\":\"Example Vault\"}"));
+        assert!(file(&f, "server.toml").contains("\n[brand]\nname = \"Example Vault\"\n"));
+        assert_eq!(names(&f).len(), COMMON.len() + 2);
+    }
+
+    #[test]
+    fn accent_writes_brand_css_and_the_mail_color() {
+        let f = branded(BrandOptions { accent: Some("#FFCC00"), ..BrandOptions::default() }).unwrap().files;
+        assert!(file(&f, "web/config.json").contains("\"brand\":{\"css\":true}"));
+        assert!(file(&f, "web/brand.css").contains(":root {\n  --lime: #ffcc00;\n}"));
+        assert!(file(&f, "server.toml").contains("\n[brand]\nlime = \"#ffcc00\"\n"));
+    }
+
+    #[test]
+    fn logo_is_copied_and_named_in_config() {
+        let f = branded(BrandOptions {
+            logo: Some(Logo { file_name: "acme.svg", bytes: SVG.as_bytes() }),
+            ..BrandOptions::default()
+        })
+        .unwrap()
+        .files;
+        assert_eq!(file(&f, "web/brand/logo.svg"), SVG);
+        assert!(file(&f, "web/config.json").contains("\"brand\":{\"logo\":\"/brand/logo.svg\"}"));
+        assert!(file(&f, "server.toml").contains("# [brand]\n"));
+        let png = b"\x89PNG\r\n\x1a\nrest";
+        let f =
+            branded(BrandOptions { logo: Some(Logo { file_name: "acme.PNG", bytes: png }), ..BrandOptions::default() })
+                .unwrap()
+                .files;
+        assert_eq!(f.iter().find(|(n, _)| *n == "web/brand/logo.png").map(|(_, b)| b.as_slice()), Some(&png[..]));
+    }
+
+    #[test]
+    fn refuses_a_bad_brand() {
+        let err = |brand| branded(brand).err();
+        let logo = |file_name, bytes| BrandOptions { logo: Some(Logo { file_name, bytes }), ..BrandOptions::default() };
+        assert_eq!(
+            err(BrandOptions { name: Some("a<b"), ..BrandOptions::default() }),
+            Some(SetupError::Brand(BrandError::Name))
+        );
+        assert_eq!(
+            err(BrandOptions { accent: Some("red"), ..BrandOptions::default() }),
+            Some(SetupError::Brand(BrandError::Accent))
+        );
+        assert_eq!(err(logo("logo.gif", b"GIF89a")), Some(SetupError::Brand(BrandError::LogoKind)));
+        assert_eq!(err(logo("logo.png", b"<svg/>")), Some(SetupError::Brand(BrandError::Png)));
+        assert_eq!(err(logo("logo.svg", b"<svg><script/></svg>")), Some(SetupError::Brand(BrandError::Svg)));
+        let big = vec![b' '; crate::LOGO_MAX + 1];
+        assert_eq!(
+            err(BrandOptions { logo: Some(Logo { file_name: "logo.svg", bytes: &big }), ..BrandOptions::default() }),
+            Some(SetupError::Brand(BrandError::LogoSize))
+        );
     }
 
     fn fenced(lang: &str) -> String {

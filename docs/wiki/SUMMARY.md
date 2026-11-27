@@ -22,6 +22,7 @@
     - [GitHub Actions](docs/recipes/github-actions.md)
     - [Coding agents](docs/recipes/agents.md)
     - [Self-host](docs/recipes/self-host.md)
+    - [Brand your server](docs/recipes/branding.md)
     - [Migrate from AWS Secrets Manager](docs/recipes/migrate.md)
 
 # Reference

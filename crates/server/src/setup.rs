@@ -2,18 +2,30 @@ use std::fmt::Write as _;
 use std::io;
 use std::path::Path;
 
-use secrets_deploy::{DEFAULT_DATABASE, DEFAULT_LISTEN, Deployment, Options};
+use secrets_deploy::{BrandOptions, DEFAULT_DATABASE, DEFAULT_LISTEN, Deployment, LOGO_MAX, Logo, Options};
 
 #[derive(Debug, PartialEq, Eq)]
 pub struct Args<'a> {
+    /// Without the logo, which `run` reads from `logo`.
     pub options: Options<'a>,
+    pub logo: Option<&'a str>,
     pub out: &'a str,
     pub dry_run: bool,
 }
 
 pub fn args<'a>(flags: &[&'a str]) -> Result<Args<'a>, String> {
-    let mut found: [Option<&str>; 6] = [None; 6];
-    let names = ["--deployment", "--domain", "--api-domain", "--out", "--database", "--listen"];
+    let mut found: [Option<&str>; 9] = [None; 9];
+    let names = [
+        "--deployment",
+        "--domain",
+        "--api-domain",
+        "--out",
+        "--database",
+        "--listen",
+        "--brand-name",
+        "--logo",
+        "--accent",
+    ];
     let mut dry_run = false;
     let mut rest = flags.iter();
     while let Some(name) = rest.next() {
@@ -31,7 +43,7 @@ pub fn args<'a>(flags: &[&'a str]) -> Result<Args<'a>, String> {
             return Err(format!("{name} given twice"));
         }
     }
-    let [deployment, domain, api_domain, out, database, listen] = found;
+    let [deployment, domain, api_domain, out, database, listen, brand_name, logo, accent] = found;
     let deployment = deployment.ok_or("missing --deployment")?;
     Ok(Args {
         options: Options {
@@ -40,7 +52,9 @@ pub fn args<'a>(flags: &[&'a str]) -> Result<Args<'a>, String> {
             api_domain,
             database: database.unwrap_or(DEFAULT_DATABASE),
             listen: listen.unwrap_or(DEFAULT_LISTEN),
+            brand: BrandOptions { name: brand_name, logo: None, accent },
         },
+        logo,
         out: out.ok_or("missing --out")?.trim_end_matches('/'),
         dry_run,
     })
@@ -49,7 +63,9 @@ pub fn args<'a>(flags: &[&'a str]) -> Result<Args<'a>, String> {
 pub trait Disk {
     fn exists(&self, path: &Path) -> bool;
     fn create_dir_all(&self, path: &Path) -> io::Result<()>;
-    fn write_new(&self, path: &Path, contents: &str) -> io::Result<()>;
+    fn write_new(&self, path: &Path, contents: &[u8]) -> io::Result<()>;
+    /// At most `max` bytes of the file.
+    fn read(&self, path: &Path, max: u64) -> io::Result<Vec<u8>>;
 }
 
 #[derive(Clone, Copy, Debug, Default)]
@@ -64,15 +80,28 @@ impl Disk for StdDisk {
         std::fs::create_dir_all(path)
     }
 
-    fn write_new(&self, path: &Path, contents: &str) -> io::Result<()> {
+    fn write_new(&self, path: &Path, contents: &[u8]) -> io::Result<()> {
         use std::io::Write;
-        std::fs::OpenOptions::new().write(true).create_new(true).open(path)?.write_all(contents.as_bytes())
+        std::fs::OpenOptions::new().write(true).create_new(true).open(path)?.write_all(contents)
+    }
+
+    fn read(&self, path: &Path, max: u64) -> io::Result<Vec<u8>> {
+        use std::io::Read;
+        let mut bytes = Vec::new();
+        std::fs::File::open(path)?.take(max).read_to_end(&mut bytes)?;
+        Ok(bytes)
     }
 }
 
 /// Generates the files and writes them, or with `--dry-run` lists them. Returns what to print.
 pub fn run(disk: &impl Disk, args: &Args<'_>) -> Result<String, String> {
-    let plan = secrets_deploy::setup(&args.options, args.out).map_err(|e| e.to_string())?;
+    let bytes = match args.logo {
+        Some(path) => Some(disk.read(Path::new(path), LOGO_MAX as u64 + 1).map_err(|_| format!("cannot read {path}"))?),
+        None => None,
+    };
+    let logo = args.logo.zip(bytes.as_deref()).map(|(file_name, bytes)| Logo { file_name, bytes });
+    let options = Options { brand: BrandOptions { logo, ..args.options.brand }, ..args.options };
+    let plan = secrets_deploy::setup(&options, args.out).map_err(|e| e.to_string())?;
     let out = Path::new(args.out);
     if args.dry_run {
         return dry_run(disk, out, &plan.files);
@@ -82,7 +111,7 @@ pub fn run(disk: &impl Disk, args: &Args<'_>) -> Result<String, String> {
 }
 
 /// Fails when one of the files exists.
-fn check(disk: &impl Disk, out: &Path, files: &[(&str, String)]) -> Result<(), String> {
+fn check(disk: &impl Disk, out: &Path, files: &[(&str, Vec<u8>)]) -> Result<(), String> {
     match files.iter().find(|(name, _)| disk.exists(&out.join(name))) {
         Some((name, _)) => Err(format!("{} exists; setup never overwrites a file", out.join(name).display())),
         None => Ok(()),
@@ -90,7 +119,7 @@ fn check(disk: &impl Disk, out: &Path, files: &[(&str, String)]) -> Result<(), S
 }
 
 /// What `write` would do, one `write PATH` line per file, after the same checks.
-fn dry_run(disk: &impl Disk, out: &Path, files: &[(&str, String)]) -> Result<String, String> {
+fn dry_run(disk: &impl Disk, out: &Path, files: &[(&str, Vec<u8>)]) -> Result<String, String> {
     check(disk, out, files)?;
     let mut lines = String::new();
     for (name, _) in files {
@@ -100,7 +129,7 @@ fn dry_run(disk: &impl Disk, out: &Path, files: &[(&str, String)]) -> Result<Str
 }
 
 /// Writes every file, or none when one of them exists.
-pub fn write(disk: &impl Disk, out: &Path, files: &[(&str, String)]) -> Result<(), String> {
+pub fn write(disk: &impl Disk, out: &Path, files: &[(&str, Vec<u8>)]) -> Result<(), String> {
     check(disk, out, files)?;
     for (name, text) in files {
         let path = out.join(name);
@@ -123,7 +152,7 @@ mod tests {
     use crate::config;
 
     #[derive(Default)]
-    struct FakeDisk(RefCell<BTreeMap<PathBuf, String>>);
+    struct FakeDisk(RefCell<BTreeMap<PathBuf, Vec<u8>>>);
 
     impl Disk for FakeDisk {
         fn exists(&self, path: &Path) -> bool {
@@ -134,12 +163,28 @@ mod tests {
             Ok(())
         }
 
-        fn write_new(&self, path: &Path, contents: &str) -> io::Result<()> {
+        fn write_new(&self, path: &Path, contents: &[u8]) -> io::Result<()> {
             if self.0.borrow_mut().insert(path.into(), contents.into()).is_some() {
                 return Err(io::ErrorKind::AlreadyExists.into());
             }
             Ok(())
         }
+
+        fn read(&self, path: &Path, max: u64) -> io::Result<Vec<u8>> {
+            let files = self.0.borrow();
+            let bytes = files.get(path).ok_or(io::ErrorKind::NotFound)?;
+            Ok(bytes.iter().copied().take(usize::try_from(max).unwrap()).collect())
+        }
+    }
+
+    impl FakeDisk {
+        fn text(&self, path: &str) -> Option<String> {
+            self.0.borrow().get(Path::new(path)).map(|b| String::from_utf8(b.clone()).unwrap())
+        }
+    }
+
+    fn bytes(files: &[(&'static str, &str)]) -> Vec<(&'static str, Vec<u8>)> {
+        files.iter().map(|(n, t)| (*n, t.as_bytes().to_vec())).collect()
     }
 
     #[test]
@@ -193,19 +238,19 @@ mod tests {
     #[test]
     fn writes_all_files_or_none() {
         let disk = FakeDisk::default();
-        let files = [("a", String::from("1")), ("web/b", String::from("2"))];
+        let files = bytes(&[("a", "1"), ("web/b", "2")]);
         write(&disk, Path::new("/out"), &files).unwrap();
-        assert_eq!(disk.0.borrow().get(Path::new("/out/web/b")).map(String::as_str), Some("2"));
-        let more = [("c", String::from("3")), ("a", String::from("changed"))];
+        assert_eq!(disk.text("/out/web/b").as_deref(), Some("2"));
+        let more = bytes(&[("c", "3"), ("a", "changed")]);
         assert!(write(&disk, Path::new("/out"), &more).unwrap_err().contains("/out/a exists"));
         assert!(!disk.exists(Path::new("/out/c")));
-        assert_eq!(disk.0.borrow().get(Path::new("/out/a")).map(String::as_str), Some("1"));
+        assert_eq!(disk.text("/out/a").as_deref(), Some("1"));
     }
 
     #[test]
     fn dry_run_lists_the_files_and_writes_nothing() {
         let disk = FakeDisk::default();
-        let files = [("a", String::from("1")), ("web/b", String::from("2"))];
+        let files = bytes(&[("a", "1"), ("web/b", "2")]);
         assert_eq!(dry_run(&disk, Path::new("/out"), &files).unwrap(), "write /out/a\nwrite /out/web/b\n");
         assert!(disk.0.borrow().is_empty());
         write(&disk, Path::new("/out"), &files[..1]).unwrap();
@@ -232,6 +277,80 @@ mod tests {
     }
 
     #[test]
+    fn brand_options_reach_the_files() {
+        let disk = FakeDisk::default();
+        let svg = "<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 1 1\"><path d=\"M0 0h1v1H0z\"/></svg>";
+        disk.write_new(Path::new("/in/acme.svg"), svg.as_bytes()).unwrap();
+        let flags = [
+            "--deployment",
+            "server",
+            "--domain",
+            "secrets.example.com",
+            "--out",
+            "/out",
+            "--brand-name",
+            "Example Vault",
+            "--logo",
+            "/in/acme.svg",
+            "--accent",
+            "#ffcc00",
+        ];
+        let a = args(&flags).unwrap();
+        assert_eq!(
+            (a.options.brand.name, a.options.brand.accent, a.logo),
+            (Some("Example Vault"), Some("#ffcc00"), Some("/in/acme.svg"))
+        );
+        let listed = run(&disk, &Args { dry_run: true, ..args(&flags).unwrap() }).unwrap();
+        for line in ["write /out/web/brand.css\n", "write /out/web/brand/logo.svg\n"] {
+            assert!(listed.contains(line), "{listed}");
+        }
+        run(&disk, &a).unwrap();
+        assert_eq!(disk.text("/out/web/brand/logo.svg").as_deref(), Some(svg));
+        assert!(disk.text("/out/web/brand.css").unwrap().contains("--lime: #ffcc00;"));
+        let toml = disk.text("/out/server.toml").unwrap();
+        let brand = config::load(&toml, |_| None).unwrap().brand.brand().unwrap();
+        assert_eq!((brand.name.as_ref(), brand.colors.lime.to_string().as_str()), ("Example Vault", "#ffcc00"));
+        let config = disk.text("/out/web/config.json").unwrap();
+        assert!(
+            config.contains("\"brand\":{\"css\":true,\"logo\":\"/brand/logo.svg\",\"name\":\"Example Vault\"}"),
+            "{config}"
+        );
+    }
+
+    #[test]
+    fn refuses_a_missing_or_bad_logo() {
+        let disk = FakeDisk::default();
+        disk.write_new(Path::new("/in/bad.svg"), b"<svg onload=\"x()\"/>").unwrap();
+        disk.write_new(Path::new("/in/big.png"), &vec![0; LOGO_MAX + 10]).unwrap();
+        let with = |logo| {
+            let flags = ["--deployment", "edge", "--domain", "secrets.example.com", "--out", "/out", "--logo", logo];
+            run(&disk, &args(&flags).unwrap()).unwrap_err()
+        };
+        assert_eq!(with("/in/missing.svg"), "cannot read /in/missing.svg");
+        assert!(with("/in/bad.svg").starts_with("--logo is an SVG file with a script"));
+        assert_eq!(with("/in/big.png"), "--logo must be at most 100 KiB");
+        assert!(!disk.exists(Path::new("/out/server.toml")));
+        for bad in [&["--brand-name", "a<b"][..], &["--accent", "lime"]] {
+            let mut flags = vec!["--deployment", "edge", "--domain", "secrets.example.com", "--out", "/out"];
+            flags.extend(bad);
+            assert!(run(&disk, &args(&flags).unwrap()).unwrap_err().starts_with(bad[0]), "{bad:?}");
+        }
+        let twice = [
+            "--deployment",
+            "edge",
+            "--domain",
+            "d.example.com",
+            "--out",
+            "o",
+            "--accent",
+            "#000000",
+            "--accent",
+            "#ffffff",
+        ];
+        assert!(args(&twice).is_err());
+    }
+
+    #[test]
     fn written_config_loads() {
         for (deployment, api, issuer) in [
             (Deployment::Separate, Some("secrets-api.example.com"), "https://secrets-api.example.com"),
@@ -244,9 +363,11 @@ mod tests {
                 api_domain: api,
                 database: DEFAULT_DATABASE,
                 listen: DEFAULT_LISTEN,
+                brand: BrandOptions::default(),
             };
             let files = secrets_deploy::setup(&options, "/out").unwrap().files;
-            let toml = files.iter().find(|(n, _)| *n == "server.toml").map(|(_, t)| t.as_str()).unwrap();
+            let toml =
+                files.iter().find(|(n, _)| *n == "server.toml").map(|(_, t)| std::str::from_utf8(t).unwrap()).unwrap();
             let c = config::load(toml, |_| None).unwrap();
             assert_eq!(c.issuer, issuer);
             assert_eq!(c.web_origins, ["https://secrets.example.com"]);

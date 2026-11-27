@@ -12,7 +12,7 @@ use secrets_core::record::{HASH_LEN, Record};
 use crate::audit::{Actor, AuditEvent};
 use crate::entitlements::{self, Ask, Entitlements, Limit, Limits};
 use crate::error::AppError;
-use crate::mail::{Mail, MailSettings, Notice};
+use crate::mail::{Brand, Mail, MailSettings, Notice};
 use crate::policy::{self, EnvRecords, StoredWraps};
 use crate::ports::{
     AccessChange, Batch, Commit, Conflict, KeyStore, Ports, Principal, ProfileStore, ProjectStore, Random, StoreError,
@@ -33,6 +33,8 @@ pub struct Settings {
     pub server_version: &'static str,
     /// `None`: the server sends no mail.
     pub mail: Option<MailSettings>,
+    /// How the mails look.
+    pub brand: Brand,
 }
 
 pub const NAMESPACE: &str = "secrets/v1";

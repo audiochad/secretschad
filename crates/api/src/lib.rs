@@ -11,6 +11,10 @@ use secrets_core::record::{HASH_LEN, Record, Writer};
 use secrets_core::wrap::Sealed;
 use serde::{Deserialize, Serialize};
 
+mod brand;
+
+pub use brand::{WebBrand, WebBrandConfig};
+
 pub const PROTOCOL_VERSION: &str = "1";
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Serialize, Deserialize)]

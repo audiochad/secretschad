@@ -37,7 +37,7 @@
     --line: #f5eedc;
     --edge: #151513;
     --dash: #57564d;
-    --dot: #d5f33d;
+    --dot: var(--lime);
   }
 }
 :root[data-theme="dark"] {
@@ -50,7 +50,7 @@
   --line: #f5eedc;
   --edge: #151513;
   --dash: #57564d;
-  --dot: #d5f33d;
+  --dot: var(--lime);
 }
 *,
 *::before,
@@ -117,6 +117,14 @@ a {
   width: 1.75rem;
   height: 1.75rem;
   background: url("/icon.svg") center / contain;
+}
+.brand.logo::before {
+  display: none;
+}
+.brand img {
+  width: 1.75rem;
+  height: 1.75rem;
+  object-fit: contain;
 }
 .brand b {
   color: var(--dot);

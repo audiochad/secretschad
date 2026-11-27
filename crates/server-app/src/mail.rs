@@ -1,10 +1,12 @@
 //! The mails of the server: what is queued, and how a queued mail becomes a message. Rendering is pure: a template
 //! file, placeholders, and HTML escaping.
 
+use std::borrow::Cow;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use auth_chad_core::{Ctx, Draws, Write};
+use secrets_core::brand::Color;
 use secrets_core::ports::UnixTime;
 use serde::{Deserialize, Serialize};
 
@@ -13,40 +15,54 @@ use crate::ports::{MailError, MailTransport};
 /// The prefix of this application's kinds in the outbox of `auth-chad`.
 const KIND_PREFIX: &str = "secrets.";
 
-/// How a mail looks. A later version can read it from the configuration of a self-hosted server.
+/// Mail clients do not load web fonts reliably, so a stack of installed monospace fonts.
+const FONT: &str = "ui-monospace, 'SF Mono', Menlo, Consolas, 'Liberation Mono', 'Courier New', monospace";
+
+/// The colors of a mail, by their names in the templates.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct Colors {
+    pub ink: Color,
+    pub cream: Color,
+    pub page: Color,
+    pub soft: Color,
+    pub dash: Color,
+    pub lime: Color,
+    pub coral: Color,
+    /// The dot after the wordmark, and the button.
+    pub blue: Color,
+}
+
+impl Colors {
+    pub const NAMES: [&'static str; 8] = ["ink", "cream", "page", "soft", "dash", "lime", "coral", "blue"];
+
+    pub const SECRETSCHAD: Self = Self {
+        ink: Color([0x1a, 0x19, 0x17]),
+        cream: Color([0xf9, 0xf3, 0xe5]),
+        page: Color([0xed, 0xe5, 0xd8]),
+        soft: Color([0x5c, 0x58, 0x4e]),
+        dash: Color([0xb5, 0xac, 0x99]),
+        lime: Color([0xd5, 0xf3, 0x3d]),
+        coral: Color([0xfd, 0x74, 0x50]),
+        blue: Color([0x38, 0x55, 0xcb]),
+    };
+
+    pub const fn all(&self) -> [Color; 8] {
+        [self.ink, self.cream, self.page, self.soft, self.dash, self.lime, self.coral, self.blue]
+    }
+}
+
+/// How a mail looks: the product name, the dot after the wordmark, and the colors. `[brand]` of the server's
+/// configuration changes it.
+#[derive(Clone, PartialEq, Eq, Debug)]
 pub struct Brand {
-    pub product: &'static str,
-    pub wordmark: &'static str,
-    /// After the wordmark, in `blue`.
-    pub dot: &'static str,
-    pub ink: &'static str,
-    pub cream: &'static str,
-    pub page: &'static str,
-    pub soft: &'static str,
-    pub dash: &'static str,
-    pub lime: &'static str,
-    pub coral: &'static str,
-    pub blue: &'static str,
-    /// Mail clients do not load web fonts reliably, so a stack of installed monospace fonts.
-    pub font: &'static str,
+    /// Valid by [`secrets_core::brand::name_ok`].
+    pub name: Cow<'static, str>,
+    pub dot: bool,
+    pub colors: Colors,
 }
 
 impl Brand {
-    pub const SECRETSCHAD: Self = Self {
-        product: "secretschad",
-        wordmark: "secretschad",
-        dot: ".",
-        ink: "#1a1917",
-        cream: "#f9f3e5",
-        page: "#ede5d8",
-        soft: "#5c584e",
-        dash: "#b5ac99",
-        lime: "#d5f33d",
-        coral: "#fd7450",
-        blue: "#3855cb",
-        font: "ui-monospace, 'SF Mono', Menlo, Consolas, 'Liberation Mono', 'Courier New', monospace",
-    };
+    pub const SECRETSCHAD: Self = Self { name: Cow::Borrowed("secretschad"), dot: true, colors: Colors::SECRETSCHAD };
 }
 
 impl Default for Brand {
@@ -323,23 +339,17 @@ pub fn render(sender: &Sender<'_>, to: &str, time: UnixTime, mail: &Mail) -> Mes
     let host = sender.host();
     let at = when(time);
     let own = values(mail, host);
+    let colors = b.colors.all().map(|c| c.to_string());
     let mut vars: Vec<(&str, &str)> = vec![
-        ("product", b.product),
-        ("wordmark", b.wordmark),
-        ("dot", b.dot),
-        ("ink", b.ink),
-        ("cream", b.cream),
-        ("page", b.page),
-        ("soft", b.soft),
-        ("dash", b.dash),
-        ("lime", b.lime),
-        ("coral", b.coral),
-        ("blue", b.blue),
-        ("font", b.font),
+        ("product", &b.name),
+        ("wordmark", &b.name),
+        ("dot", if b.dot { "." } else { "" }),
+        ("font", FONT),
         ("host", host),
         ("origin", sender.origin),
         ("time", &at),
     ];
+    vars.extend(Colors::NAMES.into_iter().zip(colors.iter().map(String::as_str)));
     vars.extend(own.iter().map(|(k, v)| (*k, v.as_str())));
     let p = parts(content(mail));
     let plain = |t: &str| fill(t, &vars, &[], false);
@@ -476,6 +486,25 @@ mod tests {
         let code = render(&SENDER, "a@example.com", UnixTime(0), &all()[1]);
         assert!(code.text.contains("Code: 123456") && code.html.contains(">123456</td>"));
         assert!(!code.html.contains("href=\"https://secrets.example.com/signup"));
+    }
+
+    #[test]
+    fn a_custom_brand_changes_name_dot_and_colors() {
+        let brand = Brand {
+            name: Cow::Borrowed("Example & Vault"),
+            dot: false,
+            colors: Colors { lime: Color([0xff, 0xcc, 0x00]), blue: Color([0x12, 0x34, 0x56]), ..Colors::SECRETSCHAD },
+        };
+        let sender = Sender { origin: "https://secrets.example.com", brand: &brand };
+        let invite = render(&sender, "a@example.com", UnixTime(0), &all()[0]);
+        assert_eq!(invite.subject, "Your invite to Example & Vault on secrets.example.com");
+        assert!(invite.html.contains(">Example &amp; Vault<span style=\"color:#123456;\"></span></td>"));
+        assert!(invite.html.contains("background:#123456;") && !invite.html.contains("#3855cb"));
+        assert!(!invite.html.contains("Example & Vault") && !invite.html.contains("secretschad"));
+        assert!(invite.text.starts_with("Example & Vault  secrets.example.com"));
+        assert!(invite.html.contains("Bob &lt;b&gt; invited you"));
+        let code = render(&sender, "a@example.com", UnixTime(0), &all()[1]);
+        assert!(code.html.contains("background:#ffcc00;") && !code.html.contains("#d5f33d"));
     }
 
     #[test]

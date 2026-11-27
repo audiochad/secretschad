@@ -222,6 +222,7 @@ pub fn mem_app_with(limits: Limits, mail_settings: Option<MailSettings>) -> MemA
         auth_path: "/v1/auth".into(),
         server_version: "0.0.0",
         mail: mail_settings,
+        brand: secrets_server_app::Brand::SECRETSCHAD,
     };
     let random = SeqRandom::default();
     let mail = Arc::new(MemoryMail::default());

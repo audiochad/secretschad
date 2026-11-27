@@ -117,6 +117,7 @@ fn same_person(sig_pub: &[u8; 32], enc_pub: &[u8; 32], shown_elsewhere: &str) ->
 | **Outbox** | auth-chad's table of work after a commit; it holds the queued mails until they are sent | `Outbox`, `mail::queue` |
 | **Disabled account** | An account that cannot log in. Disabling ends its sessions and tokens and revokes its user devices | `User::disabled` (auth-chad) |
 | **Limits** | Who creates projects, and maximums for the projects an account owns and the environments, members and machines of a project. 0 is no limit | `Limits`, `[limits]` in `server.toml` |
+| **Brand** | The product name, dot, logo and colors that a deployment shows. The web app reads them from `config.json` and `brand.css`, the mails from `[brand]` of `server.toml`; the default is secretschad | `WebBrand`, `Brand`, `[brand]` |
 | **Entitlements** | The server port that decides what an account may create; `Limits` is the default | `Entitlements`, `Refusal` |
 | **Project** | A named container of environments, owned by one or more users | `Id<Project>`, `prj_…` |
 | **Environment** | A named set of secrets in a project, with its own key | `Id<Env>`, `env_…` |
