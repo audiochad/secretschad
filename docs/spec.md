@@ -405,10 +405,34 @@ name_ciphertext = XChaCha20-Poly1305(name_key, name_nonce, utf8_name,
                     aad = AAD("secrets/v1/name", project_id, env_id, secret_id, u64_be(version), u32_be(epoch)))
 nonce = 24 random bytes
 ciphertext = XChaCha20-Poly1305(value_key, nonce, utf8_value,
-                    aad = AAD("secrets/v1/value", project_id, env_id, secret_id, u64_be(version), u32_be(epoch)))
+                    aad = AAD(value_domain(type), project_id, env_id, secret_id, u64_be(version), u32_be(epoch)))
 ```
 
 Names and values are encrypted separately, so a client can list names without downloading values.
+
+**Types.** Each value has a type: `string`, `list` or `json`. Every value is UTF-8 text, so `run` and `export` pass
+every type as text. The type selects the domain of the value AAD:
+
+| Type | `value_domain(type)` | Value text |
+|---|---|---|
+| `string` | `secrets/v1/value` | Any text. |
+| `list` | `secrets/v1/value/list` | A JSON array whose items are strings, numbers or booleans, stored as compact JSON text (white space outside strings removed; numbers and strings keep their exact text). |
+| `json` | `secrets/v1/value/json` | Any JSON value (RFC 8259) that nests at most 32 arrays and objects, stored as written. |
+
+- The type is in no field of the record. A client finds it by trial decryption: it opens the value with the `string`
+  domain, then `list`, then `json`, and the first one whose tag verifies gives the type. The AEAD tag binds the type to
+  the record and to the writer's signature, and the server cannot learn it: the ciphertext of each type has the same
+  form and length.
+- A `string` record has the form of every record written before types existed. Every earlier record is a `string`
+  record, with the same bytes, signature and hash.
+- A client validates the value of its type before it writes (on every write: `set`, `import`, the web app,
+  re-encryption on rotation) and after it decrypts. A `list` or `json` value that fails validation after decryption
+  is an integrity error.
+- A client that does not know types opens a value with the `string` domain only. A `list` or `json` record fails
+  that decryption, so such a client reports an integrity error for the environment and shows no value; it fails
+  closed. The CLI before types prints `INTEGRITY ERROR: a secret does not verify` and exits `6`. Update every client
+  of a project before anyone writes a `list` or `json` value there.
+- A future type gets a new domain. A client that does not know it fails closed in the same way.
 
 Each stored version is a **secret record**, signed by its writer:
 
@@ -435,7 +459,7 @@ Each stored version is a **secret record**, signed by its writer:
   can see and restore deleted names).
 - On rotation (see [§9.5](#95-rotation)), the rotating owner re-encrypts the latest record of every secret, deleted
   ones included, under the new epoch, as a new version with a new `name_hmac`. Old versions keep their old epoch.
-- Values are UTF-8 text, at most 65,536 bytes.
+- Values are UTF-8 text, at most 65,536 bytes, for every type.
 - Names match `^[A-Za-z_][A-Za-z0-9_]{0,127}$` (portable environment variable names).
 
 ### 5.7 Verification rules for clients
@@ -451,7 +475,8 @@ A client that reads a secret record MUST check, before it uses the value:
      for it (a removal entry or a leave makes an environment read-only until its `rotate` entry).
 3. `prev_record_hash` matches the previous version the client has, if it has one.
 4. The version is not lower than a version the client cached before (rollback detection).
-5. Decryption of the name and the value with the AADs above succeeds.
+5. Decryption of the name and the value with the AADs above succeeds, and a `list` or `json` value is valid for its
+   type.
 6. `name_hmac` equals `HMAC-SHA256(name_mac_key, decrypted name)`, and no two secrets in the environment decrypt to the
    same name.
 
@@ -1172,9 +1197,11 @@ project. The environment variables `SECRETS_PROJECT` and
 | Command | Does |
 |---|---|
 | `secrets-chad init` | Write `.secrets.toml` for the project and environment of `-p` and `-e` (an interactive choice is **planned**). |
-| `secrets-chad ls` | Names, versions, last writer, time. |
-| `secrets-chad get NAME` | Print the value to stdout (no trailing newline added when stdout is not a TTY). |
-| `secrets-chad set NAME` | Read the value from a hidden prompt, or from stdin when stdin is not a TTY. `secrets-chad set NAME=VALUE` is refused (values in argv leak to shell history and `ps`), unless `--allow-argv` (**planned**). |
+| `secrets-chad ls` | Names, versions, time and type. With `--json`: `name`, `type`, `version`, `changed`. |
+| `secrets-chad get NAME` | Print the value to stdout (no trailing newline added when stdout is not a TTY). A `list` or `json` value prints as its JSON text. With `--json`: `{"name":…,"type":…,"value":…}`, where the value of a `list` or `json` is the JSON array or value itself and a `string` is a JSON string. |
+| `secrets-chad set NAME` | Read a `string` value from a hidden prompt, or from stdin when stdin is not a TTY. `secrets-chad set NAME=VALUE` is refused (values in argv leak to shell history and `ps`), unless `--allow-argv` (**planned**). |
+| `secrets-chad set NAME --list` | Read one item per line from stdin and store a `list` of strings. The final newline and a `\r` at the end of a line are removed. An empty line is refused with its line number; empty stdin gives `[]`. |
+| `secrets-chad set NAME --json` | Read a JSON value from stdin, validate it and store a `json` value as written (without the final newline). `--json` with `--dry-run` also prints the plan as JSON. |
 | `secrets-chad rm NAME` | Delete (tombstone). |
 | `secrets-chad history NAME` (**planned**) | Versions, writers, times. `--show` decrypts. |
 | `secrets-chad import FILE [--format env\|json] [--overwrite]` | Write all keys from a file in one atomic request. Without `--overwrite`, existing names are skipped and listed. A JSON file follows [JSON values](#json-values), and takes `--rename`, `--separator` and `--whole`. |
@@ -1196,8 +1223,9 @@ given. The person installs and logs in the `aws` CLI.
   one secret from `aws:NAME`, named after the part of `NAME` after the last `/`.
 - A `SecretBinary` is refused by source name before anything is written. More than 1000 pages of `list-secrets` is an
   error.
-- The CLI prints one line per value, `SOURCE -> NAME vN`, with `skipped` or `unchanged` when it writes nothing; with
-  `--json`, one object per value. It never prints a value. Values from the child process stay in memory that is
+- The CLI prints one line per value, `SOURCE -> NAME vN`, with ` (list)` or ` (json)` for those types, and `skipped`
+  or `unchanged` when it writes nothing; with `--json`, one object per value, with its `type`. A value is `unchanged`
+  when its text and its type are the same. It never prints a value. Values from the child process stay in memory that is
   cleared on drop. The JSON parser copies escaped text into its own buffers, which are not cleared.
 - An error of the `aws` CLI is shown with its standard error, which holds no value. `ResourceNotFoundException` gives
   exit `5`, a denied access `4`, missing or expired credentials `3`, a missing `aws` CLI `2`.
@@ -1208,13 +1236,13 @@ given. The person installs and logs in the `aws` CLI.
 
 | Value at a path | Result |
 |---|---|
-| A string | One secret with the string. |
-| A number or a boolean | One secret with its JSON text as written in the input: `5432`, `1.50`, `true`. |
+| A string | One `string` secret with the string. |
+| A number or a boolean | One `string` secret with its JSON text as written in the input: `5432`, `1.50`, `true`. |
 | `null` | Refused. |
-| An array of strings, numbers and booleans | One secret with the compact JSON text of the array: `["a",1.50]`. An empty array gives `[]`. |
+| An array of strings, numbers and booleans | One `list` secret with the compact JSON text of the array: `["a",1.50]`. An empty array gives `[]`. |
 | An array that holds an object, an array or `null` | Refused. |
 | An object | Unpacks: each key is one more part of the path. An empty object is refused. |
-| An object named by `--whole PATH` | One secret with the compact JSON text of the object. |
+| An object named by `--whole PATH` | One `json` secret with the compact JSON text of the object. |
 
 - A source path is the source of the JSON text, then the keys: `aws:NAME.db.host` for AWS, `FILE:db.host` for a file
   (`FILE` as given on the command line). The first key follows `.` for AWS and `:` for a file; each next key follows
@@ -1267,7 +1295,9 @@ secrets-chad export [--project P] [--env E] --format env|json|docker [--out FILE
   with the escapes above, `export KEY=…` prefixes, and `#` comments. It rejects lines it cannot parse, with the line
   number.
 
-**`json` format:** one JSON object `{"KEY": "value", …}`, keys sorted, two-space indent, trailing newline.
+**`json` format:** one JSON object `{"KEY": "value", …}`, keys sorted, two-space indent, trailing newline. Every
+value is a JSON string, also for a `list` or `json` secret (its JSON text as a string), because an export holds
+environment variables.
 
 **`docker` format** (for `docker run --env-file`, which does not support quotes): `KEY=value` with the raw value. The
 export fails if a value contains a newline.
@@ -1356,8 +1386,8 @@ bias by rejection sampling.
 
 ### 11.9 Output and exit codes
 
-- Human output by default; `--json` gives machine-readable output for `ls`, `check`, `project ls`, `env ls`,
-  `import --from` and `--dry-run` plans (other commands: **planned**).
+- Human output by default; `--json` gives machine-readable output for `ls`, `get`, `check`, `project ls`, `env ls`,
+  `import --from` and `--dry-run` plans (other commands: **planned**). For `set`, `--json` means a `json` value.
 - Exit codes: `0` success, `1` generic error, `2` usage error, `3` no host, not logged in or device revoked, `4` permission
   denied, `5` not found, `6` integrity error (verification failed, possible rollback or fork), `7` network or server
   error, `8` rotation required (writes refused).
@@ -1398,7 +1428,7 @@ server, writes no file and asks no question. Each line of the plan is one change
 
 | Line | Change |
 |---|---|
-| `create NAME`, `replace NAME vN -> vN+1`, `delete NAME` | A secret |
+| `create NAME`, `replace NAME vN -> vN+1`, `delete NAME` | A secret. ` (list)` or ` (json)` follows a new secret of that type, and a replace that changes the type: `replace NAME v3 -> v4 (list)` |
 | `create project NAME`, `create env PROJECT/ENV` | A project or an environment |
 | `rotate PROJECT/ENV` | A key rotation |
 | `share @handle ROLE`, `unshare @handle` | A member |
@@ -1406,7 +1436,8 @@ server, writes no file and asks no question. Each line of the plan is one change
 | `write PATH`, `remove PATH` | A local file (`init`, `export --out`, `logout`) |
 | `set default-host HOST` | The default host |
 
-With `--json`, the plan is `{"dry_run": true, "changes": [{"action": …, "target": …}, …]}`. A plan never holds a value.
+With `--json`, the plan is `{"dry_run": true, "changes": [{"action": …, "target": …}, …]}`, with `"type"` where the line
+shows one. A plan never holds a value.
 The exit code is `0` when the real command would pass every check that the CLI can make; the server can still refuse
 it, for example after a concurrent change.
 
@@ -1432,8 +1463,9 @@ rendering, no third-party scripts, fonts or analytics.
 
 1. **Invite / signup** with recovery key display and confirmation.
 2. **Login** with passkey; **recovery** with the recovery key.
-3. **Projects**: list, create; per project: environments, secrets (names, versions, reveal and copy on demand, edit,
-   history), members (share by handle, change role, remove), machine devices (grants, revoke), audit log, pending
+3. **Projects**: list, create; per project: environments, secrets (names, types, versions, reveal and copy on demand,
+   edit with a type picker: a text field for `string`, an item editor for `list`, a text field validated on save for
+   `json`; history), members (share by handle, change role, remove), machine devices (grants, revoke), audit log, pending
    rotations, project log viewer with fingerprints.
 4. **Device approval** at `/device` ([§7.4](#74-cli-and-machines-device-authorization-grant-rfc-8628)).
 5. **Account**: passkeys (the one of this session marked), recovery key (status, a missing key, a hold after a recovery,
@@ -1748,7 +1780,7 @@ test vector check, and an end-to-end test (server + CLI + headless browser for t
 ## 16. Conformance and testing
 
 - **Test vectors** in `docs/test-vectors/` for: fingerprints, AAD encoding, identity envelopes, EK subkeys, name hashes and name encryption, EK wraps (with fixed
-  HPKE ephemeral keys), secret records, log entries and chains (valid and each kind of invalid), DPoP proofs, JWT
+  HPKE ephemeral keys), secret records (one of each type), log entries and chains (valid and each kind of invalid), DPoP proofs, JWT
   assertions, and `env` format escaping and merge cases. A compatible implementation passes all of them.
 - **Property tests** (`proptest`) for the dotenv parser and writer (round trip) and for log validation.
 - **Adversarial server tests:** a test harness that plays a malicious server (swaps keys, reorders or drops log

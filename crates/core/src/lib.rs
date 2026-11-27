@@ -21,6 +21,7 @@ pub mod serde_b64;
 #[cfg(any(test, feature = "testing"))]
 pub mod testing;
 pub mod time;
+pub mod value;
 pub mod wrap;
 
 pub use error::{Error, LogError};

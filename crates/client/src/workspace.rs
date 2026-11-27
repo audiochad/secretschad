@@ -3,6 +3,7 @@ use secrets_core::id::{Env, Id, Project as ProjectKind, Secret as SecretKind, Us
 use secrets_core::keys::PublicKeys;
 use secrets_core::log::{EntryBody, Role, SignedEntry};
 use secrets_core::record::{Record, check_successor};
+use secrets_core::value::{SecretType, TypedValue};
 use zeroize::Zeroizing;
 
 use crate::api::{Api, Call};
@@ -33,8 +34,10 @@ impl Workspace {
         records
             .into_iter()
             .map(|record| match self.project.open(&self.keys, &record) {
-                Ok(s) => Ok(Version { record, value: s.value, readable: true }),
-                Err(Error::NotFound(_)) => Ok(Version { record, value: None, readable: false }),
+                Ok(s) => Ok(Version { record, value: s.value, kind: s.kind, readable: true }),
+                Err(Error::NotFound(_)) => {
+                    Ok(Version { record, value: None, kind: SecretType::String, readable: false })
+                }
                 Err(e) => Err(e),
             })
             .collect()
@@ -44,6 +47,7 @@ impl Workspace {
 pub struct Version {
     pub record: Record,
     pub value: Option<Zeroizing<String>>,
+    pub kind: SecretType,
     pub readable: bool,
 }
 
@@ -84,7 +88,7 @@ impl<H: Http, C: Clock, D: Draws + Clone> Api<H, C, D> {
         identity: &Identity,
         env: &Id<Env>,
         existing: &[Secret],
-        changes: &[(&str, Option<&str>)],
+        changes: &[(&str, Option<TypedValue<'_>>)],
     ) -> Result<(), Error> {
         let req = plan::write(&mut self.rng(), &self.clock(), identity, ws.parts(), env, existing, changes)?;
         self.write(&ws.project, env, &req).await

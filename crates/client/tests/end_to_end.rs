@@ -27,6 +27,7 @@ use secrets_core::keys::{PublicKeys, SigningKey};
 use secrets_core::log::{Access, EntryBody, EnvStatus, Role};
 use secrets_core::ports::UnixTime;
 use secrets_core::testing::ManualClock;
+use secrets_core::value::{SecretType, TypedValue};
 use secrets_server_app::App;
 use secrets_server_http::{HttpOptions, NoLog, RateLimits, accounts, router_with};
 use secrets_store_tests::fixtures::{ISSUER, MASTER, MemPorts, Person, mem_app, seed_session, seed_user};
@@ -197,6 +198,16 @@ impl User {
         env: &Id<Env>,
         changes: &[(&str, Option<&str>)],
     ) -> Result<(), Error> {
+        let typed: Vec<_> = changes.iter().map(|(n, v)| (*n, v.map(TypedValue::string))).collect();
+        self.set_typed(id, env, &typed).await
+    }
+
+    async fn set_typed(
+        &mut self,
+        id: &Id<ProjectKind>,
+        env: &Id<Env>,
+        changes: &[(&str, Option<TypedValue<'_>>)],
+    ) -> Result<(), Error> {
         let (project, env_keys) = self.open(id).await?;
         let existing = self.api.secrets(&project, env, &env_keys, &mut self.pins).await?;
         let opened = Opened { project: &project, env_keys: &env_keys };
@@ -262,6 +273,40 @@ fn two_users_share_and_remove_with_rotation() {
         let after = a.read(&id, &env).await.unwrap();
         assert!(after.iter().all(|s| s.record.body.epoch == 2));
         assert!(after.iter().all(|s| before.open(&old_keys, &s.record).is_err()));
+    });
+}
+
+#[test]
+fn types_survive_a_rotation_and_invalid_values_are_refused() {
+    run(async {
+        let w = world();
+        let pa = Person::new(1);
+        let mut a = w.user(&pa).await;
+        let (id, env) = a.new_project().await;
+        let list = TypedValue::new(SecretType::List, "[ \"a\", 1 ]");
+        let json = TypedValue::new(SecretType::Json, "{\"k\": true}");
+        a.set_typed(
+            &id,
+            &env,
+            &[("HOSTS", Some(list)), ("CONF", Some(json)), ("PLAIN", Some(TypedValue::string("x")))],
+        )
+        .await
+        .unwrap();
+        let bad = TypedValue::new(SecretType::List, "[{}]");
+        assert!(matches!(a.set_typed(&id, &env, &[("BAD", Some(bad))]).await, Err(Error::Core(_))));
+        a.rotate(&id, Trigger::Manual(&env)).await.unwrap();
+        let read = a.read(&id, &env).await.unwrap();
+        let got: Vec<(&str, SecretType, Option<&str>)> =
+            read.iter().map(|s| (s.name.as_str(), s.kind, s.value.as_ref().map(|v| v.as_str()))).collect();
+        assert_eq!(
+            got,
+            vec![
+                ("CONF", SecretType::Json, Some("{\"k\": true}")),
+                ("HOSTS", SecretType::List, Some("[\"a\",1]")),
+                ("PLAIN", SecretType::String, Some("x")),
+            ]
+        );
+        assert!(read.iter().all(|s| s.record.body.epoch == 2));
     });
 }
 
@@ -1540,7 +1585,7 @@ fn members_see_the_people_of_a_project() {
         assert_eq!(ws.project.state.member(&found.user.user_id).unwrap().role, Role::Reader);
         let stage = u.api.create_env(&ws, &u.identity, "stage").await.unwrap();
         let ws = u.api.open(&id, &u.identity, &mut u.pins).await.unwrap();
-        u.api.set(&ws, &u.identity, &stage, &[], &[("A", Some("1"))]).await.unwrap();
+        u.api.set(&ws, &u.identity, &stage, &[], &[("A", Some(TypedValue::string("1")))]).await.unwrap();
         assert_eq!(u.api.log(&ws.project).await.unwrap().len() as u64, ws.project.state.head().seq);
         u.api.rotate(&ws, &u.identity, Trigger::RemoveMember(&found.user.user_id, &[]), &mut u.pins).await.unwrap();
         assert_eq!(u.pairs(&id, &stage).await.unwrap(), vec![pair("A", "1")]);

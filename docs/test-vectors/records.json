@@ -56,5 +56,63 @@
       "value": null
     }
   ],
+  "typed_records": [
+    {
+      "hash_b64": "CzFD6nkO9_U7myURipkCQj-3tsvYaCXTSjgFgJcFVlA",
+      "name": "ALLOWED_HOSTS",
+      "name_hmac_b64": "ADiYwmdgUqvEQPlXyVUspRIADGFA6AjyN7afVVYhsS0",
+      "record": {
+        "ciphertext": "BbkBLw08-vBpLG8JhA9jYcn_gPcaaG8eZ_iOGa0N5BKBYsQHwGHY6ZHakzcupHfMW6UoR6lm_Sm7RBM",
+        "created_at": "2026-11-23T20:14:00Z",
+        "deleted": false,
+        "env_id": "env_040m30e209185gr38e1w8124gk",
+        "epoch": 2,
+        "log_seq": 7,
+        "name_ciphertext": "smpNUP1KHMkKbpNsgkjqr5aJSogM0Q0iEjli-jA",
+        "name_hmac": "ADiYwmdgUqvEQPlXyVUspRIADGFA6AjyN7afVVYhsS0",
+        "name_nonce": "cHFyc3R1dnd4eXp7fH1-f4CBgoOEhYaH",
+        "nonce": "iImKi4yNjo-QkZKTlJWWl5iZmpucnZ6f",
+        "prev_record_hash": null,
+        "project_id": "prj_030g2gc1r81450p30d1r7h048j",
+        "secret_id": "sec_3ge5s76x3nesvqgybtfdy7tzkz",
+        "sig": "8suhBsfgxEfl8v6sNAIGF-bKqz8CL8qpC_XYntljDi3902LWaFFttShfk2-BVrvrUTlhceOt23ILoYO5axEqAg",
+        "version": 1,
+        "writer": {
+          "id": "usr_01081g81860w40j2gb1g6gw3rg",
+          "kind": "user"
+        }
+      },
+      "type": "list",
+      "value": "[\"a.example.com\",\"b.example.com\",8080,true]"
+    },
+    {
+      "hash_b64": "90oSW5PTDhukjK54uSJizVVnBih9_iT5gatOZ5cd4pE",
+      "name": "SERVICE_CONFIG",
+      "name_hmac_b64": "4SWP9HzHLb2wsW48SBjdoyXgn4uJlK9LhQdUStaylps",
+      "record": {
+        "ciphertext": "AfCfxERNdcjlZXzo-ToYBRtMzOZUgdc4OUqapQ706udwHDEch5kSqoipIna2Sk0H9g",
+        "created_at": "2026-11-23T20:14:00Z",
+        "deleted": false,
+        "env_id": "env_040m30e209185gr38e1w8124gk",
+        "epoch": 2,
+        "log_seq": 7,
+        "name_ciphertext": "UMRANWN2XPoZ5D7pLEFnxfInz7T2cNDg5cQ5ZmTe",
+        "name_hmac": "4SWP9HzHLb2wsW48SBjdoyXgn4uJlK9LhQdUStaylps",
+        "name_nonce": "gIGCg4SFhoeIiYqLjI2Oj5CRkpOUlZaX",
+        "nonce": "mJmam5ydnp-goaKjpKWmp6ipqqusra6v",
+        "prev_record_hash": null,
+        "project_id": "prj_030g2gc1r81450p30d1r7h048j",
+        "secret_id": "sec_40g6187145gt3rh2cahe68v3mf",
+        "sig": "dBsPnjHe0BtXdXa8Sq0zutW1Lgj-3giyPW9cyZrk5DduntgFDYZD8ldmCAvrDIN2NZ22I1nfXhGD1oM-5YE3AA",
+        "version": 1,
+        "writer": {
+          "id": "usr_01081g81860w40j2gb1g6gw3rg",
+          "kind": "user"
+        }
+      },
+      "type": "json",
+      "value": "{\"region\":\"eu\",\"retries\":[1,2,4]}"
+    }
+  ],
   "writer_sig_pub_b64": "JUO5L_EJVRFHatyDadtt3JM2ZaEZeN2hQE7hBmypVZ0"
 }
