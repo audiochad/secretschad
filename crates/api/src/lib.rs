@@ -121,6 +121,14 @@ pub struct ErrorBody<'a> {
     pub head: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub secret_id: Option<Id<Secret>>,
+    /// The limit of a `limit_reached` or `payment_required` refusal, for example `projects_per_account`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub limit: Option<Cow<'a, str>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max: Option<u32>,
+    /// The account that a `limit_reached` concerns, when it is not the caller: a user who would own one project more.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub user_id: Option<Id<User>>,
 }
 
 /// What a client shows while a device waits.
@@ -214,6 +222,9 @@ pub struct MeResponse {
     pub admin: bool,
     /// The server sends mail: a new address is proved with a mailed code.
     pub mail: bool,
+    /// Absent from older servers: then nothing is limited.
+    #[serde(default)]
+    pub limits: LimitsDto,
 }
 
 /// A server invite for one address. Admins only.
@@ -249,6 +260,28 @@ pub struct EmailStartResponse {
 pub struct EmailFinishRequest {
     pub state: String,
     pub code: String,
+}
+
+/// What the account may create. A maximum of 0 is no limit.
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Serialize, Deserialize)]
+pub struct LimitsDto {
+    pub create_projects: bool,
+    pub projects_per_account: u32,
+    pub envs_per_project: u32,
+    pub members_per_project: u32,
+    pub machines_per_project: u32,
+}
+
+impl Default for LimitsDto {
+    fn default() -> Self {
+        Self {
+            create_projects: true,
+            projects_per_account: 0,
+            envs_per_project: 0,
+            members_per_project: 0,
+            machines_per_project: 0,
+        }
+    }
 }
 
 #[derive(Clone, PartialEq, Eq, Debug, Serialize, Deserialize)]
@@ -431,10 +464,28 @@ mod tests {
 
     #[test]
     fn errors_have_one_shape() {
-        let e = ErrorBody { error: "log_changed".into(), head: None, secret_id: None };
+        let e = ErrorBody {
+            error: "log_changed".into(),
+            head: None,
+            secret_id: None,
+            limit: None,
+            max: None,
+            user_id: None,
+        };
         assert_eq!(serde_json::to_string(&e).unwrap(), r#"{"error":"log_changed"}"#);
         let e = ErrorBody { head: Some(4), ..e };
         assert_eq!(serde_json::to_string(&e).unwrap(), r#"{"error":"log_changed","head":4}"#);
+        let e = ErrorBody {
+            error: "limit_reached".into(),
+            head: None,
+            limit: Some("envs_per_project".into()),
+            max: Some(3),
+            ..e
+        };
+        assert_eq!(
+            serde_json::to_string(&e).unwrap(),
+            r#"{"error":"limit_reached","limit":"envs_per_project","max":3}"#
+        );
     }
 
     #[test]

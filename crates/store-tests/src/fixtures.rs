@@ -10,8 +10,8 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use secrets_core::testing::ManualClock;
 use secrets_server_app::{
-    App, Batch, Caller, MailSettings, MemoryAuditBuffer, MemoryMail, Notices, Ports, Principal, Profile, Random,
-    Settings, Store, Wrap,
+    App, Batch, Caller, Limits, MailSettings, MemoryAuditBuffer, MemoryMail, Notices, Ports, Principal, Profile,
+    Random, Settings, Store, Wrap,
 };
 
 use auth_chad_core::proof::Claims;
@@ -88,6 +88,18 @@ pub fn chain(by: &Person, project: &Id<Project>, prev: Option<Head>, bodies: Vec
 }
 
 pub fn new_project(owner: &Person, project: &Id<Project>) -> (Vec<SignedEntry>, Vec<Wrap>) {
+    project_with(owner, project, [0; 32])
+}
+
+/// Another project of the owner: its ID comes from the nonce.
+pub fn nth_project(owner: &Person, n: u8) -> (Id<Project>, Vec<SignedEntry>, Vec<Wrap>) {
+    let nonce = [n; 32];
+    let id = secrets_core::log::project_id(&owner.id, &owner.public().fingerprint(), &nonce).unwrap();
+    let (entries, wraps) = project_with(owner, &id, nonce);
+    (id, entries, wraps)
+}
+
+fn project_with(owner: &Person, project: &Id<Project>, nonce: [u8; 32]) -> (Vec<SignedEntry>, Vec<Wrap>) {
     let entries = chain(
         owner,
         project,
@@ -97,7 +109,7 @@ pub fn new_project(owner: &Person, project: &Id<Project>) -> (Vec<SignedEntry>, 
                 project_name: "app".into(),
                 user_id: owner.id,
                 identity_fpr: owner.public().fingerprint(),
-                nonce: [0; 32],
+                nonce,
             },
             EntryBody::EnvCreate { env_id: ENV, env_name: "production".into() },
             EntryBody::Rotate {
@@ -178,6 +190,7 @@ impl Ports for MemPorts {
     type Random = SeqRandom;
     type Audit = MemoryAuditBuffer;
     type Mail = Arc<MemoryMail>;
+    type Entitlements = Limits;
 }
 
 pub struct MemApp {
@@ -190,10 +203,15 @@ pub struct MemApp {
 
 /// An application that mails every notice.
 pub fn mem_app() -> MemApp {
-    mem_app_with(Some(MailSettings { notices: Notices::ALL }))
+    mem_app_with(Limits::default(), Some(MailSettings { notices: Notices::ALL }))
 }
 
-pub fn mem_app_with(mail_settings: Option<MailSettings>) -> MemApp {
+/// An application with these limits, and that mails every notice.
+pub fn limited_app(limits: Limits) -> MemApp {
+    mem_app_with(limits, Some(MailSettings { notices: Notices::ALL }))
+}
+
+pub fn mem_app_with(limits: Limits, mail_settings: Option<MailSettings>) -> MemApp {
     let store = MemStore::default();
     let clock = Arc::new(ManualClock::new(NOW));
     let settings = Settings {
@@ -208,7 +226,8 @@ pub fn mem_app_with(mail_settings: Option<MailSettings>) -> MemApp {
     let random = SeqRandom::default();
     let mail = Arc::new(MemoryMail::default());
     let audit = MemoryAuditBuffer::default();
-    let app = App::new(settings, &MASTER, store.clone(), Arc::clone(&clock), random, audit, Arc::clone(&mail)).unwrap();
+    let app = App::new(settings, &MASTER, store.clone(), Arc::clone(&clock), random, audit, limits, Arc::clone(&mail))
+        .unwrap();
     MemApp { app, store, clock, mail }
 }
 

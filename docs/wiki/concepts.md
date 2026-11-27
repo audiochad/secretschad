@@ -106,7 +106,7 @@ fn same_person(sig_pub: &[u8; 32], enc_pub: &[u8; 32], shown_elsewhere: &str) ->
 |---|---|---|
 | **Instance** | One deployment of the server, with its own users | `secrets-server` |
 | **User** | A person with an account; logs in with passkeys | `Id<User>`, `usr_…` |
-| **Instance admin** | A flag on a user account. An admin creates server invites in the web app. It gives no project rights | `Profile::admin` |
+| **Instance admin** | A flag on a user account. An admin creates server invites in the web app. It gives no project rights; with `create_projects = "admins"`, only admins create projects | `Profile::admin` |
 | **Admin CLI** | `secrets-server admin`: the commands that the operator runs on the host to invite, list, disable and enable accounts and to read instance activity | `crates/server/src/admin.rs`, `App::set_access` |
 | **Server invite** | A link that creates one account on the server, with the email address it was made for. It works once, for 7 days, and gives no project access | `host_invite`, `App::invite`, `POST /v1/invites` |
 | **Email address** | The identifier of an account: how owners add a member, and where notices go. Never a login factor and never a recovery path | `email::parse`, `Profile::email` |
@@ -116,6 +116,8 @@ fn same_person(sig_pub: &[u8; 32], enc_pub: &[u8; 32], shown_elsewhere: &str) ->
 | **Notice** | A mail to an account about a security event: device approved, recovery key used, account disabled, added to a project | `Notice`, `Mail` |
 | **Outbox** | auth-chad's table of work after a commit; it holds the queued mails until they are sent | `Outbox`, `mail::queue` |
 | **Disabled account** | An account that cannot log in. Disabling ends its sessions and tokens and revokes its user devices | `User::disabled` (auth-chad) |
+| **Limits** | Who creates projects, and maximums for the projects an account owns and the environments, members and machines of a project. 0 is no limit | `Limits`, `[limits]` in `server.toml` |
+| **Entitlements** | The server port that decides what an account may create; `Limits` is the default | `Entitlements`, `Refusal` |
 | **Project** | A named container of environments, owned by one or more users | `Id<Project>`, `prj_…` |
 | **Environment** | A named set of secrets in a project, with its own key | `Id<Env>`, `env_…` |
 | **Secret** | A named UTF-8 value in an environment, with a type and a version history | `Id<Secret>`, `sec_…` |

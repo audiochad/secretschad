@@ -5,6 +5,7 @@ mod audit;
 mod auth;
 mod devices;
 pub mod email;
+mod entitlements;
 mod error;
 mod identity;
 pub mod mail;
@@ -17,6 +18,9 @@ pub use app::{App, LIMITS, NAMESPACE, Settings, SettingsError};
 pub use audit::{AUDIT_BUFFER, AUDIT_PAGE, Actor, AuditAction, AuditBuffer, AuditEvent, AuditFull, MemoryAuditBuffer};
 pub use auth::Caller;
 pub use devices::{Approval, DeviceData, MAX_SCOPE_ENVS, MeKeys, device_keys, device_kind, parse_scope, valid_request};
+pub use entitlements::{
+    Ask, CreateProjects, Entitlements, Limit, Limits, Refusal, check, first_owner, grown, is_owner, new_owners, usage,
+};
 pub use error::AppError;
 pub use identity::{CODE_MINUTES, EmailChange, LOOKUPS_PER_MINUTE, NewInvite, makes_admin};
 pub use mail::{Brand, Mail, MailSettings, MemoryMail, Message, Notice, Notices};

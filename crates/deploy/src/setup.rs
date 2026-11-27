@@ -133,7 +133,7 @@ fn server_toml(o: &Options<'_>, issuer: &str, web: &str) -> String {
         Deployment::Server => "# Set by the Caddyfile from the client address.\n",
     };
     format!(
-        "# Written by secrets-server setup for the {name} deployment. The keys are in spec section 14.1.\npublic_listen = \"{listen}\"\ndatabase = \"{database}\"\nissuer = \"{issuer}\"\nweb_origins = [\"{web}\"]\nrp_id = \"{domain}\"\nauth_path = \"{AUTH_PATH}\"\n{header_note}client_ip_header = \"{header}\"\n{bundle}\n[rate_limits]\nauth_per_minute = 20\nwrites_per_minute = 600\n\n[audit]\ndays = 365\nip_days = 30\n\n[request_log]\nenabled = false\n",
+        "# Written by secrets-server setup for the {name} deployment. The keys are in spec section 14.1.\npublic_listen = \"{listen}\"\ndatabase = \"{database}\"\nissuer = \"{issuer}\"\nweb_origins = [\"{web}\"]\nrp_id = \"{domain}\"\nauth_path = \"{AUTH_PATH}\"\n{header_note}client_ip_header = \"{header}\"\n{bundle}\n[rate_limits]\nauth_per_minute = 20\nwrites_per_minute = 600\n\n[audit]\ndays = 365\nip_days = 30\n\n[request_log]\nenabled = false\n\n# Who creates projects, and how many of each an account or a project has (0: no limit). See spec section 14.3.\n# [limits]\n# create_projects = \"everyone\"   # or \"admins\"\n# projects_per_account = 0\n# envs_per_project = 0\n# members_per_project = 0\n# machines_per_project = 0\n",
         name = o.deployment.name(),
         listen = o.listen,
         database = o.database,

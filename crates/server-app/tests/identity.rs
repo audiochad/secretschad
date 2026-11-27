@@ -6,7 +6,7 @@ use auth_chad_core::rows::{Invite, User as Account};
 use auth_chad_core::{Reader, UserId};
 use secrets_core::log::{EntryBody, Role};
 use secrets_server_app::{
-    AdminError, AppError, Conflict, LOOKUPS_PER_MINUTE, Mail, MailSettings, Notice, Notices, ProfileStore,
+    AdminError, AppError, Conflict, LOOKUPS_PER_MINUTE, Limits, Mail, MailSettings, Notice, Notices, ProfileStore,
 };
 use secrets_store_tests::block_on;
 use secrets_store_tests::fixtures::{
@@ -70,7 +70,7 @@ fn an_invite_names_one_address_and_is_mailed_with_mail() {
     assert_eq!(block_on(w.m.app.host_invite("ALICE@example.com", false)), Err(AppError::Conflict(Conflict::Duplicate)));
     assert_eq!(block_on(w.m.app.host_invite("alice", false)), Err(AppError::Auth(Code::InvalidRequest)));
 
-    let off = world_with(mem_app_with(None));
+    let off = world_with(mem_app_with(Limits::default(), None));
     let made = block_on(off.m.app.host_invite("jane@example.com", false)).unwrap();
     assert!(!made.mailed);
     assert_eq!(queued(&off.m.store), vec![], "without [mail], nothing is queued");
@@ -130,7 +130,7 @@ fn codes_expire_are_rate_limited_and_need_mail() {
         "an address of another account"
     );
     assert_eq!(block_on(w.m.app.email_start(&me, "nope")), Err(AppError::Auth(Code::InvalidRequest)));
-    let off = world_with(mem_app_with(None));
+    let off = world_with(mem_app_with(Limits::default(), None));
     assert_eq!(
         block_on(off.m.app.email_start(&caller(off.alice.principal()), "a@example.com")),
         Err(AppError::MailOff)
@@ -211,7 +211,7 @@ fn notices_go_to_the_address_of_the_account() {
 #[test]
 fn notices_can_be_turned_off_one_by_one() {
     let only_disabled = Notices::NONE.with(Notice::Disabled);
-    let w = world_with(mem_app_with(Some(MailSettings { notices: only_disabled })));
+    let w = world_with(mem_app_with(Limits::default(), Some(MailSettings { notices: only_disabled })));
     block_on(w.m.app.commit_recovery(UserId(*w.alice.id.as_bytes()), Vec::new())).unwrap();
     assert_eq!(queued(&w.m.store), vec![]);
     let options = secrets_server_app::AccessOptions { disable: true, revoke_machines: false, apply: true };
@@ -239,6 +239,6 @@ fn delivery_renders_sends_and_retries() {
     assert_eq!(w.m.mail.sent()[1].subject, "Test mail from secrets.example.com");
     w.m.mail.fail(true);
     assert_eq!(block_on(w.m.app.mail_test("jane@example.com")), Err(AppError::MailFailed));
-    let off = world_with(mem_app_with(None));
+    let off = world_with(mem_app_with(Limits::default(), None));
     assert_eq!(block_on(off.m.app.mail_test("jane@example.com")), Err(AppError::MailOff));
 }
