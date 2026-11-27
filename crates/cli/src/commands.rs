@@ -6,7 +6,7 @@ use std::time::Duration;
 use secrets_api::{AuditEventDto, EnvRefDto};
 use secrets_client::plan::Trigger;
 use secrets_client::ports::Rng;
-use secrets_client::{Api, DeviceCredential, DeviceParams, Identity, Machine, Pins, Poll, Secret, Session, Workspace};
+use secrets_client::{Api, DeviceCredential, DeviceParams, Identity, Machine, Pins, Poll, Secret};
 use secrets_core::fingerprint::Fingerprint;
 use secrets_core::generate::{Kind, Options};
 use secrets_core::id::{Device, Env, Id, Project as ProjectKind, User};
@@ -21,8 +21,10 @@ use crate::agent;
 use crate::args::{
     AccessArg, Cli, Command, DeviceCommand, EnvCommand, MachineCommand, ProjectCommand, RoleArg, Select,
 };
+use crate::client::{CliApi, Client, Open, find_env};
 use crate::doctor;
 use crate::dotenv;
+use crate::effects::{self, Change, DryRun, Effects};
 use crate::error::Failure;
 use crate::export::{self, Format};
 use crate::files::{self, HostConfig, PROJECT_FILE, ProjectFile, Store};
@@ -32,9 +34,8 @@ use crate::show::{self, Screen};
 use crate::target::{self, Conflict, Level};
 
 type Result<T> = std::result::Result<T, Failure>;
-type CliApi = Api<Net, SystemClock, OsEntropy>;
 
-fn say(text: &str) {
+pub fn say(text: &str) {
     writeln!(std::io::stderr(), "{text}").ok();
 }
 
@@ -46,8 +47,9 @@ fn print(text: &str) -> Result<()> {
 struct Ctx<'a, F> {
     cli: &'a Cli,
     env: &'a F,
-    store: Store,
+    store: Store<'a>,
     file: ProjectFile,
+    effects: &'a Effects,
 }
 
 impl<F: Fn(&str) -> Option<String>> Ctx<'_, F> {
@@ -122,7 +124,7 @@ impl<F: Fn(&str) -> Option<String>> Ctx<'_, F> {
             Api::new(Net::new(), SystemClock, OsEntropy, credential.issuer.clone(), &credential.copy_signing_key());
         let session = api.open_session(&credential).await?;
         let pins = self.store.pins(&credential.issuer)?;
-        Ok(Client { api, session, pins, store: &self.store })
+        Ok(Client::new(api, session, pins, &self.store, self.effects))
     }
 
     /// A coding agent reads what this command prints.
@@ -130,8 +132,9 @@ impl<F: Fn(&str) -> Option<String>> Ctx<'_, F> {
         agent::detect(self.env)
     }
 
+    /// A dry run asks nothing: a person decides on the real run.
     fn confirm(&self, question: &str) -> Result<()> {
-        if self.cli.yes {
+        if self.cli.yes || self.effects.dry() {
             return Ok(());
         }
         if !std::io::stdin().is_terminal() {
@@ -148,7 +151,7 @@ impl<F: Fn(&str) -> Option<String>> Ctx<'_, F> {
     /// A person chooses the machines that lose access with this member.
     fn choose_machines(&self, open: &Open, all: &[Machine], user: &Id<User>, handle: &str) -> Result<Vec<Id<Device>>> {
         let theirs = machines::approved(all, user);
-        if self.cli.yes || self.agent() || !std::io::stdin().is_terminal() {
+        if self.cli.yes || self.effects.dry() || self.agent() || !std::io::stdin().is_terminal() {
             if theirs.is_empty() {
                 return Ok(Vec::new());
             }
@@ -182,82 +185,6 @@ impl<F: Fn(&str) -> Option<String>> Ctx<'_, F> {
                 return Ok(chosen);
             }
         }
-    }
-}
-
-struct Client<'a> {
-    api: CliApi,
-    session: Session,
-    pins: Pins,
-    store: &'a Store,
-}
-
-type Open = Workspace;
-
-fn find_env(open: &Open, name: &str) -> Result<Id<Env>> {
-    open.project.env_by_name(name).ok_or_else(|| Failure::new(5, format!("no environment {name}")))
-}
-
-impl Client<'_> {
-    fn save(&self) -> Result<()> {
-        self.store.save_pins(self.api.issuer(), &self.pins)
-    }
-
-    async fn load(&mut self, id: &Id<ProjectKind>) -> Result<Open> {
-        let project = self.api.project(id, &mut self.pins).await?;
-        for r in &project.rekeyed {
-            if self.session.identity.writer() != Writer::User(r.user) {
-                say(&format!("WARNING: member {} of project {id} replaced their identity key.", r.user));
-                say(&format!("Compare the new fingerprint with them over another channel: {}", r.fpr));
-            }
-        }
-        let keys = self.api.env_keys(&project, &self.session.identity).await?;
-        self.save()?;
-        Ok(Open { project, keys })
-    }
-
-    async fn open(&mut self, name: &str) -> Result<Open> {
-        if let Ok(id) = Id::<ProjectKind>::parse(name) {
-            return self.load(&id).await;
-        }
-        let mut found = None;
-        for id in self.api.project_ids().await? {
-            let open = self.load(&id).await?;
-            if open.project.state.name() == name {
-                if found.is_some() {
-                    return Err(Failure::new(1, format!("two projects are named {name}: use the project ID")));
-                }
-                found = Some(open);
-            }
-        }
-        found.ok_or_else(|| Failure::new(5, format!("no project {name}")))
-    }
-
-    async fn secrets(&mut self, open: &Open, env: &Id<Env>) -> Result<Vec<Secret>> {
-        let list = self.api.secrets(&open.project, env, &open.keys, &mut self.pins).await?;
-        self.save()?;
-        Ok(list)
-    }
-
-    async fn write(
-        &mut self,
-        open: &Open,
-        env: &Id<Env>,
-        existing: &[Secret],
-        changes: &[(&str, Option<&str>)],
-    ) -> Result<()> {
-        Ok(self.api.set(open, &self.session.identity, env, existing, changes).await?)
-    }
-
-    async fn rotate(&mut self, open: &Open, trigger: Trigger<'_>) -> Result<()> {
-        let latest = self.api.rotate(open, &self.session.identity, trigger, &mut self.pins).await?;
-        self.save()?;
-        let names: Vec<&str> = latest.iter().filter(|s| s.value.is_some()).map(|s| s.name.as_str()).collect();
-        say("Keys rotated. Rotating keys does not change secret values: someone who could read them may have copies.");
-        if !names.is_empty() {
-            say(&format!("Change these at their source if needed: {}", names.join(", ")));
-        }
-        Ok(())
     }
 }
 
@@ -484,7 +411,7 @@ async fn create_machine<F: Fn(&str) -> Option<String>>(
     let device = wait(&mut api, &pending).await?;
     let text = api.credential(pending, device).encode()?;
     match &keep {
-        Keep::File(path) => files::write_private(path, text.as_bytes())?,
+        Keep::File(path) => ctx.effects.write(path, text.as_bytes(), true)?,
         Keep::Stdout => print(&format!("{}\n", *text))?,
         Keep::GitHub(place) if github::store(&SystemGh, place, &text) => {
             say(&format!("Stored as {} in {place}.", github::SECRET));
@@ -605,6 +532,9 @@ async fn generate<F: Fn(&str) -> Option<String>>(
     let values = core::iter::once(Some(made.value.as_str())).chain(made.public.as_deref().map(Some));
     let changes: Vec<(&str, Option<&str>)> = names.zip(values).collect();
     c.write(&open, &env, &list, &changes).await?;
+    if ctx.effects.dry() {
+        return Ok(());
+    }
     match &public_name {
         Some(p) => say(&format!("Stored a new {} in {name}, and its public key in {p}.", kind.label())),
         None => say(&format!("Stored a new {} in {name}.", kind.label())),
@@ -682,7 +612,7 @@ async fn share<F: Fn(&str) -> Option<String>>(ctx: &Ctx<'_, F>, handle: &str, ro
     let handle = handle.trim_start_matches('@');
     let mut c = ctx.connect().await?;
     let open = c.open(&ctx.project_name()?).await?;
-    let (user, keys) = c.api.user(handle).await?;
+    let (user, keys) = c.user(handle).await?;
     let fpr = keys.fingerprint();
     if c.pins.user(&user.user.user_id).is_some_and(|p| p != fpr) {
         say(&format!("WARNING: the identity key of @{handle} CHANGED since you last saw it."));
@@ -694,7 +624,7 @@ async fn share<F: Fn(&str) -> Option<String>>(ctx: &Ctx<'_, F>, handle: &str, ro
         RoleArg::Writer => Role::Writer,
         RoleArg::Reader => Role::Reader,
     };
-    c.api.share(&open, &c.session.identity, &user.user.user_id, &keys, role).await?;
+    c.share(&open, handle, &user.user.user_id, &keys, role).await?;
     c.pins.set_user(&user.user.user_id, fpr);
     c.save()
 }
@@ -707,7 +637,7 @@ async fn events(c: &mut Client<'_>, project: &Id<ProjectKind>, limit: usize) -> 
     let mut events = Vec::new();
     let mut cursor = None;
     while events.len() < limit {
-        let page = c.api.audit(project, cursor).await?;
+        let page = c.audit(project, cursor).await?;
         events.extend(page.events);
         match page.next {
             Some(next) if cursor.is_none_or(|last| next < last) => cursor = Some(next),
@@ -723,7 +653,7 @@ async fn activity<F: Fn(&str) -> Option<String>>(ctx: &Ctx<'_, F>, limit: usize)
     let mut events = Vec::new();
     let mut next: Option<String> = None;
     while events.len() < limit {
-        let page = c.api.account_events(next.as_deref()).await?;
+        let page = c.account_events(next.as_deref()).await?;
         events.extend(page.events);
         if page.next.is_none() || page.next == next {
             break;
@@ -840,6 +770,9 @@ async fn import<F: Fn(&str) -> Option<String>>(
     if !changes.is_empty() {
         c.write(&open, &env, &existing, &changes).await?;
     }
+    if ctx.effects.dry() {
+        return Ok(());
+    }
     say(&format!("Imported {}.", changes.len()));
     if !skipped.is_empty() {
         say(&format!("Skipped (already set, use --overwrite): {}", skipped.join(", ")));
@@ -862,7 +795,7 @@ async fn init<F: Fn(&str) -> Option<String>>(ctx: &Ctx<'_, F>) -> Result<()> {
         ctx.confirm(&format!("Replace {PROJECT_FILE}?"))?;
     }
     let text = toml::to_string(&file).map_err(|_| Failure::new(1, "cannot write the project file"))?;
-    std::fs::write(path, text).map_err(|_| Failure::new(1, format!("cannot write {PROJECT_FILE}")))
+    ctx.effects.write(path, text.as_bytes(), false)
 }
 
 async fn secret_command<F: Fn(&str) -> Option<String>>(ctx: &Ctx<'_, F>) -> Result<u8> {
@@ -919,7 +852,7 @@ async fn secret_command<F: Fn(&str) -> Option<String>>(ctx: &Ctx<'_, F>) -> Resu
             let text =
                 Zeroizing::new(export::render(*format, &pairs, existing.as_ref().map(|t| t.as_str()), time.as_str())?);
             match out {
-                Some(path) => files::write_private(path, text.as_bytes())?,
+                Some(path) => ctx.effects.write(path, text.as_bytes(), true)?,
                 None => print(&text)?,
             }
         }
@@ -933,7 +866,7 @@ async fn secret_command<F: Fn(&str) -> Option<String>>(ctx: &Ctx<'_, F>) -> Resu
 
 async fn list_machines(c: &mut Client<'_>, open: &Open) -> Result<()> {
     let state = &open.project.state;
-    for m in secrets_client::machines(state, &c.api.machines(state.project()).await?) {
+    for m in secrets_client::machines(state, &c.machines(state.project()).await?) {
         let envs = m.grants.iter().map(|(e, access)| {
             let name = state.env(e).map_or("", |e| e.name.as_str());
             format!("{name} ({})", if *access == Access::Read { "read" } else { "read and write" })
@@ -951,7 +884,7 @@ async fn revoke_machine<F: Fn(&str) -> Option<String>>(
     machine: &String,
 ) -> Result<()> {
     let id = *open.project.state.project();
-    let all = secrets_client::machines(&open.project.state, &c.api.machines(&id).await?);
+    let all = secrets_client::machines(&open.project.state, &c.machines(&id).await?);
     let wanted = std::slice::from_ref(machine);
     let found = machines::find(wanted, &all)
         .map_err(|m| Failure::new(5, format!("no machine {m}, or several have this name: use the ID")))?;
@@ -966,7 +899,8 @@ async fn revoke_machine<F: Fn(&str) -> Option<String>>(
     ctx.confirm(&format!("Revoke {} in {}, and rotate?", clean(&m.name), names.join(", ")))?;
     for env in &envs {
         let open = c.load(&id).await?;
-        c.rotate(&open, Trigger::RevokeGrant(&m.device, env)).await?;
+        let cause = vec![Change::RevokeMachine(format!("{} {}", clean(&m.name), crate::client::env_path(&open, env)))];
+        c.rotate(&open, Trigger::RevokeGrant(&m.device, env), cause).await?;
     }
     Ok(())
 }
@@ -976,9 +910,10 @@ async fn owner_command<F: Fn(&str) -> Option<String>>(ctx: &Ctx<'_, F>) -> Resul
     let open = c.open(&ctx.project_name()?).await?;
     match &ctx.cli.command {
         Command::Unshare { handle, revoke, keep_machines } => {
-            let (user, _) = c.api.user(handle.trim_start_matches('@')).await?;
+            let handle = handle.trim_start_matches('@');
+            let (user, _) = c.user(handle).await?;
             let state = &open.project.state;
-            let named = if state.grants().is_empty() { Vec::new() } else { c.api.machines(state.project()).await? };
+            let named = if state.grants().is_empty() { Vec::new() } else { c.machines(state.project()).await? };
             let all = secrets_client::machines(state, &named);
             let ended = if *keep_machines {
                 Vec::new()
@@ -993,8 +928,11 @@ async fn owner_command<F: Fn(&str) -> Option<String>>(ctx: &Ctx<'_, F>) -> Resul
                 1 => ", revoke 1 machine".into(),
                 n => format!(", revoke {n} machines"),
             };
-            ctx.confirm(&format!("Remove {handle}{too} and rotate every environment?"))?;
-            c.rotate(&open, Trigger::RemoveMember(&user.user.user_id, &ended)).await
+            ctx.confirm(&format!("Remove @{handle}{too} and rotate every environment?"))?;
+            let revoked =
+                all.iter().filter(|m| ended.contains(&m.device)).map(|m| Change::RevokeMachine(clean(&m.name)));
+            let cause = core::iter::once(Change::Unshare(handle.into())).chain(revoked).collect();
+            c.rotate(&open, Trigger::RemoveMember(&user.user.user_id, &ended), cause).await
         }
         Command::Rotate { all } => {
             let envs: Vec<Id<Env>> = if *all {
@@ -1004,18 +942,18 @@ async fn owner_command<F: Fn(&str) -> Option<String>>(ctx: &Ctx<'_, F>) -> Resul
             };
             for env in envs {
                 let open = c.load(open.project.state.project()).await?;
-                c.rotate(&open, Trigger::Manual(&env)).await?;
+                c.rotate(&open, Trigger::Manual(&env), Vec::new()).await?;
             }
             Ok(())
         }
         Command::Machine(MachineCommand::Ls) => list_machines(&mut c, &open).await,
         Command::Machine(MachineCommand::Revoke { machine }) => revoke_machine(ctx, &mut c, &open, machine).await,
-        Command::Env(EnvCommand::Create { name }) => {
-            let env = c.api.create_env(&open, &c.session.identity, name).await?;
-            print(&format!("{env}\n"))
-        }
+        Command::Env(EnvCommand::Create { name }) => match c.create_env(&open, name).await? {
+            Some(env) => print(&format!("{env}\n")),
+            None => Ok(()),
+        },
         Command::Env(EnvCommand::Ls) => {
-            let pending = c.api.pending_rotations(open.project.state.project()).await?;
+            let pending = c.pending_rotations(open.project.state.project()).await?;
             let envs = || open.project.state.envs().iter().filter(|e| e.status != EnvStatus::Deleted);
             if ctx.cli.json {
                 let row = |e: &secrets_core::log::Environment| serde_json::json!({ "name": e.name, "id": e.id });
@@ -1056,7 +994,7 @@ async fn own_device<F: Fn(&str) -> Option<String>>(ctx: &Ctx<'_, F>, device: &st
     if !matches!(c.session.identity, Identity::User { .. }) {
         return Ok(false);
     }
-    Ok(c.api.my_devices().await?.iter().any(|d| d.device_id.to_string() == device))
+    Ok(c.my_devices().await?.iter().any(|d| d.device_id.to_string() == device))
 }
 
 async fn revoke_own<F: Fn(&str) -> Option<String>>(ctx: &Ctx<'_, F>, device: &str) -> Result<()> {
@@ -1070,17 +1008,20 @@ async fn revoke_own<F: Fn(&str) -> Option<String>>(ctx: &Ctx<'_, F>, device: &st
         return Err(Failure::new(2, "this is the device you are using: use `secrets-chad logout`"));
     }
     ctx.confirm("Revoke this device and rotate every environment you own?")?;
-    let mut left = c.api.revoke_my_device(&device).await?;
+    let mut left = c.revoke_device(&device).await?;
     let mut done = Vec::new();
     for f in &left {
         let open = c.load(&f.project_id).await?;
         let Identity::User { id: me, .. } = &c.session.identity else { continue };
         if open.project.state.member(me).is_some_and(|m| m.role == Role::Owner) {
-            c.rotate(&open, Trigger::Manual(&f.env_id)).await?;
+            c.rotate(&open, Trigger::Manual(&f.env_id), Vec::new()).await?;
             done.push(*f);
         }
     }
     left.retain(|f| !done.contains(f));
+    if ctx.effects.dry() {
+        return Ok(());
+    }
     say(&format!("Device revoked, {} environments rotated.", done.len()));
     say("The device keeps a copy of your identity key. If you lost control of it, replace the key in the web app.");
     report_flagged(&left);
@@ -1089,7 +1030,7 @@ async fn revoke_own<F: Fn(&str) -> Option<String>>(ctx: &Ctx<'_, F>, device: &st
 
 /// An account from before the recovery keys of the account API has none: the person makes a new one in the web app.
 /// A recovery puts the account on hold for a while: the person sees it.
-async fn recovery_hint(api: &mut CliApi) {
+pub async fn recovery_hint(api: &mut CliApi) {
     let Ok(status) = api.recovery_status().await else { return };
     if !status.has_key {
         say(
@@ -1107,7 +1048,7 @@ async fn recovery_hint(api: &mut CliApi) {
 async fn whoami<F: Fn(&str) -> Option<String>>(ctx: &Ctx<'_, F>) -> Result<()> {
     let mut c = ctx.connect().await?;
     if matches!(c.session.identity, Identity::User { .. }) {
-        recovery_hint(&mut c.api).await;
+        c.recovery_hint().await;
     }
     let who = match &c.session.identity {
         Identity::User { id, .. } => format!("user {id}"),
@@ -1116,7 +1057,7 @@ async fn whoami<F: Fn(&str) -> Option<String>>(ctx: &Ctx<'_, F>) -> Result<()> {
     let fpr = c.session.identity.keys().public().fingerprint();
     print(&format!(
         "server {}\n{who}\ndevice {} ({})\nfingerprint {fpr}\n",
-        c.api.issuer(),
+        c.issuer(),
         c.session.device,
         c.session.device_name
     ))
@@ -1129,49 +1070,72 @@ async fn create_project<F: Fn(&str) -> Option<String>>(ctx: &Ctx<'_, F>, name: &
         (None, env) => (name, env.unwrap_or("default")),
     };
     let mut c = ctx.connect().await?;
-    let new = c.api.create_project(&c.session.identity, name, env).await?;
-    print(&format!("{}\t{}\n", new.id, new.env))
+    match c.create_project(name, env).await? {
+        Some(new) => print(&format!("{}\t{}\n", new.id, new.env)),
+        None => Ok(()),
+    }
+}
+
+async fn logout<F: Fn(&str) -> Option<String>>(ctx: &Ctx<'_, F>, local: bool) -> Result<()> {
+    if !local {
+        let mut c = ctx.connect().await?;
+        if !matches!(c.session.identity, Identity::User { .. }) {
+            return Err(Failure::new(2, "a machine device is revoked by an owner: use --local here"));
+        }
+        ctx.confirm("Revoke this device? Writes stop in your projects until an owner rotates their keys.")?;
+        let mut flagged = Vec::new();
+        for project_id in c.project_ids().await? {
+            let open = c.load(&project_id).await?;
+            let live = open.project.state.envs().iter().filter(|e| e.status != EnvStatus::Deleted);
+            flagged.extend(live.map(|e| EnvRefDto { project_id, env_id: e.id }));
+        }
+        let device = c.session.device;
+        c.revoke_device(&device).await?;
+        if !ctx.effects.dry() {
+            report_flagged(&flagged);
+        }
+    }
+    let host = ctx.host()?;
+    let mut config = ctx.store.config()?;
+    if let Some(entry) = config.hosts.remove(&host) {
+        ctx.store.remove_device(&entry.device)?;
+        ctx.store.save_config(&config)?;
+    }
+    if local && !ctx.effects.dry() {
+        say("Local keys deleted. The server still trusts this device until it is revoked.");
+    }
+    Ok(())
 }
 
 pub async fn run<F: Fn(&str) -> Option<String>>(cli: Cli, env: &F) -> Result<u8> {
+    let mode = if cli.dry_run { effects::dry_run(&cli.command) } else { DryRun::Reads };
+    if let DryRun::Refuses(why) = mode {
+        return Err(Failure::new(2, format!("--dry-run cannot simulate this command: {why}")));
+    }
+    let effects = Effects::new(mode == DryRun::Plans);
     let cwd = std::env::current_dir().map_err(|_| Failure::new(1, "cannot read the current directory"))?;
-    let ctx = Ctx { store: Store::new(env)?, file: files::project_file(&cwd)?, cli: &cli, env };
+    let ctx =
+        Ctx { store: Store::new(env, &effects)?, file: files::project_file(&cwd)?, cli: &cli, env, effects: &effects };
+    let code = execute(&ctx).await?;
+    if effects.dry() {
+        print(&effects::render(&effects.planned(), cli.json))?;
+    }
+    Ok(code)
+}
+
+async fn execute<F: Fn(&str) -> Option<String>>(ctx: &Ctx<'_, F>) -> Result<u8> {
+    let cli = ctx.cli;
     match &cli.command {
-        Command::Login { name, no_browser } => login(&ctx, name.as_deref(), *no_browser).await?,
-        Command::Logout { local } => {
-            if !*local {
-                let mut c = ctx.connect().await?;
-                if !matches!(c.session.identity, Identity::User { .. }) {
-                    return Err(Failure::new(2, "a machine device is revoked by an owner: use --local here"));
-                }
-                ctx.confirm("Revoke this device? Writes stop in your projects until an owner rotates their keys.")?;
-                let mut flagged = Vec::new();
-                for project_id in c.api.project_ids().await? {
-                    let open = c.load(&project_id).await?;
-                    let live = open.project.state.envs().iter().filter(|e| e.status != EnvStatus::Deleted);
-                    flagged.extend(live.map(|e| EnvRefDto { project_id, env_id: e.id }));
-                }
-                c.api.revoke_my_device(&c.session.device).await?;
-                report_flagged(&flagged);
-            }
-            let host = ctx.host()?;
-            let mut config = ctx.store.config()?;
-            if let Some(entry) = config.hosts.remove(&host) {
-                ctx.store.remove_device(&entry.device)?;
-                ctx.store.save_config(&config)?;
-            }
-            if *local {
-                say("Local keys deleted. The server still trusts this device until it is revoked.");
-            }
-        }
-        Command::Whoami => whoami(&ctx).await?,
-        Command::Activity { limit } => activity(&ctx, *limit).await?,
-        Command::Init => init(&ctx).await?,
-        Command::Project(ProjectCommand::Create { name }) => create_project(&ctx, name).await?,
+        Command::Login { name, no_browser } => login(ctx, name.as_deref(), *no_browser).await?,
+        Command::Logout { local } => logout(ctx, *local).await?,
+        Command::Whoami => whoami(ctx).await?,
+        Command::Activity { limit } => activity(ctx, *limit).await?,
+        Command::Init => init(ctx).await?,
+        Command::Project(ProjectCommand::Create { name }) => create_project(ctx, name).await?,
         Command::Project(ProjectCommand::Ls) => {
             let mut c = ctx.connect().await?;
             let mut rows = Vec::new();
-            for id in c.api.project_ids().await? {
+            for id in c.project_ids().await? {
                 let open = c.load(&id).await?;
                 rows.push((open.project.state.name().to_owned(), id));
             }
@@ -1184,18 +1148,18 @@ pub async fn run<F: Fn(&str) -> Option<String>>(cli: Cli, env: &F) -> Result<u8>
                 }
             }
         }
-        Command::Share { handle, role } => share(&ctx, handle, *role).await?,
-        Command::Approve { user_code } => approve(&ctx, user_code).await?,
+        Command::Share { handle, role } => share(ctx, handle, *role).await?,
+        Command::Approve { user_code } => approve(ctx, user_code).await?,
         Command::Agent | Command::Docs { .. } => print(&crate::docs::reference(&cli.command)?)?,
         Command::Generate { name, kind, options, overwrite } => {
-            generate(&ctx, name, kind.0, &options.get(), *overwrite).await?;
+            generate(ctx, name, kind.0, &options.get(), *overwrite).await?;
         }
-        Command::Request { names, no_wait, timeout } => request(&ctx, names, *no_wait, *timeout).await?,
-        Command::Check { names } => return check(&ctx, names).await,
+        Command::Request { names, no_wait, timeout } => request(ctx, names, *no_wait, *timeout).await?,
+        Command::Check { names } => return check(ctx, names).await,
         Command::Device(DeviceCommand::Ls) => {
             let mut c = ctx.connect().await?;
             let here = c.session.device;
-            for d in c.api.my_devices().await? {
+            for d in c.my_devices().await? {
                 let name: String = d.device_name.chars().filter(|ch| !ch.is_control()).collect();
                 let note = if d.revoked {
                     "\trevoked"
@@ -1207,20 +1171,20 @@ pub async fn run<F: Fn(&str) -> Option<String>>(cli: Cli, env: &F) -> Result<u8>
                 print(&format!("{}\t{name}\t{}{note}\n", d.device_id, d.fingerprint))?;
             }
         }
-        Command::Device(DeviceCommand::Revoke { device }) => revoke_own(&ctx, device).await?,
+        Command::Device(DeviceCommand::Revoke { device }) => revoke_own(ctx, device).await?,
         Command::Machine(MachineCommand::Create { name, access, no_browser, out, github, github_env }) => {
-            let keep = keep(&ctx, out.as_deref(), github.as_deref(), github_env.as_deref())?;
-            create_machine(&ctx, name, *access, *no_browser, keep).await?;
+            let keep = keep(ctx, out.as_deref(), github.as_deref(), github_env.as_deref())?;
+            create_machine(ctx, name, *access, *no_browser, keep).await?;
         }
-        Command::Doctor => return doctor(&ctx).await,
-        Command::Import { file, format, overwrite } => import(&ctx, file, *format, *overwrite).await?,
+        Command::Doctor => return doctor(ctx).await,
+        Command::Import { file, format, overwrite } => import(ctx, file, *format, *overwrite).await?,
         Command::Ls
         | Command::Get { .. }
         | Command::Set { .. }
         | Command::Rm { .. }
         | Command::Export { .. }
         | Command::Run { .. } => {
-            return secret_command(&ctx).await;
+            return secret_command(ctx).await;
         }
         Command::Unshare { .. }
         | Command::Rotate { .. }
@@ -1228,7 +1192,7 @@ pub async fn run<F: Fn(&str) -> Option<String>>(cli: Cli, env: &F) -> Result<u8>
         | Command::Env(_)
         | Command::Audit { .. }
         | Command::Verify => {
-            owner_command(&ctx).await?;
+            owner_command(ctx).await?;
         }
     }
     Ok(0)

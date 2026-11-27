@@ -21,9 +21,12 @@ pub struct Cli {
     /// Answer yes to every question
     #[arg(long, global = true)]
     pub yes: bool,
-    /// JSON output, for ls, check, project ls and env ls
+    /// JSON output, for ls, check, project ls, env ls and --dry-run plans
     #[arg(long, global = true)]
     pub json: bool,
+    /// Check everything and print the changes, without making them
+    #[arg(long, global = true)]
+    pub dry_run: bool,
     #[command(subcommand)]
     pub command: Command,
 }

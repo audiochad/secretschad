@@ -1,0 +1,263 @@
+use secrets_api::{AuditResponse, DeviceDto, EnvRefDto, UserKeysResponse};
+use secrets_client::plan::{self, NewProject, Owner, Trigger};
+use secrets_client::{Api, Identity, Pins, Secret, Session, Workspace};
+use secrets_core::id::{Device, Env, Id, Project as ProjectKind, User};
+use secrets_core::keys::PublicKeys;
+use secrets_core::log::{Access, EnvStatus, Role};
+use secrets_core::record::Writer;
+
+use crate::adapters::{Net, OsEntropy, SystemClock};
+use crate::commands::say;
+use crate::effects::{Change, Effects};
+use crate::error::Failure;
+use crate::files::Store;
+
+type Result<T> = std::result::Result<T, Failure>;
+pub type CliApi = Api<Net, SystemClock, OsEntropy>;
+pub type Open = Workspace;
+
+/// A session with the server. Every change goes through `Effects`: `api` stays private, so no command sends one past it.
+pub struct Client<'a> {
+    api: CliApi,
+    pub session: Session,
+    pub pins: Pins,
+    store: &'a Store<'a>,
+    effects: &'a Effects,
+}
+
+pub fn find_env(open: &Open, name: &str) -> Result<Id<Env>> {
+    open.project.env_by_name(name).ok_or_else(|| Failure::new(5, format!("no environment {name}")))
+}
+
+/// `project/environment`, by name.
+pub fn env_path(open: &Open, env: &Id<Env>) -> String {
+    let name = open.project.state.env(env).map_or_else(|| env.to_string(), |e| e.name.clone());
+    format!("{}/{name}", open.project.state.name())
+}
+
+pub fn role_name(role: Role) -> &'static str {
+    match role {
+        Role::Owner => "owner",
+        Role::Writer => "writer",
+        Role::Reader => "reader",
+    }
+}
+
+/// The checks of the server, made before anything is sent.
+pub fn may_write(open: &Open, identity: &Identity, env: &Id<Env>) -> Result<()> {
+    let state = &open.project.state;
+    let allowed = match identity {
+        Identity::User { id, .. } => state.member(id).is_some_and(|m| m.role.can_write()),
+        Identity::Machine { id, .. } => {
+            state.grants().iter().any(|g| g.device == *id && g.env == *env && g.access == Access::ReadWrite)
+        }
+    };
+    if allowed {
+        Ok(())
+    } else {
+        Err(Failure::new(4, format!("you cannot write to {}: ask an owner", env_path(open, env))))
+    }
+}
+
+pub fn may_own(open: &Open, identity: &Identity) -> Result<()> {
+    let owner = match identity {
+        Identity::User { id, .. } => open.project.state.member(id).is_some_and(|m| m.role == Role::Owner),
+        Identity::Machine { .. } => false,
+    };
+    if owner {
+        Ok(())
+    } else {
+        Err(Failure::new(4, format!("only an owner of {} can do this", open.project.state.name())))
+    }
+}
+
+/// The changes of a write, by name and version.
+pub fn write_changes(existing: &[Secret], changes: &[(&str, Option<&str>)]) -> Vec<Change> {
+    let live = |name: &str| existing.iter().find(|s| s.name.as_str() == name && s.value.is_some());
+    changes
+        .iter()
+        .map(|(name, value)| match (live(name), value) {
+            (Some(s), Some(_)) => Change::Replace { name: (*name).into(), from: s.record.body.version },
+            (None, Some(_)) => Change::Create((*name).into()),
+            (_, None) => Change::Delete((*name).into()),
+        })
+        .collect()
+}
+
+impl<'a> Client<'a> {
+    pub const fn new(api: CliApi, session: Session, pins: Pins, store: &'a Store<'a>, effects: &'a Effects) -> Self {
+        Self { api, session, pins, store, effects }
+    }
+
+    pub fn issuer(&self) -> &str {
+        self.api.issuer()
+    }
+
+    pub fn save(&self) -> Result<()> {
+        self.store.save_pins(self.api.issuer(), &self.pins)
+    }
+
+    pub async fn load(&mut self, id: &Id<ProjectKind>) -> Result<Open> {
+        let project = self.api.project(id, &mut self.pins).await?;
+        for r in &project.rekeyed {
+            if self.session.identity.writer() != Writer::User(r.user) {
+                say(&format!("WARNING: member {} of project {id} replaced their identity key.", r.user));
+                say(&format!("Compare the new fingerprint with them over another channel: {}", r.fpr));
+            }
+        }
+        let keys = self.api.env_keys(&project, &self.session.identity).await?;
+        self.save()?;
+        Ok(Open { project, keys })
+    }
+
+    pub async fn open(&mut self, name: &str) -> Result<Open> {
+        if let Ok(id) = Id::<ProjectKind>::parse(name) {
+            return self.load(&id).await;
+        }
+        let mut found = None;
+        for id in self.api.project_ids().await? {
+            let open = self.load(&id).await?;
+            if open.project.state.name() == name {
+                if found.is_some() {
+                    return Err(Failure::new(1, format!("two projects are named {name}: use the project ID")));
+                }
+                found = Some(open);
+            }
+        }
+        found.ok_or_else(|| Failure::new(5, format!("no project {name}")))
+    }
+
+    pub async fn secrets(&mut self, open: &Open, env: &Id<Env>) -> Result<Vec<Secret>> {
+        let list = self.api.secrets(&open.project, env, &open.keys, &mut self.pins).await?;
+        self.save()?;
+        Ok(list)
+    }
+
+    pub async fn project_ids(&mut self) -> Result<Vec<Id<ProjectKind>>> {
+        Ok(self.api.project_ids().await?)
+    }
+
+    pub async fn user(&mut self, handle: &str) -> Result<(UserKeysResponse, PublicKeys)> {
+        Ok(self.api.user(handle).await?)
+    }
+
+    pub async fn machines(&mut self, project: &Id<ProjectKind>) -> Result<Vec<DeviceDto>> {
+        Ok(self.api.machines(project).await?)
+    }
+
+    pub async fn my_devices(&mut self) -> Result<Vec<DeviceDto>> {
+        Ok(self.api.my_devices().await?)
+    }
+
+    pub async fn pending_rotations(&mut self, project: &Id<ProjectKind>) -> Result<Vec<Id<Env>>> {
+        Ok(self.api.pending_rotations(project).await?)
+    }
+
+    pub async fn audit(&mut self, project: &Id<ProjectKind>, cursor: Option<u64>) -> Result<AuditResponse> {
+        Ok(self.api.audit(project, cursor).await?)
+    }
+
+    pub async fn account_events(&mut self, before: Option<&str>) -> Result<secrets_client::accounts::Events> {
+        Ok(self.api.account_events(before).await?)
+    }
+
+    pub async fn recovery_hint(&mut self) {
+        crate::commands::recovery_hint(&mut self.api).await;
+    }
+
+    pub async fn write(
+        &mut self,
+        open: &Open,
+        env: &Id<Env>,
+        existing: &[Secret],
+        changes: &[(&str, Option<&str>)],
+    ) -> Result<()> {
+        let identity = &self.session.identity;
+        may_write(open, identity, env)?;
+        let req = plan::write(&mut self.api.rng(), &self.api.clock(), identity, open.parts(), env, existing, changes)?;
+        if self.effects.allow(write_changes(existing, changes)) {
+            self.api.write(&open.project, env, &req).await?;
+        }
+        Ok(())
+    }
+
+    /// Rotates the environments of a trigger. `cause` names what else the rotation does.
+    pub async fn rotate(&mut self, open: &Open, trigger: Trigger<'_>, cause: Vec<Change>) -> Result<()> {
+        may_own(open, &self.session.identity)?;
+        let envs = plan::affected(&open.project, trigger);
+        let mut latest = Vec::new();
+        for env in &envs {
+            latest.extend(self.secrets(open, env).await?);
+        }
+        let owner = Owner::of(&self.session.identity)?;
+        let req = plan::rotate(&mut self.api.rng(), &self.api.clock(), owner, &open.project, trigger, &latest)?;
+        let rotations = envs.iter().map(|e| Change::Rotate(env_path(open, e)));
+        if !self.effects.allow(cause.into_iter().chain(rotations)) {
+            return Ok(());
+        }
+        self.api.append(&open.project, &req).await?;
+        let names: Vec<&str> = latest.iter().filter(|s| s.value.is_some()).map(|s| s.name.as_str()).collect();
+        say("Keys rotated. Rotating keys does not change secret values: someone who could read them may have copies.");
+        if !names.is_empty() {
+            say(&format!("Change these at their source if needed: {}", names.join(", ")));
+        }
+        Ok(())
+    }
+
+    pub async fn share(
+        &mut self,
+        open: &Open,
+        handle: &str,
+        user: &Id<User>,
+        keys: &PublicKeys,
+        role: Role,
+    ) -> Result<()> {
+        may_own(open, &self.session.identity)?;
+        let owner = Owner::of(&self.session.identity)?;
+        let req = plan::add_member(&mut self.api.rng(), &self.api.clock(), owner, open.parts(), user, keys, role)?;
+        if self.effects.allow([Change::Share { handle: handle.into(), role: role_name(role) }]) {
+            self.api.append(&open.project, &req).await?;
+        }
+        Ok(())
+    }
+
+    /// The new environment, or `None` in a dry run.
+    pub async fn create_env(&mut self, open: &Open, name: &str) -> Result<Option<Id<Env>>> {
+        may_own(open, &self.session.identity)?;
+        let owner = Owner::of(&self.session.identity)?;
+        let (env, req) = plan::create_env(&mut self.api.rng(), &self.api.clock(), owner, &open.project, name)?;
+        let path = format!("{}/{name}", open.project.state.name());
+        if !self.effects.allow([Change::CreateEnv(path)]) {
+            return Ok(None);
+        }
+        self.api.append(&open.project, &req).await?;
+        Ok(Some(env))
+    }
+
+    /// The new project, or `None` in a dry run.
+    pub async fn create_project(&mut self, name: &str, env: &str) -> Result<Option<NewProject>> {
+        let owner = Owner::of(&self.session.identity)?;
+        let new = plan::create_project(&mut self.api.rng(), &self.api.clock(), owner, name, env)?;
+        let changes = [Change::CreateProject(name.into()), Change::CreateEnv(format!("{name}/{env}"))];
+        if !self.effects.allow(changes) {
+            return Ok(None);
+        }
+        self.api.submit(secrets_client::api::Call::post("/v1/projects"), &new.request).await?;
+        Ok(Some(new))
+    }
+
+    /// Revokes one of this account's devices. The answer lists the environments that wait for a rotation: in a dry
+    /// run, every live environment of the account's projects, which is what the server flags.
+    pub async fn revoke_device(&mut self, device: &Id<Device>) -> Result<Vec<EnvRefDto>> {
+        if self.effects.allow([Change::RevokeDevice(device.to_string())]) {
+            return Ok(self.api.revoke_my_device(device).await?);
+        }
+        let mut flagged = Vec::new();
+        for project_id in self.api.project_ids().await? {
+            let open = self.load(&project_id).await?;
+            let live = open.project.state.envs().iter().filter(|e| e.status != EnvStatus::Deleted);
+            flagged.extend(live.map(|e| EnvRefDto { project_id, env_id: e.id }));
+        }
+        Ok(flagged)
+    }
+}
