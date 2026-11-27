@@ -114,7 +114,7 @@ server to read a secret does not belong here.
 | **Stolen database or backup** (database files or dump, backup replica in object storage, disk snapshot) | Read metadata: user handles and display names, project and environment names, secret IDs and counts, version counts, ciphertext sizes, timestamps, public keys, audit log. | Read any secret name or value, or any private key. Use any credential (tokens are stored hashed; device auth needs private keys the server never has). |
 | **Network or CDN** (TLS-terminating proxy, tunnel provider) | See the same metadata as above, in transit. Drop or delay requests. | Read secret values. Replay requests (DPoP proofs are bound to method, URL, time, token, and a server nonce). |
 | **Malicious or compromised server** (root on the host) | Everything above. Refuse service. Withhold new versions from a client that has not seen them (freeze). Serve stale data to a client with no local state. Offer a wrong public key for a user being invited (mitigated by fingerprints, see below). | Read secret values. Add a member, device or grant (needs an owner signature). Forge or alter a secret value (needs a writer signature). Roll back a client that has seen a newer state (detected by the client's cached log head and versions). |
-| **Compromised web app hosting** (whoever can change the JS/WASM served to browsers) | Steal keys from users who log in, sign up or approve a device while the hosting is compromised. | Read anything through a user who does not open the web app in that time. Every user opens it: to sign up, and for each new device. This is why the recommended deployment serves the web app from a host separate from the API server; see [§4.3](#43-recommended-deployment). |
+| **Compromised web app hosting** (whoever can change the JS/WASM served to browsers) | Steal keys from users who log in, sign up or approve a device while the hosting is compromised. | Read anything through a user who does not open the web app in that time. Every user opens it: to sign up, and for each new device. This is why the hardened deployments keep the web app out of the API server's control; see [§4.3](#43-deployments). |
 | **Removed member or revoked device** | Keep any plaintext and keys it already had. | Read anything written after its removal (removal forces key rotation, see [§9.4](#94-removal-and-mandatory-rotation)). Authenticate. |
 | **Other users of the instance** | See user display names and identity fingerprints of users they share projects with. | See anything in projects they are not members of. |
 | **Instance admin** | Disable users and devices (denial of service), see instance-wide metadata, read the database (same as a stolen database). | Read secret values. Grant access. |
@@ -176,7 +176,7 @@ A deployment has three origins:
 | **API origin** | The public listener | `https://secrets-api.example.com` |
 | **Admin origin** | The admin listener, on a private network | `https://secrets-admin.internal.example.com` |
 
-The web origin and the API origin MAY be the same: see the single-origin deployment in [§4.3](#43-deployments). The
+The web origin and the API origin MAY be the same: see the single-origin deployments in [§4.3](#43-deployments). The
 admin origin MUST be different from both.
 
 **Discovery.** A client given a host `H` fetches `https://H/.well-known/secrets-server`. The document is JSON:
@@ -204,24 +204,61 @@ admin origin MUST be different from both.
 
 ### 4.3 Deployments
 
-Two deployments are supported. The **separate web host** is the default and the recommended one. The **single origin**
-is simpler to run and gives up one protection: whoever controls the machine that serves the web app can change the code
-that handles keys ([§3](#3-threat-model), compromised web app hosting).
+Three deployments are supported. They differ in who serves the web app and who controls the web app's origin. In the
+two **hardened** deployments, root on the server machine cannot change the web app and cannot run code on its origin.
+The **separate web host** is the default. The **server single origin** is the simplest to run and gives up that
+protection ([§3](#3-threat-model), compromised web app hosting).
 
-| | Separate web host (default) | Single origin |
-|---|---|---|
-| Web app | A static host or CDN at the web origin | The same host name as the API, served next to it |
-| API | The API origin, through a reverse proxy or tunnel | Paths `/v1/`, `/oauth/` and `/.well-known/secrets-server` of the same origin |
-| `issuer` | `https://secrets-api.example.com` | `https://secrets.example.com` |
-| `web_origins` | `["https://secrets.example.com"]` | `["https://secrets.example.com"]` |
-| `rp_id` | `secrets.example.com` | `secrets.example.com` |
-| Root on the server machine | Cannot change the web app | Can change the web app, and can serve pages on the web app's origin |
+| | Separate web host (default) | Edge single origin | Server single origin |
+|---|---|---|---|
+| Hardened | Yes | Yes | No |
+| Host names | Web app and API on two host names | One host name | One host name |
+| Web app | A static host or CDN | An edge proxy (a CDN with edge code) serves it from its own storage | A reverse proxy on the server machine |
+| API | All paths of the API origin | The edge proxy passes the API paths to the server, under the rules below | The reverse proxy passes the API paths to the server |
+| `issuer` | `https://secrets-api.example.com` | `https://secrets.example.com` | `https://secrets.example.com` |
+| `web_origins`, `rp_id` | `["https://secrets.example.com"]`, `secrets.example.com` | The same | The same |
+| Root on the server machine | Cannot change the web app | Cannot change the web app or run code on its origin | Can change the web app and serve pages on its origin |
 
-In the single-origin deployment, a reverse proxy serves the web bundle and passes the API paths to the public listener.
-The bundle is built with the same URL for both (`cargo xtask web --issuer https://secrets.example.com --web
-https://secrets.example.com`). The server serving the bundle itself (`serve_web_bundle`) is **planned**.
+The API paths are `/v1/`, `/oauth/`, `/.well-known/secrets-server`, `/.well-known/openid-configuration`,
+`/.well-known/oauth-authorization-server` and `/.well-known/oauth-protected-resource`. In both single-origin
+deployments, the bundle is built with the same URL for both (`cargo xtask web --issuer https://secrets.example.com
+--web https://secrets.example.com`). The server serving the bundle itself (`serve_web_bundle`) is **planned**, for the
+server single origin only.
 
-The rest of this section applies to both:
+**Edge proxy rules.** In the edge single origin, the server shares an origin with the web app. A response from the
+server is the only thing it can put on that origin. The edge proxy MUST apply these rules, so that a compromised server
+cannot run code there:
+
+1. The edge proxy serves the web app from its own storage. Only requests for the API paths reach the server. A request
+   for any other path that is not a web app file gets `404` from the edge proxy.
+2. A server response passes only with an empty body, or with a `Content-Type` of `application/json` or
+   `application/*+json`. Any other response becomes `502`.
+3. Only these response headers pass from the server: `Content-Type`, `Cache-Control`, `DPoP-Nonce`,
+   `WWW-Authenticate`, `X-Request-Id`, `Location`, `Retry-After`, `Vary` and the CORS response headers. The edge proxy
+   drops all others, in particular `Set-Cookie`, `Clear-Site-Data`, `Refresh`, `Link` and `Service-Worker-Allowed`.
+4. The edge proxy adds `Content-Security-Policy: sandbox; default-src 'none'; frame-ancestors 'none'`,
+   `X-Content-Type-Options: nosniff` and `Cross-Origin-Resource-Policy: same-origin` to every server response.
+5. The edge proxy does not follow redirects from the server. It passes them to the client.
+6. The edge proxy removes `Cookie` from requests to the server.
+7. The server machine holds no credential that can change the edge proxy, its code, its routes or the DNS records of
+   the origin. A tunnel token that only connects the server to the edge proxy is allowed.
+
+With these rules, each response from a compromised server is inert on the origin:
+
+| What the server returns | Result |
+|---|---|
+| An HTML page or a script | Refused by rule 2. Without it, the sandbox policy runs the page in an opaque origin with scripts off |
+| JSON that a page loads as a script | The browser refuses it: `nosniff` requires a JavaScript type, and the web app loads only its own files |
+| A cookie, or an order to clear the site's storage | Dropped by rule 3. Clearing storage would remove the keys that the web app pinned ([§5.7](#57-verification-rules-for-clients)) |
+| A service worker | A service worker needs a page on the origin that runs a script to register it. No server response can run a script |
+| A changed web app file | Impossible: the web app paths never reach the server |
+
+What remains is the same as in the separate web host: the server can return false data, which clients detect by the
+verification rules ([§5.7](#57-verification-rules-for-clients)); it can refuse service; and it can send an OAuth
+redirect to another site. Whoever controls the edge proxy account controls the web app, as the static host does in the
+default.
+
+The rest of this section applies to all three:
 
 - `secrets-server` runs under systemd as its own user on a small VM. The public listener binds `127.0.0.1`; a reverse
   proxy or an outbound tunnel publishes it at the API origin.
@@ -233,13 +270,13 @@ The rest of this section applies to both:
   to object storage. A deployment that already runs PostgreSQL can use it instead, with its own backups
   ([§14.2](#142-storage)).
 
-Two reasons to host the web app separately from the API server:
+Two reasons to keep the web app out of the API server's control:
 
 1. Root on the API host cannot change the code that runs in users' browsers.
 2. The API host stays a dumb store with no influence over key handling.
 
-Prefer a single-level API hostname such as `secrets-api.example.com` over `api.secrets.example.com`: many CDNs' default
-wildcard certificates cover one subdomain level only.
+In the separate web host, prefer a single-level API hostname such as `secrets-api.example.com` over
+`api.secrets.example.com`: many CDNs' default wildcard certificates cover one subdomain level only.
 
 ---
 
@@ -1373,7 +1410,7 @@ admin_origin  = "https://secrets-admin.internal.example.com"   # planned, with a
 admin_rp_id   = "secrets-admin.internal.example.com"
 
 client_ip_header = "X-Real-IP"          # one address, set by the proxy (not a list); omit to use the socket address
-serve_web_bundle = ""                   # planned: a web bundle to serve from the public listener (single origin, §4.3)
+serve_web_bundle = ""                   # planned: a web bundle to serve from the public listener (server single origin, §4.3)
 
 [rate_limits]                           # see §14.3
 auth_per_minute   = 20
