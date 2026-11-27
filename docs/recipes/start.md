@@ -72,6 +72,9 @@ secrets-chad --dry-run import .env               # create DATABASE_URL, replace 
 secrets-chad --dry-run --json rotate             # the plan as JSON
 ```
 
+A dry run does not know the limits of the server, such as a maximum of projects per account. The real command can
+still be refused: it then names the limit and exits with code 4.
+
 Secrets in AWS Secrets Manager move with `secrets-chad import --from aws:NAME` ([migrate](migrate.md)).
 
 Spec: [§11 CLI](../spec.md#11-cli).

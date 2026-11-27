@@ -215,6 +215,7 @@ async function screens(page) {
   await page.confirm("#removal .coral"); await until("removed", async () => !(await page.text("#people")).includes("Bob@example.com")); await until("panel closed", () => page.js("!document.querySelector('#removal')"));
   assert.notEqual(bobs().status, 0); for (const m of [shared, janes]) assert.equal(m().stdout, "bob wrote", m().stderr);
   await bob.go(WEB + "/#/"); await bob.js("location.reload()"); await sleep(300); await until("no project", async () => (await bob.text("main")).includes("You have no projects yet"));
+  assert.ok(!(await bob.js("!!document.querySelector('#new-project')")) && (await bob.text("main")).includes("Ask an owner"), "only admins create projects");
   await tab(page, "audit"); await page.has("#audit .row"); const rows = (await texts("#audit .row")).join("\n");
   for (const t of ["Removed a member", "Bob (Bob@example.com)", "Wrote WEB_TOKEN in dev", "Read"]) assert.ok(rows.includes(t), t);
   await tab(page, "log"); await page.has("#log .row"); assert.ok((await texts("#log .row")).join().includes("Added Bob (Bob@example.com) as writer with identity " + bobPrint));
@@ -242,7 +243,7 @@ async function screens(page) {
 
 try {
   const config = join(dir, "server.toml");
-  writeFileSync(config, `public_listen = "127.0.0.1:18470"\ndatabase = "sqlite://${join(dir, "s.db")}"\nissuer = "${API}"\nweb_origins = ["${WEB}"]\n[rate_limits]\nauth_per_minute = 1000\n`);
+  writeFileSync(config, `public_listen = "127.0.0.1:18470"\ndatabase = "sqlite://${join(dir, "s.db")}"\nissuer = "${API}"\nweb_origins = ["${WEB}"]\n[rate_limits]\nauth_per_minute = 1000\n[limits]\ncreate_projects = "admins"\n`);
   children.push(spawn(bin("secrets-server"), ["--config", config], { stdio: "inherit" }));
   await until("server", async () => (await fetch(API + "/healthz")).ok);
   const admin = (...args) => spawnSync(bin("secrets-server"), ["--config", config, "admin", ...args], { encoding: "utf8" });

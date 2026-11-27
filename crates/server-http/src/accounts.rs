@@ -5,7 +5,7 @@ use axum::Json;
 use axum::extract::{Path, State};
 use axum::http::StatusCode;
 use secrets_api::{
-    EmailFinishRequest, EmailStartRequest, EmailStartResponse, InviteRequest, InviteResponse, MeResponse,
+    EmailFinishRequest, EmailStartRequest, EmailStartResponse, InviteRequest, InviteResponse, LimitsDto, MeResponse,
     PeopleResponse, PublicKeysDto, ReplaceIdentityRequest, UserDto, UserKeysResponse,
 };
 use secrets_core::keys::PublicKeys;
@@ -35,8 +35,16 @@ pub async fn project_people<P: Ports>(
 
 pub async fn me<P: Ports>(State(s): St<P>, Authed(caller): Authed) -> Result<Json<MeResponse>> {
     let me = s.me(&caller).await.map_err(|e| s.fail(e))?;
-    let admin = me.profile.admin;
-    Ok(Json(MeResponse { user: user(me), admin, mail: s.settings().mail.is_some() }))
+    let (l, admin) = s.limits(&me.id).await.map_err(|e| s.fail(e))?;
+    let limits = LimitsDto {
+        create_projects: l.may_create_projects(admin),
+        projects_per_account: l.projects_per_account,
+        envs_per_project: l.envs_per_project,
+        members_per_project: l.members_per_project,
+        machines_per_project: l.machines_per_project,
+    };
+    let mail = s.settings().mail.is_some();
+    Ok(Json(MeResponse { user: user(me), admin, mail, limits }))
 }
 
 pub async fn replace_identity_start<P: Ports>(State(s): St<P>, Authed(caller): Authed) -> Result<Json<RequestOptions>> {

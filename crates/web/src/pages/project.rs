@@ -8,7 +8,7 @@ use secrets_core::id::{Device, Env, Id, Project as ProjectKind, User};
 use secrets_core::log::{EnvStatus, Environment, Role};
 use secrets_core::record::Writer;
 
-use crate::ctx::Ctx;
+use crate::ctx::{Ctx, Place};
 use crate::login::Login;
 use crate::route::{self, Tab};
 use crate::ui::Act;
@@ -167,9 +167,19 @@ impl Page {
         op: impl AsyncFnOnce(&mut Login, &Loaded) -> Result<(), Error> + 'static,
         done: impl FnOnce() + 'static,
     ) {
+        self.change_at(Place::default(), op, done);
+    }
+
+    fn change_at(
+        self,
+        place: Place,
+        op: impl AsyncFnOnce(&mut Login, &Loaded) -> Result<(), Error> + 'static,
+        done: impl FnOnce() + 'static,
+    ) {
         let Some(d) = self.now() else { return };
         let (ctx, id) = (self.ctx, self.id);
-        ctx.run(
+        ctx.run_at(
+            place,
             async move |login: &mut Login| {
                 op(login, &d).await?;
                 load(login, ctx, &id, d.env).await
