@@ -133,4 +133,5 @@ fn same_person(sig_pub: &[u8; 32], enc_pub: &[u8; 32], shown_elsewhere: &str) ->
 | **Recovery key** | A 32-byte key the person stores, which opens the recovery envelope | auth-chad's e2ee recovery |
 | **Workspace** | A verified project with the environment keys the caller can open | `Workspace` |
 | **Web bundle** | The static files of the web app. A release has one generic bundle; a deployment adds `config.json`, `_headers` and the discovery document | `secrets_deploy::web_files`, `WebBundle` |
-| **Setup** | `secrets-server setup`: writes the files of one deployment for one domain | `secrets_deploy::setup` |
+| **Setup** | `secrets-server setup`: writes the files of one deployment for one domain. With `--dry-run`, it makes the same checks and lists the files without writing them | `secrets_deploy::setup` |
+| **Server agent guide** | The text that `secrets-server agent` prints for a coding agent that sets up or runs a server for a person | `crates/server/agent.md` |

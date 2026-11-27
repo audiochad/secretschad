@@ -1,7 +1,7 @@
 # Operation
 
 > **Summary:** how to deploy and run a secretschad server: the three origins, the three deployments, configuration, storage and backups, limits, logging, hardening, and the capacity of one process.\
-> **Key terms:** web origin, API origin, admin origin, edge proxy, discovery, setup, server.toml, serve_web_bundle, SQLite, PostgreSQL, backup, request log, one process per database.\
+> **Key terms:** web origin, API origin, admin origin, edge proxy, discovery, setup, dry run, server agent guide, server.toml, serve_web_bundle, SQLite, PostgreSQL, backup, request log, one process per database.\
 > **Related:** [Self-host recipe](../recipes/self-host.md) · [Data](data.md) · [Spec §14](../spec.md#14-server-operation)
 
 A secretschad deployment is one `secrets-server` process, one database (SQLite or PostgreSQL), and a static web app. The
@@ -74,7 +74,12 @@ the [self-host recipe](../recipes/self-host.md); the reasons are in [decision 00
 `server.toml`, a hardened systemd unit, the web app's per-domain files (`config.json`, `_headers`, the discovery
 document), and the front: a Cloudflare Worker project for the edge single origin, a Caddyfile for the server single
 origin. It never overwrites a file and prints the next commands. The files come from pure functions in
-`secrets-deploy` ([spec §14.7](../spec.md#147-setup)).
+`secrets-deploy` ([spec §14.7](../spec.md#147-setup)). With `--dry-run`, setup makes the same checks, writes nothing,
+and prints one `write DIR/FILE` line per file.
+
+`secrets-server agent` prints the server agent guide: what a coding agent does alone, what it asks the person first,
+how it verifies the server, and its rules. A test parses every command in the guide, so the guide follows the
+arguments of the server.
 
 | Deployment | `issuer` | `client_ip_header` | Web app |
 |---|---|---|---|
