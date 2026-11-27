@@ -1208,6 +1208,7 @@ project. The environment variables `SECRETS_PROJECT` and
 | `secrets-chad import --from aws:SOURCE [--rename OLD=NEW]… [--separator SEP] [--whole PATH]… [--overwrite] [--region R] [--profile P]` | Write the secrets of AWS Secrets Manager in one atomic request. See [Import from AWS](#import-from-aws-secrets-manager). |
 | `secrets-chad export ...` | See [§11.5](#115-export). |
 | `secrets-chad run [--] CMD ARGS...` | See [§11.6](#116-run). |
+| `secrets-chad serve --socket PATH [--ttl S] [--group G]` | See [§11.13](#1113-serve). |
 
 #### Import from AWS Secrets Manager
 
@@ -1328,6 +1329,16 @@ SECRETS_DEVICE="$DEPLOY_DEVICE" secrets-chad export --host secrets.example.com \
 | `secrets-chad machine grant ID --env E [--access …]` (**planned**) | Owner: add a grant to an existing machine device. |
 
 When `SECRETS_DEVICE` is set, the CLI uses that credential and ignores the device files.
+`SECRETS_DEVICE_FILE` names a file that holds the credential instead, for systemd `LoadCredential=` and container
+secrets; every command that reads `SECRETS_DEVICE` reads it. The CLI reads the file into memory that is cleared.
+
+- Both variables set: exit `2`.
+- On Unix, a file that others can read or write, or that its group can write (`mode & 0o027 != 0`), is refused with
+  exit `2` and the hint `chmod 600`. `0600`, `0400`, `0640` and `0440` are accepted.
+- A file that cannot be read: exit `2`.
+- A path that is not a regular file, such as a FIFO or a directory: exit `2`. The CLI checks the path before it opens
+  it, and the open file again.
+- `run`, and every program that the CLI starts (`gh`, `aws`, the browser), gets neither variable.
 
 `machine create --github` uses the GitHub CLI `gh` (installed and logged in by the person):
 
@@ -1402,14 +1413,15 @@ bias by rejection sampling.
 - `state/<issuer-hash>/pins.json`: pinned user fingerprints, verified log heads, highest seen secret versions.
 - `devices/<device-id>.key`: device key files, mode `0600`.
 
-No local cache of secret values or EKs.
+No local cache of secret values or EKs on disk. `serve` keeps the values of one environment in memory
+([§11.13](#1113-serve)).
 
 ### 11.11 Coding agents
 
 A coding agent runs commands and reads their output, so a value that a command prints is in the agent's context, and often
 at a third party. The CLI detects an agent by `SECRETS_AGENT` (`1` or `0`), or by variables that known agents set. Then:
 
-- `get`, `export` to stdout and `machine create` without `--out` or `--github` are refused with exit code 9.
+- `get`, `export` to stdout, `serve` and `machine create` without `--out` or `--github` are refused with exit code 9.
 - `run` replaces each value in the output of the command with `[NAME]`: the value, each of its lines, and its JSON and
   base64 forms, from 6 characters on, also across write boundaries. `--mask` does the same for a person. The exit code is
   the command's.
@@ -1443,14 +1455,86 @@ it, for example after a concurrent change.
 
 - Commands that only read (`ls`, `get`, `check`, `export` to stdout, `whoami`, `activity`, `audit`, `verify`, `doctor`,
   `docs`, `agent`, `approve`, the `ls` subcommands) run as usual.
-- `login`, `machine create`, `request`, `run` and `docs --open` refuse `--dry-run` with exit `2`: the first two register
-  a device on the server, `request` waits for a person, `run` starts a program whose effects the CLI cannot know, and
-  `docs --open` writes the wiki to a folder.
+- `login`, `machine create`, `request`, `run`, `serve` and `docs --open` refuse `--dry-run` with exit `2`: the first two
+  register a device on the server, `request` waits for a person, `run` starts a program whose effects the CLI cannot
+  know, `serve` runs until it is stopped and gives values to other programs, and `docs --open` writes the wiki to a
+  folder.
 - `import --from aws:` reads AWS, and `import --from aws:` and `import --format json` print the mapping before the
   plan.
 
 Every change goes through one boundary in the CLI: the session type keeps the API client private, and local files are
 written through the same boundary.
+
+### 11.13 Serve
+
+`secrets-chad serve --socket PATH [-e PROJECT/ENV] [--ttl SECONDS] [--group GROUP]` is a sidecar: a foreground process
+that gives the values of one environment to programs on the same host, over HTTP/1.1 on a Unix domain socket. It
+authenticates like `run`: with `SECRETS_DEVICE`, `SECRETS_DEVICE_FILE` or the stored device of the host, normally a
+machine key. The
+environment is chosen as for other commands ([§11.2](#112-project-file)).
+
+**Platforms.** Unix only. On a system without Unix domain sockets, `serve` exits `2`. It never listens on TCP.
+
+**Refusals.** `serve` refuses `--dry-run` (exit `2`) and a coding agent (exit `9`, [§11.11](#1111-coding-agents)).
+`--ttl` outside 5–3600 is a usage error (exit `2`).
+
+**Socket.**
+
+- The parent directory of `PATH` must exist and belong to the effective user of `serve` or to root. Its group and
+  others must not be able to write to it, unless root owns it and it has the sticky bit (such as `/tmp`). Otherwise
+  `serve` exits `2`.
+- If `PATH` exists and is a socket that accepts a connection, `serve` exits `2`. A socket that refuses connections is
+  left from an earlier run: `serve` replaces it. Any other file at `PATH`, a symbolic link too, is never changed:
+  `serve` exits `2`.
+- `serve` creates a directory with mode `0700` in the parent directory, binds the socket in it, sets its mode and
+  group there, and renames it to `PATH`. It never changes the mode or group through `PATH`. The directory is removed
+  on every path out of this step.
+- The socket gets mode `0600`. With `--group GROUP` (a name, or a numeric ID), its group becomes `GROUP` and its mode
+  `0660`. The process must be allowed to give the socket to the group.
+- On exit, `serve` removes the socket.
+
+**Peers.** For each connection, `serve` reads the user and group of the connecting process from the kernel, with
+`SO_PEERCRED` on Linux and `getpeereid` on macOS (through tokio, without `unsafe` code). It accepts the effective user of
+`serve`, read from the kernel at start, and with `--group`: a process whose primary group is `GROUP`, or a user that the
+user database lists in `GROUP`, by `/etc/group` (supplementary members) and `/etc/passwd` (primary group), read once at
+start. The kernel reports only the primary group of the peer. A supplementary group that the user database does not
+list at start does not count. Any other connection gets `403 peer_not_allowed` and no value. The socket mode is a
+second check.
+
+**HTTP.**
+
+| Request | Answer |
+|---|---|
+| `GET /v1/secrets` | `200`, `application/json`: an array of `{"name", "type", "version"}`, sorted by name. No values |
+| `GET /v1/secrets/NAME` | `200`, `text/plain; charset=utf-8`: the value. A `list` or a `json` value is its JSON text |
+| `GET /v1/secrets/NAME` with `Accept: application/json`, or with the query `format=json` | `200`, `application/json`: `{"name", "type", "version", "value"}`. The value of a `list` or a `json` is the JSON array or value itself, a `string` is a JSON string |
+| `GET /healthz` | `200`, `ok` while values may be served |
+
+- Every answer has `Cache-Control: no-store`. An answer for one name has `X-Secret-Version` and `X-Secret-Type`.
+- Errors are `{"error": code}`: `403 peer_not_allowed` for a peer that the peer check refuses, `404 not_found` for an unknown path or name (a `NAME` that is not a valid name is
+  unknown), `405 method_not_allowed` with `Allow: GET` for another method on a known path, `400 bad_request` for a
+  request body (`Content-Length` other than `0`, or `Transfer-Encoding`) or a query other than `format=json`.
+- Limits: request headers at most 8 KiB (larger: `431`), headers within 5 seconds, 20 seconds per connection, one
+  request per connection, at most 64 connections at a time (more are closed).
+
+**Cache.** Times come from a monotonic clock.
+
+- `serve` fetches, verifies and decrypts the environment like `get`, at start and then when a request comes and the
+  last fetch is at least one TTL old (default 30 s). The request waits for the fetch, at most 10 seconds. One fetch runs
+  at a time; requests during a fetch wait for it. Each fetch opens a new session.
+- Values live in memory that is cleared when it is freed, also the body of each answer. Copies in the kernel's socket
+  buffers are not cleared.
+- Network or server error (exit-code class `7`): the last verified values stay in use for at most 10 TTLs after their
+  fetch; then `503 unreachable`. Before the first successful fetch: `503 unverified`.
+- Integrity error (class `6`): the values are dropped; `503 integrity` until a fetch verifies.
+- Revocation (class `3`): `503 revoked`, then `serve` removes the socket and exits `3`. A device without access to the
+  environment (class `4` or `5`, for example after `machine revoke`) gives `503 no_access` and exits with that code.
+  Any other failure gives `503 stopped` and exits with its code, for example `8` (rotation required) or `1`. Requests
+  that wait for the fetch get the `503`; the process waits at most 2 seconds for open connections. Classes `6` and `7`
+  never stop `serve`.
+
+**Signals.** `SIGTERM` and `SIGINT` stop accepting connections, wait at most 2 seconds for open ones, remove the socket
+and exit `0`.
 
 ---
 
