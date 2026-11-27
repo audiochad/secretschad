@@ -59,8 +59,9 @@ pub struct Mail {
     pub port: u16,
     #[serde(default = "default_tls")]
     pub tls: Tls,
+    /// A file with the SMTP user name: the user name is a credential too, so it stays out of this file.
     #[serde(default)]
-    pub username: String,
+    pub username_file: String,
     /// A file with the SMTP password: never the password in this file.
     #[serde(default)]
     pub password_file: String,
@@ -119,8 +120,9 @@ impl Mail {
     fn check(&self) -> Result<(), ConfigError> {
         let host_ok = !self.host.is_empty() && !self.host.contains(['/', ':', ' ', '@']);
         let known = self.notices.iter().all(|n| secrets_server_app::Notice::parse(n).is_some());
-        let login_ok = self.username.is_empty() == self.password_file.is_empty()
-            && (self.password_file.is_empty() || self.password_file.starts_with('/'));
+        let login_ok = self.username_file.is_empty() == self.password_file.is_empty()
+            && (self.password_file.is_empty()
+                || (self.password_file.starts_with('/') && self.username_file.starts_with('/')));
         let reply_ok = self.reply_to.is_empty() || Mailbox::parse(&self.reply_to).is_some();
         if host_ok && self.port != 0 && known && login_ok && Mailbox::parse(&self.from).is_some() && reply_ok {
             Ok(())
@@ -275,7 +277,7 @@ pub enum ConfigError {
     #[error("database must start with sqlite:// or postgres://")]
     DatabaseScheme,
     #[error(
-        "[mail] needs host, from (\"name <address>\" or an address), username with an absolute password_file or neither, a valid reply_to, tls = \"implicit\" or \"starttls\", and notices from device, recovery, disabled, member"
+        "[mail] needs host, from (\"name <address>\" or an address), absolute username_file and password_file or neither, a valid reply_to, tls = \"implicit\" or \"starttls\", and notices from device, recovery, disabled, member"
     )]
     Mail,
     #[error("this build has no {0} support")]
@@ -566,7 +568,7 @@ mod tests {
         let m = with("").unwrap().mail.unwrap();
         assert_eq!((m.port, m.tls, m.notices()), (587, Tls::Starttls, secrets_server_app::Notices::ALL));
         let m = with(
-            "port = 465\ntls = \"implicit\"\nnotices = [\"device\"]\nusername = \"u\"\npassword_file = \"/etc/p\"",
+            "port = 465\ntls = \"implicit\"\nnotices = [\"device\"]\nusername_file = \"/etc/u\"\npassword_file = \"/etc/p\"",
         )
         .unwrap()
         .mail
@@ -578,7 +580,10 @@ mod tests {
             "tls = \"none\"",
             "password = \"x\"",
             "username = \"u\"",
-            "username = \"u\"\npassword_file = \"p\"",
+            "username_file = \"/etc/u\"",
+            "password_file = \"/etc/p\"",
+            "username_file = \"u\"\npassword_file = \"/etc/p\"",
+            "username_file = \"/etc/u\"\npassword_file = \"p\"",
             "notices = [\"devices\"]",
             "reply_to = \"not an address\"",
             "port = 0",

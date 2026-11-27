@@ -27,8 +27,8 @@ fn address(mailbox: &Mailbox) -> Option<Address> {
 }
 
 impl Smtp {
-    /// `password` is the content of `password_file`. `hello` names this server in the greeting.
-    pub fn new(mail: &Mail, password: Option<String>, hello: &str) -> Option<Self> {
+    /// `login` is the content of `username_file` and `password_file`. `hello` names this server in the greeting.
+    pub fn new(mail: &Mail, login: Option<(String, String)>, hello: &str) -> Option<Self> {
         let tls = TlsParameters::new(mail.host.clone()).ok()?;
         let client_tls = match mail.tls {
             Tls::Implicit => ClientTls::Wrapper(tls),
@@ -39,8 +39,8 @@ impl Smtp {
             .tls(client_tls)
             .hello_name(ClientId::Domain(hello.into()))
             .timeout(Some(TIMEOUT));
-        if let Some(password) = password {
-            builder = builder.credentials(Credentials::new(mail.username.clone(), password));
+        if let Some((username, password)) = login {
+            builder = builder.credentials(Credentials::new(username, password));
         }
         let from = address(&Mailbox::parse(&mail.from)?)?;
         let reply_to = match Mailbox::parse(&mail.reply_to) {
@@ -155,7 +155,7 @@ mod tests {
             host: "smtp.example.com".into(),
             port: 465,
             tls: Tls::Implicit,
-            username: String::new(),
+            username_file: String::new(),
             password_file: String::new(),
             from: "nobody".into(),
             reply_to: String::new(),
