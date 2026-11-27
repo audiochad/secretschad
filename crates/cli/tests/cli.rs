@@ -927,3 +927,123 @@ fn import_from_aws_maps_every_value_to_a_name() {
     assert!(calls.contains("secretsmanager list-secrets --filters=Key=name,Values=prod/ --output=json"), "{calls}");
     assert!(calls.contains("--secret-id=prod/db --output=json --region=eu-west-1"), "{calls}");
 }
+
+/// The guide of `secrets-chad agent`.
+const GUIDE: &str = include_str!("../../../skills/secrets-chad/SKILL.md");
+
+/// The setup path, in order: each is the first command in the guide's `sh` blocks with this subcommand.
+const STEPS: [&str; 6] = ["whoami", "project create", "init", "generate", "check", "run"];
+
+/// What the test changes in the guide's text, and why.
+const SUBSTITUTIONS: [(&str, &str); 2] = [
+    // The other required names come from a person or a URL template; this path generates one.
+    (r#"required = ["DATABASE_URL", "STRIPE_KEY", "SESSION_KEY"]"#, r#"required = ["SESSION_KEY"]"#),
+    // A program that prints the secret: the agent must see its name only.
+    ("-- npm test", "-- sh -c 'echo \"$SESSION_KEY\"'"),
+];
+
+fn substituted(text: &str) -> String {
+    SUBSTITUTIONS.iter().fold(text.to_owned(), |t, (from, to)| t.replace(from, to))
+}
+
+/// The lines of the code blocks in this language, without comments.
+fn blocks(text: &str, language: &str) -> Vec<String> {
+    let fence = format!("```{language}");
+    let mut out = Vec::new();
+    let mut inside = false;
+    for line in text.lines() {
+        match line.trim() {
+            l if l == fence => inside = true,
+            "```" => inside = false,
+            l if inside && !l.is_empty() => out.push(l.split("  #").next().unwrap().trim().to_owned()),
+            _ => {}
+        }
+    }
+    out
+}
+
+/// Words as a shell splits them, with single and double quotes.
+fn words(line: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let (mut word, mut quote, mut started) = (String::new(), None, false);
+    for c in line.chars() {
+        match (quote, c) {
+            (None, '\'' | '"') => (quote, started) = (Some(c), true),
+            (Some(q), c) if c == q => quote = None,
+            (None, c) if c.is_whitespace() => {
+                if started {
+                    out.push(std::mem::take(&mut word));
+                }
+                started = false;
+            }
+            (_, c) => (word, started) = (word + &c.to_string(), true),
+        }
+    }
+    if started {
+        out.push(word);
+    }
+    out
+}
+
+/// The subcommand of a command line, after the global options.
+fn subcommand(args: &[String]) -> String {
+    let mut rest = args.iter().skip(1);
+    let mut words = Vec::new();
+    while let Some(a) = rest.next() {
+        if ["-e", "-p", "--env", "--project", "--host"].contains(&a.as_str()) {
+            rest.next();
+        } else if a.starts_with('-') {
+            break;
+        } else {
+            words.push(a.as_str());
+        }
+    }
+    words.join(" ")
+}
+
+fn starts(words: &str, step: &str) -> bool {
+    words == step || words.starts_with(&format!("{step} "))
+}
+
+#[cfg(unix)]
+#[test]
+fn a_new_agent_follows_the_guide_from_login_to_a_running_program() {
+    let w = world("guide");
+    let jane = w.device_for(1, "jane");
+    let guide = substituted(GUIDE);
+    let lines: Vec<Vec<String>> = blocks(&guide, "sh").iter().map(|l| words(l)).collect();
+    let text = |o: &Output| format!("{}{}", String::from_utf8_lossy(&o.stdout), String::from_utf8_lossy(&o.stderr));
+    let before = w.run_with("", &["whoami"], "", &[("SECRETS_HOST", ""), ("CLAUDECODE", "1")]);
+    assert_eq!(before.status.code(), Some(3), "without a login");
+    assert!(text(&before).contains("secrets-chad login --host"));
+    let mut outputs = String::new();
+    for step in STEPS {
+        let line = lines
+            .iter()
+            .find(|l| l.first().is_some_and(|w| w == "secrets-chad") && starts(&subcommand(l), step))
+            .unwrap_or_else(|| panic!("the guide has no `secrets-chad {step}` in a sh block"));
+        let args: Vec<&str> = line[1..].iter().map(String::as_str).collect();
+        let out = w.agent(&jane, &args, "");
+        assert!(out.status.success(), "{line:?}: {}", text(&out));
+        outputs += &text(&out);
+        if step == "init" {
+            let path = w.dir.join(".secrets.toml");
+            let file = std::fs::read_to_string(&path).unwrap();
+            std::fs::write(&path, format!("{}\n{file}", blocks(&guide, "toml").join("\n"))).unwrap();
+        }
+        if step == "run" {
+            assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), "[SESSION_KEY]");
+        }
+    }
+    let value = w.ok(&jane, &["get", "SESSION_KEY"], "");
+    assert_eq!(value.len(), 32, "a person reads the generated value");
+    assert!(!outputs.contains(&value), "{outputs}");
+}
+
+#[test]
+fn guide_lines_split_like_a_shell() {
+    assert_eq!(words("a 'b c' \"d\" e''"), ["a", "b c", "d", "e"]);
+    assert_eq!(subcommand(&words("secrets-chad -e app/dev init")), "init");
+    assert!(starts(&subcommand(&words("secrets-chad project create x --yes")), "project create"));
+    assert!(!starts("projects", "project"));
+}
