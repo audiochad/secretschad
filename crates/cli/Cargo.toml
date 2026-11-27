@@ -31,6 +31,13 @@ toml = { workspace = true, features = ["display"] }
 ureq.workspace = true
 zeroize.workspace = true
 
+[target.'cfg(unix)'.dependencies]
+bytes.workspace = true
+http-body-util.workspace = true
+hyper = { workspace = true, features = ["http1", "server"] }
+hyper-util = { workspace = true, features = ["tokio"] }
+tokio = { workspace = true, features = ["rt", "net", "signal", "time", "sync", "macros"] }
+
 [dev-dependencies]
 auth-chad-testing.workspace = true
 proptest.workspace = true

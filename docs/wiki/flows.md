@@ -1,6 +1,6 @@
 # Flows
 
-> **Summary:** what each flow sends, who can read each item, and what the server checks: requests, signup, login, devices, machines in CI, projects, sharing, secrets, removal, revocation and recovery.\
+> **Summary:** what each flow sends, who can read each item, and what the server checks: requests, signup, login, devices, machines in CI, projects, members, secrets, removal, revocation and recovery.\
 > **Key terms:** DPoP, envelope, device grant, user code, wrap, record, rotation, rotation required, recovery hold, integrity error.\
 > **Related:** [Data](data.md) · [Concepts](concepts.md) · [Spec §7](../spec.md#7-identity-and-authentication) · [Spec §9](../spec.md#9-key-lifecycle)
 
@@ -39,7 +39,7 @@ sequenceDiagram
 
 ## Signup
 
-An instance admin creates an invite; the server keeps only its hash and shows the link once. The new user creates every
+An instance admin creates a server invite; the server keeps only its hash and shows the link once. The new user creates every
 key in their own browser.
 
 ```mermaid
@@ -141,7 +141,9 @@ The creator's client generates the `genesis`, `env_create` and `rotate` entries 
 the key to the creator. The project ID is a hash of the creator's user ID, identity fingerprint and a random nonce, so
 the server cannot invent a log for an ID that a client got from a trusted source.
 
-## Share a project
+## Add a member
+
+The person needs an account on the server first. An owner adds the account by handle.
 
 ```mermaid
 sequenceDiagram
@@ -236,11 +238,11 @@ None of these lets the server read a secret.
 - The removal dialog in the web app asks "Remove and rotate?" and does not yet list the values to change at their
   source, which the spec requires.
 - The invite token is in the query string (`?invite=`), so the web host can see it in a request log.
-- An instance admin cannot yet disable a user or start a reset; both are in the spec.
+- An instance admin cannot yet start a reset; it is in the spec.
 
 ## Where the details are
 
 - Authentication, DPoP and device approval: [spec §7](../spec.md#7-identity-and-authentication).
-- Sharing, removal, rotation and account reset: [spec §9](../spec.md#9-key-lifecycle).
+- Members, removal, rotation and account reset: [spec §9](../spec.md#9-key-lifecycle).
 - Every route and code: [spec §10](../spec.md#10-http-api).
 - auth-chad's account flows: auth-chad's [flows page](https://github.com/audiochad/auth-chad/blob/main/docs/wiki/flows.md).

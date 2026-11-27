@@ -79,4 +79,22 @@ mod tests {
         assert!(text.contains("the model behind secretschad"), "summaries come from the header");
         assert_eq!(page("nothing").unwrap_err().code, 5);
     }
+
+    fn fenced<'a>(text: &'a str, language: &str) -> &'a str {
+        let (_, rest) = text.split_once(&format!("```{language}\n")).unwrap();
+        rest.split_once("```").unwrap().0
+    }
+
+    #[test]
+    fn the_sidecar_recipe_shows_the_asset_files() {
+        let recipe = page("sidecar").unwrap();
+        for (language, file) in [
+            ("ini", include_str!("../assets/secrets-sidecar.service")),
+            ("dockerfile", include_str!("../assets/sidecar.Dockerfile")),
+            ("yaml", include_str!("../assets/compose.yaml")),
+        ] {
+            assert_eq!(fenced(recipe, language), file, "{language}");
+            assert_eq!(recipe.matches(&format!("```{language}\n")).count(), 1, "{language}");
+        }
+    }
 }

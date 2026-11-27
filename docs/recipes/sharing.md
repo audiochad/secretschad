@@ -1,6 +1,6 @@
-# Sharing and rotation
+# Members and rotation
 
-> **Summary:** add a person to a project, remove them, and rotate keys.
+> **Summary:** add a member to a project, remove them, and rotate keys. A member needs an account on the server first.
 
 ```sh
 secrets-chad -p shop share @alex --role writer   # compare the fingerprint with alex by another channel
@@ -12,7 +12,9 @@ secrets-chad -p shop audit --limit 50            # owners: who read and wrote wh
 ```
 
 - Roles: `owner` (everything), `writer` (read and write secrets), `reader` (read secrets).
-- `share` shows the new member's fingerprint. The first comparison is the only protection against a server that
+- A handle with no account fails with exit code 5: "No account @alex on this server. They need an account first."
+  An admin creates a server invite in the web app, under Account.
+- `share` adds a member and shows their fingerprint. The first comparison is the only protection against a server that
   substitutes a key; later the client warns when a pinned fingerprint changes.
 - `unshare` shows the project's machines with the owner who approved each, and asks which to revoke too. Without a
   terminal it refuses when the member approved machines, unless `--revoke` or `--keep-machines` is given.

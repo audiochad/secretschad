@@ -1,7 +1,7 @@
 # Interfaces
 
 > **Summary:** the traits where the parts of secretschad meet: the server's ports, the hooks into auth-chad, the client's transport, and the CLI's adapters.\
-> **Key terms:** port, Ports, Store, ProjectStore, Random, AuditBuffer, Entitlements, Limits, Rules, Hooks, Http, KeyDirectory, Gh, Aws, Opener.\
+> **Key terms:** port, Ports, Store, ProjectStore, Random, AuditBuffer, Entitlements, Limits, Rules, Hooks, Http, KeyDirectory, Gh, Aws, Opener, Monotonic.\
 > **Related:** [Map](map.md) · [Data](data.md) · [AGENTS.md](../../AGENTS.md)
 
 Every side effect in secretschad is a trait that the caller injects, used through generic parameters. On the server, the
@@ -140,7 +140,7 @@ impl Entitlements for Plans {
 |---|---|
 | `commit_signup` | Reads the identity public keys from the signup's `app` field and stores the profile with auth-chad's writes |
 | `valid_names` | Handle `^[a-z0-9_-]{3,32}$` and a display name |
-| `invite_data`, `may_invite` | Only users with the admin flag invite; an invite from the API never makes an admin |
+| `invite_data`, `may_invite` | Only users with the admin flag create server invites; an invite from the API never makes an admin |
 | `may_request_device`, `device_kind` | Checks the scope grammar and the device keys; the scope decides user or machine |
 | `may_approve` | A machine request for a project is visible only to its owners |
 | `commit_approve` | A user device: the sealed identity key. A machine: the signed `device_grant` entries and wraps. One transaction |
@@ -184,6 +184,10 @@ traits.
 | `Gh` | Runs the GitHub CLI with input on stdin, for `machine create --github` | `SystemGh` |
 | `Aws` | Runs the AWS CLI and returns its output in memory that is cleared, for `import --from aws:` | `SystemAws` |
 | `Opener` | Opens an address in the person's browser | `SystemBrowser` |
+| `Monotonic` | A monotonic clock in milliseconds, for the TTL of `serve` | `Since` |
+
+`serve` gets its fetch as a closure, so the cache rules in `serve.rs` are pure functions of the time and the result of
+each fetch.
 
 Every change to the server or to a local file goes through `Effects` (`effects.rs`). The CLI's `Client` keeps its `Api`
 private, so a command cannot send a change past it. With `--dry-run`, `Effects` records each change and makes none.

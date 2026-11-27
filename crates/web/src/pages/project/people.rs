@@ -1,6 +1,6 @@
 use leptos::prelude::*;
-use secrets_client::Machine;
 use secrets_client::plan::Trigger;
+use secrets_client::{Error, Machine};
 use secrets_core::fingerprint::Fingerprint;
 use secrets_core::id::{Device, Id, User};
 use secrets_core::keys::PublicKeys;
@@ -18,6 +18,12 @@ struct Row {
     role: Role,
     fpr: String,
     me: bool,
+}
+
+#[derive(Clone)]
+struct Missing {
+    handle: String,
+    admin: bool,
 }
 
 #[derive(Clone)]
@@ -204,16 +210,34 @@ fn Share(page: Page) -> impl IntoView {
     let handle = RwSignal::new(String::new());
     let role = RwSignal::new("writer".to_owned());
     let found = RwSignal::new(None::<Found>);
+    let missing = RwSignal::new(None::<Missing>);
     let look = move || {
         let handle = handle.get_untracked().trim().trim_start_matches('@').to_lowercase();
+        found.set(None);
+        missing.set(None);
         ctx.run(
             async move |l: &mut Login| {
-                let (user, keys) = l.api.user(&handle).await?;
+                let (user, keys) = match l.api.user(&handle).await {
+                    Err(Error::Status { status: 404, .. }) => {
+                        return Ok(Err(Missing { handle, admin: l.api.me().await?.admin }));
+                    }
+                    other => other?,
+                };
                 let (fpr, user) = (keys.fingerprint(), user.user);
                 let changed = l.pins.user(&user.user_id).is_some_and(|p| p != fpr);
-                Ok(Found { user: user.user_id, handle: user.handle, display: user.display_name, keys, fpr, changed })
+                Ok(Ok(Found {
+                    user: user.user_id,
+                    handle: user.handle,
+                    display: user.display_name,
+                    keys,
+                    fpr,
+                    changed,
+                }))
             },
-            move |f| found.set(Some(f)),
+            move |result| match result {
+                Ok(f) => found.set(Some(f)),
+                Err(m) => missing.set(Some(m)),
+            },
         );
     };
     let refused = Place::new("This project has as many members as this server allows.");
@@ -229,14 +253,15 @@ fn Share(page: Page) -> impl IntoView {
             },
             move || {
                 found.set(None);
+                missing.set(None);
                 handle.set(String::new());
             },
         );
     };
     view! {
             <div class="panel">
-                <h3>"Share this project"</h3>
-                <p class="soft">"The person needs an account here. You share every environment."</p>
+                <h3>"Add member"</h3>
+                <p class="soft">"They need an account on this server first. A member gets every environment."</p>
                 <Field label="Handle" id="share-handle" value=handle hint="jane" />
                 <label>
                     "Role"
@@ -247,6 +272,26 @@ fn Share(page: Page) -> impl IntoView {
                     </select>
                 </label>
                 <Act id="share-look" label="Find this person" on=look />
+                {move || {
+                    missing
+                        .get()
+                        .map(|m| {
+                            view! {
+                                <p class="warn" id="share-missing">
+                                    "No account @" {m.handle} " on this server. They need an account first."
+                                </p>
+                                {m.admin
+                                    .then(|| {
+                                        view! {
+                                            <p class="soft">
+                                                <a href="/#/account" id="share-invite">"Create an invite link"</a>
+                                                " under Account → Invite people to this server."
+                                            </p>
+                                        }
+                                    })}
+                            }
+                        })
+                }}
                 {move || {
                     found
                         .get()
@@ -262,9 +307,9 @@ fn Share(page: Page) -> impl IntoView {
                                     .then(|| {
                                         view! { <p class="warn">"The identity key of this person CHANGED since you last saw it."</p> }
                                     })}
-                                <p class="soft">"Compare the fingerprint with them over another channel. If it differs, do not share."</p>
+                                <p class="soft">"Compare the fingerprint with them over another channel. If it differs, do not add them."</p>
                                 <div class="actions">
-                                    <Act id="share" class="lime" label="It matches. Share" on=share />
+                                    <Act id="share" class="lime" label="It matches. Add member" on=share />
                                     <button type="button" class="plain" on:click=move |_| found.set(None)>"Cancel"</button>
                                 </div>
                                 <Refused place=refused id="share-refused" />

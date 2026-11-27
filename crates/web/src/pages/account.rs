@@ -26,7 +26,7 @@ pub fn Account() -> impl IntoView {
                 <dt>"Identity fingerprint"</dt>
                 <dd><code id="fingerprint">{move || ctx.who.get().map(|w| w.fingerprint)}</code></dd>
             </dl>
-            <p class="soft">"People who share a project with you compare this fingerprint with you over another channel."</p>
+            <p class="soft">"Members of your projects compare this fingerprint with you over another channel."</p>
         </section>
         <Passkeys />
         <RecoveryCard />
@@ -315,9 +315,9 @@ fn Invites() -> impl IntoView {
     view! {
         <Show when=move || admin.get()>
             <section class="card wide" id="invites-card">
-                <p class="eyebrow">"Invites"</p>
-                <h2>"Let someone in."</h2>
-                <p class="soft">"An invite link creates one account and works for 7 days. It gives no access to your projects. Send it to one person, over a channel you trust."</p>
+                <p class="eyebrow">"Server invites"</p>
+                <h2>"Invite people to this server"</h2>
+                <p class="soft">"An invite link creates one account on this server. It works once, for 7 days, and gives no access to your projects. Send it to one person, over a channel you trust."</p>
                 <Act id="invite" label="Create an invite link" on=create />
                 {move || link.get().map(|text| view! {
                     <p id="invite-link"><Copyable text /></p>
