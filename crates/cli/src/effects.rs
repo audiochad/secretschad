@@ -114,6 +114,7 @@ pub fn dry_run(command: &Command) -> DryRun {
         }
         Command::Request { .. } => DryRun::Refuses("request waits for a person to enter values"),
         Command::Run { .. } => DryRun::Refuses("run starts a program, and secrets-chad cannot know what it changes"),
+        Command::Serve { .. } => DryRun::Refuses("serve runs until it is stopped, and gives values to other programs"),
         Command::Docs { open: true, .. } => {
             DryRun::Refuses("docs --open writes the wiki to a folder and opens a browser")
         }

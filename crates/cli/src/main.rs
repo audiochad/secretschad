@@ -13,7 +13,11 @@ mod export;
 mod files;
 mod github;
 mod machines;
+#[cfg(unix)]
+mod serve;
 mod show;
+#[cfg(unix)]
+mod sidecar;
 mod target;
 mod unpack;
 

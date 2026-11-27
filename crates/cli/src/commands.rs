@@ -126,8 +126,13 @@ impl<F: Fn(&str) -> Option<String>> Ctx<'_, F> {
     }
 
     fn credential(&self) -> Result<DeviceCredential> {
-        if let Some(text) = self.var("SECRETS_DEVICE") {
-            return Ok(DeviceCredential::decode(&Zeroizing::new(text))?);
+        match (self.var("SECRETS_DEVICE"), self.var("SECRETS_DEVICE_FILE")) {
+            (Some(_), Some(_)) => {
+                return Err(Failure::new(2, "SECRETS_DEVICE and SECRETS_DEVICE_FILE are both set: keep one"));
+            }
+            (Some(text), None) => return Ok(DeviceCredential::decode(&Zeroizing::new(text))?),
+            (None, Some(path)) => return Ok(DeviceCredential::decode(&files::read_device_file(Path::new(&path))?)?),
+            (None, None) => {}
         }
         let host = self.host()?;
         let missing = || Failure::new(3, format!("not logged in to {host}: run `secrets-chad login --host {host}`"));
@@ -787,7 +792,7 @@ async fn audit(c: &mut Client<'_>, open: &Open, limit: usize) -> Result<()> {
 fn exec(command: &[String], pairs: &[(String, &str)], no_override: bool, mask: bool) -> Result<u8> {
     let (program, rest) = command.split_first().ok_or_else(|| Failure::new(2, "no command"))?;
     let mut cmd = std::process::Command::new(program);
-    cmd.args(rest).env_remove("SECRETS_DEVICE");
+    cmd.args(rest).env_remove("SECRETS_DEVICE").env_remove("SECRETS_DEVICE_FILE");
     for (k, v) in pairs {
         if !no_override || std::env::var_os(k).is_none() {
             cmd.env(k, v);
@@ -1031,6 +1036,54 @@ async fn secret_command<F: Fn(&str) -> Option<String>>(ctx: &Ctx<'_, F>) -> Resu
         _ => return Err(Failure::new(2, "not a secret command")),
     }
     Ok(0)
+}
+
+/// The live secrets of a fetch, moved out without a copy.
+#[cfg(unix)]
+fn entries(list: Vec<Secret>) -> Vec<crate::serve::Entry> {
+    let mut out: Vec<crate::serve::Entry> = list
+        .into_iter()
+        .filter_map(|s| {
+            let version = s.record.body.version;
+            s.value.map(|value| crate::serve::Entry { name: s.name, kind: s.kind, version, value })
+        })
+        .collect();
+    out.sort_by(|a, b| a.name.cmp(&b.name));
+    out
+}
+
+#[cfg(unix)]
+fn serve<F: Fn(&str) -> Option<String>>(ctx: &Ctx<'_, F>, socket: &Path, ttl: u64, group: Option<&str>) -> Result<u8> {
+    use crate::sidecar;
+    if ctx.agent() {
+        return Err(agent::refuse(
+            "serve",
+            "Use `secrets-chad run -- COMMAND`. `secrets-chad docs runtime` shows a person how to set up the sidecar.",
+        ));
+    }
+    let (project, env) = (ctx.project_name()?, ctx.env_name()?);
+    ctx.credential()?;
+    let group = group.map(sidecar::group).transpose()?;
+    let (listener, uid) = sidecar::bind(socket, group.as_ref().map(|g| g.gid))?;
+    let peers = crate::serve::Peers { uid, group };
+    let mut ids: Option<(String, String)> = None;
+    let mut fetch = || {
+        crate::adapters::block_on(async {
+            let mut c = ctx.connect().await?;
+            let (p, e) = ids.as_ref().map_or((project.as_str(), env.as_str()), |(p, e)| (p.as_str(), e.as_str()));
+            let open = c.open(p).await?;
+            let found = find_env(&open, e)?;
+            let list = c.secrets(&open, &found).await?;
+            ids = Some((open.project.state.project().to_string(), found.to_string()));
+            Ok(entries(list))
+        })
+    };
+    sidecar::run(listener, socket, peers, ttl, sidecar::Since::now(), &mut fetch)
+}
+
+#[cfg(not(unix))]
+fn serve<F: Fn(&str) -> Option<String>>(_: &Ctx<'_, F>, _: &Path, _: u64, _: Option<&str>) -> Result<u8> {
+    Err(Failure::new(2, "serve needs Unix domain sockets, which this system does not have"))
 }
 
 async fn list_machines(c: &mut Client<'_>, open: &Open) -> Result<()> {
@@ -1372,6 +1425,7 @@ async fn execute<F: Fn(&str) -> Option<String>>(ctx: &Ctx<'_, F>) -> Result<u8> 
         }
         Command::Doctor => return doctor(ctx).await,
         Command::Import { .. } => import(ctx, &SystemAws).await?,
+        Command::Serve { socket, ttl, group } => return serve(ctx, socket, *ttl, group.as_deref()),
         Command::Ls
         | Command::Get { .. }
         | Command::Set { .. }

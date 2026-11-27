@@ -15,7 +15,7 @@ use secrets_core::testing::SeqRng;
 use secrets_server_app::{App, Batch, Commit, KeyStore, MemoryAuditBuffer, Ports, ProjectStore, Random, Settings};
 use secrets_server_http::{HttpOptions, NoLog, RateLimits, accounts, router_with};
 use secrets_store_tests::MemStore;
-use secrets_store_tests::fixtures::{Person, chain, seed_device, seed_user};
+use secrets_store_tests::fixtures::{Person, chain, seed_device, seed_machine, seed_user};
 
 struct Real;
 
@@ -101,12 +101,13 @@ impl World {
         self.run_with(device, args, stdin, &[])
     }
 
-    fn run_with(&self, device: &str, args: &[&str], stdin: &str, vars: &[(&str, &str)]) -> Output {
+    fn command(&self, device: &str, args: &[&str], vars: &[(&str, &str)]) -> Command {
         let config = self.dir.join(format!(
             "config-{}",
             DeviceCredential::decode(device).map_or_else(|_| "none".into(), |d| d.device.to_string())
         ));
-        let mut child = Command::new(env!("CARGO_BIN_EXE_secrets-chad"))
+        let mut command = Command::new(env!("CARGO_BIN_EXE_secrets-chad"));
+        command
             .args(args)
             .current_dir(&self.dir)
             .env_clear()
@@ -117,9 +118,12 @@ impl World {
             .envs(vars.iter().copied())
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .spawn()
-            .unwrap();
+            .stderr(Stdio::piped());
+        command
+    }
+
+    fn run_with(&self, device: &str, args: &[&str], stdin: &str, vars: &[(&str, &str)]) -> Output {
+        let mut child = self.command(device, args, vars).spawn().unwrap();
         child.stdin.take().unwrap().write_all(stdin.as_bytes()).ok();
         child.wait_with_output().unwrap()
     }
@@ -661,6 +665,17 @@ impl secrets_client::Draws for TestDraws {
     }
 }
 
+const MACHINE: u8 = 201;
+
+/// The credential of the machine of `granted_machine`.
+fn machine_key(w: &World) -> String {
+    let keys = KeyPair::generate(&mut SeqRng(MACHINE));
+    DeviceCredential { issuer: w.issuer.clone(), device: Id::from_bytes([MACHINE; 16]), keys }
+        .encode()
+        .unwrap()
+        .to_string()
+}
+
 /// A machine with read access to `project/env`, granted by `owner`. The server has no name for it: its name is its ID.
 fn granted_machine(w: &World, owner: &str, project: &str, env: &str) -> String {
     use secrets_client::plan::{Owner, grant_device};
@@ -669,8 +684,8 @@ fn granted_machine(w: &World, owner: &str, project: &str, env: &str) -> String {
     let agent: ureq::Agent = ureq::Agent::config_builder().http_status_as_error(false).build().into();
     let key = credential.copy_signing_key();
     let mut api = secrets_client::Api::new(TestNet(agent), Real, TestDraws, credential.issuer.clone(), &key);
-    let machine = KeyPair::generate(&mut SeqRng(201));
-    let device: Id<Device> = Id::from_bytes([201; 16]);
+    let machine = KeyPair::generate(&mut SeqRng(MACHINE));
+    let device: Id<Device> = Id::from_bytes([MACHINE; 16]);
     let project = Id::parse(project).unwrap();
     secrets_store_tests::block_on(async {
         let session = api.open_session(&credential).await.unwrap();
@@ -1148,4 +1163,268 @@ fn guide_lines_split_like_a_shell() {
     assert_eq!(subcommand(&words("secrets-chad -e app/dev init")), "init");
     assert!(starts(&subcommand(&words("secrets-chad project create x --yes")), "project create"));
     assert!(!starts("projects", "project"));
+}
+
+struct Reply {
+    status: u16,
+    head: String,
+    body: String,
+}
+
+impl Reply {
+    fn header(&self, name: &str) -> Option<&str> {
+        self.head.lines().find_map(|l| {
+            let (k, v) = l.split_once(':')?;
+            k.eq_ignore_ascii_case(name).then(|| v.trim())
+        })
+    }
+
+    fn json(&self) -> serde_json::Value {
+        serde_json::from_str(&self.body).unwrap()
+    }
+}
+
+fn http(socket: &Path, request: &str) -> std::io::Result<Reply> {
+    use std::io::Read;
+    let mut stream = std::os::unix::net::UnixStream::connect(socket)?;
+    stream.set_read_timeout(Some(std::time::Duration::from_secs(30)))?;
+    stream.write_all(request.as_bytes())?;
+    let mut text = String::new();
+    stream.read_to_string(&mut text)?;
+    let (head, body) = text.split_once("\r\n\r\n").unwrap_or((&text, ""));
+    let status = head.split(' ').nth(1).and_then(|s| s.parse().ok()).unwrap_or(0);
+    Ok(Reply { status, head: head.to_owned(), body: body.to_owned() })
+}
+
+fn get(socket: &Path, path: &str, accept: &str) -> Reply {
+    http(socket, &format!("GET {path} HTTP/1.1\r\nHost: localhost\r\nAccept: {accept}\r\n\r\n")).unwrap()
+}
+
+/// Waits until the sidecar answers its first request.
+fn ready(socket: &Path, child: &mut std::process::Child) -> std::time::Instant {
+    let start = std::time::Instant::now();
+    loop {
+        if let Ok(reply) = http(socket, "GET /healthz HTTP/1.1\r\nHost: localhost\r\n\r\n")
+            && reply.status == 200
+        {
+            return std::time::Instant::now();
+        }
+        if let Some(status) = child.try_wait().unwrap() {
+            let mut err = String::new();
+            std::io::Read::read_to_string(&mut child.stderr.take().unwrap(), &mut err).ok();
+            assert!(status.success(), "serve stopped with {status}: {err}");
+        }
+        assert!(start.elapsed().as_secs() < 20, "serve did not start");
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+}
+
+fn signal(child: &std::process::Child, name: &str) {
+    assert!(Command::new("kill").args([name, &child.id().to_string()]).status().unwrap().success());
+}
+
+fn wait_until(since: std::time::Instant, seconds: u64) {
+    let left = std::time::Duration::from_millis(seconds * 1000 + 200).saturating_sub(since.elapsed());
+    std::thread::sleep(left);
+}
+
+impl World {
+    /// A project `shop/production` with a string, a list and a json secret, and a machine that reads it.
+    fn sidecar_world(&self) -> (String, String, String) {
+        let jane = self.device_for(1, "jane");
+        let created = self.ok(&jane, &["project", "create", "shop/production"], "");
+        let (project, env) = created.trim().split_once('\t').unwrap();
+        self.ok(&jane, &["init", "-e", "shop/production"], "");
+        self.ok(&jane, &["set", "API_KEY"], "first \"key\"\nline 2");
+        self.ok(&jane, &["set", "HOSTS", "--type", "list"], "a.example.com\nb.example.com\n");
+        self.ok(&jane, &["set", "CONF", "--type", "json"], "{\"retries\": [1, 2]}");
+        let machine = granted_machine(self, &jane, project, env);
+        let keys = KeyPair::generate(&mut SeqRng(MACHINE));
+        secrets_store_tests::block_on(seed_machine(
+            &self.store,
+            &Person::new(1),
+            &Id::from_bytes([MACHINE; 16]),
+            &keys,
+        ));
+        (jane, machine, machine_key(self))
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn the_sidecar_serves_one_environment() {
+    use std::os::unix::fs::PermissionsExt;
+    let w = world("serve");
+    let (jane, _, key) = w.sidecar_world();
+    let socket = w.dir.join("s.sock");
+    std::fs::write(w.dir.join("machine.key"), &key).unwrap();
+    std::fs::set_permissions(w.dir.join("machine.key"), std::fs::Permissions::from_mode(0o600)).unwrap();
+    let file = [("SECRETS_DEVICE_FILE", "machine.key")];
+    let mut child = w.command("", &["serve", "--socket", "s.sock", "--ttl", "5"], &file).spawn().unwrap();
+    let started = ready(&socket, &mut child);
+    assert_eq!(mode(&socket), 0o600);
+
+    let list = get(&socket, "/v1/secrets", "*/*");
+    assert_eq!((list.status, list.header("content-type")), (200, Some("application/json")));
+    assert_eq!(
+        list.json(),
+        serde_json::json!([
+            { "name": "API_KEY", "type": "string", "version": 1 },
+            { "name": "CONF", "type": "json", "version": 1 },
+            { "name": "HOSTS", "type": "list", "version": 1 },
+        ])
+    );
+    let plain = get(&socket, "/v1/secrets/API_KEY", "*/*");
+    assert_eq!((plain.status, plain.body.as_str()), (200, "first \"key\"\nline 2"));
+    assert_eq!(plain.header("content-type"), Some("text/plain; charset=utf-8"));
+    assert_eq!(plain.header("cache-control"), Some("no-store"));
+    assert_eq!((plain.header("x-secret-version"), plain.header("x-secret-type")), (Some("1"), Some("string")));
+    assert_eq!(get(&socket, "/v1/secrets/HOSTS", "*/*").body, r#"["a.example.com","b.example.com"]"#);
+    let hosts = get(&socket, "/v1/secrets/HOSTS", "application/json").json();
+    assert_eq!(
+        hosts,
+        serde_json::json!({ "name": "HOSTS", "type": "list", "version": 1, "value": ["a.example.com", "b.example.com"] })
+    );
+    let conf = get(&socket, "/v1/secrets/CONF?format=json", "*/*").json();
+    assert_eq!(conf["value"], serde_json::json!({ "retries": [1, 2] }));
+    assert_eq!(get(&socket, "/v1/secrets/API_KEY", "application/json").json()["value"], "first \"key\"\nline 2");
+
+    assert_eq!(get(&socket, "/v1/secrets/NOPE", "*/*").status, 404);
+    assert_eq!(get(&socket, "/nope", "*/*").status, 404);
+    assert_eq!(get(&socket, "/v1/secrets?all=1", "*/*").status, 400);
+    let post = http(&socket, "POST /v1/secrets HTTP/1.1\r\nHost: localhost\r\nContent-Length: 2\r\n\r\n{}").unwrap();
+    assert_eq!((post.status, post.header("allow")), (405, Some("GET")));
+    let big = format!("GET /healthz HTTP/1.1\r\nHost: localhost\r\nX-Pad: {}\r\n\r\n", "a".repeat(9000));
+    assert_eq!(http(&socket, &big).map_or(431, |r| r.status), 431, "or the connection is reset");
+
+    w.ok(&jane, &["set", "API_KEY"], "second");
+    wait_until(started, 5);
+    let fresh = get(&socket, "/v1/secrets/API_KEY", "*/*");
+    assert_eq!((fresh.body.as_str(), fresh.header("x-secret-version")), ("second", Some("2")));
+
+    signal(&child, "-TERM");
+    assert_eq!(child.wait().unwrap().code(), Some(0));
+    assert!(!socket.exists(), "the socket is removed");
+}
+
+#[cfg(unix)]
+#[test]
+fn the_sidecar_refuses_what_it_must_not_do() {
+    use std::os::unix::fs::{MetadataExt, PermissionsExt};
+    let w = world("serve-refuses");
+    let (_, _, key) = w.sidecar_world();
+    let run = |args: &[&str], vars: &[(&str, &str)]| w.command(&key, args, vars).output().unwrap();
+    std::fs::write(w.dir.join("file"), "keep").unwrap();
+    let out = run(&["serve", "--socket", "file"], &[]);
+    assert_eq!(out.status.code(), Some(2), "{}", String::from_utf8_lossy(&out.stderr));
+    assert_eq!(std::fs::read_to_string(w.dir.join("file")).unwrap(), "keep");
+    assert_eq!(run(&["serve", "--socket", "a.sock"], &[("CLAUDECODE", "1")]).status.code(), Some(9));
+    assert_eq!(run(&["--dry-run", "serve", "--socket", "a.sock"], &[]).status.code(), Some(2));
+    assert_eq!(run(&["serve", "--socket", "a.sock", "--ttl", "4"], &[]).status.code(), Some(2));
+    assert_eq!(run(&["serve", "--socket", "none/a.sock"], &[]).status.code(), Some(2));
+    std::fs::create_dir(w.dir.join("open")).unwrap();
+    std::fs::set_permissions(w.dir.join("open"), std::fs::Permissions::from_mode(0o777)).unwrap();
+    assert_eq!(run(&["serve", "--socket", "open/a.sock"], &[]).status.code(), Some(2));
+    std::fs::create_dir(w.dir.join("team")).unwrap();
+    std::fs::set_permissions(w.dir.join("team"), std::fs::Permissions::from_mode(0o770)).unwrap();
+    assert_eq!(run(&["serve", "--socket", "team/a.sock"], &[]).status.code(), Some(2), "a group may write it");
+    assert!(!w.dir.join("a.sock").exists() && !w.dir.join("open/a.sock").exists());
+    assert!(!w.dir.join("team/a.sock").exists());
+    std::os::unix::fs::symlink("file", w.dir.join("link.sock")).unwrap();
+    std::fs::set_permissions(w.dir.join("file"), std::fs::Permissions::from_mode(0o600)).unwrap();
+    assert_eq!(run(&["serve", "--socket", "link.sock"], &[]).status.code(), Some(2));
+    assert!(std::fs::symlink_metadata(w.dir.join("link.sock")).unwrap().file_type().is_symlink());
+    assert_eq!(mode(&w.dir.join("file")), 0o600);
+    assert!(Command::new("mkfifo").arg(w.dir.join("fifo.key")).status().unwrap().success());
+    let fifo =
+        w.command("", &["serve", "--socket", "a.sock"], &[("SECRETS_DEVICE_FILE", "fifo.key")]).output().unwrap();
+    let err = String::from_utf8_lossy(&fifo.stderr);
+    assert!(fifo.status.code() == Some(2) && err.contains("not a regular file"), "{err}");
+
+    let socket = w.dir.join("g.sock");
+    drop(std::os::unix::net::UnixListener::bind(&socket).unwrap());
+    let gid = std::fs::metadata(&w.dir).unwrap().gid().to_string();
+    let mut child = w.command(&key, &["serve", "--socket", "g.sock", "--group", &gid], &[]).spawn().unwrap();
+    ready(&socket, &mut child);
+    assert_eq!(mode(&socket), 0o660, "a stale socket is replaced");
+    assert_eq!(std::fs::metadata(&socket).unwrap().gid().to_string(), gid);
+    let hidden = std::fs::read_dir(&w.dir)
+        .unwrap()
+        .filter(|e| e.as_ref().unwrap().file_name().to_string_lossy().starts_with(".g.sock"));
+    assert_eq!(hidden.count(), 0, "the scratch directory is removed");
+    let second = run(&["serve", "--socket", "g.sock"], &[]);
+    assert_eq!(second.status.code(), Some(2), "one server per socket");
+    signal(&child, "-INT");
+    assert_eq!(child.wait().unwrap().code(), Some(0));
+    assert!(!socket.exists());
+}
+
+/// Starts `serve` with `device`, ends access with `end`, and returns the reply after the TTL and the exit code.
+fn ended(w: &World, device: &str, end: impl FnOnce()) -> (Reply, Option<i32>) {
+    let socket = w.dir.join("s.sock");
+    let mut child = w.command(device, &["serve", "--socket", "s.sock", "--ttl", "5"], &[]).spawn().unwrap();
+    let started = ready(&socket, &mut child);
+    assert_eq!(get(&socket, "/v1/secrets/API_KEY", "*/*").status, 200);
+    end();
+    wait_until(started, 5);
+    let reply = get(&socket, "/v1/secrets/API_KEY", "*/*");
+    let code = child.wait().unwrap().code();
+    assert!(!socket.exists());
+    (reply, code)
+}
+
+#[cfg(unix)]
+#[test]
+fn a_revoked_device_stops_the_sidecar() {
+    let w = world("serve-revoked");
+    let (jane, _, _) = w.sidecar_world();
+    let phone = w.second_device(1, 60);
+    let id = DeviceCredential::decode(&phone).unwrap().device.to_string();
+    let (reply, code) = ended(&w, &phone, || {
+        w.ok(&jane, &["device", "revoke", &id, "--yes"], "");
+    });
+    assert_eq!((reply.status, reply.json(), code), (503, serde_json::json!({ "error": "revoked" }), Some(3)));
+}
+
+#[cfg(unix)]
+#[test]
+fn a_machine_without_access_stops_the_sidecar() {
+    let w = world("serve-no-access");
+    let (jane, machine, key) = w.sidecar_world();
+    let (reply, code) = ended(&w, &key, || {
+        w.ok(&jane, &["machine", "revoke", &machine, "--yes"], "");
+    });
+    assert_eq!((reply.status, reply.json(), code), (503, serde_json::json!({ "error": "no_access" }), Some(5)));
+}
+
+#[cfg(unix)]
+#[test]
+fn a_device_file_holds_the_credential() {
+    use std::os::unix::fs::PermissionsExt;
+    let w = world("device-file");
+    let jane = w.device_for(1, "jane");
+    w.ok(&jane, &["project", "create", "shop/production"], "");
+    w.ok(&jane, &["init", "-e", "shop/production"], "");
+    w.ok(&jane, &["set", "A"], "value-1");
+    let path = w.dir.join("jane.key");
+    std::fs::write(&path, format!("{jane}\n")).unwrap();
+    let file = path.to_str().unwrap();
+    let with_file = |mode: u32, device: &str, args: &[&str]| {
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(mode)).unwrap();
+        w.run_with(device, args, "", &[("SECRETS_DEVICE_FILE", file)])
+    };
+    for mode in [0o600, 0o400, 0o640] {
+        assert_eq!(with_file(mode, "", &["get", "A"]).stdout, b"value-1", "{mode:o}");
+    }
+    for mode in [0o644, 0o620, 0o606] {
+        let out = with_file(mode, "", &["get", "A"]);
+        let err = String::from_utf8_lossy(&out.stderr);
+        assert!(out.status.code() == Some(2) && err.contains("chmod 600"), "{mode:o}: {err}");
+    }
+    let both = with_file(0o600, &jane, &["get", "A"]);
+    assert_eq!(both.status.code(), Some(2));
+    assert!(String::from_utf8_lossy(&both.stderr).contains("both set"));
+    let script = "printf '%s|%s' \"${SECRETS_DEVICE_FILE-unset}\" \"${SECRETS_DEVICE-unset}\"";
+    assert_eq!(with_file(0o600, "", &["run", "--", "sh", "-c", script]).stdout, b"unset|unset");
+    assert_eq!(w.run_with("", &["get", "A"], "", &[("SECRETS_DEVICE_FILE", "missing.key")]).status.code(), Some(2));
 }
