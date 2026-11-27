@@ -6,6 +6,14 @@ use secrets_core::generate::{Encoding, KeyFormat, Kind, Options};
 
 use crate::export::Format;
 
+const IMPORT_HELP: &str = "Write all keys of a file, or the secrets of AWS Secrets Manager.
+
+A JSON object unpacks: {\"db\":{\"host\":\"h\",\"port\":5432}} gives DB__HOST and DB__PORT, from the sources
+FILE:db.host and FILE:db.port (aws:NAME.db.host for AWS). A key with a character outside [A-Za-z0-9_-] is a JSON
+string in a source: aws:NAME.\"a.b\". A number or a boolean keeps its JSON text. An array of strings, numbers and
+booleans is one secret with its compact JSON text. null, an empty object, and an array that holds an object, an array
+or null are refused. At most 8 levels and 1000 secrets. A refusal writes nothing.";
+
 #[derive(Parser)]
 #[command(name = "secrets-chad", version, about = "End-to-end encrypted secrets")]
 pub struct Cli {
@@ -159,6 +167,7 @@ pub enum Command {
     /// Delete a secret
     Rm { name: String },
     /// Write all keys of a file, or the secrets of AWS Secrets Manager
+    #[command(long_about = IMPORT_HELP)]
     Import {
         #[arg(required_unless_present = "from", conflicts_with = "from")]
         file: Option<PathBuf>,
@@ -169,9 +178,15 @@ pub enum Command {
         from: Option<String>,
         #[arg(long)]
         overwrite: bool,
-        /// Store the secret that would be OLD as NEW
+        /// Store the secret that would be OLD as NEW. OLD is a name or a source as the mapping prints it
         #[arg(long, value_name = "OLD=NEW")]
         rename: Vec<String>,
+        /// Join the parts of a nested JSON key with SEP: one or more of A-Z, a-z, 0-9 and _ [default: __]
+        #[arg(long, value_name = "SEP")]
+        separator: Option<String>,
+        /// Keep the JSON object at this source path as one secret with its compact JSON text
+        #[arg(long, value_name = "PATH")]
+        whole: Vec<String>,
         /// For aws
         #[arg(long)]
         region: Option<String>,

@@ -98,7 +98,7 @@ In code, read the environment variable. Do not add a library for this. Do not pr
 ## Move from AWS Secrets Manager
 
 `import --from aws:` reads secrets with the `aws` CLI, which the person installed and logged in. A JSON secret gives one
-secret per key; a plain string gives one secret named after the last part of its AWS name. It prints a mapping such as
+secret per value; a plain string gives one secret named after the last part of its AWS name. It prints a mapping such as
 `aws:prod/db.password -> PASSWORD v1`, and no value.
 
 ```sh
@@ -108,6 +108,8 @@ secrets-chad import --from aws:myapp/prod/db --rename PASSWORD=DATABASE_PASSWORD
 
 When two values give one name, rename one by its source as the mapping prints it:
 `--rename aws:myapp/prod/db.password=DATABASE_PASSWORD`.
+
+Nested JSON unpacks to `DB__HOST` from `aws:NAME.db.host` (`--separator` changes `__`); `--whole aws:NAME.KEY` keeps an object as one JSON value.
 
 `secrets-chad docs migrate` has the whole migration: find where the program reads AWS, import, switch the program to
 environment variables, replace IAM access with machine keys, and verify. Delete nothing in AWS: the person decides when.

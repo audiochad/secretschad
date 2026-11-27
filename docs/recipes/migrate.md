@@ -34,8 +34,8 @@ setting that receives each one. Do not print a value to find out its shape: the 
 
 ## Import with a dry run first
 
-A JSON secret gives one secret per key; a plain string gives one secret named after the last part of the AWS name. Names
-become upper case with `[A-Z0-9_]`. Two values with one name are refused. Rename one of them by its source, as the
+A JSON secret gives one secret per value; a plain string gives one secret named after the last part of the AWS name.
+Names become upper case with `[A-Z0-9_]`. Two values with one name are refused. Rename one of them by its source, as the
 mapping prints it: `--rename aws:myapp/prod/api/key=API_KEY`, or `--rename aws:myapp/prod/db.password=DB_PASSWORD` for a
 JSON key.
 
@@ -61,13 +61,47 @@ secrets-chad import --from 'aws:myapp/prod/*' --region eu-west-1 \
   --rename PASSWORD=DATABASE_PASSWORD --rename USERNAME=DATABASE_USER --rename STRIPE=STRIPE_KEY
 ```
 
-`--profile` chooses an AWS profile. Without `--overwrite`, names that exist are skipped and listed. A binary secret, or
-a JSON value that is not a string, stops the import before anything is written; the error names it. Add the names to
-`required` in `.secrets.toml`, and check them:
+`--profile` chooses an AWS profile. Without `--overwrite`, names that exist are skipped and listed. A binary secret, a
+`null`, an empty object, or an array that holds an object, an array or `null` stops the import before anything is
+written; the error names its source. Add the names to `required` in `.secrets.toml`, and check them:
 
 ```sh
 secrets-chad check
 ```
+
+## Nested JSON secrets
+
+A nested object unpacks. Its keys join with `__` in the name and with `.` in the source. A number or a boolean keeps its
+JSON text. An array of strings, numbers and booleans becomes one secret with its compact JSON text. For example, the
+secret `myapp/prod/app` holds:
+
+```json
+{"db": {"host": "db.example.com", "port": 5432}, "hosts": ["a.example.com", "b.example.com"],
+ "gcp": {"type": "service_account", "project_id": "example"}}
+```
+
+The program reads the service-account key as one JSON value, so keep `gcp` whole:
+
+```sh
+secrets-chad --dry-run import --from aws:myapp/prod/app --whole aws:myapp/prod/app.gcp
+```
+
+```text
+aws:myapp/prod/app.db.host -> DB__HOST v1
+aws:myapp/prod/app.db.port -> DB__PORT v1
+aws:myapp/prod/app.gcp -> GCP v1
+aws:myapp/prod/app.hosts -> HOSTS v1
+create DB__HOST
+create DB__PORT
+create GCP
+create HOSTS
+```
+
+`GCP` holds `{"type":"service_account","project_id":"example"}`, and `HOSTS` holds
+`["a.example.com","b.example.com"]`. `--separator _` gives `DB_HOST` and `DB_PORT`. A rename works at any depth:
+`--rename aws:myapp/prod/app.db.host=DATABASE_HOST`. A key with a character outside `[A-Za-z0-9_-]` is a JSON string in
+the source: `aws:myapp/prod/app."db.v2".host`. A path has at most 8 keys, and one import makes at most 1000 secrets.
+`secrets-chad import config.json --format json` follows the same rules, with sources such as `config.json:db.host`.
 
 ## Switch the program to environment variables
 

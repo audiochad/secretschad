@@ -866,6 +866,7 @@ const FAKE_AWS: &str = r#"case "$*" in
   *list-secrets*) echo '{"SecretList":[{"Name":"prod/db"},{"Name":"prod/stripe-key"}]}' ;;
   *--secret-id=prod/db\ *) echo '{"Name":"prod/db","SecretString":"{\"username\":\"example\",\"password\":\"secret-1\"}"}' ;;
   *--secret-id=prod/stripe-key\ *) echo '{"Name":"prod/stripe-key","SecretString":"secret-2"}' ;;
+  *--secret-id=prod/app\ *) echo '{"Name":"prod/app","SecretString":"{\"db\":{\"port\":5432},\"sa\":{\"type\":\"t\",\"n\":1.50}}"}' ;;
   *--secret-id=prod/blob\ *) echo '{"Name":"prod/blob","SecretBinary":"AAEC"}' ;;
   *) echo 'An error occurred (ResourceNotFoundException) when calling the GetSecretValue operation' >&2; exit 254 ;;
 esac"#;
@@ -924,12 +925,50 @@ fn import_from_aws_maps_every_value_to_a_name() {
     assert!(code == 5 && all.contains("ResourceNotFoundException"), "{all}");
     let (code, _, all) = import(&["--from", "aws:prod/*", "--rename", "NOPE=X"], path);
     assert!(code == 2 && all.contains("NOPE"), "{all}");
+    let args = ["--from", "aws:prod/app", "--whole", "aws:prod/app.sa", "--rename", "aws:prod/app.db.port=DB_PORT"];
+    let (code, out, all) = import(&args, path);
+    assert_eq!(code, 0, "{all}");
+    assert_eq!(out, "aws:prod/app.db.port -> DB_PORT v1\naws:prod/app.sa -> SA v1\n");
+    assert_eq!(w.ok(&jane, &["get", "DB_PORT"], ""), "5432");
+    assert_eq!(w.ok(&jane, &["get", "SA"], ""), r#"{"type":"t","n":1.50}"#);
+    assert_eq!(import(&["--from", "aws:prod/app", "--whole", "aws:prod/app.nope"], path).0, 2);
+    assert_eq!(import(&["--from", "aws:prod/app", "--separator", "-"], path).0, 2);
     assert_eq!(import(&["--from", "aws:prod/db"], "/nowhere").0, 2, "no aws CLI");
     assert_eq!(import(&["--from", "prod/db"], path).0, 2);
     assert_eq!(import(&["in.env", "--region", "eu-west-1"], path).0, 2, "--region is for aws");
     let calls = std::fs::read_to_string(&log).unwrap();
     assert!(calls.contains("secretsmanager list-secrets --filters=Key=name,Values=prod/ --output=json"), "{calls}");
     assert!(calls.contains("--secret-id=prod/db --output=json --region=eu-west-1"), "{calls}");
+}
+
+#[test]
+fn import_json_unpacks_nested_objects() {
+    let w = world("json");
+    let jane = w.device_for(1, "jane");
+    w.ok(&jane, &["project", "create", "shop/production"], "");
+    w.ok(&jane, &["init", "-e", "shop/production"], "");
+    let text = r#"{"db": {"host": "db.example.com", "port": 5432}, "sa": {"key": "k-1"}, "hosts": ["a", "b"]}"#;
+    std::fs::write(w.dir.join("in.json"), text).unwrap();
+    let import = |args: &[&str]| w.run(&jane, &[&["import", "in.json", "--format", "json"], args].concat(), "");
+    let out = import(&["--dry-run", "--separator", "_"]);
+    assert_eq!(out.status.code(), Some(0), "{}", String::from_utf8_lossy(&out.stderr));
+    let printed = String::from_utf8(out.stdout).unwrap();
+    assert!(printed.starts_with("in.json:db.host -> DB_HOST v1\nin.json:db.port -> DB_PORT v1\n"), "{printed}");
+    assert!(!printed.contains("db.example.com") && !printed.contains("k-1"), "{printed}");
+    let out = import(&["--whole", "in.json:sa", "--rename", "in.json:hosts=HOST_LIST"]);
+    assert_eq!(out.status.code(), Some(0), "{}", String::from_utf8_lossy(&out.stderr));
+    assert_eq!(w.ok(&jane, &["get", "DB__HOST"], ""), "db.example.com");
+    assert_eq!(w.ok(&jane, &["get", "DB__PORT"], ""), "5432");
+    assert_eq!(w.ok(&jane, &["get", "SA"], ""), r#"{"key":"k-1"}"#);
+    assert_eq!(w.ok(&jane, &["get", "HOST_LIST"], ""), r#"["a","b"]"#);
+    let before = w.ok(&jane, &["ls", "--json"], "");
+    std::fs::write(w.dir.join("in.json"), r#"{"new": "v", "gone": null}"#).unwrap();
+    let out = import(&[]);
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(out.status.code() == Some(2) && err.contains("in.json:gone (null)"), "{err}");
+    assert_eq!(w.ok(&jane, &["ls", "--json"], ""), before, "a refusal writes nothing");
+    std::fs::write(w.dir.join("in.env"), "A=1\n").unwrap();
+    assert_eq!(w.code(&jane, &["import", "in.env", "--whole", "in.env:a"], ""), 2);
 }
 
 /// The guide of `secrets-chad agent`.
