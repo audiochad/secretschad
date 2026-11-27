@@ -1,7 +1,7 @@
 # Operation
 
-> **Summary:** how to deploy and run a secretschad server: the three origins, the three deployments, configuration, storage and backups, limits, logging, hardening, and the capacity of one process.\
-> **Key terms:** web origin, API origin, admin origin, edge proxy, discovery, setup, dry run, server agent guide, server.toml, serve_web_bundle, SQLite, PostgreSQL, backup, request log, one process per database.\
+> **Summary:** how to deploy and run a secretschad server: the two origins, the three deployments, configuration, instance admin, storage and backups, limits, logging, hardening, and the capacity of one process.\
+> **Key terms:** web origin, API origin, edge proxy, instance admin, admin CLI, server invite, discovery, setup, dry run, server agent guide, server.toml, serve_web_bundle, SQLite, PostgreSQL, backup, request log, one process per database.\
 > **Related:** [Self-host recipe](../recipes/self-host.md) · [Data](data.md) · [Spec §14](../spec.md#14-server-operation)
 
 A secretschad deployment is one `secrets-server` process, one database (SQLite or PostgreSQL), and a static web app. The
@@ -18,8 +18,7 @@ flowchart LR
     P --> S[secrets-server<br/>127.0.0.1:8470]
     S --> D[(SQLite file<br/>or PostgreSQL)]
     D --> K[Backups]
-    O[Operator on a private network] --> A[Admin listener<br/>127.0.0.1:8471]
-    A --- S
+    O[Operator on the host] -->|secrets-server admin| D
 ```
 
 ## Why one process
@@ -40,7 +39,6 @@ account limits are already counted in the database.
 |---|---|---|
 | Web origin | The static web app, `config.json` and the discovery document | `https://secrets.example.com` |
 | API origin | The public listener | `https://secrets-api.example.com` |
-| Admin origin | The admin listener, on a private network only | `https://secrets-admin.internal.example.com` |
 
 A client given a host fetches `https://HOST/.well-known/secrets-server`. Both the web origin and the API origin serve the
 same document. Prefer a single-level API name such as `secrets-api.example.com`: many CDN certificates cover one
@@ -121,7 +119,26 @@ members_per_project  = 0
 machines_per_project = 0
 ```
 
-The server refuses to start when `admin_listen` binds a public address, unless `allow_public_admin = true`.
+## Instance admin
+
+The server has no admin listener and no admin web page. The operator runs `secrets-server admin` on the host, with the
+server's configuration, against the database. These commands are safe while the server runs: they use the same store
+code as the server, in transactions (SQLite in WAL mode, or PostgreSQL). A logged-in user with the admin flag also
+creates and cancels server invites in the web app, under Account.
+
+| Command | Does |
+|---|---|
+| `secrets-server [--config PATH] admin invite [--admin]` | Prints a server invite link: one account, valid 7 days. `--admin` gives the account the admin flag |
+| `secrets-server [--config PATH] admin users [--json]` | Lists every account: handle, display name, created, last seen, admin flag, disabled, project count, device count. It names no project |
+| `secrets-server [--config PATH] admin disable HANDLE [--revoke-machines] [--dry-run]` | Ends every session and token, deletes the user's open server invites, revokes the user devices, and marks every environment of the user's projects `rotation_required`, in one transaction. `--revoke-machines` also revokes the machine devices that the user approved. Refuses the last enabled admin |
+| `secrets-server [--config PATH] admin enable HANDLE [--dry-run]` | Lets the account log in again. Revoked devices stay revoked |
+| `secrets-server [--config PATH] admin activity [--limit N] [--json]` | Account events of the instance (logins, invites, disables), newest first. IP addresses only when `[audit] ip_days` keeps them |
+
+`--dry-run` prints the plan and changes nothing. Exit codes: `0` success, `1` failure, `2` usage error, `5` no account
+with this handle. Without `--revoke-machines`, a machine device stays when its approver is disabled. The output counts
+and names these machines. With `--revoke-machines`, the plan lists each machine with its projects and environments, and
+the server marks those environments `rotation_required`. A disabled user stays a member of their projects. An owner
+should remove them as a member, so that later rotations do not seal keys to their identity.
 
 ## Storage and backups
 
@@ -163,7 +180,7 @@ the limits. To charge for the service, an operator builds a binary with its own 
 - The optional request log (`[request_log]`, off by default) writes one line per request with fields from a fixed set:
   time, method, route template, status, duration, actor, client address, request ID, body sizes.
 - Tokens, proofs, envelopes, wraps, ciphertexts, IDs in paths and query strings are never logged.
-- `GET /metrics` on the admin listener gives Prometheus text.
+- `GET /metrics` is planned. The public listener will not serve it.
 
 ## Process hardening
 

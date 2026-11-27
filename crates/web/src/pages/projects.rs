@@ -95,7 +95,7 @@ pub fn Projects() -> impl IntoView {
             <Show when=move || projects.get().is_some_and(|p| p.is_empty())>
                 <p class="soft">
                     "You have no projects yet. "
-                    {move || if may_create.get() { "Create one, or ask an owner to share one with you." } else { "Ask an owner to share one with you." }}
+                    {move || if may_create.get() { "Create one, or ask an owner to add you as a member." } else { "Ask an owner to add you as a member." }}
                 </p>
             </Show>
             <div class="tiles">

@@ -29,6 +29,8 @@ auth-chad-keys = { git = "https://github.com/audiochad/auth-chad", rev = "bf07bc
 auth-chad-passkey = { git = "https://github.com/audiochad/auth-chad", rev = "bf07bcd02ad9e879e2b896018cd31ad7e036d053" }
 auth-chad-recovery = { git = "https://github.com/audiochad/auth-chad", rev = "bf07bcd02ad9e879e2b896018cd31ad7e036d053" }
 auth-chad-signup = { git = "https://github.com/audiochad/auth-chad", rev = "bf07bcd02ad9e879e2b896018cd31ad7e036d053" }
+auth-chad-session = { git = "https://github.com/audiochad/auth-chad", rev = "bf07bcd02ad9e879e2b896018cd31ad7e036d053" }
+auth-chad-device = { git = "https://github.com/audiochad/auth-chad", rev = "bf07bcd02ad9e879e2b896018cd31ad7e036d053" }
 auth-chad-sqlite = { git = "https://github.com/audiochad/auth-chad", rev = "bf07bcd02ad9e879e2b896018cd31ad7e036d053" }
 auth-chad-postgres = { git = "https://github.com/audiochad/auth-chad", rev = "bf07bcd02ad9e879e2b896018cd31ad7e036d053" }
 auth-chad-testing = { git = "https://github.com/audiochad/auth-chad", rev = "bf07bcd02ad9e879e2b896018cd31ad7e036d053" }
@@ -57,6 +59,9 @@ axum = { version = "0.8", default-features = false, features = ["http1", "json",
 tower = { version = "0.5", default-features = false }
 tower-http = { version = "0.7", default-features = false }
 http-body-util = "0.1"
+hyper = { version = "1.13", default-features = false }
+hyper-util = { version = "0.1", default-features = false }
+bytes = { version = "1.12", default-features = false }
 toml = { version = "1", default-features = false, features = ["parse", "serde"] }
 getrandom = "0.4"
 clap = { version = "4.6", default-features = false, features = ["std", "derive", "help", "usage", "error-context"] }

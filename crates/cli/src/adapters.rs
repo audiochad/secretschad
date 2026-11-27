@@ -82,7 +82,7 @@ impl crate::show::Opener for SystemBrowser {
         let null = std::process::Stdio::null;
         let mut command = std::process::Command::new(program);
         command.args(first).arg(url).stdin(null()).stdout(null()).stderr(null());
-        command.env_remove("SECRETS_DEVICE").spawn().is_ok()
+        command.env_remove("SECRETS_DEVICE").env_remove("SECRETS_DEVICE_FILE").spawn().is_ok()
     }
 }
 
@@ -96,6 +96,7 @@ impl crate::github::Gh for SystemGh {
         let mut child = std::process::Command::new("gh")
             .args(args)
             .env_remove("SECRETS_DEVICE")
+            .env_remove("SECRETS_DEVICE_FILE")
             .env_remove("GH_DEBUG")
             .env("GH_PROMPT_DISABLED", "1")
             .stdin(Stdio::piped())
@@ -119,6 +120,7 @@ impl crate::aws::Aws for SystemAws {
         let done = std::process::Command::new("aws")
             .args(args)
             .env_remove("SECRETS_DEVICE")
+            .env_remove("SECRETS_DEVICE_FILE")
             .env("AWS_PAGER", "")
             .env("AWS_CLI_AUTO_PROMPT", "off")
             .stdin(Stdio::null())

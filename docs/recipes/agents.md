@@ -12,7 +12,7 @@ When the CLI detects an agent (`SECRETS_AGENT=1`, or variables that known agents
 |---|---|
 | `get`, `export` to the terminal, `machine create` without `--out` or `--github` | Refused with exit code 9 |
 | `run` | Replaces each value in the command's output with `[NAME]`, including its lines, JSON and base64 forms |
-| `share` | Refused: a person compares the fingerprint |
+| `share` (add a member) | Refused: a person compares the fingerprint |
 
 The agent can still fill secrets without seeing them:
 
