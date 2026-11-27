@@ -76,8 +76,8 @@ Each secret has a type: `string`, `list` or `json`. In the environment of the pr
 | Type | Text in the variable | Stored by |
 |---|---|---|
 | `string` | The value as given | `secrets-chad set NAME`, `generate` |
-| `list` | A compact JSON array of strings, numbers and booleans: `["a.example.com","b.example.com"]` | `secrets-chad set NAME --list`, `import` of an array |
-| `json` | A JSON value as written: `{"region":"eu","retries":[1,2,4]}` | `secrets-chad set NAME --json`, `import --whole` |
+| `list` | A compact JSON array of strings, numbers and booleans: `["a.example.com","b.example.com"]` | `secrets-chad set NAME --type list`, `import` of an array |
+| `json` | A JSON value as written: `{"region":"eu","retries":[1,2,4]}` | `secrets-chad set NAME --type json`, `import --whole` |
 
 Parse a `list` or a `json` value with the JSON parser of the language:
 

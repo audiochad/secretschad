@@ -988,16 +988,11 @@ async fn secret_command<F: Fn(&str) -> Option<String>>(ctx: &Ctx<'_, F>) -> Resu
             let end = if std::io::stdout().is_terminal() { "\n" } else { "" };
             print(&format!("{}{end}", value.as_str()))?;
         }
-        Command::Set { name, list: as_list } => {
+        Command::Set { name, kind } => {
             validate_name(name).map_err(|_| {
                 Failure::new(2, "not a valid name (NAME=VALUE is not accepted: pass the value on stdin)")
             })?;
-            let kind = match (*as_list, ctx.cli.json) {
-                (true, true) => return Err(Failure::new(2, "--list and --json do not go together")),
-                (true, false) => SecretType::List,
-                (false, true) => SecretType::Json,
-                (false, false) => SecretType::String,
-            };
+            let kind = kind.0;
             if kind != SecretType::String && std::io::stdin().is_terminal() {
                 return Err(Failure::new(2, format!("pass the {} value on stdin", kind.id())));
             }

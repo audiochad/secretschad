@@ -753,8 +753,8 @@ fn a_dry_run_checks_everything_and_changes_nothing() {
     for (args, stdin, want) in [
         (&["set", "A"][..], "value-5", "replace A v1 -> v2\n".to_owned()),
         (&["set", "NEW"], "value-5", "create NEW\n".into()),
-        (&["set", "NEW", "--list"], "value-5", "create NEW (list)\n".into()),
-        (&["set", "A", "--list"], "value-5", "replace A v1 -> v2 (list)\n".into()),
+        (&["set", "NEW", "--type", "list"], "value-5", "create NEW (list)\n".into()),
+        (&["set", "A", "--type", "list"], "value-5", "replace A v1 -> v2 (list)\n".into()),
         (&["rm", "B"], "", "delete B\n".into()),
         (&["generate", "TOKEN"], "", "create TOKEN\n".into()),
         (&["generate", "SIGNER", "--kind", "ed25519"], "", "create SIGNER\ncreate SIGNER_PUBLIC\n".into()),
@@ -776,8 +776,12 @@ fn a_dry_run_checks_everything_and_changes_nothing() {
     ] {
         assert_eq!(dry(&jane, args, stdin), want, "{args:?}");
     }
-    let json: serde_json::Value = serde_json::from_str(&dry(&jane, &["--json", "set", "A"], "[\"value-5\"]")).unwrap();
-    let change = serde_json::json!({ "action": "replace", "target": "A", "from": 1, "to": 2, "type": "json" });
+    let json: serde_json::Value = serde_json::from_str(&dry(&jane, &["--json", "set", "A"], "value-5")).unwrap();
+    let change = serde_json::json!({ "action": "replace", "target": "A", "from": 1, "to": 2 });
+    assert_eq!(json, serde_json::json!({ "dry_run": true, "changes": [change] }));
+    let json: serde_json::Value =
+        serde_json::from_str(&dry(&jane, &["--json", "set", "A", "--type", "list"], "value-5")).unwrap();
+    let change = serde_json::json!({ "action": "replace", "target": "A", "from": 1, "to": 2, "type": "list" });
     assert_eq!(json, serde_json::json!({ "dry_run": true, "changes": [change] }));
     let json: serde_json::Value = serde_json::from_str(&dry(&jane, &["--json", "rotate"], "")).unwrap();
     assert_eq!(json["changes"][0], serde_json::json!({ "action": "rotate", "target": "shop/production" }));
@@ -950,8 +954,8 @@ fn typed_secrets_are_validated_and_read_back() {
     let jane = w.device_for(1, "jane");
     w.ok(&jane, &["project", "create", "shop/production"], "");
     w.ok(&jane, &["init", "-e", "shop/production"], "");
-    w.ok(&jane, &["set", "HOSTS", "--list"], "a.example.com\nb \"x\"\r\n");
-    w.ok(&jane, &["set", "CONF", "--json"], "{ \"retries\": [1, 2] }\n");
+    w.ok(&jane, &["set", "HOSTS", "--type", "list"], "a.example.com\nb \"x\"\r\n");
+    w.ok(&jane, &["set", "CONF", "--type", "json"], "{ \"retries\": [1, 2] }\n");
     w.ok(&jane, &["set", "PLAIN"], "[not json");
     assert_eq!(w.ok(&jane, &["get", "HOSTS"], ""), r#"["a.example.com","b \"x\""]"#);
     assert_eq!(w.ok(&jane, &["get", "CONF"], ""), r#"{ "retries": [1, 2] }"#);
@@ -974,16 +978,16 @@ fn typed_secrets_are_validated_and_read_back() {
     let exported: serde_json::Value = serde_json::from_str(&w.ok(&jane, &["export", "--format", "json"], "")).unwrap();
     assert_eq!(exported["HOSTS"], r#"["a.example.com","b \"x\""]"#, "export keeps strings");
     for (args, stdin, why) in [
-        (&["set", "X", "--json"][..], "{\"secret-value\"", "the value is not valid JSON"),
-        (&["set", "X", "--json"], &format!("{}{}", "[".repeat(33), "]".repeat(33)), "deeper than 32"),
-        (&["set", "X", "--list"], "a\n\nb", "line 2 of the list is empty"),
-        (&["set", "X", "--list", "--json"], "a", "do not go together"),
+        (&["set", "X", "--type", "json"][..], "{\"secret-value\"", "the value is not valid JSON"),
+        (&["set", "X", "--type", "json"], &format!("{}{}", "[".repeat(33), "]".repeat(33)), "deeper than 32"),
+        (&["set", "X", "--type", "list"], "a\n\nb", "line 2 of the list is empty"),
+        (&["set", "X", "--type", "yaml"], "a", "invalid value 'yaml'"),
     ] {
         let out = w.run(&jane, args, stdin);
         let err = String::from_utf8_lossy(&out.stderr);
         assert!(out.status.code() == Some(2) && err.contains(why) && !err.contains("secret-value"), "{args:?}: {err}");
     }
-    assert_eq!(w.ok(&jane, &["set", "EMPTY", "--list"], ""), "");
+    assert_eq!(w.ok(&jane, &["set", "EMPTY", "--type", "list"], ""), "");
     assert_eq!(w.ok(&jane, &["get", "EMPTY"], ""), "[]");
     w.ok(&jane, &["set", "HOSTS"], "now a string");
     assert!(w.ok(&jane, &["get", "HOSTS", "--json"], "").contains(r#""type":"string""#));

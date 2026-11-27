@@ -3,6 +3,7 @@ use std::path::PathBuf;
 use clap::builder::PossibleValue;
 use clap::{Args, Parser, Subcommand, ValueEnum};
 use secrets_core::generate::{Encoding, KeyFormat, Kind, Options};
+use secrets_core::value::SecretType;
 
 use crate::export::Format;
 
@@ -31,7 +32,7 @@ pub struct Cli {
     /// Answer yes to every question
     #[arg(long, global = true)]
     pub yes: bool,
-    /// JSON output, for ls, get, check, project ls, env ls and --dry-run plans. For set: the value is JSON
+    /// JSON output, for ls, get, check, project ls, env ls and --dry-run plans
     #[arg(long, global = true)]
     pub json: bool,
     /// Check everything and print the changes, without making them
@@ -81,6 +82,11 @@ macro_rules! value_enum {
 value_enum!(KindArg, Kind, |k| Some(k.label()));
 value_enum!(EncodingArg, Encoding, |_| None);
 value_enum!(FormatArg, KeyFormat, |_| None);
+value_enum!(TypeArg, SecretType, |t| Some(match t {
+    SecretType::String => "any text, from a prompt or stdin",
+    SecretType::List => "one item per line from stdin, stored as a JSON array of strings",
+    SecretType::Json => "a JSON value from stdin, checked and stored as written",
+}));
 
 #[derive(Args)]
 pub struct Select {
@@ -129,12 +135,12 @@ pub enum Command {
     Ls,
     /// Print one value. With --json: {"name","type","value"}, a list or a json value as JSON
     Get { name: String },
-    /// Set one value from a prompt or stdin. With --json: a JSON value from stdin, stored as type json
+    /// Set one value from a prompt or stdin
     Set {
         name: String,
-        /// Read one item per line from stdin and store a list (a JSON array of strings)
-        #[arg(long)]
-        list: bool,
+        /// The type of the value
+        #[arg(long = "type", value_name = "TYPE", default_value = "string")]
+        kind: TypeArg,
     },
     /// Create a random value or key pair and store it, without showing it
     ///
