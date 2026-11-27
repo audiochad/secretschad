@@ -35,6 +35,28 @@ use crate::target::{self, Conflict, Level};
 
 type Result<T> = std::result::Result<T, Failure>;
 
+pub const HOSTED: &str = "secretschad.com";
+const SELF_HOST: &str = "https://github.com/audiochad/secrets/blob/main/docs/recipes/self-host.md";
+
+/// What a person or an agent does when no host is known.
+pub fn first_use() -> String {
+    format!(
+        "no host. Choose where your secrets live:\n  \
+         the hosted service:  secrets-chad login --host {HOSTED}\n  \
+         your team's server:  secrets-chad login --host <host>\n  \
+         your own server:     run `secrets-server setup`, see {SELF_HOST}\n\
+         After a login, --host, SECRETS_HOST, host in {PROJECT_FILE} or `secrets-chad default-host HOST` choose the host."
+    )
+}
+
+/// The answer to the host question: Enter takes the hosted service.
+pub fn answered_host(line: &str) -> &str {
+    match line.trim() {
+        "" => HOSTED,
+        host => host,
+    }
+}
+
 pub fn say(text: &str) {
     writeln!(std::io::stderr(), "{text}").ok();
 }
@@ -66,14 +88,7 @@ impl<F: Fn(&str) -> Option<String>> Ctx<'_, F> {
             .or_else(|| self.var("SECRETS_HOST"))
             .or(file)
             .or_else(|| Some(default).filter(|h| !h.is_empty()))
-            .ok_or_else(|| {
-                Failure::new(
-                    2,
-                    format!(
-                        "no host: use --host, SECRETS_HOST, host in {PROJECT_FILE}, or `secrets-chad default-host HOST`"
-                    ),
-                )
-            })
+            .ok_or_else(|| Failure::new(3, first_use()))
     }
 
     fn pick(
@@ -282,8 +297,29 @@ fn check_identity(received: &Fingerprint) -> Result<()> {
     ))
 }
 
+/// The host to log in to. Without one, a person at a terminal is asked; an agent must give `--host`.
+fn login_host<F: Fn(&str) -> Option<String>>(ctx: &Ctx<'_, F>) -> Result<String> {
+    match ctx.host() {
+        Err(e) if e.code == 3 => {}
+        other => return other,
+    }
+    if ctx.agent() || !std::io::stdin().is_terminal() {
+        return Err(Failure::new(
+            2,
+            format!("login needs a host: use --host HOST, for example --host {HOSTED} or the server of your team"),
+        ));
+    }
+    say(&format!(
+        "Which server keeps your secrets? {HOSTED} is the hosted service. For your own server, see {SELF_HOST}"
+    ));
+    write!(std::io::stderr(), "Host [{HOSTED}]: ").ok();
+    let mut line = String::new();
+    std::io::stdin().read_line(&mut line).map_err(|_| Failure::new(1, "cannot read the answer"))?;
+    Ok(answered_host(&line).to_owned())
+}
+
 async fn login<F: Fn(&str) -> Option<String>>(ctx: &Ctx<'_, F>, name: Option<&str>, no_browser: bool) -> Result<()> {
-    let host = ctx.host()?;
+    let host = login_host(ctx)?;
     let fallback = ctx.var("HOSTNAME").unwrap_or_else(|| "device".into());
     let started = begin(&host, "user", name.unwrap_or(&fallback)).await?;
     announce(&started, ctx.screen(no_browser));
@@ -1232,4 +1268,23 @@ async fn execute<F: Fn(&str) -> Option<String>>(ctx: &Ctx<'_, F>) -> Result<u8> 
         }
     }
     Ok(0)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn enter_takes_the_hosted_service() {
+        assert_eq!(answered_host("\n"), HOSTED);
+        assert_eq!(answered_host("  secrets.example.com \n"), "secrets.example.com");
+    }
+
+    #[test]
+    fn the_first_use_names_three_choices() {
+        let text = first_use();
+        for want in ["login --host secretschad.com", "login --host <host>", "secrets-server setup", SELF_HOST] {
+            assert!(text.contains(want), "{want}");
+        }
+    }
 }

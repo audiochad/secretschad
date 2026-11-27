@@ -833,7 +833,16 @@ fn the_default_host_is_set_on_purpose() {
     w.logged_in(&jane);
     let text = |o: &Output| format!("{}{}", String::from_utf8_lossy(&o.stdout), String::from_utf8_lossy(&o.stderr));
     assert_eq!(w.local(&["default-host"]).status.code(), Some(3));
-    assert_eq!(w.local(&["whoami"]).status.code(), Some(2), "no host");
+    let none = w.local(&["whoami"]);
+    assert_eq!(none.status.code(), Some(3), "no host");
+    for want in ["secrets-chad login --host secretschad.com", "secrets-server setup", "docs/recipes/self-host.md"] {
+        assert!(text(&none).contains(want), "{want}: {}", text(&none));
+    }
+    for vars in [&[("SECRETS_HOST", "")][..], &[("SECRETS_HOST", ""), ("CLAUDECODE", "1")]] {
+        let login = w.run_with("", &["login"], "", vars);
+        assert_eq!(login.status.code(), Some(2), "{}", text(&login));
+        assert!(text(&login).contains("--host"), "{}", text(&login));
+    }
     let other = w.local(&["default-host", "https://other.example.com"]);
     assert_eq!(other.status.code(), Some(3));
     assert!(text(&other).contains("secrets-chad login --host https://other.example.com"), "{}", text(&other));
