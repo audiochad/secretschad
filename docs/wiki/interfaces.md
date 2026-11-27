@@ -106,6 +106,7 @@ The full contract of each hook is on auth-chad's [interfaces page](https://authc
 |---|---|
 | `Fail` | Turns an application failure into the `{"error": code}` answer of a route |
 | `LogSink` | Receives the optional request log, one line per request; `NoLog` discards it |
+| `Disk` | The files `secrets-server setup` writes: it checks that none exists, then creates each one new; `StdDisk` in the binary, a map in tests |
 
 ## Shared traits in `secrets-core`
 
