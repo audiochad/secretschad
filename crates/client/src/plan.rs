@@ -9,6 +9,7 @@ use secrets_core::log::{
 };
 use secrets_core::ports::Clock;
 use secrets_core::record::{EnvSubkeys, Record, RecordContext, Writer, seal_record};
+use secrets_core::value::TypedValue;
 
 use crate::Error;
 use crate::project::{EnvKeys, Identity, Project, Secret};
@@ -295,8 +296,7 @@ fn reseal<R: CryptoRng, C: Clock>(
                 prev: Some(&secret.record),
                 writer: Writer::User(*owner.id),
             };
-            let value = secret.value.as_ref().map(|v| v.as_str());
-            records.push(seal_record(rng, clock, &subkeys, &owner.keys.sig, ctx, &secret.name, value)?);
+            records.push(seal_record(rng, clock, &subkeys, &owner.keys.sig, ctx, &secret.name, secret.typed())?);
         }
     }
     Ok((wraps, records))
@@ -353,7 +353,7 @@ pub fn write<R: CryptoRng, C: Clock>(
     opened: Opened<'_>,
     env: &Id<Env>,
     existing: &[Secret],
-    changes: &[(&str, Option<&str>)],
+    changes: &[(&str, Option<TypedValue<'_>>)],
 ) -> Result<WriteRecordsRequest, Error> {
     let Opened { project, env_keys } = opened;
     let epoch = project.writable(env)?;

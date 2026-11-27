@@ -1,17 +1,19 @@
 use std::cell::RefCell;
 use std::path::Path;
 
+use secrets_core::value::SecretType;
 use serde_json::{Value, json};
 
 use crate::args::{Command, DeviceCommand, EnvCommand, MachineCommand, ProjectCommand};
 use crate::error::Failure;
 use crate::files;
 
-/// One change to the server or to a local file. It never holds a value.
+/// One change to the server or to a local file. It never holds a value. `kind` is the type of a value when a plan
+/// shows it: a new secret that is not a `string`, or a replace that changes the type.
 #[derive(Clone, PartialEq, Eq, Debug)]
 pub enum Change {
-    Create(String),
-    Replace { name: String, from: u64 },
+    Create { name: String, kind: Option<SecretType> },
+    Replace { name: String, from: u64, kind: Option<SecretType> },
     Delete(String),
     Write(String),
     Remove(String),
@@ -28,8 +30,8 @@ pub enum Change {
 impl Change {
     pub fn line(&self) -> String {
         match self {
-            Self::Create(name) => format!("create {name}"),
-            Self::Replace { name, from } => format!("replace {name} v{from} -> v{}", from + 1),
+            Self::Create { name, kind } => format!("create {name}{}", suffix(*kind)),
+            Self::Replace { name, from, kind } => format!("replace {name} v{from} -> v{}{}", from + 1, suffix(*kind)),
             Self::Delete(name) => format!("delete {name}"),
             Self::Write(path) => format!("write {path}"),
             Self::Remove(path) => format!("remove {path}"),
@@ -46,13 +48,18 @@ impl Change {
 
     pub fn json(&self) -> Value {
         let (action, target) = match self {
-            Self::Replace { name, from } => {
-                return json!({ "action": "replace", "target": name, "from": from, "to": from + 1 });
+            Self::Replace { name, from, kind } => {
+                let mut out = json!({ "action": "replace", "target": name, "from": from, "to": from + 1 });
+                if let (Some(k), Some(map)) = (kind, out.as_object_mut()) {
+                    map.insert("type".into(), json!(k));
+                }
+                return out;
             }
+            Self::Create { name, kind: Some(k) } => return json!({ "action": "create", "target": name, "type": k }),
+            Self::Create { name, kind: None } => ("create", name),
             Self::Share { handle, role } => {
                 return json!({ "action": "share", "target": format!("@{handle}"), "role": role });
             }
-            Self::Create(t) => ("create", t),
             Self::Delete(t) => ("delete", t),
             Self::Write(t) => ("write", t),
             Self::Remove(t) => ("remove", t),
@@ -66,6 +73,10 @@ impl Change {
         };
         json!({ "action": action, "target": target })
     }
+}
+
+fn suffix(kind: Option<SecretType>) -> String {
+    kind.map_or_else(String::new, |k| format!(" ({})", k.id()))
 }
 
 pub fn render(changes: &[Change], as_json: bool) -> String {
@@ -201,8 +212,10 @@ mod tests {
     #[test]
     fn lines_name_every_change() {
         let changes = [
-            Change::Create("DATABASE_URL".into()),
-            Change::Replace { name: "SESSION_KEY".into(), from: 3 },
+            Change::Create { name: "DATABASE_URL".into(), kind: None },
+            Change::Replace { name: "SESSION_KEY".into(), from: 3, kind: None },
+            Change::Create { name: "HOSTS".into(), kind: Some(SecretType::List) },
+            Change::Replace { name: "CONF".into(), from: 2, kind: Some(SecretType::Json) },
             Change::Delete("OLD_NAME".into()),
             Change::Write(".secrets.toml".into()),
             Change::Rotate("shop/prod".into()),
@@ -210,7 +223,8 @@ mod tests {
         ];
         assert_eq!(
             render(&changes, false),
-            "create DATABASE_URL\nreplace SESSION_KEY v3 -> v4\ndelete OLD_NAME\nwrite .secrets.toml\nrotate shop/prod\n\
+            "create DATABASE_URL\nreplace SESSION_KEY v3 -> v4\ncreate HOSTS (list)\nreplace CONF v2 -> v3 (json)\n\
+             delete OLD_NAME\nwrite .secrets.toml\nrotate shop/prod\n\
              share @bob writer\n"
         );
         assert_eq!(render(&[], false), "nothing to change\n");
@@ -218,6 +232,14 @@ mod tests {
         assert_eq!(
             body,
             json!({ "dry_run": true, "changes": [{ "action": "replace", "target": "SESSION_KEY", "from": 3, "to": 4 }] })
+        );
+        let body: Value = serde_json::from_str(&render(&changes[2..4], true)).unwrap();
+        assert_eq!(
+            body["changes"],
+            json!([
+                { "action": "create", "target": "HOSTS", "type": "list" },
+                { "action": "replace", "target": "CONF", "from": 2, "to": 3, "type": "json" },
+            ])
         );
     }
 

@@ -1,7 +1,7 @@
 # Concepts
 
 > **Summary:** the model behind secretschad in seven ideas, what the server can and cannot see, and the vocabulary of the code and the spec.\
-> **Key terms:** project, environment, member, machine device, project log, environment key, epoch, wrap, record, fingerprint, rotation.\
+> **Key terms:** project, environment, member, machine device, project log, environment key, epoch, wrap, record, type, fingerprint, rotation.\
 > **Related:** [Data](data.md) · [Flows](flows.md) · [Spec §2](../spec.md#2-concepts-and-terms)
 
 A **project** holds **environments** (for example `dev` and `prod`), and each environment holds named **secrets**.
@@ -109,7 +109,8 @@ fn same_person(sig_pub: &[u8; 32], enc_pub: &[u8; 32], shown_elsewhere: &str) ->
 | **Instance admin** | A flag on a user account that allows invites. It gives no project rights | `Profile::admin` |
 | **Project** | A named container of environments, owned by one or more users | `Id<Project>`, `prj_…` |
 | **Environment** | A named set of secrets in a project, with its own key | `Id<Env>`, `env_…` |
-| **Secret** | A named UTF-8 value in an environment, with a version history | `Id<Secret>`, `sec_…` |
+| **Secret** | A named UTF-8 value in an environment, with a type and a version history | `Id<Secret>`, `sec_…` |
+| **Type** | What a value holds: `string` (any text), `list` (a JSON array of strings, numbers and booleans) or `json` (a JSON value). Encrypted with the value; every type is text in the environment | `SecretType`, `TypedValue` |
 | **Member** | A user with a role in a project: `owner`, `writer` or `reader` | `Member`, `Role` |
 | **User device** | A CLI login that acts as its user and holds the user's identity key | `DeviceOwner::User` |
 | **Machine device** | A device with grants on specific environments only, for servers, CI and agents | `DeviceOwner::Machine` |

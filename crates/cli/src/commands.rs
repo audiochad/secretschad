@@ -14,6 +14,7 @@ use secrets_core::log::{Access, EnvStatus, Role};
 use secrets_core::ports::UnixTime;
 use secrets_core::record::{Writer, validate_name};
 use secrets_core::time::rfc3339;
+use secrets_core::value::{SecretType, TypedValue, push_json_string, validate_value};
 use zeroize::Zeroizing;
 
 use crate::adapters::{Net, OsEntropy, SystemAws, SystemBrowser, SystemClock, SystemGh};
@@ -237,6 +238,34 @@ fn read_value(name: &str) -> Result<Zeroizing<String>> {
     let len = text.strip_suffix('\n').map_or(text.len(), |t| t.strip_suffix('\r').unwrap_or(t).len());
     text.truncate(len);
     Ok(text)
+}
+
+/// One list item per line. An empty line is refused: the error is its line number.
+fn list_of_lines(text: &str) -> std::result::Result<Zeroizing<String>, usize> {
+    if text.is_empty() {
+        return Ok(secrets_core::value::list_text([]));
+    }
+    let items: Vec<&str> = text.split('\n').map(|l| l.strip_suffix('\r').unwrap_or(l)).collect();
+    if let Some(n) = items.iter().position(|l| l.is_empty()) {
+        return Err(n + 1);
+    }
+    Ok(secrets_core::value::list_text(items.into_iter().map(|l| (l, true))))
+}
+
+/// `{"name":…,"type":…,"value":…}`: a `list` or a `json` value is its JSON text, a `string` is a JSON string.
+fn get_json(name: &str, value: TypedValue<'_>) -> Zeroizing<String> {
+    let mut out = Zeroizing::new(String::with_capacity(value.text.len() + name.len() + 40));
+    out.push_str("{\"name\":");
+    push_json_string(&mut out, name);
+    out.push_str(",\"type\":\"");
+    out.push_str(value.kind.id());
+    out.push_str("\",\"value\":");
+    match value.kind {
+        SecretType::String => push_json_string(&mut out, value.text),
+        SecretType::List | SecretType::Json => out.push_str(value.text),
+    }
+    out.push_str("}\n");
+    out
 }
 
 async fn wait(api: &mut CliApi, pending: &secrets_client::PendingLogin) -> Result<Id<Device>> {
@@ -577,8 +606,8 @@ async fn generate<F: Fn(&str) -> Option<String>>(
     {
         return Err(Failure::new(2, format!("{taken} exists: use --overwrite to replace it")));
     }
-    let values = core::iter::once(Some(made.value.as_str())).chain(made.public.as_deref().map(Some));
-    let changes: Vec<(&str, Option<&str>)> = names.zip(values).collect();
+    let values = core::iter::once(made.value.as_str()).chain(made.public.as_deref());
+    let changes: Vec<(&str, Option<TypedValue<'_>>)> = names.zip(values.map(|v| Some(TypedValue::string(v)))).collect();
     c.write(&open, &env, &list, &changes).await?;
     if ctx.effects.dry() {
         return Ok(());
@@ -780,21 +809,19 @@ fn exec(command: &[String], pairs: &[(String, &str)], no_override: bool, mask: b
     }
 }
 
-type Pair = (String, String, Zeroizing<String>);
-
-fn file_pairs(file: &Path, format: Format, rules: &Rules<'_>) -> Result<Vec<Pair>> {
+fn file_items(file: &Path, format: Format, rules: &Rules<'_>) -> Result<Vec<Item>> {
     let text = files::read_optional(file)?.ok_or_else(|| Failure::new(5, format!("no file {}", file.display())))?;
     let text = Zeroizing::new(text);
     match format {
         Format::Env => Ok(dotenv::parse(&text)
             .map_err(|n| Failure::new(1, format!("line {n} is not a valid .env line")))?
             .into_iter()
-            .map(|l| (String::new(), l.key, Zeroizing::new(l.value)))
+            .map(|l| Item::string(String::new(), l.key, Zeroizing::new(l.value)))
             .collect()),
         Format::Json => {
             let mut unpacked = Unpacked::new(rules);
             unpacked.file(&file.display().to_string(), &text)?;
-            Ok(unpacked.finish()?.into_iter().map(|i| (i.source, i.name, i.value)).collect())
+            unpacked.finish()
         }
         Format::Docker => Err(Failure::new(2, "import supports env and json")),
     }
@@ -809,21 +836,26 @@ enum Outcome {
     Written(u64),
 }
 
-fn outcome(existing: &[Secret], name: &str, value: &str, overwrite: bool) -> Outcome {
-    let prev = existing.iter().find(|s| s.name.as_str() == name);
-    match prev.map(|s| (s.record.body.version, s.value.as_ref())) {
-        Some((_, Some(_))) if !overwrite => Outcome::Skipped,
-        Some((version, Some(old))) if old.as_str() == value => Outcome::Unchanged(version),
-        Some((version, _)) => Outcome::Written(version + 1),
+fn outcome(existing: &[Secret], item: &Item, overwrite: bool) -> Outcome {
+    let prev = existing.iter().find(|s| s.name.as_str() == item.name);
+    match prev.map(|s| (s.record.body.version, s.value.as_ref(), s.kind)) {
+        Some((_, Some(_), _)) if !overwrite => Outcome::Skipped,
+        Some((version, Some(old), kind)) if old.as_str() == item.value.as_str() && kind == item.kind => {
+            Outcome::Unchanged(version)
+        }
+        Some((version, _, _)) => Outcome::Written(version + 1),
         None => Outcome::Written(1),
     }
 }
 
-fn mapping(source: &str, name: &str, outcome: Outcome) -> String {
+/// A line of the mapping. A `list` or a `json` value shows its type.
+fn mapping(item: &Item, outcome: Outcome) -> String {
+    let (source, name) = (&item.source, &item.name);
+    let kind = if item.kind == SecretType::String { String::new() } else { format!(" ({})", item.kind.id()) };
     match outcome {
-        Outcome::Skipped => format!("{source} -> {name} skipped: it exists, use --overwrite\n"),
-        Outcome::Unchanged(v) => format!("{source} -> {name} v{v} unchanged\n"),
-        Outcome::Written(v) => format!("{source} -> {name} v{v}\n"),
+        Outcome::Skipped => format!("{source} -> {name}{kind} skipped: it exists, use --overwrite\n"),
+        Outcome::Unchanged(v) => format!("{source} -> {name} v{v}{kind} unchanged\n"),
+        Outcome::Written(v) => format!("{source} -> {name} v{v}{kind}\n"),
     }
 }
 
@@ -845,8 +877,8 @@ async fn import<F: Fn(&str) -> Option<String>>(ctx: &Ctx<'_, F>, aws: &impl crat
     let renames = unpack::renames(rename)?;
     options.check()?;
     rules.check()?;
-    let mut pairs = match file {
-        Some(file) if source.is_none() => file_pairs(file, *format, &rules)?,
+    let mut items = match file {
+        Some(file) if source.is_none() => file_items(file, *format, &rules)?,
         _ => Vec::new(),
     };
     let mut c = ctx.connect().await?;
@@ -854,36 +886,33 @@ async fn import<F: Fn(&str) -> Option<String>>(ctx: &Ctx<'_, F>, aws: &impl crat
     let env = find_env(&open, &ctx.env_name()?)?;
     let existing = c.secrets(&open, &env).await?;
     if let Some(source) = source {
-        pairs =
-            crate::aws::read(aws, source, &options, &rules)?.into_iter().map(|i| (i.source, i.name, i.value)).collect();
+        items = crate::aws::read(aws, source, &options, &rules)?;
     }
     if mapped {
-        let mut items: Vec<Item> =
-            pairs.into_iter().map(|(source, name, value)| Item { source, name, value }).collect();
         unpack::rename(&mut items, &renames)?;
-        pairs = items.into_iter().map(|i| (i.source, i.name, i.value)).collect();
     }
-    let outcomes: Vec<Outcome> = pairs.iter().map(|(_, k, v)| outcome(&existing, k, v, *overwrite)).collect();
-    let changes: Vec<(&str, Option<&str>)> = pairs
+    let outcomes: Vec<Outcome> = items.iter().map(|i| outcome(&existing, i, *overwrite)).collect();
+    let changes: Vec<(&str, Option<TypedValue<'_>>)> = items
         .iter()
         .zip(&outcomes)
         .filter(|(_, o)| matches!(o, Outcome::Written(_)))
-        .map(|((_, k, v), _)| (k.as_str(), Some(v.as_str())))
+        .map(|(i, _)| (i.name.as_str(), Some(TypedValue::new(i.kind, &i.value))))
         .collect();
     if !changes.is_empty() {
         c.write(&open, &env, &existing, &changes).await?;
     }
     if mapped {
-        let lines: String = pairs.iter().zip(&outcomes).map(|((s, k, _), o)| mapping(s, k, *o)).collect();
+        let lines: String = items.iter().zip(&outcomes).map(|(i, o)| mapping(i, *o)).collect();
         if ctx.cli.json && !ctx.effects.dry() {
-            let row = |((s, k, _), o): (&Pair, &Outcome)| match o {
-                Outcome::Skipped => serde_json::json!({ "source": s, "name": k, "version": null, "status": "skipped" }),
-                Outcome::Unchanged(v) => {
-                    serde_json::json!({ "source": s, "name": k, "version": v, "status": "unchanged" })
-                }
-                Outcome::Written(v) => serde_json::json!({ "source": s, "name": k, "version": v, "status": "written" }),
+            let row = |(i, o): (&Item, &Outcome)| {
+                let (version, status) = match o {
+                    Outcome::Skipped => (None, "skipped"),
+                    Outcome::Unchanged(v) => (Some(*v), "unchanged"),
+                    Outcome::Written(v) => (Some(*v), "written"),
+                };
+                serde_json::json!({ "source": i.source, "name": i.name, "type": i.kind, "version": version, "status": status })
             };
-            return print(&format!("{}\n", pairs.iter().zip(&outcomes).map(row).collect::<serde_json::Value>()));
+            return print(&format!("{}\n", items.iter().zip(&outcomes).map(row).collect::<serde_json::Value>()));
         }
         if ctx.cli.json {
             say(lines.trim_end());
@@ -895,7 +924,7 @@ async fn import<F: Fn(&str) -> Option<String>>(ctx: &Ctx<'_, F>, aws: &impl crat
         return Ok(());
     }
     let skipped: Vec<&str> =
-        pairs.iter().zip(&outcomes).filter(|(_, o)| **o == Outcome::Skipped).map(|((_, k, _), _)| k.as_str()).collect();
+        items.iter().zip(&outcomes).filter(|(_, o)| **o == Outcome::Skipped).map(|(i, _)| i.name.as_str()).collect();
     say(&format!("Imported {}.", changes.len()));
     if !skipped.is_empty() {
         say(&format!("Skipped (already set, use --overwrite): {}", skipped.join(", ")));
@@ -933,12 +962,13 @@ async fn secret_command<F: Fn(&str) -> Option<String>>(ctx: &Ctx<'_, F>) -> Resu
             let mut out = String::new();
             let live = || list.iter().filter(|s| s.value.is_some());
             if ctx.cli.json {
-                let row = |s: &Secret| serde_json::json!({ "name": s.name.as_str(), "version": s.record.body.version, "changed": s.record.body.created_at });
+                let row = |s: &Secret| serde_json::json!({ "name": s.name.as_str(), "type": s.kind, "version": s.record.body.version, "changed": s.record.body.created_at });
                 return print(&format!("{}\n", live().map(row).collect::<serde_json::Value>())).map(|()| 0);
             }
             for s in live() {
                 use std::fmt::Write as _;
-                writeln!(out, "{}\tv{}\t{}", s.name.as_str(), s.record.body.version, s.record.body.created_at).ok();
+                let b = &s.record.body;
+                writeln!(out, "{}\tv{}\t{}\t{}", s.name.as_str(), b.version, b.created_at, s.kind.id()).ok();
             }
             print(&out)?;
         }
@@ -948,17 +978,33 @@ async fn secret_command<F: Fn(&str) -> Option<String>>(ctx: &Ctx<'_, F>) -> Resu
         Command::Export { out: None, .. } if ctx.agent() => {
             return Err(agent::refuse("export to the terminal", "Use `secrets-chad run -- COMMAND`."));
         }
+        Command::Get { name } if ctx.cli.json => {
+            let secret = find(name).ok_or_else(|| missing(name))?;
+            let value = secret.typed().ok_or_else(|| missing(name))?;
+            print(&get_json(name, value))?;
+        }
         Command::Get { name } => {
             let value = find(name).and_then(|s| s.value.as_ref()).ok_or_else(|| missing(name))?;
             let end = if std::io::stdout().is_terminal() { "\n" } else { "" };
             print(&format!("{}{end}", value.as_str()))?;
         }
-        Command::Set { name } => {
+        Command::Set { name, kind } => {
             validate_name(name).map_err(|_| {
                 Failure::new(2, "not a valid name (NAME=VALUE is not accepted: pass the value on stdin)")
             })?;
-            let value = read_value(name)?;
-            c.write(&open, &env, &list, &[(name, Some(&value))]).await?;
+            let kind = kind.0;
+            if kind != SecretType::String && std::io::stdin().is_terminal() {
+                return Err(Failure::new(2, format!("pass the {} value on stdin", kind.id())));
+            }
+            let read = read_value(name)?;
+            let value = if kind == SecretType::List {
+                list_of_lines(&read).map_err(|n| Failure::new(2, format!("line {n} of the list is empty")))?
+            } else {
+                read
+            };
+            let typed = TypedValue::new(kind, &value);
+            validate_value(typed).map_err(|e| Failure::new(2, e.to_string()))?;
+            c.write(&open, &env, &list, &[(name, Some(typed))]).await?;
         }
         Command::Rm { name } => {
             find(name).ok_or_else(|| missing(name))?;

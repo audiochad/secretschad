@@ -28,6 +28,8 @@ pub enum Error {
     Integrity,
     #[error("invalid project log: {0}")]
     Log(#[from] LogError),
+    #[error("{0}")]
+    Value(#[from] crate::value::ValueError),
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug, thiserror::Error)]
