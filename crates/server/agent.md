@@ -77,8 +77,32 @@ Ask before each of these steps, and let the person run the commands that need ro
   ```
 
   The link creates an account with the admin flag. Do not run the command yourself, and do not read or copy the link.
+- Disabling or enabling an account (see below).
 - Backups of the database.
 - Any deletion of data: the database, its directory, a volume, a backup or an account.
+
+## Manage accounts
+
+The operator manages accounts on the host with `secrets-server admin`. There is no admin web page. A logged-in user with
+the admin flag also creates server invites in the web app, under Account. The commands are safe while the server runs.
+
+```sh
+sudo -u secrets /usr/local/bin/secrets-server --config /etc/secrets/server.toml admin users --json
+sudo -u secrets /usr/local/bin/secrets-server --config /etc/secrets/server.toml admin activity --limit 20 --json
+sudo -u secrets /usr/local/bin/secrets-server --config /etc/secrets/server.toml admin disable <handle> --dry-run
+sudo -u secrets /usr/local/bin/secrets-server --config /etc/secrets/server.toml admin enable <handle> --dry-run
+```
+
+| Command | Does |
+|---|---|
+| `admin users [--json]` | Every account: handle, display name, created, last seen, admin flag, disabled, project and device counts. No project names |
+| `admin activity [--limit N] [--json]` | Account events of the instance, newest first. IP addresses only when `[audit] ip_days` keeps them |
+| `admin disable <handle> [--dry-run]` | Ends every session and token, revokes the user devices, and marks every environment of the user's projects `rotation_required`. Refuses the last enabled admin |
+| `admin enable <handle> [--dry-run]` | The account can log in again. Revoked devices stay revoked |
+| `admin invite [--admin]` | Prints a server invite link. Never run it for the person, and never read the link |
+
+Run `disable` and `enable` with `--dry-run` first and show the plan to the person. Run them without `--dry-run` only
+when the person asks. After a disable, tell the person that owners must rotate the marked environments.
 
 ## Verify
 
@@ -110,7 +134,9 @@ Every failure prints one line on stderr that starts with `secrets-server:`.
 | Exit code | Meaning | Do |
 |---|---|---|
 | 0 | Success | |
-| 1 | Wrong arguments, a refused option, a file that exists, or a server that cannot start | Read the message |
+| 1 | A refused option, a file that exists, a server that cannot start, or the last enabled admin | Read the message |
+| 2 | Usage error: an unknown command or option | Read the usage line it prints |
+| 5 | No account with this handle | Check the handle with `admin users` |
 
 ## More
 

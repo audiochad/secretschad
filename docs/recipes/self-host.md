@@ -130,6 +130,23 @@ sudo -u secrets /usr/local/bin/secrets-server --config /etc/secrets/server.toml 
 
 Open the printed link, register a passkey, and store the recovery key. The invite is valid for 7 days and works once.
 
+## Manage accounts
+
+Run the admin commands on the host, as the server's user, with the server's configuration. They are safe while the
+server runs.
+
+```sh
+sudo -u secrets /usr/local/bin/secrets-server --config /etc/secrets/server.toml admin users
+sudo -u secrets /usr/local/bin/secrets-server --config /etc/secrets/server.toml admin disable alex --dry-run
+sudo -u secrets /usr/local/bin/secrets-server --config /etc/secrets/server.toml admin disable alex
+sudo -u secrets /usr/local/bin/secrets-server --config /etc/secrets/server.toml admin enable alex
+sudo -u secrets /usr/local/bin/secrets-server --config /etc/secrets/server.toml admin activity --limit 20
+```
+
+`disable` ends the account's sessions and tokens, revokes its user devices, and marks every environment of its projects
+for rotation. `enable` lets the account log in again; revoked devices stay revoked. An admin also creates server invites
+in the web app, under Account. See [instance admin](../wiki/operation.md#instance-admin).
+
 ## Back up the database
 
 - SQLite: use Litestream or another tool that copies a WAL database consistently.
@@ -254,4 +271,4 @@ secrets-chad doctor
 Contributors build the server with `cargo build --release -p secrets-server` and the generic web bundle with
 `cargo xtask web` (needs `wasm-bindgen-cli` with the version in `Cargo.lock`). Then they continue with `setup`.
 
-Spec: [§4.3](../spec.md#43-deployments), [§12.3](../spec.md#123-runtime-configuration), [§13.2](../spec.md#132-bootstrap), [§14](../spec.md#14-server-operation).
+Spec: [§4.3](../spec.md#43-deployments), [§12.3](../spec.md#123-runtime-configuration), [§13](../spec.md#13-instance-admin), [§14](../spec.md#14-server-operation).

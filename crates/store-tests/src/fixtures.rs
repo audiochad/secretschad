@@ -10,7 +10,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use secrets_core::testing::ManualClock;
 use secrets_server_app::{
-    App, Batch, Caller, KeyStore, MemoryAuditBuffer, Ports, Principal, Profile, ProjectStore, Random, Settings, Wrap,
+    App, Batch, Caller, MemoryAuditBuffer, Ports, Principal, Profile, Random, Settings, Store, Wrap,
 };
 
 use auth_chad_core::proof::Claims;
@@ -226,7 +226,7 @@ pub fn caller_at(principal: Principal, proved_at: Option<u64>) -> Caller {
 }
 
 /// A user with an account and a profile. A second call changes nothing.
-pub async fn seed_user(store: &MemStore, person: &Person, handle: &str, admin: bool) {
+pub async fn seed_user(store: &impl Store, person: &Person, handle: &str, admin: bool) {
     store.put_keys(&person.public()).await.unwrap();
     let account = rows::User {
         id: UserId(*person.id.as_bytes()),
@@ -242,7 +242,7 @@ pub async fn seed_user(store: &MemStore, person: &Person, handle: &str, admin: b
 }
 
 /// A browser session that does not end, with a passkey used at `NOW`.
-pub async fn seed_session(store: &MemStore, person: &Person, token: &str, seed: &[u8; 32]) {
+pub async fn seed_session(store: &impl Store, person: &Person, token: &str, seed: &[u8; 32]) {
     let later = auth_chad_core::UnixTime(NOW + 100_000_000);
     let jkt = auth_chad_keys::SigningKey::ed25519(seed).public().thumbprint();
     let hash = auth_chad_core::token_hash(token);
@@ -279,7 +279,7 @@ pub async fn seed_session(store: &MemStore, person: &Person, token: &str, seed: 
 }
 
 /// An approved device of a user, with the identity key sealed to it.
-pub async fn seed_device(store: &MemStore, person: &Person, id: &Id<Device>, keys: &KeyPair) {
+pub async fn seed_device(store: &impl Store, person: &Person, id: &Id<Device>, keys: &KeyPair) {
     store.put_keys(&keys.public()).await.unwrap();
     let key = auth_chad_keys::SigningKey::ed25519(&keys.sig.seed()).public();
     let enc = secrets_core::encoding::b64_encode(&keys.public().enc.0);
