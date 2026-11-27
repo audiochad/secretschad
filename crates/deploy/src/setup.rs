@@ -1,6 +1,6 @@
 use std::net::SocketAddr;
 
-use crate::{AUTH_PATH, Site, page_headers, web_files};
+use crate::{AUTH_PATH, Site, web_files};
 
 pub const WORKER: &str = include_str!("../assets/worker.js");
 pub const DEFAULT_DATABASE: &str = "sqlite:///var/lib/secrets/secrets.db";
@@ -104,7 +104,7 @@ pub fn setup(o: &Options<'_>, out: &str) -> Result<Setup, SetupError> {
             files.push(("worker/worker.js", WORKER.into()));
             files.push(("worker/wrangler.jsonc", wrangler(o.domain)));
         }
-        Deployment::Server => files.push(("Caddyfile", caddyfile(o.domain, &issuer, listen))),
+        Deployment::Server => files.push(("Caddyfile", caddyfile(o.domain, listen))),
     }
     Ok(Setup { files, next: next_steps(o, out, api) })
 }
@@ -133,12 +133,16 @@ fn server_toml(o: &Options<'_>, issuer: &str, web: &str) -> String {
         Deployment::Server => "# Set by the Caddyfile from the client address.\n",
     };
     format!(
-        "# Written by secrets-server setup for the {name} deployment. The keys are in spec section 14.1.\npublic_listen = \"{listen}\"\ndatabase = \"{database}\"\nissuer = \"{issuer}\"\nweb_origins = [\"{web}\"]\nrp_id = \"{domain}\"\nauth_path = \"{AUTH_PATH}\"\n{header_note}client_ip_header = \"{header}\"\n\n[rate_limits]\nauth_per_minute = 20\nwrites_per_minute = 600\n\n[audit]\ndays = 365\nip_days = 30\n\n[request_log]\nenabled = false\n",
+        "# Written by secrets-server setup for the {name} deployment. The keys are in spec section 14.1.\npublic_listen = \"{listen}\"\ndatabase = \"{database}\"\nissuer = \"{issuer}\"\nweb_origins = [\"{web}\"]\nrp_id = \"{domain}\"\nauth_path = \"{AUTH_PATH}\"\n{header_note}client_ip_header = \"{header}\"\n{bundle}\n[rate_limits]\nauth_per_minute = 20\nwrites_per_minute = 600\n\n[audit]\ndays = 365\nip_days = 30\n\n[request_log]\nenabled = false\n",
         name = o.deployment.name(),
         listen = o.listen,
         database = o.database,
         domain = o.domain,
         header = client_ip_header(o.deployment),
+        bundle = match o.deployment {
+            Deployment::Server => format!("serve_web_bundle = \"{WEB_ROOT}\"\n"),
+            Deployment::Separate | Deployment::Edge => String::new(),
+        },
     )
 }
 
@@ -163,12 +167,8 @@ fn wrangler(domain: &str) -> String {
     )
 }
 
-fn caddyfile(domain: &str, issuer: &str, listen: SocketAddr) -> String {
-    let headers: String =
-        page_headers(issuer).iter().flat_map(|(name, value)| ["\t\t\t", name, " \"", value, "\"\n"]).collect();
-    format!(
-        "{domain} {{\n\t@api path /v1/* /oauth/* /.well-known/*\n\thandle @api {{\n\t\treverse_proxy {listen} {{\n\t\t\theader_up X-Real-IP {{remote_host}}\n\t\t}}\n\t}}\n\thandle {{\n\t\troot * {WEB_ROOT}\n\t\theader {{\n{headers}\t\t}}\n\t\tfile_server\n\t}}\n}}\n"
-    )
+fn caddyfile(domain: &str, listen: SocketAddr) -> String {
+    format!("{domain} {{\n\treverse_proxy {listen} {{\n\t\theader_up X-Real-IP {{remote_host}}\n\t}}\n}}\n")
 }
 
 fn next_steps(o: &Options<'_>, out: &str, api: &str) -> String {
@@ -188,11 +188,17 @@ fn next_steps(o: &Options<'_>, out: &str, api: &str) -> String {
             listen = o.listen,
         ),
         Deployment::Server => format!(
-            "Publish the web app and the API:\n  sudo install -d -m 0755 {WEB_ROOT}\n  sudo cp -R {out}/web/. {WEB_ROOT}/\n  Add {out}/Caddyfile to the Caddy configuration and reload Caddy.\n"
+            "Publish the web app and the API: add {out}/Caddyfile to the Caddy configuration and reload Caddy.\n"
         ),
     };
+    let bundle = match o.deployment {
+        Deployment::Server => {
+            format!("  sudo install -d -m 0755 {WEB_ROOT}\n  sudo cp -R {out}/web/. {WEB_ROOT}/\n")
+        }
+        Deployment::Separate | Deployment::Edge => String::new(),
+    };
     format!(
-        "Wrote {out}. Next:\n\n1. Add the generic web bundle of the release:\n  tar -xzf secrets-web.tar.gz -C {out}/web\n\n2. Install and start the server:\n  {user}\n  sudo install -m 0755 secrets-server {BINARY_PATH}\n  sudo install -d -m 0755 /etc/secrets\n  sudo install -m 0644 {out}/server.toml {CONFIG_PATH}\n  sudo install -m 0644 {out}/secrets-server.service /etc/systemd/system/secrets-server.service\n  sudo systemctl daemon-reload\n  sudo systemctl enable --now secrets-server\n\n3. {front}\n4. Create the first account, then open the printed link:\n  sudo -u secrets {BINARY_PATH} --config {CONFIG_PATH} admin invite --admin\n"
+        "Wrote {out}. Next:\n\n1. Add the generic web bundle of the release:\n  tar -xzf secrets-web.tar.gz -C {out}/web\n\n2. Install and start the server:\n  {user}\n  sudo install -m 0755 secrets-server {BINARY_PATH}\n{bundle}  sudo install -d -m 0755 /etc/secrets\n  sudo install -m 0644 {out}/server.toml {CONFIG_PATH}\n  sudo install -m 0644 {out}/secrets-server.service /etc/systemd/system/secrets-server.service\n  sudo systemctl daemon-reload\n  sudo systemctl enable --now secrets-server\n\n3. {front}\n4. Create the first account, then open the printed link:\n  sudo -u secrets {BINARY_PATH} --config {CONFIG_PATH} admin invite --admin\n"
     )
 }
 
@@ -265,6 +271,7 @@ mod tests {
     fn separate_uses_two_names() {
         let f = files(&options(Deployment::Separate, Some("secrets-api.example.com")));
         assert_eq!(names(&f), COMMON);
+        assert!(!file(&f, "server.toml").contains("serve_web_bundle"));
         let toml = file(&f, "server.toml");
         assert!(toml.contains("issuer = \"https://secrets-api.example.com\"\n"));
         assert!(toml.contains("web_origins = [\"https://secrets.example.com\"]\n"));
@@ -304,7 +311,9 @@ mod tests {
         assert!(caddy.starts_with("secrets.example.com {\n"));
         assert!(caddy.contains("reverse_proxy 127.0.0.1:8470 {"));
         assert!(caddy.contains("header_up X-Real-IP {remote_host}"));
-        assert!(caddy.contains("Content-Security-Policy \"default-src 'none';"));
+        assert!(file(&f, "server.toml").contains("serve_web_bundle = \"/srv/secrets-web\"\n"));
+        let next = setup(&options(Deployment::Server, None), OUT).unwrap().next;
+        assert!(next.contains("sudo cp -R /tmp/out/web/. /srv/secrets-web/"));
     }
 
     #[test]

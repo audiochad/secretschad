@@ -221,9 +221,9 @@ protection ([§3](#3-threat-model), compromised web app hosting).
 
 The API paths are `/v1/`, `/oauth/`, `/.well-known/secrets-server`, `/.well-known/openid-configuration`,
 `/.well-known/oauth-authorization-server` and `/.well-known/oauth-protected-resource`. In both single-origin
-deployments, the bundle is built with the same URL for both (`cargo xtask web --issuer https://secrets.example.com
---web https://secrets.example.com`). The server serving the bundle itself (`serve_web_bundle`) is **planned**, for the
-server single origin only.
+deployments, the issuer and the web origin are the same URL. In the server single origin, the server serves the web
+bundle itself on the public listener (`serve_web_bundle`, [§14.1](#141-configuration)), and the reverse proxy passes
+every path to it.
 
 **Edge proxy rules.** In the edge single origin, the server shares an origin with the web app. A response from the
 server is the only thing it can put on that origin. The edge proxy MUST apply these rules, so that a compromised server
@@ -1411,7 +1411,7 @@ admin_origin  = "https://secrets-admin.internal.example.com"   # planned, with a
 admin_rp_id   = "secrets-admin.internal.example.com"
 
 client_ip_header = "X-Real-IP"          # one address, set by the proxy (not a list); omit to use the socket address
-serve_web_bundle = ""                   # planned: a web bundle to serve from the public listener (server single origin, §4.3)
+serve_web_bundle = ""                   # a web bundle directory to serve from the public listener (server single origin, §4.3)
 
 [rate_limits]                           # see §14.3
 auth_per_minute   = 20
@@ -1426,6 +1426,13 @@ enabled = false
 format  = "json"                        # "json" or "logfmt"
 fields  = ["time", "method", "route", "status", "duration_ms", "actor"]
 ```
+
+With `serve_web_bundle` set, the server reads the directory into memory at startup and answers `GET` and `HEAD` for
+its files on every path outside the API, with the headers of the bundle's `_headers` file (patterns `/*`, `/dir/*` or
+an exact path). `/dir` and `/dir/` serve `dir/index.html`. It never lists a directory and never serves a path with a
+segment that starts with `.` or `_`, an encoded character, or `..`. It refuses to start when the directory has no
+`index.html` or `_headers`, a link, a file of an unknown type, a file on an API path, or more than 64 MiB. Other
+methods and unknown paths reach the API, which answers `404`.
 
 The server refuses to start if `admin_listen` binds a non-loopback, non-private address, unless
 `allow_public_admin = true`.

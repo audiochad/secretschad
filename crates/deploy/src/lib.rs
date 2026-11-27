@@ -19,7 +19,7 @@ pub struct Site<'a> {
 }
 
 /// The headers of every page of the web app.
-pub fn page_headers(issuer: &str) -> [(&'static str, String); 7] {
+fn page_headers(issuer: &str) -> [(&'static str, String); 7] {
     [
         (
             "Content-Security-Policy",

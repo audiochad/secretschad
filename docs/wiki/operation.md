@@ -80,6 +80,7 @@ web_origins   = ["https://secrets.example.com"]
 rp_id         = "secrets.example.com"               # default: the host of the first web origin
 auth_path     = "/v1/auth"
 client_ip_header = "X-Real-IP"          # one address set by the proxy; omit to use the socket address
+serve_web_bundle = "/srv/secrets-web"   # server single origin only: the web bundle to serve outside the API
 
 [rate_limits]
 auth_per_minute   = 20

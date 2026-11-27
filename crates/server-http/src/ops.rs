@@ -111,6 +111,8 @@ pub struct HttpOptions {
     pub client_ip_header: Option<HeaderName>,
     pub rate_limits: RateLimits,
     pub hide_ips: bool,
+    /// A web bundle to serve for the paths outside the API (server single origin).
+    pub web_bundle: Option<Arc<crate::WebBundle>>,
 }
 
 #[derive(Clone, Copy)]
