@@ -856,3 +856,74 @@ fn the_default_host_is_set_on_purpose() {
     assert!(w.local(&["logout", "--local"]).status.success());
     assert_eq!(w.local(&["default-host"]).status.code(), Some(3), "logging out of it ends it");
 }
+
+#[cfg(unix)]
+const FAKE_AWS: &str = r#"case "$*" in
+  *list-secrets*) echo '{"SecretList":[{"Name":"prod/db"},{"Name":"prod/stripe-key"}]}' ;;
+  *--secret-id=prod/db\ *) echo '{"Name":"prod/db","SecretString":"{\"username\":\"example\",\"password\":\"secret-1\"}"}' ;;
+  *--secret-id=prod/stripe-key\ *) echo '{"Name":"prod/stripe-key","SecretString":"secret-2"}' ;;
+  *--secret-id=prod/blob\ *) echo '{"Name":"prod/blob","SecretBinary":"AAEC"}' ;;
+  *) echo 'An error occurred (ResourceNotFoundException) when calling the GetSecretValue operation' >&2; exit 254 ;;
+esac"#;
+
+#[cfg(unix)]
+#[test]
+fn import_from_aws_maps_every_value_to_a_name() {
+    use std::os::unix::fs::PermissionsExt;
+    let w = world("aws");
+    let jane = w.device_for(1, "jane");
+    w.ok(&jane, &["project", "create", "shop/production"], "");
+    w.ok(&jane, &["init", "-e", "shop/production"], "");
+    w.ok(&jane, &["set", "PASSWORD"], "old-value");
+    let dir = w.dir.join("aws-bin");
+    std::fs::create_dir_all(&dir).unwrap();
+    let log = dir.join("log");
+    std::fs::write(dir.join("aws"), format!("#!/bin/sh\necho \"$*\" >> '{}'\n{FAKE_AWS}\n", log.display())).unwrap();
+    std::fs::set_permissions(dir.join("aws"), std::fs::Permissions::from_mode(0o755)).unwrap();
+    let path = dir.to_str().unwrap();
+    let values = ["secret-1", "secret-2", "example"];
+    let import = |args: &[&str], path: &str| {
+        let out = w.run_with(&jane, &[&["import"], args].concat(), "", &[("PATH", path), ("CLAUDECODE", "1")]);
+        let all = format!("{}{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
+        assert!(!values.iter().any(|v| all.contains(v)), "{all}");
+        (out.status.code().unwrap(), String::from_utf8(out.stdout).unwrap(), all)
+    };
+    let before = w.ok(&jane, &["ls", "--json"], "");
+    let (code, out, all) = import(&["--from", "aws:prod/*", "--dry-run"], path);
+    assert_eq!(code, 0, "{all}");
+    assert_eq!(
+        out,
+        "aws:prod/db.password -> PASSWORD skipped: it exists, use --overwrite\naws:prod/db.username -> USERNAME v1\n\
+         aws:prod/stripe-key -> STRIPE_KEY v1\ncreate USERNAME\ncreate STRIPE_KEY\n"
+    );
+    assert_eq!(w.ok(&jane, &["ls", "--json"], ""), before, "a dry run writes nothing");
+    let args = ["--from", "aws:prod/*", "--rename", "USERNAME=DB_USER", "--overwrite", "--region", "eu-west-1"];
+    let (code, out, all) = import(&args, path);
+    assert_eq!(code, 0, "{all}");
+    assert_eq!(
+        out,
+        "aws:prod/db.password -> PASSWORD v2\naws:prod/db.username -> DB_USER v1\naws:prod/stripe-key -> STRIPE_KEY v1\n"
+    );
+    assert_eq!(w.ok(&jane, &["get", "DB_USER"], ""), "example");
+    assert_eq!(w.ok(&jane, &["get", "PASSWORD"], ""), "secret-1");
+    assert_eq!(w.ok(&jane, &["get", "STRIPE_KEY"], ""), "secret-2");
+    let (code, out, _) = import(&["--from", "aws:prod/stripe-key", "--json"], path);
+    let rows: serde_json::Value = serde_json::from_str(&out).unwrap();
+    assert_eq!(code, 0);
+    assert_eq!(
+        rows[0],
+        serde_json::json!({ "source": "aws:prod/stripe-key", "name": "STRIPE_KEY", "version": null, "status": "skipped" })
+    );
+    let (code, _, all) = import(&["--from", "aws:prod/blob"], path);
+    assert!(code == 2 && all.contains("aws:prod/blob") && all.contains("Nothing was written"), "{all}");
+    let (code, _, all) = import(&["--from", "aws:prod/nope"], path);
+    assert!(code == 5 && all.contains("ResourceNotFoundException"), "{all}");
+    let (code, _, all) = import(&["--from", "aws:prod/*", "--rename", "NOPE=X"], path);
+    assert!(code == 2 && all.contains("NOPE"), "{all}");
+    assert_eq!(import(&["--from", "aws:prod/db"], "/nowhere").0, 2, "no aws CLI");
+    assert_eq!(import(&["--from", "prod/db"], path).0, 2);
+    assert_eq!(import(&["in.env", "--region", "eu-west-1"], path).0, 2, "--region is for aws");
+    let calls = std::fs::read_to_string(&log).unwrap();
+    assert!(calls.contains("secretsmanager list-secrets --filters=Key=name,Values=prod/ --output=json"), "{calls}");
+    assert!(calls.contains("--secret-id=prod/db --output=json --region=eu-west-1"), "{calls}");
+}

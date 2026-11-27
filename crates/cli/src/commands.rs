@@ -16,7 +16,7 @@ use secrets_core::record::{Writer, validate_name};
 use secrets_core::time::rfc3339;
 use zeroize::Zeroizing;
 
-use crate::adapters::{Net, OsEntropy, SystemBrowser, SystemClock, SystemGh};
+use crate::adapters::{Net, OsEntropy, SystemAws, SystemBrowser, SystemClock, SystemGh};
 use crate::agent;
 use crate::args::{
     AccessArg, Cli, Command, DeviceCommand, EnvCommand, MachineCommand, ProjectCommand, RoleArg, Select,
@@ -779,12 +779,7 @@ fn exec(command: &[String], pairs: &[(String, &str)], no_override: bool, mask: b
     }
 }
 
-async fn import<F: Fn(&str) -> Option<String>>(
-    ctx: &Ctx<'_, F>,
-    file: &Path,
-    format: Format,
-    overwrite: bool,
-) -> Result<()> {
+fn file_pairs(file: &Path, format: Format) -> Result<Vec<(String, String, Zeroizing<String>)>> {
     let text = files::read_optional(file)?.ok_or_else(|| Failure::new(5, format!("no file {}", file.display())))?;
     let text = Zeroizing::new(text);
     let pairs: Vec<(String, Zeroizing<String>)> = match format {
@@ -800,26 +795,98 @@ async fn import<F: Fn(&str) -> Option<String>>(
             .collect(),
         Format::Docker => return Err(Failure::new(2, "import supports env and json")),
     };
+    Ok(pairs.into_iter().map(|(k, v)| (String::new(), k, v)).collect())
+}
+
+/// What an import does with one name.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Outcome {
+    /// It exists, and the import does not overwrite.
+    Skipped,
+    Unchanged(u64),
+    Written(u64),
+}
+
+fn outcome(existing: &[Secret], name: &str, value: &str, overwrite: bool) -> Outcome {
+    let prev = existing.iter().find(|s| s.name.as_str() == name);
+    match prev.map(|s| (s.record.body.version, s.value.as_ref())) {
+        Some((_, Some(_))) if !overwrite => Outcome::Skipped,
+        Some((version, Some(old))) if old.as_str() == value => Outcome::Unchanged(version),
+        Some((version, _)) => Outcome::Written(version + 1),
+        None => Outcome::Written(1),
+    }
+}
+
+fn mapping(source: &str, name: &str, outcome: Outcome) -> String {
+    match outcome {
+        Outcome::Skipped => format!("{source} -> {name} skipped: it exists, use --overwrite\n"),
+        Outcome::Unchanged(v) => format!("{source} -> {name} v{v} unchanged\n"),
+        Outcome::Written(v) => format!("{source} -> {name} v{v}\n"),
+    }
+}
+
+async fn import<F: Fn(&str) -> Option<String>>(ctx: &Ctx<'_, F>, aws: &impl crate::aws::Aws) -> Result<()> {
+    let Command::Import { file, format, from, overwrite, rename, region, profile } = &ctx.cli.command else {
+        return Err(Failure::new(2, "not an import"));
+    };
+    let options = crate::aws::Options { region: region.as_deref(), profile: profile.as_deref() };
+    let (source, renames) = match from {
+        Some(from) => (Some(crate::aws::source(from)?), crate::aws::renames(rename)?),
+        None if !rename.is_empty() || region.is_some() || profile.is_some() => {
+            return Err(Failure::new(2, "--rename, --region and --profile need --from"));
+        }
+        None => (None, Vec::new()),
+    };
+    options.check()?;
+    let pairs = match file {
+        Some(file) if source.is_none() => file_pairs(file, *format)?,
+        _ => Vec::new(),
+    };
     let mut c = ctx.connect().await?;
     let open = c.open(&ctx.project_name()?).await?;
     let env = find_env(&open, &ctx.env_name()?)?;
     let existing = c.secrets(&open, &env).await?;
-    let mut changes = Vec::new();
-    let mut skipped = Vec::new();
-    for (k, v) in &pairs {
-        let old = existing.iter().find(|s| s.name.as_str() == k).and_then(|s| s.value.as_ref());
-        if old.is_some() && !overwrite {
-            skipped.push(k.as_str());
-        } else if old.map(|o| o.as_str()) != Some(v.as_str()) {
-            changes.push((k.as_str(), Some(v.as_str())));
+    let pairs = match source {
+        Some(source) => {
+            let mut items = crate::aws::read(aws, source, &options)?;
+            crate::aws::rename(&mut items, &renames)?;
+            items.into_iter().map(|i| (i.source, i.name, i.value)).collect()
         }
-    }
+        None => pairs,
+    };
+    let outcomes: Vec<Outcome> = pairs.iter().map(|(_, k, v)| outcome(&existing, k, v, *overwrite)).collect();
+    let changes: Vec<(&str, Option<&str>)> = pairs
+        .iter()
+        .zip(&outcomes)
+        .filter(|(_, o)| matches!(o, Outcome::Written(_)))
+        .map(|((_, k, v), _)| (k.as_str(), Some(v.as_str())))
+        .collect();
     if !changes.is_empty() {
         c.write(&open, &env, &existing, &changes).await?;
+    }
+    if source.is_some() {
+        let lines: String = pairs.iter().zip(&outcomes).map(|((s, k, _), o)| mapping(s, k, *o)).collect();
+        if ctx.cli.json && !ctx.effects.dry() {
+            let row = |((s, k, _), o): (&(String, String, Zeroizing<String>), &Outcome)| match o {
+                Outcome::Skipped => serde_json::json!({ "source": s, "name": k, "version": null, "status": "skipped" }),
+                Outcome::Unchanged(v) => {
+                    serde_json::json!({ "source": s, "name": k, "version": v, "status": "unchanged" })
+                }
+                Outcome::Written(v) => serde_json::json!({ "source": s, "name": k, "version": v, "status": "written" }),
+            };
+            return print(&format!("{}\n", pairs.iter().zip(&outcomes).map(row).collect::<serde_json::Value>()));
+        }
+        if ctx.cli.json {
+            say(lines.trim_end());
+            return Ok(());
+        }
+        return print(&lines);
     }
     if ctx.effects.dry() {
         return Ok(());
     }
+    let skipped: Vec<&str> =
+        pairs.iter().zip(&outcomes).filter(|(_, o)| **o == Outcome::Skipped).map(|((_, k, _), _)| k.as_str()).collect();
     say(&format!("Imported {}.", changes.len()));
     if !skipped.is_empty() {
         say(&format!("Skipped (already set, use --overwrite): {}", skipped.join(", ")));
@@ -1249,7 +1316,7 @@ async fn execute<F: Fn(&str) -> Option<String>>(ctx: &Ctx<'_, F>) -> Result<u8> 
             create_machine(ctx, name, *access, *no_browser, keep).await?;
         }
         Command::Doctor => return doctor(ctx).await,
-        Command::Import { file, format, overwrite } => import(ctx, file, *format, *overwrite).await?,
+        Command::Import { .. } => import(ctx, &SystemAws).await?,
         Command::Ls
         | Command::Get { .. }
         | Command::Set { .. }
