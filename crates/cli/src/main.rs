@@ -1,6 +1,7 @@
 mod adapters;
 mod agent;
 mod args;
+mod aws;
 mod client;
 mod commands;
 mod docs;

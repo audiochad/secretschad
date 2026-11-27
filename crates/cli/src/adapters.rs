@@ -110,6 +110,33 @@ impl crate::github::Gh for SystemGh {
     }
 }
 
+/// The AWS CLI. It gets no secret from secrets-chad, and its answers stay in memory that is cleared.
+pub struct SystemAws;
+
+impl crate::aws::Aws for SystemAws {
+    fn run(&self, args: &[&str]) -> Option<crate::aws::Ran> {
+        use std::process::Stdio;
+        let done = std::process::Command::new("aws")
+            .args(args)
+            .env_remove("SECRETS_DEVICE")
+            .env("AWS_PAGER", "")
+            .env("AWS_CLI_AUTO_PROMPT", "off")
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .output()
+            .ok()?;
+        let out = zeroize::Zeroizing::new(done.stdout);
+        let text = std::str::from_utf8(&out)
+            .map_or_else(|_| zeroize::Zeroizing::default(), |t| zeroize::Zeroizing::new(t.to_owned()));
+        Some(crate::aws::Ran {
+            ok: done.status.success(),
+            out: text,
+            err: String::from_utf8_lossy(&done.stderr).into_owned(),
+        })
+    }
+}
+
 pub fn block_on<F: Future>(future: F) -> F::Output {
     let mut future = std::pin::pin!(future);
     let mut cx = std::task::Context::from_waker(std::task::Waker::noop());

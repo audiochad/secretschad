@@ -158,13 +158,26 @@ pub enum Command {
     },
     /// Delete a secret
     Rm { name: String },
-    /// Write all keys of a file
+    /// Write all keys of a file, or the secrets of AWS Secrets Manager
     Import {
-        file: PathBuf,
+        #[arg(required_unless_present = "from", conflicts_with = "from")]
+        file: Option<PathBuf>,
         #[arg(long, default_value = "env")]
         format: Format,
+        /// aws:NAME for one secret, aws:PREFIX/* for every secret with this prefix. Needs the aws CLI
+        #[arg(long, value_name = "SOURCE")]
+        from: Option<String>,
         #[arg(long)]
         overwrite: bool,
+        /// Store the secret that would be OLD as NEW
+        #[arg(long, value_name = "OLD=NEW")]
+        rename: Vec<String>,
+        /// For aws
+        #[arg(long)]
+        region: Option<String>,
+        /// For aws
+        #[arg(long)]
+        profile: Option<String>,
     },
     /// Write secrets to stdout or a file
     Export {
