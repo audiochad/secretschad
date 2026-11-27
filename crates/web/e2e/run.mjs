@@ -324,6 +324,13 @@ try {
   await page.confirm(await page.mark("#devices", "laptop") + ".revoke"); await page.has(".revoked");
   const theme = () => page.js("document.documentElement.getAttribute('data-theme')");
   await page.click("#theme"); const first = await theme(); await page.click("#theme"); assert.notEqual(await theme(), first); assert.ok(["light", "dark"].includes(await theme()));
+  await page.send("Emulation.setDeviceMetricsOverride", { width: 375, height: 800, deviceScaleFactor: 1, mobile: true });
+  const shown = () => page.js(`getComputedStyle(document.querySelector("#links")).display !== "none"`);
+  await until("narrow layout", async () => !(await shown()));
+  assert.ok(await page.js(`document.querySelector(".brand").getBoundingClientRect().right <= document.querySelector("#menu").getBoundingClientRect().left`), "the brand and the menu do not overlap");
+  await page.click("#menu"); assert.ok(await shown(), "the menu opens"); assert.equal(await page.js(`document.querySelector("#menu").ariaExpanded`), "true");
+  await page.click("#account"); assert.ok(!(await shown()), "a link closes the menu");
+  await page.send("Emulation.clearDeviceMetricsOverride"); await until("wide layout", shown);
   assert.equal(await page.js("document.fonts.ready.then(() => [...document.fonts].filter((f) => f.status === 'loaded').length)"), 2, "both fonts load under the CSP");
   assert.equal(cli(["get", "API_KEY"]).code, 3, "a revoked device loses access");
   assert.equal(machine(["get", "API_KEY"]).stdout, "s3cret", "machine devices keep working");
