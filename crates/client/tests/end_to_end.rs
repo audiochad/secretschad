@@ -1521,6 +1521,14 @@ fn only_admins_invite_and_only_the_host_makes_admins() {
         assert_eq!((made.email.as_str(), made.mailed), ("Late@example.com", true));
         let taken = api.create_invite("root@example.com").await;
         assert!(matches!(taken, Err(Error::Status { status: 409, .. })), "an address with an account");
+        let kept = api.create_invite("Kept.Case@Example.COM").await.unwrap();
+        let mut kept_api =
+            Api::new(w.wire.clone(), w.clocked(), w.random.clone(), ISSUER.into(), &SigningKey::from_seed(&[82; 32]));
+        kept_api.signup(&Soft::new(82), kept.link.rsplit('=').next().unwrap(), "Kept").await.unwrap();
+        let me = kept_api.me().await.unwrap().user;
+        assert_eq!(me.email.as_deref(), Some("Kept.Case@example.com"), "a web invite keeps the local part as written");
+        let (found, _) = api.user("kept.case@example.com").await.unwrap();
+        assert_eq!(found.user.email.as_deref(), Some("Kept.Case@example.com"), "found by the lower-case key");
         let list = api.invites().await.unwrap();
         assert_eq!((list.len(), list[0].identifier.as_deref()), (1, Some("late@example.com")));
         assert!(!secrets_server_app::makes_admin(&list[0].data), "an invite from the web makes no admin");
