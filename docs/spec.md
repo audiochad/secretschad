@@ -1177,8 +1177,8 @@ project. The environment variables `SECRETS_PROJECT` and
 | `secrets-chad set NAME` | Read the value from a hidden prompt, or from stdin when stdin is not a TTY. `secrets-chad set NAME=VALUE` is refused (values in argv leak to shell history and `ps`), unless `--allow-argv` (**planned**). |
 | `secrets-chad rm NAME` | Delete (tombstone). |
 | `secrets-chad history NAME` (**planned**) | Versions, writers, times. `--show` decrypts. |
-| `secrets-chad import FILE [--format env\|json] [--overwrite]` | Write all keys from a file in one atomic request. Without `--overwrite`, existing names are skipped and listed. |
-| `secrets-chad import --from aws:SOURCE [--rename OLD=NEW]… [--overwrite] [--region R] [--profile P]` | Write the secrets of AWS Secrets Manager in one atomic request. See [Import from AWS](#import-from-aws-secrets-manager). |
+| `secrets-chad import FILE [--format env\|json] [--overwrite]` | Write all keys from a file in one atomic request. Without `--overwrite`, existing names are skipped and listed. A JSON file follows [JSON values](#json-values), and takes `--rename`, `--separator` and `--whole`. |
+| `secrets-chad import --from aws:SOURCE [--rename OLD=NEW]… [--separator SEP] [--whole PATH]… [--overwrite] [--region R] [--profile P]` | Write the secrets of AWS Secrets Manager in one atomic request. See [Import from AWS](#import-from-aws-secrets-manager). |
 | `secrets-chad export ...` | See [§11.5](#115-export). |
 | `secrets-chad run [--] CMD ARGS...` | See [§11.6](#116-run). |
 
@@ -1191,19 +1191,46 @@ given. The person installs and logs in the `aws` CLI.
   lists the secrets whose names start with `PREFIX` with `secretsmanager list-secrets` and a `name` filter, page by
   page, and reads each.
 - `NAME` is the `Name` in the answer of `get-secret-value`, also when the source is an ARN. A `SecretString` that is a
-  JSON object gives one secret per key, from `aws:NAME.KEY`. Any other `SecretString` gives one secret, named after the
-  part of `NAME` after the last `/`.
-- A name becomes valid: upper case, every character outside `[A-Z0-9_]` becomes `_`, and a leading digit gets a `_`
-  before it. `--rename OLD=NEW` renames: OLD is a source as the mapping prints it (`aws:NAME`, `aws:NAME.KEY`) or a name
-  that the import makes. Every rename applies once to the original names, a source rename before a name rename. Two
-  renames of one OLD, a rename that matches nothing, and two values with one name are refused.
-- A `SecretBinary`, an empty JSON object, and a JSON value that is not a string are refused by source name before
-  anything is written. More than 1000 pages of `list-secrets` is an error.
-- The CLI prints one line per value, `aws:NAME[.KEY] -> NAME vN`, with `skipped` or `unchanged` when it writes
-  nothing; with `--json`, one object per value. It never prints a value. Values from the child process stay in memory
-  that is cleared on drop. The JSON parser copies escaped text into its own buffers, which are not cleared.
+  JSON object unpacks as in [JSON values](#json-values), with sources `aws:NAME.KEY`. Any other `SecretString` gives
+  one secret from `aws:NAME`, named after the part of `NAME` after the last `/`.
+- A `SecretBinary` is refused by source name before anything is written. More than 1000 pages of `list-secrets` is an
+  error.
+- The CLI prints one line per value, `SOURCE -> NAME vN`, with `skipped` or `unchanged` when it writes nothing; with
+  `--json`, one object per value. It never prints a value. Values from the child process stay in memory that is
+  cleared on drop. The JSON parser copies escaped text into its own buffers, which are not cleared.
 - An error of the `aws` CLI is shown with its standard error, which holds no value. `ResourceNotFoundException` gives
   exit `5`, a denied access `4`, missing or expired credentials `3`, a missing `aws` CLI `2`.
+
+#### JSON values
+
+`import --format json` and `import --from aws:` turn a JSON object into secrets with one function. The rules:
+
+| Value at a path | Result |
+|---|---|
+| A string | One secret with the string. |
+| A number or a boolean | One secret with its JSON text as written in the input: `5432`, `1.50`, `true`. |
+| `null` | Refused. |
+| An array of strings, numbers and booleans | One secret with the compact JSON text of the array: `["a",1.50]`. An empty array gives `[]`. |
+| An array that holds an object, an array or `null` | Refused. |
+| An object | Unpacks: each key is one more part of the path. An empty object is refused. |
+| An object named by `--whole PATH` | One secret with the compact JSON text of the object. |
+
+- A source path is the source of the JSON text, then the keys: `aws:NAME.db.host` for AWS, `FILE:db.host` for a file
+  (`FILE` as given on the command line). The first key follows `.` for AWS and `:` for a file; each next key follows
+  `.`. A key that is one or more of `[A-Za-z0-9_-]` stands as is; any other key is written as a JSON string:
+  `aws:NAME."a.b"`, `FILE:""`. The mapping, `--rename` and `--whole` use this form.
+- A name is made from the keys of the path. In each key, letters become upper case and every character outside
+  `[A-Za-z0-9]` becomes `_`. The keys are joined with the separator, `__` by default: `{"db":{"host":…}}` gives
+  `DB__HOST`. A name that starts with a digit gets a `_` before it. `--separator SEP` takes one or more of
+  `[A-Za-z0-9_]`; any other value is refused with exit `2`.
+- `--rename OLD=NEW` renames: OLD is a source path at any depth or a name that the import makes. Every rename applies
+  once to the original names, a source rename before a name rename. Two renames of one OLD, a rename that matches
+  nothing, an invalid name, and two values with one name are refused; the error names both source paths.
+- `--whole PATH` is repeatable. A `--whole` that names no object of the import, or is given twice, is refused. For AWS,
+  `--whole aws:NAME` keeps the whole JSON text of one secret.
+- A path has at most 8 keys; a deeper object is refused unless `--whole` keeps it. One import makes at most 1000
+  secrets; more is refused with the count. A key given twice in one object is refused.
+- Every refusal has exit `2` and names the source path. The import is all or nothing: a refusal writes nothing.
 
 ### 11.5 Export
 
@@ -1382,7 +1409,8 @@ it, for example after a concurrent change.
 - `login`, `machine create`, `request`, `run` and `docs --open` refuse `--dry-run` with exit `2`: the first two register
   a device on the server, `request` waits for a person, `run` starts a program whose effects the CLI cannot know, and
   `docs --open` writes the wiki to a folder.
-- `import --from aws:` reads AWS, and prints the mapping before the plan.
+- `import --from aws:` reads AWS, and `import --from aws:` and `import --format json` print the mapping before the
+  plan.
 
 Every change goes through one boundary in the CLI: the session type keeps the API client private, and local files are
 written through the same boundary.

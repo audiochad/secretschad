@@ -15,6 +15,7 @@ mod github;
 mod machines;
 mod show;
 mod target;
+mod unpack;
 
 use std::io::Write;
 use std::process::ExitCode;
