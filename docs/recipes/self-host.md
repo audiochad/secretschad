@@ -141,7 +141,7 @@ codes for new addresses and security notices, add an SMTP account to `/etc/secre
 host          = "smtp.example.com"
 port          = 465
 tls           = "implicit"              # or "starttls" with port 587
-username      = "secrets@example.com"
+username_file = "/etc/secrets/smtp-username"
 password_file = "/etc/secrets/smtp-password"
 from          = "secretschad <secrets@example.com>"
 ```
