@@ -953,13 +953,13 @@ fn import_json_unpacks_nested_objects() {
     let out = import(&["--dry-run", "--separator", "_"]);
     assert_eq!(out.status.code(), Some(0), "{}", String::from_utf8_lossy(&out.stderr));
     let printed = String::from_utf8(out.stdout).unwrap();
-    assert!(printed.starts_with("in.json:db.host -> DB_HOST v1\nin.json:db.port -> DB_PORT v1\n"), "{printed}");
+    assert!(printed.starts_with("in.json:db.host -> db_host v1\nin.json:db.port -> db_port v1\n"), "{printed}");
     assert!(!printed.contains("db.example.com") && !printed.contains("k-1"), "{printed}");
     let out = import(&["--whole", "in.json:sa", "--rename", "in.json:hosts=HOST_LIST"]);
     assert_eq!(out.status.code(), Some(0), "{}", String::from_utf8_lossy(&out.stderr));
-    assert_eq!(w.ok(&jane, &["get", "DB__HOST"], ""), "db.example.com");
-    assert_eq!(w.ok(&jane, &["get", "DB__PORT"], ""), "5432");
-    assert_eq!(w.ok(&jane, &["get", "SA"], ""), r#"{"key":"k-1"}"#);
+    assert_eq!(w.ok(&jane, &["get", "db__host"], ""), "db.example.com");
+    assert_eq!(w.ok(&jane, &["get", "db__port"], ""), "5432");
+    assert_eq!(w.ok(&jane, &["get", "sa"], ""), r#"{"key":"k-1"}"#);
     assert_eq!(w.ok(&jane, &["get", "HOST_LIST"], ""), r#"["a","b"]"#);
     let before = w.ok(&jane, &["ls", "--json"], "");
     std::fs::write(w.dir.join("in.json"), r#"{"new": "v", "gone": null}"#).unwrap();

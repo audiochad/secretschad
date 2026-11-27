@@ -1187,7 +1187,8 @@ project. The environment variables `SECRETS_PROJECT` and
 The CLI runs the `aws` CLI as a child process (no AWS SDK), with `--output=json`, and `--region` and `--profile` when
 given. The person installs and logs in the `aws` CLI.
 
-- `aws:NAME` reads one secret with `secretsmanager get-secret-value`. `aws:PREFIX*` (for example `aws:shop/prod/*`)
+- `aws:NAME` reads one secret with `secretsmanager get-secret-value`; `aws:"NAME"` takes the name as a JSON string, the
+  form that source paths use. `aws:PREFIX*` (for example `aws:shop/prod/*`)
   lists the secrets whose names start with `PREFIX` with `secretsmanager list-secrets` and a `name` filter, page by
   page, and reads each.
 - `NAME` is the `Name` in the answer of `get-secret-value`, also when the source is an ARN. A `SecretString` that is a
@@ -1218,11 +1219,16 @@ given. The person installs and logs in the `aws` CLI.
 - A source path is the source of the JSON text, then the keys: `aws:NAME.db.host` for AWS, `FILE:db.host` for a file
   (`FILE` as given on the command line). The first key follows `.` for AWS and `:` for a file; each next key follows
   `.`. A key that is one or more of `[A-Za-z0-9_-]` stands as is; any other key is written as a JSON string:
-  `aws:NAME."a.b"`, `FILE:""`. The mapping, `--rename` and `--whole` use this form.
-- A name is made from the keys of the path. In each key, letters become upper case and every character outside
-  `[A-Za-z0-9]` becomes `_`. The keys are joined with the separator, `__` by default: `{"db":{"host":…}}` gives
-  `DB__HOST`. A name that starts with a digit gets a `_` before it. `--separator SEP` takes one or more of
+  `aws:NAME."a.b"`, `FILE:""`. An AWS secret name that is one or more of `[A-Za-z0-9_/-]` stands as is; any other
+  name is written as a JSON string. So `aws:"a.b".key` is the key `key` of the secret `a.b`, and `aws:a.b` is the key
+  `b` of the secret `a`. The mapping, `--rename` and `--whole` use this form.
+- The keys of the path are joined with the separator, `__` by default. `--separator SEP` takes one or more of
   `[A-Za-z0-9_]`; any other value is refused with exit `2`.
+- From AWS, letters in each key become upper case and every character outside `[A-Za-z0-9]` becomes `_`:
+  `{"db":{"host":…}}` gives `DB__HOST`. A name that starts with a digit gets a `_` before it.
+- From a file, keys keep their case as written: `{"db":{"host":…}}` gives `db__host`. A name that is not valid
+  (`[A-Za-z_][A-Za-z0-9_]*`) is refused with its source path and exit `2`; a source rename fixes it:
+  `--rename FILE:api-key=API_KEY`.
 - `--rename OLD=NEW` renames: OLD is a source path at any depth or a name that the import makes. Every rename applies
   once to the original names, a source rename before a name rename. Two renames of one OLD, a rename that matches
   nothing, an invalid name, and two values with one name are refused; the error names both source paths.

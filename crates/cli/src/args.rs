@@ -8,9 +8,11 @@ use crate::export::Format;
 
 const IMPORT_HELP: &str = "Write all keys of a file, or the secrets of AWS Secrets Manager.
 
-A JSON object unpacks: {\"db\":{\"host\":\"h\",\"port\":5432}} gives DB__HOST and DB__PORT, from the sources
-FILE:db.host and FILE:db.port (aws:NAME.db.host for AWS). A key with a character outside [A-Za-z0-9_-] is a JSON
-string in a source: aws:NAME.\"a.b\". A number or a boolean keeps its JSON text. An array of strings, numbers and
+A JSON object unpacks: {\"db\":{\"host\":\"h\",\"port\":5432}} gives DB__HOST and DB__PORT from AWS, from the
+source aws:NAME.db.host. AWS names and keys become upper case. A file keeps its keys as written: db__host from
+FILE:db.host; a file key that is not a valid name is refused, and --rename FILE:KEY=NEW fixes it. In a source, a key
+outside [A-Za-z0-9_-] and an AWS name outside [A-Za-z0-9_/-] are JSON strings: aws:\"a.b\".port is the key port of the
+secret a.b. A number or a boolean keeps its JSON text. An array of strings, numbers and
 booleans is one secret with its compact JSON text. null, an empty object, and an array that holds an object, an array
 or null are refused. At most 8 levels and 1000 secrets. A refusal writes nothing.";
 
@@ -173,7 +175,7 @@ pub enum Command {
         file: Option<PathBuf>,
         #[arg(long, default_value = "env")]
         format: Format,
-        /// aws:NAME for one secret, aws:PREFIX/* for every secret with this prefix. Needs the aws CLI
+        /// aws:NAME or aws:"NAME" for one secret, aws:PREFIX/* for every secret with this prefix. Needs the aws CLI
         #[arg(long, value_name = "SOURCE")]
         from: Option<String>,
         #[arg(long)]

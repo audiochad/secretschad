@@ -101,7 +101,10 @@ create HOSTS
 `["a.example.com","b.example.com"]`. `--separator _` gives `DB_HOST` and `DB_PORT`. A rename works at any depth:
 `--rename aws:myapp/prod/app.db.host=DATABASE_HOST`. A key with a character outside `[A-Za-z0-9_-]` is a JSON string in
 the source: `aws:myapp/prod/app."db.v2".host`. A path has at most 8 keys, and one import makes at most 1000 secrets.
-`secrets-chad import config.json --format json` follows the same rules, with sources such as `config.json:db.host`.
+An AWS name with a character outside `[A-Za-z0-9_/-]` is a JSON string too: `aws:"myapp.prod".db.host` is a key of the
+secret `myapp.prod`, and `--from 'aws:"myapp.prod"'` reads it. `secrets-chad import config.json --format json` follows
+the same rules, with sources such as `config.json:db.host`, but its keys keep their case: `db__host`. A file key that
+does not give a valid name, such as `api-key`, is refused; rename it by its source: `--rename config.json:api-key=API_KEY`.
 
 ## Switch the program to environment variables
 
