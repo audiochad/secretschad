@@ -1,3 +1,4 @@
+use std::borrow::Cow;
 use std::fmt;
 
 use serde::de::{self, IgnoredAny, MapAccess, SeqAccess, Visitor};
@@ -5,7 +6,7 @@ use serde::{Deserialize, Deserializer};
 use zeroize::Zeroizing;
 
 use crate::error::Failure;
-use crate::unpack::{Item, Rules, Unpacked};
+use crate::unpack::{Item, Rules, Unpacked, quote_name};
 
 type Result<T> = std::result::Result<T, Failure>;
 
@@ -23,9 +24,9 @@ pub trait Aws {
 }
 
 /// What `--from aws:` names: one secret, or every secret whose name starts with a prefix.
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+#[derive(Clone, PartialEq, Eq, Debug)]
 pub enum Source<'a> {
-    One(&'a str),
+    One(Cow<'a, str>),
     Prefix(&'a str),
 }
 
@@ -33,14 +34,21 @@ fn plain(text: &str) -> bool {
     !text.is_empty() && !text.starts_with('-') && !text.chars().any(char::is_control)
 }
 
+/// `aws:NAME`, `aws:"NAME"` (a JSON string, as source paths quote a name), or `aws:PREFIX*`.
 pub fn source(text: &str) -> Result<Source<'_>> {
-    let rest = text.strip_prefix("aws:").ok_or_else(|| Failure::new(2, "--from takes aws:NAME or aws:PREFIX/*"))?;
-    let (source, name) = match rest.strip_suffix('*') {
-        Some(prefix) => (Source::Prefix(prefix), prefix),
-        None => (Source::One(rest), rest),
+    let usage = || Failure::new(2, "--from takes aws:NAME, aws:\"NAME\" or aws:PREFIX/*");
+    let rest = text.strip_prefix("aws:").ok_or_else(usage)?;
+    let (source, name) = if rest.starts_with('"') {
+        let name: String = serde_json::from_str(rest).map_err(|_| usage())?;
+        (Source::One(Cow::Owned(name.clone())), Cow::Owned(name))
+    } else {
+        match rest.strip_suffix('*') {
+            Some(prefix) => (Source::Prefix(prefix), Cow::Borrowed(prefix)),
+            None => (Source::One(Cow::Borrowed(rest)), Cow::Borrowed(rest)),
+        }
     };
-    if !plain(name) || name.contains('*') {
-        return Err(Failure::new(2, "--from takes aws:NAME or aws:PREFIX/*"));
+    if !plain(&name) || name.contains('*') {
+        return Err(usage());
     }
     Ok(source)
 }
@@ -213,7 +221,7 @@ pub fn items(id: &str, out: &str, unpacked: &mut Unpacked<'_>) -> Result<()> {
     let fetched: Fetched = serde_json::from_str(out)
         .map_err(|_| Failure::new(1, format!("aws gave an answer for {id} that is not a secret")))?;
     let name = fetched.name.as_str();
-    let source = format!("aws:{name}");
+    let source = format!("aws:{}", quote_name(name));
     match fetched.string {
         Some(Field::Text(text)) => unpacked.secret(&source, name.rsplit('/').next().unwrap_or(name), text),
         _ => unpacked.refuse(format!("{source} (binary)")),
@@ -226,7 +234,7 @@ pub fn read(aws: &impl Aws, from: Source<'_>, options: &Options<'_>, rules: &Rul
     options.check()?;
     rules.check()?;
     let names = match from {
-        Source::One(name) => vec![name.to_owned()],
+        Source::One(name) => vec![name.into_owned()],
         Source::Prefix(prefix) => list(aws, prefix, options)?,
     };
     if names.is_empty() {
@@ -271,9 +279,12 @@ mod tests {
 
     #[test]
     fn sources() {
-        assert_eq!(source("aws:prod/db").unwrap(), Source::One("prod/db"));
+        assert_eq!(source("aws:prod/db").unwrap(), Source::One("prod/db".into()));
         assert_eq!(source("aws:prod/*").unwrap(), Source::Prefix("prod/"));
-        for bad in ["prod/db", "aws:", "aws:*", "aws:-x", "aws:a*b*", "gcp:x"] {
+        assert_eq!(source(r#"aws:"a.b""#).unwrap(), Source::One("a.b".into()));
+        assert_eq!(source(r#"aws:"a\u002eb""#).unwrap(), Source::One("a.b".into()));
+        for bad in ["prod/db", "aws:", "aws:*", "aws:-x", "aws:a*b*", "gcp:x", r#"aws:"a"#, r#"aws:"a".b"#, r#"aws:"""#]
+        {
             assert_eq!(source(bad).unwrap_err().code, 2, "{bad}");
         }
     }
@@ -301,6 +312,35 @@ mod tests {
         assert_eq!(names, ["DB__HOST", "PORT", "TAGS"]);
         let e = one("b", r#"{"Name":"b","SecretBinary":"AAEC"}"#).err().unwrap();
         assert!(e.code == 2 && e.message.contains("aws:b (binary)"), "{e}");
+    }
+
+    #[test]
+    fn a_name_with_a_dot_is_quoted() {
+        let both = |renames: &[(&str, &str)], whole: &[String]| {
+            let rules = Rules { separator: SEPARATOR, whole };
+            let mut unpacked = Unpacked::new(&rules);
+            items("a.b", r#"{"Name":"a.b","SecretString":"{\"key\":\"v-1\"}"}"#, &mut unpacked).unwrap();
+            items("a", r#"{"Name":"a","SecretString":"{\"b\":\"v-2\"}"}"#, &mut unpacked).unwrap();
+            let mut got = unpacked.finish()?;
+            crate::unpack::rename(&mut got, renames)?;
+            Ok::<_, Failure>(got.into_iter().map(|i| (i.source, i.name)).collect::<Vec<_>>())
+        };
+        let pair = |s: &str, n: &str| (s.to_owned(), n.to_owned());
+        assert_eq!(both(&[], &[]).unwrap(), [pair(r#"aws:"a.b".key"#, "KEY"), pair("aws:a.b", "B")]);
+        let got = both(&[("aws:a.b", "FROM_A")], &[]).unwrap();
+        assert_eq!(got, [pair(r#"aws:"a.b".key"#, "KEY"), pair("aws:a.b", "FROM_A")]);
+        let got = both(&[(r#"aws:"a.b".key"#, "FROM_A_B")], &[]).unwrap();
+        assert_eq!(got, [pair(r#"aws:"a.b".key"#, "FROM_A_B"), pair("aws:a.b", "B")]);
+        let got = both(&[], &[r#"aws:"a.b""#.to_owned()]).unwrap();
+        assert_eq!(got, [pair(r#"aws:"a.b""#, "A_B"), pair("aws:a.b", "B")]);
+        assert!(both(&[], &["aws:a.b".to_owned()]).is_err(), "aws:a.b is a string, the key b of a");
+        let aws = fake(vec![(
+            "secretsmanager get-secret-value --secret-id=a.b ",
+            true,
+            r#"{"Name":"a.b","SecretString":"v"}"#,
+        )]);
+        let got = read(&aws, source(r#"aws:"a.b""#).unwrap(), &NONE, &PLAIN).unwrap();
+        assert_eq!((got[0].source.as_str(), got[0].name.as_str()), (r#"aws:"a.b""#, "A_B"));
     }
 
     #[test]
@@ -362,18 +402,18 @@ mod tests {
     #[test]
     fn failures_keep_their_reasons() {
         let gone = fake(vec![("secretsmanager", false, "An error occurred (ResourceNotFoundException) when calling")]);
-        let e = read(&gone, Source::One("nope"), &NONE, &PLAIN).err().unwrap();
+        let e = read(&gone, Source::One("nope".into()), &NONE, &PLAIN).err().unwrap();
         assert!(e.code == 5 && e.message.contains("ResourceNotFoundException"), "{}", e.message);
         let denied = fake(vec![("secretsmanager", false, "An error occurred (AccessDeniedException)")]);
-        assert_eq!(read(&denied, Source::One("x"), &NONE, &PLAIN).err().unwrap().code, 4);
-        assert_eq!(read(&fake(vec![]), Source::One("x"), &NONE, &PLAIN).err().unwrap().code, 2, "not installed");
+        assert_eq!(read(&denied, Source::One("x".into()), &NONE, &PLAIN).err().unwrap().code, 4);
+        assert_eq!(read(&fake(vec![]), Source::One("x".into()), &NONE, &PLAIN).err().unwrap().code, 2, "not installed");
         let empty = fake(vec![("secretsmanager list-secrets", true, r#"{"SecretList":[]}"#)]);
         assert_eq!(read(&empty, Source::Prefix("x/"), &NONE, &PLAIN).err().unwrap().code, 5);
         let binary = fake(vec![("secretsmanager get-secret-value", true, r#"{"Name":"x","SecretBinary":"AAEC"}"#)]);
-        let e = read(&binary, Source::One("x"), &NONE, &PLAIN).err().unwrap();
+        let e = read(&binary, Source::One("x".into()), &NONE, &PLAIN).err().unwrap();
         assert!(e.code == 2 && e.message.contains("aws:x"));
         assert_eq!(
-            read(&fake(vec![]), Source::One("x"), &Options { region: Some("--x"), profile: None }, &PLAIN)
+            read(&fake(vec![]), Source::One("x".into()), &Options { region: Some("--x"), profile: None }, &PLAIN)
                 .err()
                 .unwrap()
                 .code,

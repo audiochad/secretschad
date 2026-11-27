@@ -159,13 +159,23 @@ fn decode(token: &str) -> Option<Zeroizing<String>> {
     serde_json::from_str::<String>(token).ok().map(Zeroizing::new)
 }
 
+fn quoted(text: &str, slash: bool) -> String {
+    let bare = |b: u8| b.is_ascii_alphanumeric() || b == b'_' || b == b'-' || (slash && b == b'/');
+    if !text.is_empty() && text.bytes().all(bare) {
+        text.to_owned()
+    } else {
+        serde_json::to_string(text).unwrap_or_default()
+    }
+}
+
 /// A key as a part of a source path: as is when it is `[A-Za-z0-9_-]+`, else as a JSON string.
 pub fn quote(key: &str) -> String {
-    if !key.is_empty() && key.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-') {
-        key.to_owned()
-    } else {
-        serde_json::to_string(key).unwrap_or_default()
-    }
+    quoted(key, false)
+}
+
+/// An AWS secret name in a source path: as is when it is `[A-Za-z0-9_/-]+`, else as a JSON string.
+pub fn quote_name(name: &str) -> String {
+    quoted(name, true)
 }
 
 /// A name from the parts of a path: upper case, `[A-Z0-9_]`, the parts joined by the separator, and `_` before a
@@ -257,7 +267,7 @@ impl<'a> Unpacked<'a> {
             let name = name_of(&[last], self.rules.separator);
             self.keep(source.to_owned(), name, &Json::Object(entries), text.len());
         } else {
-            self.object(source, '.', &mut Vec::new(), &entries, text.len());
+            self.object(source, '.', true, &mut Vec::new(), &entries, text.len());
         }
     }
 
@@ -266,11 +276,20 @@ impl<'a> Unpacked<'a> {
         let Some(Json::Object(entries)) = parse(text) else {
             return Err(Failure::new(1, "the file is not a JSON object"));
         };
-        self.object(file, ':', &mut Vec::new(), &entries, text.len());
+        self.object(file, ':', false, &mut Vec::new(), &entries, text.len());
         Ok(())
     }
 
-    fn object(&mut self, parent: &str, join: char, parts: &mut Vec<String>, entries: &[(&str, Json<'_>)], size: usize) {
+    /// AWS keys become upper case; file keys stay as written, and `rename` refuses one that is not a valid name.
+    fn object(
+        &mut self,
+        parent: &str,
+        join: char,
+        upper: bool,
+        parts: &mut Vec<String>,
+        entries: &[(&str, Json<'_>)],
+        size: usize,
+    ) {
         if entries.is_empty() {
             self.refused.push(format!("{parent} (an empty JSON object)"));
             return;
@@ -291,7 +310,7 @@ impl<'a> Unpacked<'a> {
             }
             parts.push(key.clone());
             let refs: Vec<&str> = parts.iter().map(String::as_str).collect();
-            let name = name_of(&refs, self.rules.separator);
+            let name = if upper { name_of(&refs, self.rules.separator) } else { refs.join(self.rules.separator) };
             match value {
                 Json::Null => self.refused.push(format!("{source} (null)")),
                 Json::Scalar(token) if token.starts_with('"') => match decode(token) {
@@ -314,7 +333,7 @@ impl<'a> Unpacked<'a> {
                     } else if parts.len() >= MAX_DEPTH {
                         self.refused.push(format!("{source} (deeper than {MAX_DEPTH} levels: use --whole)"));
                     } else {
-                        self.object(&source, '.', parts, inner, size);
+                        self.object(&source, '.', upper, parts, inner, size);
                     }
                 }
             }
@@ -422,16 +441,27 @@ mod tests {
         assert_eq!(
             triples(&got),
             [
-                ("in.json:api-key", "API_KEY", "secret-1"),
-                ("in.json:db.big", "DB__BIG", "12345678901234567890123"),
-                ("in.json:db.host", "DB__HOST", "example.com"),
-                ("in.json:db.port", "DB__PORT", "5432"),
-                ("in.json:db.ratio", "DB__RATIO", "1.50"),
-                ("in.json:db.tls", "DB__TLS", "true"),
-                ("in.json:list", "LIST", r#"["a",1.0,false]"#),
-                ("in.json:none", "NONE", "[]"),
+                ("in.json:api-key", "api-key", "secret-1"),
+                ("in.json:db.big", "db__big", "12345678901234567890123"),
+                ("in.json:db.host", "db__host", "example.com"),
+                ("in.json:db.port", "db__port", "5432"),
+                ("in.json:db.ratio", "db__ratio", "1.50"),
+                ("in.json:db.tls", "db__tls", "true"),
+                ("in.json:list", "list", r#"["a",1.0,false]"#),
+                ("in.json:none", "none", "[]"),
             ]
         );
+    }
+
+    #[test]
+    fn file_keys_keep_their_case_and_invalid_ones_need_a_rename() {
+        let mut items = file(r#"{"Db": {"Host": "h"}, "api-key": "v", "2fa": "w"}"#, &PLAIN).unwrap();
+        assert_eq!(items[1].name, "Db__Host");
+        let e = rename(&mut items, &[]).unwrap_err();
+        assert!(e.code == 2 && e.message.contains("in.json:2fa gives the invalid name 2fa"), "{e}");
+        rename(&mut items, &[("in.json:2fa", "TWO_FA"), ("in.json:api-key", "API_KEY")]).unwrap();
+        let names: Vec<&str> = items.iter().map(|i| i.name.as_str()).collect();
+        assert_eq!(names, ["TWO_FA", "Db__Host", "API_KEY"]);
     }
 
     #[test]
@@ -455,7 +485,7 @@ mod tests {
     #[test]
     fn depth_is_limited() {
         let nest = |n: usize| format!("{}\"x\"{}", r#"{"k":"#.repeat(n), "}".repeat(n));
-        assert_eq!(file(&nest(MAX_DEPTH), &PLAIN).unwrap()[0].name, ["K"; MAX_DEPTH].join(SEPARATOR));
+        assert_eq!(file(&nest(MAX_DEPTH), &PLAIN).unwrap()[0].name, ["k"; MAX_DEPTH].join(SEPARATOR));
         let e = file(&nest(MAX_DEPTH + 1), &PLAIN).err().unwrap();
         assert!(e.code == 2 && e.message.contains("deeper than 8"), "{e}");
         let path = format!("in.json:{}", ["k"; MAX_DEPTH].join("."));
@@ -477,7 +507,7 @@ mod tests {
         let text = r#"{"sa": {"type": "service_account", "n": 1.50, "keys": [ 1, "x" ]}, "other": "v"}"#;
         let whole = ["in.json:sa".to_owned()];
         let got = file(text, &Rules { separator: SEPARATOR, whole: &whole }).unwrap();
-        assert_eq!(triples(&got)[1], ("in.json:sa", "SA", r#"{"type":"service_account","n":1.50,"keys":[1,"x"]}"#));
+        assert_eq!(triples(&got)[1], ("in.json:sa", "sa", r#"{"type":"service_account","n":1.50,"keys":[1,"x"]}"#));
         for path in ["in.json:other", "in.json:nope", "in.json"] {
             let whole = [path.to_owned()];
             let e = file(text, &Rules { separator: SEPARATOR, whole: &whole }).err().unwrap();
@@ -490,13 +520,13 @@ mod tests {
     #[test]
     fn separators() {
         let got = file(r#"{"db": {"host": "h"}}"#, &Rules { separator: "_X_", whole: &[] }).unwrap();
-        assert_eq!(got[0].name, "DB_X_HOST");
+        assert_eq!(got[0].name, "db_X_host");
         for bad in ["", "-", "a.b", "é"] {
             assert_eq!(separator(bad).unwrap_err().code, 2, "{bad}");
         }
         let mut items = file(r#"{"a_b": "1", "a": {"b": "2"}}"#, &Rules { separator: "_", whole: &[] }).unwrap();
         let e = rename(&mut items, &[]).unwrap_err();
-        assert!(e.message.contains("in.json:a.b and in.json:a_b both give A_B"), "{e}");
+        assert!(e.message.contains("in.json:a.b and in.json:a_b both give a_b"), "{e}");
         rename(&mut items, &[("in.json:a.b", "AB")]).unwrap();
     }
 
@@ -541,6 +571,9 @@ mod tests {
         assert_eq!(quote("a.b"), r#""a.b""#);
         assert_eq!(quote(""), r#""""#);
         assert_eq!(quote("a\"b"), r#""a\"b""#);
+        assert_eq!(quote_name("prod/db-1"), "prod/db-1");
+        assert_eq!(quote_name("a.b"), r#""a.b""#);
+        assert_eq!(quote("a/b"), r#""a/b""#);
     }
 
     #[test]
@@ -633,7 +666,7 @@ mod tests {
                 let item = got.iter().find(|i| i.source == source).unwrap();
                 prop_assert_eq!(item.value.as_str(), leaf.as_str());
                 let refs: Vec<&str> = path.iter().map(String::as_str).collect();
-                prop_assert_eq!(&item.name, &name_of(&refs, SEPARATOR));
+                prop_assert_eq!(&item.name, &refs.join(SEPARATOR));
             }
         }
 
