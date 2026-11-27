@@ -6,6 +6,16 @@ use secrets_core::generate::{Encoding, KeyFormat, Kind, Options};
 
 use crate::export::Format;
 
+const IMPORT_HELP: &str = "Write all keys of a file, or the secrets of AWS Secrets Manager.
+
+A JSON object unpacks: {\"db\":{\"host\":\"h\",\"port\":5432}} gives DB__HOST and DB__PORT from AWS, from the
+source aws:NAME.db.host. AWS names and keys become upper case. A file keeps its keys as written: db__host from
+FILE:db.host; a file key that is not a valid name is refused, and --rename FILE:KEY=NEW fixes it. In a source, a key
+outside [A-Za-z0-9_-] and an AWS name outside [A-Za-z0-9_/-] are JSON strings: aws:\"a.b\".port is the key port of the
+secret a.b. A number or a boolean keeps its JSON text. An array of strings, numbers and
+booleans is one secret with its compact JSON text. null, an empty object, and an array that holds an object, an array
+or null are refused. At most 8 levels and 1000 secrets. A refusal writes nothing.";
+
 #[derive(Parser)]
 #[command(name = "secrets-chad", version, about = "End-to-end encrypted secrets")]
 pub struct Cli {
@@ -159,19 +169,26 @@ pub enum Command {
     /// Delete a secret
     Rm { name: String },
     /// Write all keys of a file, or the secrets of AWS Secrets Manager
+    #[command(long_about = IMPORT_HELP)]
     Import {
         #[arg(required_unless_present = "from", conflicts_with = "from")]
         file: Option<PathBuf>,
         #[arg(long, default_value = "env")]
         format: Format,
-        /// aws:NAME for one secret, aws:PREFIX/* for every secret with this prefix. Needs the aws CLI
+        /// aws:NAME or aws:"NAME" for one secret, aws:PREFIX/* for every secret with this prefix. Needs the aws CLI
         #[arg(long, value_name = "SOURCE")]
         from: Option<String>,
         #[arg(long)]
         overwrite: bool,
-        /// Store the secret that would be OLD as NEW
+        /// Store the secret that would be OLD as NEW. OLD is a name or a source as the mapping prints it
         #[arg(long, value_name = "OLD=NEW")]
         rename: Vec<String>,
+        /// Join the parts of a nested JSON key with SEP: one or more of A-Z, a-z, 0-9 and _ [default: __]
+        #[arg(long, value_name = "SEP")]
+        separator: Option<String>,
+        /// Keep the JSON object at this source path as one secret with its compact JSON text
+        #[arg(long, value_name = "PATH")]
+        whole: Vec<String>,
         /// For aws
         #[arg(long)]
         region: Option<String>,
