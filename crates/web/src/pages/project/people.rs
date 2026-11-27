@@ -52,8 +52,11 @@ fn rows(d: &Loaded) -> Vec<Row> {
 #[component]
 pub fn People(page: Page) -> impl IntoView {
     let ctx = page.ctx;
-    let set_role = move |user: Id<User>, role: Role| {
-        page.change(
+    let role_refused = Place::new("");
+    let set_role = move |user: Id<User>, role: Role, handle: String| {
+        let full = format!("{handle} already owns the maximum number of projects.");
+        page.change_at(
+            role_refused.meaning(full),
             async move |l: &mut Login, d: &Loaded| {
                 l.api.change(&d.ws, &l.identity, EntryBody::MemberRole { user_id: user, role }).await
             },
@@ -76,7 +79,10 @@ pub fn People(page: Page) -> impl IntoView {
                                 class="small"
                                 aria-label="Role"
                                 disabled=move || ctx.is_busy()
-                                on:change=move |e| set_role(row.user, parse_role(&event_target_value(&e)))
+                                on:change={
+                                    let name = row.name.clone();
+                                    move |e| set_role(row.user, parse_role(&event_target_value(&e)), name.clone())
+                                }
                             >
                                 {[Role::Owner, Role::Writer, Role::Reader]
                                     .into_iter()
@@ -93,6 +99,7 @@ pub fn People(page: Page) -> impl IntoView {
                 </li>
             </For>
         </ul>
+        <Refused place=role_refused id="role-refused" />
         {move || removing.get().map(|user| view! { <Removal page user removing /> })}
         <Show when=move || page.owner()>
             <Share page />
@@ -240,12 +247,18 @@ fn Share(page: Page) -> impl IntoView {
             },
         );
     };
-    let refused = Place::new("This project has as many members as this server allows.");
+    let members_full = "This project has as many members as this server allows";
+    let refused = Place::new(members_full);
     let share = move || {
         let Some(f) = found.get_untracked() else { return };
         let role = parse_role(&role.get_untracked());
+        let full = if role == Role::Owner {
+            format!("{members_full}, or @{} already owns the maximum number of projects.", f.handle)
+        } else {
+            format!("{members_full}.")
+        };
         page.change_at(
-            refused,
+            refused.meaning(full),
             async move |l: &mut Login, d: &Loaded| {
                 l.api.share(&d.ws, &l.identity, &f.user, &f.keys, role).await?;
                 l.pins.set_user(&f.user, f.fpr);

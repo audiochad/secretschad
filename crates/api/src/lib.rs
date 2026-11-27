@@ -126,6 +126,9 @@ pub struct ErrorBody<'a> {
     pub limit: Option<Cow<'a, str>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub max: Option<u32>,
+    /// The account that a `limit_reached` concerns, when it is not the caller: a user who would own one project more.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub user_id: Option<Id<User>>,
 }
 
 /// What a client shows while a device waits.
@@ -422,7 +425,14 @@ mod tests {
 
     #[test]
     fn errors_have_one_shape() {
-        let e = ErrorBody { error: "log_changed".into(), head: None, secret_id: None, limit: None, max: None };
+        let e = ErrorBody {
+            error: "log_changed".into(),
+            head: None,
+            secret_id: None,
+            limit: None,
+            max: None,
+            user_id: None,
+        };
         assert_eq!(serde_json::to_string(&e).unwrap(), r#"{"error":"log_changed"}"#);
         let e = ErrorBody { head: Some(4), ..e };
         assert_eq!(serde_json::to_string(&e).unwrap(), r#"{"error":"log_changed","head":4}"#);

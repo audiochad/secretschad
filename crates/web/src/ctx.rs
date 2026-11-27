@@ -24,12 +24,18 @@ type Shared = Rc<Mutex<Option<Login>>>;
 #[derive(Clone, Copy, Default)]
 pub struct Place {
     pub out: Option<RwSignal<String>>,
-    pub full: &'static str,
+    pub full: RwSignal<String>,
 }
 
 impl Place {
-    pub fn new(full: &'static str) -> Self {
-        Self { out: Some(RwSignal::new(String::new())), full }
+    pub fn new(full: &str) -> Self {
+        Self { out: Some(RwSignal::new(String::new())), full: RwSignal::new(full.into()) }
+    }
+
+    /// What `limit_reached` means for the next action.
+    pub fn meaning(self, full: String) -> Self {
+        self.full.set(full);
+        self
     }
 
     pub fn text(self) -> String {
@@ -164,7 +170,7 @@ impl Ctx {
                 };
                 let limited = ["limit_reached", "projects_admins_only", "payment_required"].contains(&code);
                 match place.out.filter(|_| limited) {
-                    Some(out) if code == "limit_reached" => out.try_set(place.full.into()),
+                    Some(out) if code == "limit_reached" => out.try_set(place.full.get_untracked()),
                     Some(out) => out.try_set(explain(&e)),
                     None => self.message.try_set(explain(&e)),
                 };

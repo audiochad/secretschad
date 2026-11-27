@@ -64,12 +64,15 @@ impl From<secrets_client::Error> for Failure {
 
 /// The refusal of a change that met a limit of the server, with the limit that a change of this kind meets.
 pub fn limited(limit: &'static str) -> impl Fn(secrets_client::Error) -> Failure {
+    refused_as(format!("the limit {limit} of this server is reached: ask its operator"))
+}
+
+/// The refusal of a change that met a limit of the server, with what `limit_reached` means for this change.
+pub fn refused_as(reached: String) -> impl Fn(secrets_client::Error) -> Failure {
     move |e| match &e {
-        secrets_client::Error::Status { code, .. } if code == "limit_reached" => {
-            Failure::new(4, format!("the limit {limit} of this server is reached: ask its operator"))
-        }
+        secrets_client::Error::Status { code, .. } if code == "limit_reached" => Failure::new(4, reached.clone()),
         secrets_client::Error::Status { code, .. } if code == "payment_required" => {
-            Failure::new(4, format!("this server needs a payment before this change (limit {limit}): see its web app"))
+            Failure::new(4, "this server needs a payment before this change: see its web app")
         }
         _ => e.into(),
     }
