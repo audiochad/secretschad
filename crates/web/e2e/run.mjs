@@ -75,7 +75,7 @@ const SPY = `for (const n of ["create","get"]) { const f = CredentialsContainer.
 async function screens(page) {
   const texts = (sel) => page.js(`[...document.querySelectorAll(${JSON.stringify(sel)})].map((e) => e.textContent)`);
   const bob = await newPage();
-  await page.go(WEB + "/#/account"); await page.enter(); await page.click("#invite"); const link = await page.text("#invite-link code"); await page.mark("#invites", "Open until"); await page.idle();
+  await page.go(WEB + "/#/account"); await page.enter(); assert.ok((await page.text("#invites-card h2")).includes("Invite people to this server")); await page.click("#invite"); const link = await page.text("#invite-link code"); await page.mark("#invites", "Open until"); await page.idle();
   assert.ok(link.startsWith(WEB + "/signup?invite=")); await page.click("#invite");
   await until("second link", async () => (await page.js("document.querySelectorAll('#invites li').length")) === 2 && (await page.text("#invite-link code")) !== link); await page.idle();
   const cancelled = await page.text("#invite-link code");
@@ -172,7 +172,10 @@ async function screens(page) {
   console.log("secret screens ok");
 
   const base = page.base = (await page.js("location.hash")).replace(/secrets.*$/, ""), tab = async (p, t) => { await p.go(`${WEB}/${base}${t}`); await p.enter(); await p.idle(); };
-  await tab(page, "people"); await page.type("#share-handle", "@bob"); await page.click("#share-look");
+  await tab(page, "people"); assert.ok((await page.text(".panel h3")).includes("Add member"));
+  await page.type("#share-handle", "@nobody"); await page.click("#share-look");
+  assert.equal(await page.text("#share-missing"), "No account @nobody on this server. They need an account first."); await page.has("#share-invite");
+  await page.type("#share-handle", "@bob"); await page.click("#share-look");
   assert.equal(await page.text("#share-fingerprint"), bobPrint, "the fingerprint bob sees"); await page.click("#share"); await page.mark("#people", "@bob"); await page.idle();
   await bob.go(WEB + "/"); await bob.enter(); await bob.click(".tile"); await bob.has("#secrets li"); assert.equal(await bob.text("#role"), "writer");
   row = await bob.mark("#secrets", "WEB_TOKEN"); await bob.click(row + ".reveal"); assert.equal(await bob.text(row + ".value"), "hidden-from-server");

@@ -230,13 +230,13 @@ pub enum Command {
         #[arg(trailing_var_arg = true, required = true, allow_hyphen_values = true)]
         command: Vec<String>,
     },
-    /// Add a member
+    /// Add a member to the project
     Share {
         handle: String,
         #[arg(long)]
         role: RoleArg,
     },
-    /// Remove a member and rotate keys
+    /// Remove a member from the project and rotate keys
     Unshare {
         handle: String,
         /// Revoke these machines too: a name or an ID

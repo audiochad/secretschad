@@ -25,7 +25,7 @@ flowchart LR
 | Programs that get environment variables at start | `secrets-chad run -- CMD` sets them for one process; no file on disk |
 | A `.env` or JSON file for a deploy | `secrets-chad export --out FILE`, with an atomic write and an optional merge into an existing file |
 | CI jobs with access to one environment | A machine device with a read grant, stored as one GitHub secret |
-| A small team that shares projects | Owners, writers and readers per project; sharing by handle with fingerprint checks |
+| A small team that works on projects together | Owners, writers and readers per project; owners add members by handle with fingerprint checks |
 | Coding agents that use secrets without seeing them | `run` masks values in the output; `get` and `export` to the terminal are refused for agents |
 | A host you do not fully trust | The server, its backups and any proxy or CDN see only ciphertext and metadata |
 | A small deployment | One Rust binary, SQLite or PostgreSQL, and a static web app |
