@@ -63,10 +63,11 @@ fn valid_display_name(name: &str) -> bool {
     !name.trim().is_empty() && name.chars().count() <= 64 && !name.chars().any(char::is_control)
 }
 
-/// The names of a signup, a passkey or a recovery. A signup takes its address from its invite, so it can leave the
-/// identifier out. A passkey and a recovery name the account by its address, or by its old handle while it has none.
+/// The names of a signup, a passkey or a recovery. At a signup, the identifier is the address of the invite: an invite
+/// from before addresses names none and is refused here, before the passkey step. A passkey and a recovery name the
+/// account by its address, or by its old handle while it has none.
 pub fn valid_names(identifier: Option<&str>, display_name: &str) -> bool {
-    identifier.is_none_or(|i| crate::email::parse(i).is_some() || valid_handle(i)) && valid_display_name(display_name)
+    identifier.is_some_and(|i| crate::email::parse(i).is_some() || valid_handle(i)) && valid_display_name(display_name)
 }
 
 /// The new identity key signs the challenge of the replacement.

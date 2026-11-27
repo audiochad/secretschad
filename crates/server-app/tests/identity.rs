@@ -242,3 +242,62 @@ fn delivery_renders_sends_and_retries() {
     let off = world_with(mem_app_with(Limits::default(), None));
     assert_eq!(block_on(off.m.app.mail_test("jane@example.com")), Err(AppError::MailOff));
 }
+
+#[test]
+fn only_ascii_addresses_so_case_folding_cannot_alias_another() {
+    let w = world();
+    let kelvin = "\u{212A}im@example.com";
+    assert_eq!(block_on(w.m.app.host_invite(kelvin, false)).err(), Some(AppError::Auth(Code::InvalidRequest)));
+    assert_eq!(block_on(w.m.app.set_email("alice@example.com", kelvin)), Err(AdminError::Address));
+    let me = caller(w.alice.principal());
+    for unicode in [kelvin, "j\u{e4}ne@example.com", "jane@b\u{fc}cher.example"] {
+        assert_eq!(block_on(w.m.app.email_start(&me, unicode)), Err(AppError::Auth(Code::InvalidRequest)), "{unicode}");
+    }
+    assert!(block_on(w.m.app.host_invite("kim@xn--bcher-kva.example", false)).is_ok(), "punycode");
+}
+
+#[test]
+fn codes_have_a_daily_cap_per_account_and_per_address() {
+    let w = world();
+    let me = caller(w.alice.principal());
+    for n in 0..secrets_server_app::CODES_PER_DAY {
+        block_on(w.m.app.email_start(&me, &format!("new{n}@example.com"))).unwrap();
+        w.m.clock.advance(60);
+    }
+    assert_eq!(block_on(w.m.app.email_start(&me, "one-more@example.com")), Err(AppError::TooManyCodes), "the account");
+    let other = caller(w.admin.principal());
+    assert!(block_on(w.m.app.email_start(&other, "one-more@example.com")).is_ok(), "another account");
+    w.m.clock.advance(24 * 60 * 60);
+    assert!(block_on(w.m.app.email_start(&me, "one-more@example.com")).is_ok(), "a day later");
+
+    let w = world();
+    let target = "wanted@example.com";
+    for n in 0..secrets_server_app::CODES_PER_DAY {
+        let who = if n % 2 == 0 { caller(w.alice.principal()) } else { caller(w.admin.principal()) };
+        block_on(w.m.app.email_start(&who, target)).unwrap();
+        w.m.clock.advance(60);
+    }
+    assert_eq!(
+        block_on(w.m.app.email_start(&caller(w.alice.principal()), target)),
+        Err(AppError::TooManyCodes),
+        "the address"
+    );
+}
+
+#[test]
+fn five_wrong_codes_close_an_address_for_a_day() {
+    let w = world();
+    let me = caller(w.alice.principal());
+    let target = "guessed@example.com";
+    for _ in 0..secrets_server_app::WRONG_CODES_PER_DAY {
+        let state = block_on(w.m.app.email_start(&me, target)).unwrap();
+        let wrong = if last_code(&w) == "000000" { "000001" } else { "000000" };
+        assert_eq!(block_on(w.m.app.email_finish(&me, &state, wrong)), Err(AppError::WrongCode));
+        w.m.clock.advance(60);
+    }
+    assert_eq!(block_on(w.m.app.email_start(&me, target)), Err(AppError::TooManyCodes));
+    assert_eq!(block_on(w.m.app.email_start(&caller(w.admin.principal()), target)), Err(AppError::TooManyCodes));
+    assert!(block_on(w.m.app.email_start(&me, "other@example.com")).is_ok(), "only that address");
+    w.m.clock.advance(24 * 60 * 60);
+    assert!(block_on(w.m.app.email_start(&me, target)).is_ok(), "a day later");
+}

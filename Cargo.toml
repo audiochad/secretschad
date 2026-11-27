@@ -22,20 +22,20 @@ secrets-server-http = { path = "crates/server-http" }
 secrets-store-sqlite = { path = "crates/store-sqlite" }
 secrets-store-postgres = { path = "crates/store-postgres" }
 
-auth-chad-core = { git = "https://github.com/audiochad/auth-chad", rev = "2062e989fdf4ef0a6162b4d2ac594ceee538de3a" }
-auth-chad-dpop = { git = "https://github.com/audiochad/auth-chad", rev = "2062e989fdf4ef0a6162b4d2ac594ceee538de3a" }
-auth-chad-e2ee = { git = "https://github.com/audiochad/auth-chad", rev = "2062e989fdf4ef0a6162b4d2ac594ceee538de3a" }
-auth-chad-keys = { git = "https://github.com/audiochad/auth-chad", rev = "2062e989fdf4ef0a6162b4d2ac594ceee538de3a" }
-auth-chad-passkey = { git = "https://github.com/audiochad/auth-chad", rev = "2062e989fdf4ef0a6162b4d2ac594ceee538de3a" }
-auth-chad-recovery = { git = "https://github.com/audiochad/auth-chad", rev = "2062e989fdf4ef0a6162b4d2ac594ceee538de3a" }
-auth-chad-signup = { git = "https://github.com/audiochad/auth-chad", rev = "2062e989fdf4ef0a6162b4d2ac594ceee538de3a" }
-auth-chad-session = { git = "https://github.com/audiochad/auth-chad", rev = "2062e989fdf4ef0a6162b4d2ac594ceee538de3a" }
-auth-chad-device = { git = "https://github.com/audiochad/auth-chad", rev = "2062e989fdf4ef0a6162b4d2ac594ceee538de3a" }
-auth-chad-sqlite = { git = "https://github.com/audiochad/auth-chad", rev = "2062e989fdf4ef0a6162b4d2ac594ceee538de3a" }
-auth-chad-postgres = { git = "https://github.com/audiochad/auth-chad", rev = "2062e989fdf4ef0a6162b4d2ac594ceee538de3a" }
-auth-chad-testing = { git = "https://github.com/audiochad/auth-chad", rev = "2062e989fdf4ef0a6162b4d2ac594ceee538de3a" }
-auth-chad-axum = { git = "https://github.com/audiochad/auth-chad", rev = "2062e989fdf4ef0a6162b4d2ac594ceee538de3a" }
-auth-chad-client = { git = "https://github.com/audiochad/auth-chad", rev = "2062e989fdf4ef0a6162b4d2ac594ceee538de3a" }
+auth-chad-core = { git = "https://github.com/audiochad/auth-chad", rev = "9866c18a11a7e1fdce1e2cc8c2f33dc329b4c8d9" }
+auth-chad-dpop = { git = "https://github.com/audiochad/auth-chad", rev = "9866c18a11a7e1fdce1e2cc8c2f33dc329b4c8d9" }
+auth-chad-e2ee = { git = "https://github.com/audiochad/auth-chad", rev = "9866c18a11a7e1fdce1e2cc8c2f33dc329b4c8d9" }
+auth-chad-keys = { git = "https://github.com/audiochad/auth-chad", rev = "9866c18a11a7e1fdce1e2cc8c2f33dc329b4c8d9" }
+auth-chad-passkey = { git = "https://github.com/audiochad/auth-chad", rev = "9866c18a11a7e1fdce1e2cc8c2f33dc329b4c8d9" }
+auth-chad-recovery = { git = "https://github.com/audiochad/auth-chad", rev = "9866c18a11a7e1fdce1e2cc8c2f33dc329b4c8d9" }
+auth-chad-signup = { git = "https://github.com/audiochad/auth-chad", rev = "9866c18a11a7e1fdce1e2cc8c2f33dc329b4c8d9" }
+auth-chad-session = { git = "https://github.com/audiochad/auth-chad", rev = "9866c18a11a7e1fdce1e2cc8c2f33dc329b4c8d9" }
+auth-chad-device = { git = "https://github.com/audiochad/auth-chad", rev = "9866c18a11a7e1fdce1e2cc8c2f33dc329b4c8d9" }
+auth-chad-sqlite = { git = "https://github.com/audiochad/auth-chad", rev = "9866c18a11a7e1fdce1e2cc8c2f33dc329b4c8d9" }
+auth-chad-postgres = { git = "https://github.com/audiochad/auth-chad", rev = "9866c18a11a7e1fdce1e2cc8c2f33dc329b4c8d9" }
+auth-chad-testing = { git = "https://github.com/audiochad/auth-chad", rev = "9866c18a11a7e1fdce1e2cc8c2f33dc329b4c8d9" }
+auth-chad-axum = { git = "https://github.com/audiochad/auth-chad", rev = "9866c18a11a7e1fdce1e2cc8c2f33dc329b4c8d9" }
+auth-chad-client = { git = "https://github.com/audiochad/auth-chad", rev = "9866c18a11a7e1fdce1e2cc8c2f33dc329b4c8d9" }
 
 base64 = { version = "0.23", default-features = false, features = ["alloc"] }
 chacha20poly1305 = { version = "0.11", default-features = false, features = ["zeroize"] }

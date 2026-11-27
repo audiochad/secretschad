@@ -1,5 +1,6 @@
 use leptos::attr::custom::custom_attribute;
 use leptos::prelude::*;
+use secrets_client::Error;
 use secrets_client::accounts::{RecoveryKey, Unconfirmed, confirm_recovery_key};
 
 use crate::browser;
@@ -50,7 +51,20 @@ pub fn Signup(invite: String) -> impl IntoView {
     let invite = StoredValue::new(invite);
     let submit = move || {
         ctx.task(async move {
-            let (login, key) = login::sign_up(ctx, &invite.get_value(), &name.get_untracked()).await?;
+            let typed = name.get_untracked();
+            let name_ok =
+                !typed.trim().is_empty() && typed.chars().count() <= 64 && !typed.chars().any(char::is_control);
+            if !name_ok {
+                return Err(Error::Invalid("Choose a display name of at most 64 characters."));
+            }
+            let (login, key) = match login::sign_up(ctx, &invite.get_value(), &typed).await {
+                Err(Error::Status { code, .. }) if code == "invalid_request" => {
+                    return Err(Error::Invalid(
+                        "This invite is from before email addresses. Ask an admin for a new invite.",
+                    ));
+                }
+                other => other?,
+            };
             recovery.set(Some(key));
             ctx.enter(login).await;
             Ok(())

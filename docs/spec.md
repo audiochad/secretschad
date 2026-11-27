@@ -649,7 +649,8 @@ The server implements RFC 9449 with these choices:
      sends them with the recovery verifier and the attestation (`POST {auth}/signup/finish`, field `e2ee`). The public
      keys of the identity key are in the signup's `app` field: `{"identity": {"sig_pub", "enc_pub"}}`. The server stores
      the profile (display name, email address, fingerprint, and the admin flag of a host's admin invite) in the same
-     commit. A signup with an invite that names no address is refused.
+     commit. A signup with an invite that names no address (an invite from before addresses) is refused at
+     `signup/start` (`400 invalid_request`), before the passkey step; the web app says to ask an admin for a new invite.
      Attestation format `none` is accepted.
   4. The web app shows the recovery key once, as 14 numbered groups, with copy, download (`.txt`) and print. The user
      confirms that they saved it by entering the whole key; the web app reads it with the rules of a recovery key
@@ -850,22 +851,27 @@ An email address identifies an account ([decision 004](decisions/004-email-ident
 lookup key only: it MUST NOT log anyone in and MUST NOT recover an account. Login is a passkey ([§7.3](#73-people-passkeys-webauthn));
 recovery is the recovery key.
 
-- **Validation:** after trimming, one `@`; a local part of 1 to 64 bytes that does not start or end with `.`; a
+- **Validation:** after trimming, ASCII only (`400 invalid_request`, admin CLI exit `2`); one `@`; a local part of 1 to 64 bytes that does not start or end with `.`; a
   domain with at least one `.`, no empty label, no label that starts or ends with `-`; at most 254 bytes in all; no
-  white space, control character or one of `< > ( ) [ ] , ; : " \`.
+  white space, control character or one of `< > ( ) [ ] , ; : " \`. An internationalized domain is given in its
+  punycode form (`xn--…`). Non-ASCII addresses are refused because Unicode case folding maps some characters to ASCII
+  ones (the Kelvin sign `K` folds to `k`): the key of one address could be another's.
 - **Forms:** the **display form** is the trimmed address with a lower-case domain; the profile keeps it, mail goes to
   it, and the web app and the CLI show it. The **lookup key** is the display form in lower case; it is the account's
-  identifier in the account API and is unique. Lookups and uniqueness ignore case, also in the local part.
+  identifier in the account API and is unique. Lookups and uniqueness ignore ASCII case, also in the local part.
 - **Proof at signup:** a server invite names one address ([§13](#13-instance-admin)). The account from it gets that
   address; the admin who invites vouches for it. With `[mail]` ([§14.8](#148-mail)) the server mails the link to the
   address.
 - **Change by code:** `POST /v1/me/email/start` `{email}` (a person's session; needs `[mail]`, else `409 mail_off`)
   mails a six-digit code to the new address and returns `{state, minutes}`. `POST /v1/me/email` `{state, code}` sets
-  the address. The code is an HMAC of a random challenge under the server's ceremony key: it is stored nowhere. The
+  the address. The code is an HMAC of a random challenge under the server's ceremony key. It is kept only in the
+  outbox entry of its mail until that mail is sent, and then removed; the server keeps no other copy. The
   `state` is MAC-protected, names the account and the address, and expires after 10 minutes. A state works once: a
   wrong code (`400 wrong_code`) uses it up, and a used, expired or forged state is `400 ceremony`. At most 2 codes per
-  minute per account and per address (`429 rate_limited`). An address of another account is `409 duplicate`. The code
-  proves the address and logs no one in.
+  minute per account and per address (`429 rate_limited`), and at most 10 per account and 10 per address in any 24 hours.
+  After 5 wrong codes for one address in 24 hours, that address gets no code for 24 hours. Both limits answer
+  `429 too_many_codes`. An address of another account is `409 duplicate`. The code proves the address and logs no one
+  in.
 - **Change by the host:** `secrets-server admin set-email <address-or-handle> <new-address>` ([§13.1](#131-admin-cli)),
   for a server without mail and for accounts from before addresses.
 - **Lookups:** `GET /v1/users/{email}` matches the lookup key exactly: no prefix, no listing. At most 30 per minute per
@@ -1918,14 +1924,15 @@ failure, with one line on stderr.
 Mail is optional. Without `[mail]`, the server queues and sends nothing: an admin sends invite links, and only the host
 changes an address ([§7.7](#77-email-addresses)). With it, the server connects to one SMTP server over TLS: implicit TLS
 or STARTTLS, with the certificate checked against the Web PKI roots; plaintext is refused, and so is a STARTTLS server
-that does not offer TLS. A send has a timeout of 30 seconds. The `from` mailbox is `name <address>` or an address. At
+that does not offer TLS. Each socket operation has a timeout of 20 seconds, and a whole send ends after 40 seconds. The `from` mailbox is `name <address>` or an address. At
 start, a `[mail]` that is not valid stops the server (exit `1`).
 
 **Delivery.** A mail is an entry in the outbox of the account API, written in the commit of the change it tells about
 (kind `secrets.<mail>`, the recipient, and JSON data with the time). The worker of the account API sends waiting
-entries every few seconds; a failed send waits a minute, at most five attempts; a sent entry is removed, so the invite
-link and the code in it do not stay. A send holds a lease of a minute, longer than its timeout, so an entry is not sent
-twice. `admin mail-test` sends at once, without the outbox.
+entries every few seconds; a failed send waits a minute, at most five attempts. The invite link and the code are kept
+only in the outbox entry until it is sent, and then removed (also after the last failed attempt). Until then, a reader
+of the database could use an unsent invite link, as with the recovery links of the account API. A send holds a lease of
+a minute, longer than its whole timeout, so an entry is not sent twice. `admin mail-test` sends at once, without the outbox.
 
 | Mail | To | When | Can be turned off |
 |---|---|---|---|

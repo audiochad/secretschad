@@ -83,6 +83,16 @@ fn explain(e: &Error) -> String {
         Error::Status { code, .. } if code == "projects_admins_only" => {
             "Only admins of this server can create projects.".into()
         }
+        Error::Status { code, .. } if code == "too_many_codes" => {
+            "Too many codes for this address or account today. Try again tomorrow.".into()
+        }
+        Error::Status { code, .. } if code == "wrong_code" => {
+            "That code is wrong, and it is used up. Send a new code.".into()
+        }
+        Error::Status { code, .. } if code == "mail_off" => "This server sends no mail. Ask an admin.".into(),
+        Error::Status { code, .. } if code == "invalid_request" => {
+            "That is not valid. An email address is ASCII only; write an internationalized domain in its xn-- form.".into()
+        }
         Error::Status { code, .. } if code == "limit_reached" => "This server allows no more of these.".into(),
         Error::Status { code, .. } if code == "payment_required" => {
             "This server needs a payment before this change.".into()

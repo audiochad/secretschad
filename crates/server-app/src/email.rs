@@ -17,8 +17,10 @@ fn domain_ok(domain: &str) -> bool {
     domain.contains('.') && labels.all(|l| !l.is_empty() && !l.starts_with('-') && !l.ends_with('-'))
 }
 
-/// Trims and checks an address: one `@`, a non-empty local part of at most 64 bytes, a domain with a dot, at most 254
-/// bytes, no space, control or quoting character. A handle has no `@`, so it is never an address.
+/// Trims and checks an address: ASCII only (an internationalized domain in its `xn--` form), one `@`, a non-empty local
+/// part of at most 64 bytes, a domain with a dot, at most 254 bytes, no space, control or quoting character. ASCII only,
+/// because Unicode case folding maps some characters to ASCII ones: the key of one address would be another's. A handle
+/// has no `@`, so it is never an address.
 pub fn parse(text: &str) -> Option<Address> {
     let text = text.trim();
     let (local, domain) = text.split_once('@')?;
@@ -28,13 +30,14 @@ pub fn parse(text: &str) -> Option<Address> {
         && !domain.contains('@')
         && !local.starts_with('.')
         && !local.ends_with('.')
+        && text.is_ascii()
         && domain_ok(domain)
         && !text.chars().any(|c| c.is_whitespace() || c.is_control() || REFUSED.contains(&c));
     if !ok {
         return None;
     }
-    let display = format!("{local}@{}", domain.to_lowercase());
-    let key = display.to_lowercase();
+    let display = format!("{local}@{}", domain.to_ascii_lowercase());
+    let key = display.to_ascii_lowercase();
     Some(Address { display, key })
 }
 
@@ -80,6 +83,12 @@ mod tests {
             assert_eq!(parse(bad), None, "{bad:?}");
         }
         assert!(parse("a+tag@sub.example.co").is_some());
+        assert!(parse("jane@xn--bcher-kva.example").is_some(), "a domain in its punycode form");
+        for unicode in
+            ["\u{212A}im@example.com", "j\u{e4}ne@example.com", "jane@b\u{fc}cher.example", "\u{131}@example.com"]
+        {
+            assert_eq!(parse(unicode), None, "{unicode:?}");
+        }
     }
 
     proptest! {
@@ -88,7 +97,7 @@ mod tests {
             if let Some(a) = parse(&text) {
                 prop_assert_eq!(parse(&a.display), Some(a.clone()));
                 prop_assert_eq!(key(&a.key), Some(a.key.clone()));
-                prop_assert!(a.key.len() <= 4 * MAX_ADDRESS);
+                prop_assert!(a.key.len() == a.display.len() && a.key.is_ascii());
             }
         }
     }
