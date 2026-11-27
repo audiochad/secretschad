@@ -1,3 +1,4 @@
+mod agent;
 mod config;
 mod setup;
 mod wiring;
@@ -7,7 +8,7 @@ use std::process::ExitCode;
 
 use crate::wiring::StartError;
 
-const USAGE: &str = "usage: secrets-server [--config PATH] [admin invite [--admin]] | --version\n       secrets-server setup --deployment separate|edge|server --domain NAME [--api-domain NAME] --out DIR [--database URL] [--listen ADDR] [--dry-run]";
+const USAGE: &str = "usage: secrets-server [--config PATH] [admin invite [--admin]] | agent | --version\n       secrets-server setup --deployment separate|edge|server --domain NAME [--api-domain NAME] --out DIR [--database URL] [--listen ADDR] [--dry-run]";
 
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
@@ -23,6 +24,7 @@ fn main() -> ExitCode {
 #[derive(Debug, PartialEq, Eq)]
 enum Command<'a> {
     Version,
+    Agent,
     Serve(&'a str),
     Invite { path: &'a str, admin: bool },
     Setup(setup::Args<'a>),
@@ -32,6 +34,7 @@ fn command(args: &[String]) -> Result<Command<'_>, String> {
     let words: Vec<&str> = args.iter().map(String::as_str).collect();
     match words.as_slice() {
         ["--version"] => Ok(Command::Version),
+        ["agent"] => Ok(Command::Agent),
         [] => Ok(Command::Serve(config::DEFAULT_PATH)),
         ["--config", path] => Ok(Command::Serve(path)),
         ["admin", "invite", flags @ ..] => invite(config::DEFAULT_PATH, flags),
@@ -53,6 +56,10 @@ fn run(args: &[String]) -> Result<(), String> {
     let (path, invite) = match command(args)? {
         Command::Version => {
             writeln!(std::io::stdout(), "secrets-server {}", env!("CARGO_PKG_VERSION")).ok();
+            return Ok(());
+        }
+        Command::Agent => {
+            write!(std::io::stdout(), "{}", agent::GUIDE).ok();
             return Ok(());
         }
         Command::Serve(path) => (path, None),
@@ -93,6 +100,8 @@ mod tests {
         let s = |v: &[&str]| v.iter().map(|x| (*x).to_owned()).collect::<Vec<_>>();
         assert_eq!(command(&s(&[])), Ok(Command::Serve(config::DEFAULT_PATH)));
         assert_eq!(command(&s(&["--version"])), Ok(Command::Version));
+        assert_eq!(command(&s(&["agent"])), Ok(Command::Agent));
+        assert!(command(&s(&["agent", "--json"])).is_err());
         assert_eq!(command(&s(&["--config", "/x.toml"])), Ok(Command::Serve("/x.toml")));
         assert_eq!(command(&s(&["admin", "invite"])), Ok(Command::Invite { path: config::DEFAULT_PATH, admin: false }));
         assert_eq!(
