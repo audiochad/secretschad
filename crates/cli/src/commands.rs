@@ -32,6 +32,7 @@ use crate::github;
 use crate::machines;
 use crate::show::{self, Screen};
 use crate::target::{self, Conflict, Level};
+use crate::unpack::{self, Item, Rules, Unpacked};
 
 type Result<T> = std::result::Result<T, Failure>;
 
@@ -779,23 +780,24 @@ fn exec(command: &[String], pairs: &[(String, &str)], no_override: bool, mask: b
     }
 }
 
-fn file_pairs(file: &Path, format: Format) -> Result<Vec<(String, String, Zeroizing<String>)>> {
+type Pair = (String, String, Zeroizing<String>);
+
+fn file_pairs(file: &Path, format: Format, rules: &Rules<'_>) -> Result<Vec<Pair>> {
     let text = files::read_optional(file)?.ok_or_else(|| Failure::new(5, format!("no file {}", file.display())))?;
     let text = Zeroizing::new(text);
-    let pairs: Vec<(String, Zeroizing<String>)> = match format {
-        Format::Env => dotenv::parse(&text)
+    match format {
+        Format::Env => Ok(dotenv::parse(&text)
             .map_err(|n| Failure::new(1, format!("line {n} is not a valid .env line")))?
             .into_iter()
-            .map(|l| (l.key, Zeroizing::new(l.value)))
-            .collect(),
-        Format::Json => serde_json::from_str::<std::collections::BTreeMap<String, String>>(&text)
-            .map_err(|_| Failure::new(1, "the file is not a JSON object of strings"))?
-            .into_iter()
-            .map(|(k, v)| (k, Zeroizing::new(v)))
-            .collect(),
-        Format::Docker => return Err(Failure::new(2, "import supports env and json")),
-    };
-    Ok(pairs.into_iter().map(|(k, v)| (String::new(), k, v)).collect())
+            .map(|l| (String::new(), l.key, Zeroizing::new(l.value)))
+            .collect()),
+        Format::Json => {
+            let mut unpacked = Unpacked::new(rules);
+            unpacked.file(&file.display().to_string(), &text)?;
+            Ok(unpacked.finish()?.into_iter().map(|i| (i.source, i.name, i.value)).collect())
+        }
+        Format::Docker => Err(Failure::new(2, "import supports env and json")),
+    }
 }
 
 /// What an import does with one name.
@@ -826,34 +828,41 @@ fn mapping(source: &str, name: &str, outcome: Outcome) -> String {
 }
 
 async fn import<F: Fn(&str) -> Option<String>>(ctx: &Ctx<'_, F>, aws: &impl crate::aws::Aws) -> Result<()> {
-    let Command::Import { file, format, from, overwrite, rename, region, profile } = &ctx.cli.command else {
+    let Command::Import { file, format, from, overwrite, rename, separator, whole, region, profile } = &ctx.cli.command
+    else {
         return Err(Failure::new(2, "not an import"));
     };
     let options = crate::aws::Options { region: region.as_deref(), profile: profile.as_deref() };
-    let (source, renames) = match from {
-        Some(from) => (Some(crate::aws::source(from)?), crate::aws::renames(rename)?),
-        None if !rename.is_empty() || region.is_some() || profile.is_some() => {
-            return Err(Failure::new(2, "--rename, --region and --profile need --from"));
-        }
-        None => (None, Vec::new()),
-    };
+    let rules = Rules { separator: separator.as_deref().unwrap_or(unpack::SEPARATOR), whole };
+    let source = from.as_deref().map(crate::aws::source).transpose()?;
+    let mapped = source.is_some() || *format == Format::Json;
+    if source.is_none() && (region.is_some() || profile.is_some()) {
+        return Err(Failure::new(2, "--region and --profile need --from"));
+    }
+    if !mapped && (!rename.is_empty() || separator.is_some() || !whole.is_empty()) {
+        return Err(Failure::new(2, "--rename, --separator and --whole need --from or --format json"));
+    }
+    let renames = unpack::renames(rename)?;
     options.check()?;
-    let pairs = match file {
-        Some(file) if source.is_none() => file_pairs(file, *format)?,
+    rules.check()?;
+    let mut pairs = match file {
+        Some(file) if source.is_none() => file_pairs(file, *format, &rules)?,
         _ => Vec::new(),
     };
     let mut c = ctx.connect().await?;
     let open = c.open(&ctx.project_name()?).await?;
     let env = find_env(&open, &ctx.env_name()?)?;
     let existing = c.secrets(&open, &env).await?;
-    let pairs = match source {
-        Some(source) => {
-            let mut items = crate::aws::read(aws, source, &options)?;
-            crate::aws::rename(&mut items, &renames)?;
-            items.into_iter().map(|i| (i.source, i.name, i.value)).collect()
-        }
-        None => pairs,
-    };
+    if let Some(source) = source {
+        pairs =
+            crate::aws::read(aws, source, &options, &rules)?.into_iter().map(|i| (i.source, i.name, i.value)).collect();
+    }
+    if mapped {
+        let mut items: Vec<Item> =
+            pairs.into_iter().map(|(source, name, value)| Item { source, name, value }).collect();
+        unpack::rename(&mut items, &renames)?;
+        pairs = items.into_iter().map(|i| (i.source, i.name, i.value)).collect();
+    }
     let outcomes: Vec<Outcome> = pairs.iter().map(|(_, k, v)| outcome(&existing, k, v, *overwrite)).collect();
     let changes: Vec<(&str, Option<&str>)> = pairs
         .iter()
@@ -864,10 +873,10 @@ async fn import<F: Fn(&str) -> Option<String>>(ctx: &Ctx<'_, F>, aws: &impl crat
     if !changes.is_empty() {
         c.write(&open, &env, &existing, &changes).await?;
     }
-    if source.is_some() {
+    if mapped {
         let lines: String = pairs.iter().zip(&outcomes).map(|((s, k, _), o)| mapping(s, k, *o)).collect();
         if ctx.cli.json && !ctx.effects.dry() {
-            let row = |((s, k, _), o): (&(String, String, Zeroizing<String>), &Outcome)| match o {
+            let row = |((s, k, _), o): (&Pair, &Outcome)| match o {
                 Outcome::Skipped => serde_json::json!({ "source": s, "name": k, "version": null, "status": "skipped" }),
                 Outcome::Unchanged(v) => {
                     serde_json::json!({ "source": s, "name": k, "version": v, "status": "unchanged" })
