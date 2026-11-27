@@ -1,6 +1,8 @@
 use std::path::PathBuf;
 
+use clap::builder::PossibleValue;
 use clap::{Args, Parser, Subcommand, ValueEnum};
+use secrets_core::generate::{Encoding, KeyFormat, Kind, Options};
 
 use crate::export::Format;
 
@@ -39,14 +41,33 @@ pub enum AccessArg {
     ReadWrite,
 }
 
-#[derive(Clone, Copy, PartialEq, Eq, ValueEnum)]
-pub enum Kind {
-    /// Letters and digits
-    Alnum,
-    Hex,
-    /// Base64url. The length is in characters
-    Base64url,
+macro_rules! value_enum {
+    ($arg:ident, $inner:ty, $help:expr) => {
+        #[derive(Clone, Copy)]
+        pub struct $arg(pub $inner);
+
+        impl ValueEnum for $arg {
+            fn value_variants<'a>() -> &'a [Self] {
+                static ALL: std::sync::LazyLock<Vec<$arg>> =
+                    std::sync::LazyLock::new(|| <$inner>::ALL.into_iter().map($arg).collect());
+                &ALL
+            }
+
+            fn to_possible_value(&self) -> Option<PossibleValue> {
+                let help: fn($inner) -> Option<&'static str> = $help;
+                let value = PossibleValue::new(self.0.id());
+                Some(match help(self.0) {
+                    Some(h) => value.help(h),
+                    None => value,
+                })
+            }
+        }
+    };
 }
+
+value_enum!(KindArg, Kind, |k| Some(k.label()));
+value_enum!(EncodingArg, Encoding, |_| None);
+value_enum!(FormatArg, KeyFormat, |_| None);
 
 #[derive(Args)]
 pub struct Select {
@@ -95,13 +116,15 @@ pub enum Command {
     Get { name: String },
     /// Set one value from a prompt or stdin
     Set { name: String },
-    /// Create a random value and store it, without showing it
+    /// Create a random value or key pair and store it, without showing it
+    ///
+    /// A key pair stores the private key as `NAME` and the public key as `NAME_PUBLIC`.
     Generate {
         name: String,
-        #[arg(long, default_value_t = 32, value_parser = clap::value_parser!(u16).range(8..=1024))]
-        length: u16,
-        #[arg(long, default_value = "alnum")]
-        kind: Kind,
+        #[arg(long, default_value = "password")]
+        kind: KindArg,
+        #[command(flatten)]
+        options: GenerateOptions,
         /// Replace an existing value
         #[arg(long)]
         overwrite: bool,
@@ -253,4 +276,31 @@ pub enum DeviceCommand {
     Ls,
     /// Revoke one of your devices, and rotate
     Revoke { device: String },
+}
+
+#[derive(Args)]
+pub struct GenerateOptions {
+    /// Characters for password and url (default 32), bytes for token (32) and signing (64)
+    #[arg(long)]
+    length: Option<u16>,
+    /// For token, signing and key
+    #[arg(long)]
+    encoding: Option<EncodingArg>,
+    /// For ed25519 and p256 (default pem)
+    #[arg(long)]
+    format: Option<FormatArg>,
+    /// For url: the connection string without a password, such as `postgres://app@db.example.com/app`
+    #[arg(long)]
+    url: Option<String>,
+}
+
+impl GenerateOptions {
+    pub fn get(&self) -> Options<'_> {
+        Options {
+            length: self.length,
+            encoding: self.encoding.map(|e| e.0),
+            format: self.format.map(|f| f.0),
+            url: self.url.as_deref(),
+        }
+    }
 }

@@ -1258,7 +1258,7 @@ first three fails. A missing `gh` is a note, because only `--github` needs it.
 | `secrets-chad share @handle --role owner\|writer\|reader` | Add a member ([§9.2](#92-share-a-project-with-a-user)). |
 | `secrets-chad unshare @handle [--revoke MACHINE[,M2] \| --keep-machines]` | Remove a member, with rotation. At a terminal, it shows the machines and asks which to revoke too. Otherwise it refuses if the member approved machines and neither option is given. |
 | `secrets-chad approve USER_CODE` | Prints where to approve: a device has no passkey, so it cannot approve another one. |
-| `secrets-chad generate NAME [--kind alnum\|hex\|base64url] [--length N] [--overwrite]` | Creates a random value and stores it without showing it. |
+| `secrets-chad generate NAME [--kind KIND] [--length N] [--encoding E] [--format F] [--url TEMPLATE] [--overwrite]` | Creates a random value or key pair and stores it without showing it ([kinds](#generated-values)). |
 | `secrets-chad request NAME… [--no-wait] [--timeout S]` | Prints a web app link where a person enters the values, and waits for them. |
 | `secrets-chad check [NAME…] [--json]` | Which names are missing: these, or `required` in `.secrets.toml`. Exit code 1 if any is. |
 | `secrets-chad agent` | Prints the guide for coding agents ([§11.11](#1111-coding-agents)). |
@@ -1266,6 +1266,32 @@ first three fails. A missing `gh` is a note, because only `--github` needs it.
 | `secrets-chad activity [--limit N]` | Own account activity, newest first, one tab-separated line per row: time, acting device, IP address, action, target device. |
 | `secrets-chad audit [--limit N]` | Project audit log, newest first, one tab-separated line per row: time, actor, device, IP address, action, environment, secret, number. Showing secret names fetches them, which is itself a recorded read. |
 | `secrets-chad verify` | Fetch and verify the whole project log and every latest record; print the result. |
+
+#### Generated values
+
+The client makes every generated value with the OS CSPRNG, in the CLI or in the web app's **Generate** control. The
+server receives only the encrypted value. A key pair stores the private key as `NAME` and the public key as
+`NAME_PUBLIC`, in one write. An option that does not apply to the kind is a usage error.
+
+| Kind | Value | Options |
+|---|---|---|
+| `password` (default) | Letters and digits, 32 characters | `--length` 16–1024 characters |
+| `token` | 32 random bytes, base64url without padding | `--length` 16–1024 bytes, `--encoding` |
+| `signing` | 64 random bytes, base64url without padding. For HMAC (JWT HS256/HS512), webhook and cookie signatures | `--length` 32–1024 bytes, `--encoding` |
+| `key` | 32 random bytes, base64. For AES-256 or ChaCha20 | `--encoding` |
+| `url` | The template with a new `password` inserted as its password: `scheme://user@host…` becomes `scheme://user:PASSWORD@host…`. A template with a password is refused | `--url` (required), `--length` |
+| `ed25519` | Ed25519 key pair: PKCS #8 and SPKI PEM, or JWK (RFC 8037) | `--format pem\|jwk` |
+| `p256` | P-256 key pair: PKCS #8 (with the public key) and SPKI PEM, or JWK | `--format pem\|jwk` |
+| `wireguard` | X25519 key pair, base64, private key clamped | |
+| `totp` | 20 random bytes, base32 without padding (RFC 4648) | |
+| `rails-master-key` | 16 random bytes, hex | |
+| `rails-secret-key-base` | 64 random bytes, hex | |
+| `laravel` | `base64:` and 32 random bytes in base64 | |
+| `django` | 50 characters from `a-z0-9!@#$%^&*(-_=+)` | |
+| `phoenix` | 64 random bytes in base64 without padding, cut to 64 characters | |
+
+`--encoding` is `base64url` (no padding), `base64` (with padding) or `hex` (lower case). Characters are drawn without
+bias by rejection sampling.
 
 ### 11.9 Output and exit codes
 

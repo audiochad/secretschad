@@ -2563,6 +2563,7 @@ dependencies = [
  "hkdf",
  "hmac",
  "hpke",
+ "p256",
  "proptest",
  "rand_core",
  "serde",

@@ -455,6 +455,8 @@ label.check input {
   border: 2px dashed var(--dash);
 }
 .panel > label,
+.panel > .generate,
+.panel > #gen-public,
 .panel > .head,
 .panel > .rows,
 .panel > .facts,
@@ -463,6 +465,22 @@ label.check input {
 }
 .copyable button {
   flex: none;
+}
+.generate {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: end;
+  gap: 0.75rem;
+}
+.generate label {
+  flex: 1 1 14rem;
+}
+.generate p {
+  flex-basis: 100%;
+}
+#gen-public {
+  display: grid;
+  gap: 0.5rem;
 }
 .copyable {
   display: flex;

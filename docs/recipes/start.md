@@ -22,7 +22,10 @@ required = ["DATABASE_URL", "SESSION_KEY"]
 Fill and use them:
 
 ```sh
-secrets-chad generate SESSION_KEY                # a random value, never shown
+secrets-chad generate SESSION_KEY                # a random password, never shown
+secrets-chad generate JWT_SECRET --kind signing  # 64 random bytes for HS256
+secrets-chad generate DATABASE_URL --kind url --url postgres://app@db.example.com/app
+secrets-chad generate JWT_KEY --kind ed25519     # JWT_KEY and JWT_KEY_PUBLIC
 printf %s "$VALUE" | secrets-chad set DATABASE_URL
 secrets-chad import .env                         # every key of a file, in one request
 secrets-chad check                               # exit 1 if a required name is missing
@@ -30,6 +33,9 @@ secrets-chad ls
 secrets-chad run -- ./server                     # values in this one process's environment
 secrets-chad export --format env --out .env --merge
 ```
+
+`secrets-chad generate --help` lists every kind. The web app has the same kinds under **Generate** when you add or edit a
+secret.
 
 `set NAME=VALUE` is refused: a value in a command line ends up in shell history and in `ps`.
 
