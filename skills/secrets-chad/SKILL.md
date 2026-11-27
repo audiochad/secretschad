@@ -94,6 +94,8 @@ secrets-chad ls --json                   # names and versions
 ```
 
 In code, read the environment variable. Do not add a library for this. Do not print the environment.
+A `list` or `json` secret is JSON text in its variable: parse it with the language's JSON parser. When a program must
+see a rotated value without a restart, read `secrets-chad docs runtime` first.
 
 ## Move from AWS Secrets Manager
 
