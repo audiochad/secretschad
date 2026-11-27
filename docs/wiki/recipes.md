@@ -1,7 +1,7 @@
 # Recipes
 
 > **Summary:** one short page per task, from a first login to CI, machines, coding agents and your own server.\
-> **Key terms:** recipe, login, host, project, machine device, SECRETS_DEVICE, GitHub Action, agent, self-host, migration.\
+> **Key terms:** recipe, login, host, project, machine device, SECRETS_DEVICE, run time, type, GitHub Action, agent, self-host, migration.\
 > **Related:** [Flows](flows.md) · [Operation](operation.md) · [agent skill](../../skills/secrets-chad/SKILL.md)
 
 Each recipe shows the commands for one task. Find the task in the table, copy the commands, and adapt the names. The
@@ -14,6 +14,7 @@ Each recipe shows the commands for one task. Find the task in the table, copy th
 | A first login, a project, secrets and `run` | [start](../recipes/start.md) |
 | A team: share, remove, rotate, audit | [sharing](../recipes/sharing.md) |
 | A server or another program that reads one environment | [machines](../recipes/machines.md) |
+| A program that reads secrets at run time: when to use `run`, `get` or a sidecar; lists and JSON values | [runtime](../recipes/runtime.md) |
 | A GitHub Actions workflow with secrets | [github-actions](../recipes/github-actions.md) |
 | A coding agent that uses secrets without seeing them | [agents](../recipes/agents.md) |
 | Your own server | [self-host](../recipes/self-host.md) |
@@ -27,7 +28,9 @@ Each recipe shows the commands for one task. Find the task in the table, copy th
 | Show or set the default host | `secrets-chad default-host [HOST]` |
 | See the changes of a command before you make them | `secrets-chad --dry-run COMMAND` (`--json` for scripts) |
 | See who is logged in | `secrets-chad whoami` |
-| List names and versions | `secrets-chad ls` (`--json` for scripts) |
+| List names, versions and types | `secrets-chad ls` (`--json` for scripts) |
+| Store a list or a JSON value | `secrets-chad set NAME --type list` (one item per line on stdin), `secrets-chad set NAME --type json` |
+| Read one value with its type | `secrets-chad get NAME --json` |
 | Run with secrets | `secrets-chad run -- CMD` |
 | Write a file | `secrets-chad export --format env\|json\|docker --out FILE [--merge]` |
 | Own account activity | `secrets-chad activity` |

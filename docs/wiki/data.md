@@ -85,6 +85,10 @@ without downloading values.
 | `prev_record_hash` | Yes | Chains the versions of one secret |
 | `writer`, `created_at`, `sig` | Yes | Who wrote it, when, and the signature |
 
+The type of a value (`string`, `list` or `json`) is in no field. It selects the domain of the value's AAD, so only a
+client that opens the value learns it. A `string` record has the same form as every record written before types
+([spec §5.6](../spec.md#56-secret-names-and-values)).
+
 ## Types in the server
 
 | Type | Holds | Created by |

@@ -7,6 +7,7 @@ use leptos::{ev, prelude::*};
 use secrets_client::Version;
 use secrets_core::generate::{Encoding, KeyFormat, Kind, Options, generate};
 use secrets_core::id::{Env, Id, Secret as SecretKind};
+use secrets_core::value::{SecretType, TypedValue, list_items, list_text, validate_value};
 
 use super::{Due, Loaded, Page};
 use crate::browser::{self, local_time_of};
@@ -21,7 +22,17 @@ struct Row {
     id: Id<SecretKind>,
     name: String,
     version: u64,
+    kind: SecretType,
     note: String,
+}
+
+/// One item of the list editor. `quoted` is false for a number or a boolean that was not edited: it keeps its JSON
+/// text. An edited item is a string.
+#[derive(Clone, PartialEq, Eq)]
+struct Item {
+    key: u32,
+    text: String,
+    quoted: bool,
 }
 
 struct History {
@@ -37,6 +48,7 @@ fn rows(d: &Loaded) -> Vec<Row> {
             id: b.secret_id,
             name: s.name.to_string(),
             version: b.version,
+            kind: s.kind,
             note: format!("v{} · {} · {}", b.version, d.writer(&b.writer), local_time_of(&b.created_at)),
         }
     })
@@ -73,6 +85,10 @@ struct Panel {
     editing: RwSignal<Option<bool>>,
     name: RwSignal<String>,
     text: RwSignal<String>,
+    kind: RwSignal<SecretType>,
+    items: RwSignal<Vec<Item>>,
+    next: StoredValue<u32>,
+    invalid: RwSignal<String>,
     public: RwSignal<Option<String>>,
     history: RwSignal<Option<Rc<History>>, LocalStorage>,
 }
@@ -86,6 +102,10 @@ impl Panel {
             editing: RwSignal::new(None),
             name: RwSignal::new(String::new()),
             text: RwSignal::new(String::new()),
+            kind: RwSignal::new(SecretType::String),
+            items: RwSignal::new(Vec::new()),
+            next: StoredValue::new(0),
+            invalid: RwSignal::new(String::new()),
             public: RwSignal::new(None),
             history: RwSignal::new_local(None),
         }
@@ -95,7 +115,52 @@ impl Panel {
         self.editing.set(None);
         self.text.set(String::new());
         self.name.set(String::new());
+        self.kind.set(SecretType::String);
+        self.items.set(Vec::new());
+        self.invalid.set(String::new());
         self.public.set(None);
+    }
+
+    fn item(self, text: String, quoted: bool) -> Item {
+        let key = self.next.try_update_value(|n| {
+            *n += 1;
+            *n
+        });
+        Item { key: key.unwrap_or_default(), text, quoted }
+    }
+
+    fn add_item(self) {
+        let item = self.item(String::new(), true);
+        self.items.update(|list| list.push(item));
+    }
+
+    /// A list's items from its text, or else one item per non-empty line.
+    fn fill_items(self, text: &str) {
+        let items = match list_items(text) {
+            Ok(parsed) => parsed.into_iter().map(|i| self.item(i.text.to_string(), i.quoted)).collect(),
+            Err(_) => text.lines().filter(|l| !l.is_empty()).map(|l| self.item(l.to_owned(), true)).collect(),
+        };
+        self.items.set(items);
+    }
+
+    fn list(self) -> String {
+        self.items.with_untracked(|items| list_text(items.iter().map(|i| (i.text.as_str(), i.quoted))).to_string())
+    }
+
+    fn pick(self, kind: SecretType) {
+        let was = self.kind.get_untracked();
+        if was == kind {
+            return;
+        }
+        if was == SecretType::List {
+            self.text.set(self.list());
+        }
+        if kind == SecretType::List {
+            self.fill_items(&self.text.get_untracked());
+        }
+        self.public.set(None);
+        self.invalid.set(String::new());
+        self.kind.set(kind);
     }
 
     fn hide(self) {
@@ -125,14 +190,21 @@ impl Panel {
     }
 
     fn save(self) {
-        let (name, text, public) = (self.name.get_untracked(), self.text.get_untracked(), self.public.get_untracked());
+        let kind = self.kind.get_untracked();
+        let text = if kind == SecretType::List { self.list() } else { self.text.get_untracked() };
+        if let Err(e) = validate_value(TypedValue::new(kind, &text)) {
+            self.invalid.set(e.to_string());
+            return;
+        }
+        self.invalid.set(String::new());
+        let (name, public) = (self.name.get_untracked(), self.public.get_untracked());
         self.page.change(
             async move |l: &mut Login, d: &Loaded| {
                 let Some(env) = &d.env else { return Ok(()) };
                 let name = name.trim();
                 let public_name = format!("{name}_PUBLIC");
-                let mut changes = vec![(name, Some(text.as_str()))];
-                changes.extend(public.as_deref().map(|p| (public_name.as_str(), Some(p))));
+                let mut changes = vec![(name, Some(TypedValue::new(kind, &text)))];
+                changes.extend(public.as_deref().map(|p| (public_name.as_str(), Some(TypedValue::string(p)))));
                 l.api.set(&d.ws, &l.identity, env, &d.secrets, &changes).await
             },
             move || {
@@ -167,8 +239,14 @@ impl Panel {
     }
 
     fn edit(self, row: &Row) {
+        let text = self.page.now().and_then(|d| value(&d, &row.id)).unwrap_or_default();
         self.name.set(row.name.clone());
-        self.text.set(self.page.now().and_then(|d| value(&d, &row.id)).unwrap_or_default());
+        self.kind.set(row.kind);
+        if row.kind == SecretType::List {
+            self.fill_items(&text);
+        }
+        self.text.set(text);
+        self.invalid.set(String::new());
         self.public.set(None);
         self.editing.set(Some(false));
         self.hide();
@@ -251,9 +329,21 @@ fn Editor(panel: Panel) -> impl IntoView {
             <Show when=move || editing.get() == Some(false)>
                 <h3>{move || name.get()}</h3>
             </Show>
-            <Generator panel />
             <label>
-                "Value"
+                "Type"
+                <select
+                    id="secret-type"
+                    class="small"
+                    prop:value=move || panel.kind.get().id()
+                    on:change=move |e| panel.pick(SecretType::parse(&event_target_value(&e)).unwrap_or_default())
+                >
+                    {SecretType::ALL.map(|t| view! { <option value=t.id()>{t.label()}</option> }).collect_view()}
+                </select>
+            </label>
+            <Show when=move || panel.kind.get() == SecretType::String><Generator panel /></Show>
+            <Show when=move || panel.kind.get() == SecretType::List><Items panel /></Show>
+            <label hidden=move || panel.kind.get() == SecretType::List>
+                {move || if panel.kind.get() == SecretType::Json { "JSON value" } else { "Value" }}
                 <textarea
                     id="secret-value"
                     rows="4"
@@ -268,6 +358,9 @@ fn Editor(panel: Panel) -> impl IntoView {
                     }
                 ></textarea>
             </label>
+            <p id="secret-invalid" class="warn" role="alert" hidden=move || panel.invalid.get().is_empty()>
+                {move || panel.invalid.get()}
+            </p>
             {move || {
                 panel
                     .public
@@ -285,6 +378,53 @@ fn Editor(panel: Panel) -> impl IntoView {
                 <Act id="save-secret" label="Encrypt and save" on=move || panel.save() />
                 <button type="button" class="plain" on:click=move |_| panel.close()>"Cancel"</button>
             </div>
+        </div>
+    }
+}
+
+#[component]
+fn Items(panel: Panel) -> impl IntoView {
+    let items = panel.items;
+    let set = move |key: u32, text: String| {
+        items.update(|list| {
+            if let Some(i) = list.iter_mut().find(|i| i.key == key) {
+                i.text = text;
+                i.quoted = true;
+            }
+        });
+    };
+    let up = move |key: u32| {
+        items.update(|list| {
+            if let Some(at) = list.iter().position(|i| i.key == key).filter(|at| *at > 0) {
+                list.swap(at, at - 1);
+            }
+        });
+    };
+    let remove = move |key: u32| items.update(|list| list.retain(|i| i.key != key));
+    let keys = move || items.with(|list| list.iter().map(|i| i.key).collect::<Vec<_>>());
+    let text_of = move |key: u32| items.with(|l| l.iter().find(|i| i.key == key).map_or_default(|i| i.text.clone()));
+    view! {
+        <div class="list-items" id="list-items">
+            <span class="label">"Items"</span>
+            <p class="soft" hidden=move || !items.get().is_empty()>"No items yet."</p>
+            <For each=keys key=|k| *k let:id>
+                <div class="list-item">
+                    <input
+                        class="list-text"
+                        type="text"
+                        aria-label="Item"
+                        autocomplete="off"
+                        autocapitalize="none"
+                        {..custom_attribute("autocorrect", "off")}
+                        spellcheck="false"
+                        prop:value=move || text_of(id)
+                        on:input=move |e| set(id, event_target_value(&e))
+                    />
+                    <button type="button" class="small plain up" aria-label="Move up" on:click=move |_| up(id)>"Up"</button>
+                    <button type="button" class="small plain remove" on:click=move |_| remove(id)>"Remove"</button>
+                </div>
+            </For>
+            <button type="button" id="add-item" class="small" on:click=move |_| panel.add_item()>"Add item"</button>
         </div>
     }
 }
@@ -384,7 +524,11 @@ fn SecretRow(panel: Panel, row: Row) -> impl IntoView {
         <li>
             <div class="name">
                 <strong>{item.with_value(|r| r.name.clone())}</strong>
-                <span class="soft">{item.with_value(|r| r.note.clone())}</span>
+                <span class="soft">
+                    <span class="type">{item.with_value(|r| r.kind.label())}</span>
+                    " · "
+                    {item.with_value(|r| r.note.clone())}
+                </span>
             </div>
             <code class="value" class:shown=shown>
                 {move || if shown() { current().unwrap_or_default() } else { MASK.into() }}
@@ -420,8 +564,12 @@ fn Versions<F: Fn() + Copy + Send + Sync + 'static>(page: Page, history: Rc<Hist
         page.change(
             async move |l: &mut Login, d: &Loaded| {
                 let found = history.versions.iter().find(|v| v.record.body.version == version);
-                let (Some(env), Some(text)) = (&d.env, found.and_then(|v| v.value.as_ref())) else { return Ok(()) };
-                l.api.set(&d.ws, &l.identity, env, &d.secrets, &[(&history.name, Some(text.as_str()))]).await
+                let Some(env) = &d.env else { return Ok(()) };
+                let Some((kind, text)) = found.and_then(|v| v.value.as_ref().map(|t| (v.kind, t))) else {
+                    return Ok(());
+                };
+                let change = [(history.name.as_str(), Some(TypedValue::new(kind, text)))];
+                l.api.set(&d.ws, &l.identity, env, &d.secrets, &change).await
             },
             close,
         );

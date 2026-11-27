@@ -1,4 +1,5 @@
 use secrets_core::record::validate_name;
+use secrets_core::value::SecretType;
 use serde::de::IgnoredAny;
 use zeroize::Zeroizing;
 
@@ -10,11 +11,19 @@ pub const MAX_DEPTH: usize = 8;
 pub const MAX_SECRETS: usize = 1000;
 pub const SEPARATOR: &str = "__";
 
-/// One value of an import, and where it came from: `aws:NAME`, `aws:NAME.KEY.KEY` or `FILE:KEY.KEY`.
+/// One value of an import, and where it came from: `aws:NAME`, `aws:NAME.KEY.KEY` or `FILE:KEY.KEY`. An array is a
+/// `list`, an object kept with `--whole` is a `json`, and every other value is a `string`.
 pub struct Item {
     pub source: String,
     pub name: String,
     pub value: Zeroizing<String>,
+    pub kind: SecretType,
+}
+
+impl Item {
+    pub fn string(source: String, name: String, value: Zeroizing<String>) -> Self {
+        Self { source, name, value, kind: SecretType::String }
+    }
 }
 
 /// A parsed JSON value that borrows the input: strings and numbers keep their exact text.
@@ -252,7 +261,8 @@ impl<'a> Unpacked<'a> {
     fn keep(&mut self, source: String, name: String, json: &Json<'_>, size: usize) {
         let mut value = Zeroizing::new(String::with_capacity(size));
         compact(json, &mut value);
-        self.items.push(Item { source, name, value });
+        let kind = if matches!(json, Json::Array(_)) { SecretType::List } else { SecretType::Json };
+        self.items.push(Item { source, name, value, kind });
     }
 
     /// A text that is a JSON object unpacks; any other text is one secret named after `last`.
@@ -260,7 +270,7 @@ impl<'a> Unpacked<'a> {
         let parsed = text.trim_start().starts_with('{').then(|| parse(&text)).flatten();
         let Some(Json::Object(entries)) = parsed else {
             let name = name_of(&[last], self.rules.separator);
-            self.items.push(Item { source: source.to_owned(), name, value: text });
+            self.items.push(Item::string(source.to_owned(), name, text));
             return;
         };
         if self.whole(source) {
@@ -314,11 +324,11 @@ impl<'a> Unpacked<'a> {
             match value {
                 Json::Null => self.refused.push(format!("{source} (null)")),
                 Json::Scalar(token) if token.starts_with('"') => match decode(token) {
-                    Some(value) => self.items.push(Item { source, name, value }),
+                    Some(value) => self.items.push(Item::string(source, name, value)),
                     None => self.refused.push(format!("{source} (not valid JSON)")),
                 },
                 Json::Scalar(token) => {
-                    self.items.push(Item { source, name, value: Zeroizing::new((*token).to_owned()) });
+                    self.items.push(Item::string(source, name, Zeroizing::new((*token).to_owned())));
                 }
                 Json::Array(items) => {
                     if items.iter().any(|i| !matches!(i, Json::Scalar(_))) {
@@ -492,6 +502,7 @@ mod tests {
         let whole = [path];
         let got = file(&nest(MAX_DEPTH + 1), &Rules { separator: SEPARATOR, whole: &whole }).unwrap();
         assert_eq!(got[0].value.as_str(), r#"{"k":"x"}"#);
+        assert_eq!(got[0].kind, SecretType::Json);
     }
 
     #[test]
@@ -578,8 +589,7 @@ mod tests {
 
     #[test]
     fn renames_and_collisions() {
-        let item =
-            |source: &str, name: &str| Item { source: source.into(), name: name.into(), value: Zeroizing::default() };
+        let item = |source: &str, name: &str| Item::string(source.into(), name.into(), Zeroizing::default());
         let two = || vec![item("aws:a/key", "KEY"), item("aws:b/key", "KEY")];
         let e = rename(&mut two(), &[]).unwrap_err();
         assert!(e.message.contains("both give KEY") && e.message.contains("--rename aws:"), "{}", e.message);
@@ -652,6 +662,7 @@ mod tests {
             let got = file(&format!(r#"{{"n": {number}, "a": [ {number} ]}}"#), &PLAIN).unwrap();
             prop_assert_eq!(got[0].value.as_str(), format!("[{number}]"));
             prop_assert_eq!(got[1].value.as_str(), number);
+            prop_assert_eq!((got[0].kind, got[1].kind), (SecretType::List, SecretType::String));
         }
 
         #[test]

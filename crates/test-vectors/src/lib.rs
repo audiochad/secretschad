@@ -9,6 +9,7 @@ use secrets_core::log::{Access, EntryBody, Head, RotateReason, Rotation, SignedE
 use secrets_core::ports::{FixedClock, UnixTime};
 use secrets_core::record::{EnvSubkeys, RecordContext, Writer, seal_record};
 use secrets_core::testing::SeqRng;
+use secrets_core::value::{SecretType, TypedValue};
 use secrets_core::{Error, LogError};
 use serde_json::{Value, json};
 
@@ -186,7 +187,7 @@ pub fn records() -> Value {
         &writer.sig,
         ctx(1, None),
         "DATABASE_URL",
-        Some("postgres://u:p@db/app?x=\"1\""),
+        Some(TypedValue::string("postgres://u:p@db/app?x=\"1\"")),
     ) else {
         return Value::Null;
     };
@@ -195,7 +196,31 @@ pub fn records() -> Value {
     else {
         return Value::Null;
     };
+    let typed = |n: u8, name: &str, kind: SecretType, value: &str| {
+        let secret: Id<Secret> = Id::from_bytes(seq::<16>(n));
+        let ctx = RecordContext { secret: &secret, ..ctx(1, None) };
+        let value = TypedValue::new(kind, value);
+        seal_record(&mut SeqRng(n), &clock, &keys, &writer.sig, ctx, name, Some(value)).ok().map(|record| {
+            json!({
+                "name": name,
+                "name_hmac_b64": keys.name_hmac(name).map_or_default(|h| b64_encode(&h)),
+                "type": kind,
+                "value": value.text,
+                "hash_b64": record.hash().map_or_default(|h| b64_encode(&h)),
+                "record": record,
+            })
+        })
+    };
+    let Some(list) = typed(0x70, "ALLOWED_HOSTS", SecretType::List, "[\"a.example.com\",\"b.example.com\",8080,true]")
+    else {
+        return Value::Null;
+    };
+    let Some(config) = typed(0x80, "SERVICE_CONFIG", SecretType::Json, "{\"region\":\"eu\",\"retries\":[1,2,4]}")
+    else {
+        return Value::Null;
+    };
     json!({
+        "typed_records": [list, config],
         "env_key_b64": b64_encode(ek.as_bytes()),
         "env_id": env.encode().as_str(),
         "epoch": 2,

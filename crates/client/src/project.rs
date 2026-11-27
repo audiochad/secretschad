@@ -7,6 +7,7 @@ use secrets_core::id::{Device, Env, Id, Project as ProjectKind, User};
 use secrets_core::keys::{KeyPair, PublicKeys};
 use secrets_core::log::{EntryBody, EnvStatus, Head, ProjectState, SignedEntry, replay};
 use secrets_core::record::{EnvSubkeys, Record, Writer, open_record};
+use secrets_core::value::{SecretType, TypedValue};
 use zeroize::Zeroizing;
 
 use crate::api::{Api, Call};
@@ -75,6 +76,13 @@ pub struct Secret {
     pub record: Record,
     pub name: Zeroizing<String>,
     pub value: Option<Zeroizing<String>>,
+    pub kind: SecretType,
+}
+
+impl Secret {
+    pub fn typed(&self) -> Option<TypedValue<'_>> {
+        self.value.as_ref().map(|v| TypedValue::new(self.kind, v))
+    }
 }
 
 pub struct Rekeyed {
@@ -171,7 +179,7 @@ impl Project {
         let subkeys = EnvSubkeys::derive(key, &b.env_id, b.epoch)?;
         let opened =
             open_record(&subkeys, &writer.sig, record).map_err(|_| Error::Integrity("a secret does not verify"))?;
-        Ok(Secret { record: record.clone(), name: opened.name, value: opened.value })
+        Ok(Secret { record: record.clone(), name: opened.name, value: opened.value, kind: opened.kind })
     }
 
     pub fn writable(&self, env: &Id<Env>) -> Result<u32, Error> {

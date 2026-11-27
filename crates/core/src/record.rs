@@ -15,6 +15,7 @@ use crate::id::{Device, Env, Id, Project, Secret, User};
 use crate::keys::{Purpose, Signature, SigningKey, VerifyingKey};
 use crate::ports::Clock;
 use crate::time::rfc3339;
+use crate::value::{SecretType, TypedValue, stored_value, validate_value};
 
 pub const MAX_NAME_LEN: usize = 128;
 pub const MAX_VALUE_LEN: usize = 65_536;
@@ -124,14 +125,23 @@ fn name_aad(
     record_aad(b"secrets/v1/name", project, env, secret, version, epoch)
 }
 
+const fn value_domain(kind: SecretType) -> &'static [u8] {
+    match kind {
+        SecretType::String => b"secrets/v1/value",
+        SecretType::List => b"secrets/v1/value/list",
+        SecretType::Json => b"secrets/v1/value/json",
+    }
+}
+
 fn value_aad(
+    kind: SecretType,
     project: &Id<Project>,
     env: &Id<Env>,
     secret: &Id<Secret>,
     version: u64,
     epoch: u32,
 ) -> Result<Vec<u8>, Error> {
-    record_aad(b"secrets/v1/value", project, env, secret, version, epoch)
+    record_aad(value_domain(kind), project, env, secret, version, epoch)
 }
 
 fn record_aad(
@@ -179,12 +189,10 @@ pub fn seal_record<R: CryptoRng + ?Sized, C: Clock>(
     signer: &SigningKey,
     ctx: RecordContext<'_>,
     name: &str,
-    value: Option<&str>,
+    value: Option<TypedValue<'_>>,
 ) -> Result<Record, Error> {
     validate_name(name)?;
-    if value.is_some_and(|v| v.len() > MAX_VALUE_LEN) {
-        return Err(Error::ValueTooLong);
-    }
+    let stored = value.map(|v| stored_value(v).map(|text| (v.kind, text))).transpose()?;
     let prev_record_hash = ctx.prev.map(Record::hash).transpose()?;
     let mut name_nonce = [0u8; NONCE_LEN];
     rng.fill_bytes(&mut name_nonce);
@@ -194,12 +202,12 @@ pub fn seal_record<R: CryptoRng + ?Sized, C: Clock>(
         &name_aad(ctx.project, ctx.env, ctx.secret, ctx.version, ctx.epoch)?,
         name.as_bytes(),
     )?;
-    let (nonce, ciphertext) = match value {
-        Some(v) => {
+    let (nonce, ciphertext) = match &stored {
+        Some((kind, text)) => {
             let mut nonce = [0u8; NONCE_LEN];
             rng.fill_bytes(&mut nonce);
-            let ad = value_aad(ctx.project, ctx.env, ctx.secret, ctx.version, ctx.epoch)?;
-            (nonce.to_vec(), seal_vec(&keys.value, &nonce, &ad, v.as_bytes())?)
+            let ad = value_aad(*kind, ctx.project, ctx.env, ctx.secret, ctx.version, ctx.epoch)?;
+            (nonce.to_vec(), seal_vec(&keys.value, &nonce, &ad, text.as_bytes())?)
         }
         None => (Vec::new(), Vec::new()),
     };
@@ -214,7 +222,7 @@ pub fn seal_record<R: CryptoRng + ?Sized, C: Clock>(
         name_ciphertext,
         nonce,
         ciphertext,
-        deleted: value.is_none(),
+        deleted: stored.is_none(),
         log_seq: ctx.log_seq,
         prev_record_hash,
         created_at: String::from(rfc3339(clock.now()).as_str()),
@@ -228,6 +236,20 @@ pub fn seal_record<R: CryptoRng + ?Sized, C: Clock>(
 pub struct OpenedSecret {
     pub name: Zeroizing<String>,
     pub value: Option<Zeroizing<String>>,
+    pub kind: SecretType,
+}
+
+/// The type is the AAD domain that opens the value: `string` first, the form of every record written before types.
+fn open_value(keys: &EnvSubkeys, b: &RecordBody) -> Result<(SecretType, Zeroizing<String>), Error> {
+    let nonce: [u8; NONCE_LEN] = b.nonce.as_slice().try_into().map_err(|_| Error::Integrity)?;
+    for kind in SecretType::ALL {
+        let ad = value_aad(kind, &b.project_id, &b.env_id, &b.secret_id, b.version, b.epoch)?;
+        if let Ok(text) = open_vec(&keys.value, &nonce, &ad, &b.ciphertext) {
+            validate_value(TypedValue::new(kind, &text)).map_err(|_| Error::Integrity)?;
+            return Ok((kind, text));
+        }
+    }
+    Err(Error::Decrypt)
 }
 
 pub fn open_record(keys: &EnvSubkeys, writer_key: &VerifyingKey, record: &Record) -> Result<OpenedSecret, Error> {
@@ -243,17 +265,14 @@ pub fn open_record(keys: &EnvSubkeys, writer_key: &VerifyingKey, record: &Record
     if keys.name_hmac(&name)? != b.name_hmac {
         return Err(Error::Integrity);
     }
-    let value = if b.deleted {
+    if b.deleted {
         if !b.nonce.is_empty() || !b.ciphertext.is_empty() {
             return Err(Error::Integrity);
         }
-        None
-    } else {
-        let nonce: [u8; NONCE_LEN] = b.nonce.as_slice().try_into().map_err(|_| Error::Integrity)?;
-        let ad = value_aad(&b.project_id, &b.env_id, &b.secret_id, b.version, b.epoch)?;
-        Some(open_vec(&keys.value, &nonce, &ad, &b.ciphertext)?)
-    };
-    Ok(OpenedSecret { name, value })
+        return Ok(OpenedSecret { name, value: None, kind: SecretType::String });
+    }
+    let (kind, value) = open_value(keys, b)?;
+    Ok(OpenedSecret { name, value: Some(value), kind })
 }
 
 pub fn check_successor(prev: &Record, next: &Record) -> Result<(), Error> {
@@ -302,6 +321,16 @@ mod tests {
     }
 
     fn seal(f: &Fixture, version: u64, prev: Option<&Record>, name: &str, value: Option<&str>) -> Record {
+        seal_typed(f, version, prev, name, value.map(TypedValue::string))
+    }
+
+    fn seal_typed(
+        f: &Fixture,
+        version: u64,
+        prev: Option<&Record>,
+        name: &str,
+        value: Option<TypedValue<'_>>,
+    ) -> Record {
         let clock = FixedClock(UnixTime(1_795_464_840));
         seal_record(
             &mut SeqRng(u8::try_from(version).unwrap()),
@@ -407,18 +436,74 @@ mod tests {
     }
 
     #[test]
+    fn types_round_trip_and_strings_keep_the_old_form() {
+        let f = fixture();
+        let vk = f.signer.verifying_key();
+        let plain = seal(&f, 1, None, "A", Some("x"));
+        let string = seal_typed(&f, 1, None, "A", Some(TypedValue::string("x")));
+        assert_eq!(plain, string);
+        assert_eq!(open_record(&f.keys, &vk, &plain).unwrap().kind, SecretType::String);
+        let list = seal_typed(&f, 1, None, "HOSTS", Some(TypedValue::new(SecretType::List, "[ \"a\", 2 ]")));
+        let opened = open_record(&f.keys, &vk, &list).unwrap();
+        assert_eq!((opened.kind, opened.value.as_deref().map(String::as_str)), (SecretType::List, Some("[\"a\",2]")));
+        let json = seal_typed(&f, 1, None, "CONF", Some(TypedValue::new(SecretType::Json, "{\"a\": null}")));
+        let opened = open_record(&f.keys, &vk, &json).unwrap();
+        assert_eq!(
+            (opened.kind, opened.value.as_deref().map(String::as_str)),
+            (SecretType::Json, Some("{\"a\": null}"))
+        );
+        assert_eq!(list.body.ciphertext.len(), "[\"a\",2]".len() + TAG_LEN);
+    }
+
+    #[test]
+    fn a_typed_value_does_not_open_as_a_string() {
+        let f = fixture();
+        let r = seal_typed(&f, 1, None, "A", Some(TypedValue::new(SecretType::List, "[1]")));
+        let b = &r.body;
+        let nonce: [u8; NONCE_LEN] = b.nonce.as_slice().try_into().unwrap();
+        let ad = value_aad(SecretType::String, &b.project_id, &b.env_id, &b.secret_id, b.version, b.epoch).unwrap();
+        assert_eq!(open_vec(&f.keys.value, &nonce, &ad, &b.ciphertext).err(), Some(Error::Decrypt));
+    }
+
+    #[test]
+    fn writes_and_reads_refuse_invalid_typed_values() {
+        let f = fixture();
+        let clock = FixedClock(UnixTime(0));
+        let bad = Some(TypedValue::new(SecretType::List, "[null]"));
+        let r = seal_record(&mut SeqRng(0), &clock, &f.keys, &f.signer, ctx(&f, 1, None), "A", bad);
+        assert_eq!(r.err(), Some(Error::Value(crate::value::ValueError::ListItem)));
+        let mut body = seal(&f, 1, None, "A", Some("x")).body;
+        let mut nonce = [0u8; NONCE_LEN];
+        nonce.copy_from_slice(&body.nonce);
+        let ad = value_aad(SecretType::Json, &body.project_id, &body.env_id, &body.secret_id, 1, 1).unwrap();
+        body.ciphertext = seal_vec(&f.keys.value, &nonce, &ad, b"{not json").unwrap();
+        let sig = f.signer.sign(Purpose::Record, &body).unwrap();
+        let forged = Record { body, sig: sig.0 };
+        assert_eq!(open_record(&f.keys, &f.signer.verifying_key(), &forged).err(), Some(Error::Integrity));
+    }
+
+    #[test]
     fn rejects_bad_names_and_large_values() {
         let f = fixture();
         let clock = FixedClock(UnixTime(0));
         let mut rng = SeqRng(0);
         for name in ["", "1A", "A-B", "A B", "É", &"A".repeat(129)] {
-            let r = seal_record(&mut rng, &clock, &f.keys, &f.signer, ctx(&f, 1, None), name, Some("v"));
+            let r = seal_record(
+                &mut rng,
+                &clock,
+                &f.keys,
+                &f.signer,
+                ctx(&f, 1, None),
+                name,
+                Some(TypedValue::string("v")),
+            );
             assert_eq!(r.err(), Some(Error::InvalidName), "{name}");
         }
         assert!(validate_name(&"A".repeat(128)).is_ok());
         assert!(validate_name("_private_1").is_ok());
         let big = "x".repeat(MAX_VALUE_LEN + 1);
-        let r = seal_record(&mut rng, &clock, &f.keys, &f.signer, ctx(&f, 1, None), "A", Some(&big));
+        let r =
+            seal_record(&mut rng, &clock, &f.keys, &f.signer, ctx(&f, 1, None), "A", Some(TypedValue::string(&big)));
         assert_eq!(r.err(), Some(Error::ValueTooLong));
     }
 }
