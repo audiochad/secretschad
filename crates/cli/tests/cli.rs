@@ -811,6 +811,11 @@ fn a_dry_run_checks_everything_and_changes_nothing() {
     assert_eq!(failing(&jane, &["rm", "NOPE"]), 5);
     assert_eq!(failing(&jane, &["set", "A", "-e", "shop/nope"]), 5);
     assert_eq!(failing(&jane, &["share", "@nobody", "--role", "reader"]), 5);
+    let missing = w.run(&jane, &["share", "@nobody", "--role", "reader"], "");
+    assert!(
+        String::from_utf8_lossy(&missing.stderr)
+            .contains("No account @nobody on this server. They need an account first.")
+    );
     assert_eq!(failing(&jane, &["machine", "revoke", "nope"]), 5);
     assert_eq!(failing(&bob, &["set", "A"]), 4);
     assert_eq!(failing(&bob, &["rotate"]), 4);
@@ -1245,6 +1250,7 @@ impl World {
             &Person::new(1),
             &Id::from_bytes([MACHINE; 16]),
             &keys,
+            "machine",
         ));
         (jane, machine, machine_key(self))
     }

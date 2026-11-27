@@ -12,7 +12,7 @@ Each recipe shows the commands for one task. Find the task in the table, copy th
 | You need | Recipe |
 |---|---|
 | A first login, a project, secrets and `run` | [start](../recipes/start.md) |
-| A team: share, remove, rotate, audit | [sharing](../recipes/sharing.md) |
+| A team: add members, remove them, rotate, audit | [members](../recipes/sharing.md) |
 | A server or another program that reads one environment | [machines](../recipes/machines.md) |
 | A program that reads secrets at run time: when to use `run`, `get` or the sidecar; its API; lists and JSON values | [runtime](../recipes/runtime.md) |
 | The sidecar as a systemd service or a Docker Compose container | [sidecar](../recipes/sidecar.md) |

@@ -151,7 +151,7 @@ and never into the repository or your context.
 | 8 | An owner must rotate keys first | Ask an owner: `secrets-chad rotate` |
 | 9 | It would show a secret to an agent | Use `run` |
 
-A person must do these: `login`, approving devices, comparing fingerprints when sharing, `get`.
+A person must do these: `login`, approving devices, comparing fingerprints when adding a member, `get`.
 
 ## More
 

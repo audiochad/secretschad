@@ -689,18 +689,21 @@ async fn request<F: Fn(&str) -> Option<String>>(
 
 async fn share<F: Fn(&str) -> Option<String>>(ctx: &Ctx<'_, F>, handle: &str, role: RoleArg) -> Result<()> {
     if ctx.agent() {
-        return Err(Failure::new(2, "a person must compare the fingerprint: ask them to share in the web app"));
+        return Err(Failure::new(
+            2,
+            "a person must compare the fingerprint: ask them to add the member in the web app",
+        ));
     }
     let handle = handle.trim_start_matches('@');
     let mut c = ctx.connect().await?;
     let open = c.open(&ctx.project_name()?).await?;
-    let (user, keys) = c.user(handle).await?;
+    let (user, keys) = c.user(handle).await.map_err(|e| crate::error::no_account(handle, e))?;
     let fpr = keys.fingerprint();
     if c.pins.user(&user.user.user_id).is_some_and(|p| p != fpr) {
         say(&format!("WARNING: the identity key of @{handle} CHANGED since you last saw it."));
     }
     say(&format!("@{handle} fingerprint: {fpr}"));
-    ctx.confirm("Compare it with them over another channel. Share?")?;
+    ctx.confirm(&format!("Compare it with them over another channel. Add @{handle} as a member?"))?;
     let role = match role {
         RoleArg::Owner => Role::Owner,
         RoleArg::Writer => Role::Writer,

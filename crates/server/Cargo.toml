@@ -21,6 +21,7 @@ secrets-core.workspace = true
 secrets-deploy.workspace = true
 secrets-server-app.workspace = true
 secrets-server-http.workspace = true
+serde_json = { workspace = true, features = ["std"] }
 secrets-store-sqlite = { workspace = true, optional = true }
 secrets-store-postgres = { workspace = true, optional = true }
 axum.workspace = true
@@ -32,3 +33,6 @@ toml.workspace = true
 
 [lints]
 workspace = true
+
+[dev-dependencies]
+secrets-store-tests.workspace = true

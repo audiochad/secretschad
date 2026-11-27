@@ -2,13 +2,16 @@ use std::future::Future;
 use std::sync::Arc;
 
 use secrets_core::ports::{Clock, UnixTime};
-use secrets_server_app::{App, MemoryAuditBuffer, Ports, Random, Settings, SettingsError, Store};
+use secrets_server_app::{
+    AccessOptions, AdminError, App, MemoryAuditBuffer, Ports, Random, Settings, SettingsError, Store,
+};
 use secrets_server_http::{
     Accounts, BundleError, HttpOptions, LogField, LogFormat, LogSink, MAX_BUNDLE, RateLimits, RequestLogConfig,
     WebBundle, accounts, router_with, work,
 };
 use tokio::net::TcpListener;
 
+use crate::admin::{self, Admin};
 use crate::config::{Audit, Config, ConfigError, Database};
 
 const AUDIT_FLUSH: std::time::Duration = std::time::Duration::from_secs(1);
@@ -130,6 +133,19 @@ pub enum StartError {
     Random,
     #[error("server stopped with an I/O error")]
     Serve,
+    #[error("no account @{0} on this server")]
+    NoAccount(String),
+    #[error("@{0} is the last enabled admin: give another account the admin flag first")]
+    LastAdmin(String),
+}
+
+impl StartError {
+    pub const fn exit_code(&self) -> u8 {
+        match self {
+            Self::NoAccount(_) => 5,
+            _ => 1,
+        }
+    }
 }
 
 pub struct Wired<S>(std::marker::PhantomData<S>);
@@ -233,28 +249,51 @@ fn read_secret_file(path: &str) -> Result<Vec<u8>, StartError> {
     Ok(bytes)
 }
 
-pub enum Task {
+pub enum Task<'a> {
     Serve(TcpListener, std::pin::Pin<Box<dyn Future<Output = ()> + Send>>),
-    Invite { admin: bool },
+    Admin(Admin<'a>),
 }
 
-async fn run_task<S: Store + Clone + 'static>(
-    store: S,
-    config: &Config,
-    task: Task,
-) -> Result<Option<String>, StartError> {
-    match task {
-        Task::Serve(listener, shutdown) => serve(store, config, listener, shutdown).await.map(|()| None),
-        Task::Invite { admin } => {
-            let app = app(store, config, &master()?)?;
+fn admin_error(handle: &str, e: AdminError) -> StartError {
+    match e {
+        AdminError::NotFound => StartError::NoAccount(handle.into()),
+        AdminError::LastAdmin => StartError::LastAdmin(handle.into()),
+        AdminError::App(_) => StartError::Database,
+    }
+}
+
+/// Runs the task. Returns what to print.
+async fn run_task<S: Store + Clone + 'static>(store: S, config: &Config, task: Task<'_>) -> Result<String, StartError> {
+    let admin = match task {
+        Task::Serve(listener, shutdown) => {
+            return serve(store, config, listener, shutdown).await.map(|()| String::new());
+        }
+        Task::Admin(admin) => admin,
+    };
+    let app = app(store, config, &master()?)?;
+    match admin {
+        Admin::Invite { admin } => {
             let token = app.host_invite(admin).await.map_err(|_| StartError::Database)?;
             let web = config.web_origins.first().map_or("", String::as_str);
-            Ok(Some(format!("{web}/signup?invite={token}")))
+            Ok(format!("{web}/signup?invite={token}\n"))
+        }
+        Admin::Users { json } => {
+            let users = app.users().await.map_err(|_| StartError::Database)?;
+            Ok(admin::users(&users, json))
+        }
+        Admin::Access { handle, disable, dry_run, revoke_machines } => {
+            let options = AccessOptions { disable, revoke_machines, apply: !dry_run };
+            let plan = app.set_access(handle, options).await.map_err(|e| admin_error(handle, e))?;
+            Ok(admin::plan(&plan, dry_run))
+        }
+        Admin::Activity { limit, json } => {
+            let rows = app.activity(limit).await.map_err(|_| StartError::Database)?;
+            Ok(admin::activity(&rows, json, config.audit.ip_days > 0))
         }
     }
 }
 
-pub async fn start(config: Config, task: Task) -> Result<Option<String>, StartError> {
+pub async fn start(config: Config, task: Task<'_>) -> Result<String, StartError> {
     match Database::parse(&config.database)? {
         #[cfg(feature = "sqlite")]
         Database::Sqlite(path) => {
@@ -351,6 +390,56 @@ mod tests {
         let rows: Vec<AuditEvent> =
             store.audit(&project, None, 10).await.unwrap().into_iter().map(|(_, e)| e).collect();
         assert_eq!(rows, vec![event(now, None), last_week, AuditEvent { ip: None, ..last_month }]);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn admin_commands_on_a_sqlite_database() {
+        use secrets_server_app::ProjectStore;
+        use secrets_store_tests::fixtures::{
+            DEVICE, ENV, PROJECT, Person, device_keys, new_project, seed_device, seed_session, seed_user,
+        };
+        let dir = std::env::temp_dir().join(format!("secrets-admin-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let db = dir.join("s.db");
+        let config =
+            crate::config::load(&format!("{TEXT}\ndatabase = \"sqlite://{}\"", db.display()), |_| None).unwrap();
+        let store = SqliteStore::open(&db, 2).unwrap();
+        let (alice, root) = (Person::new(1), Person::new(2));
+        seed_user(&store, &root, "root", true).await;
+        seed_user(&store, &alice, "alice", false).await;
+        let (entries, wraps) = new_project(&alice, &PROJECT);
+        app(store.clone(), &config, &[1; 32])
+            .unwrap()
+            .create_project(&alice.principal(), &entries, &wraps)
+            .await
+            .unwrap();
+        seed_device(&store, &alice, &DEVICE, &device_keys()).await;
+        seed_session(&store, &alice, "alice-token", &[5; 32]).await;
+        let run = |a| start(config.clone(), Task::Admin(a));
+        let users = run(Admin::Users { json: false }).await.unwrap();
+        assert!(users.starts_with("@alice\talice\t1970-01-01T00:00:01Z\t-\t-\tenabled\t1\t1\n@root\t"), "{users}");
+        let dry =
+            run(Admin::Access { handle: "alice", disable: true, dry_run: true, revoke_machines: false }).await.unwrap();
+        assert!(
+            dry.contains(
+                "revoke 1 user devices\ndelete 0 open server invites of @alice\nmark 1 environments in 1 projects"
+            ),
+            "{dry}"
+        );
+        assert_eq!(store.rotation_required(&PROJECT).await.unwrap(), Vec::new());
+        run(Admin::Access { handle: "alice", disable: true, dry_run: false, revoke_machines: false }).await.unwrap();
+        assert_eq!(store.rotation_required(&PROJECT).await.unwrap(), vec![ENV]);
+        let users = run(Admin::Users { json: false }).await.unwrap();
+        assert!(
+            users.starts_with("@alice\talice\t1970-01-01T00:00:01Z\t") && users.contains("\tdisabled\t1\t0\n"),
+            "{users}"
+        );
+        let last = run(Admin::Access { handle: "root", disable: true, dry_run: false, revoke_machines: false }).await;
+        assert!(matches!(last, Err(StartError::LastAdmin(_))));
+        run(Admin::Access { handle: "alice", disable: false, dry_run: false, revoke_machines: false }).await.unwrap();
+        let activity = run(Admin::Activity { limit: 10, json: false }).await.unwrap();
+        assert!(activity.contains("\t@alice\tenable\t"), "{activity}");
         std::fs::remove_dir_all(&dir).unwrap();
     }
 

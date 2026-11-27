@@ -2,7 +2,7 @@
 
 > **Summary:** log in, create a project, add secrets and run a program with them.
 
-You need a server and an account on it; an instance admin sends you an invite link. Install `secrets-chad` from the
+You need a server and an account on it; an instance admin sends you a server invite link. Install `secrets-chad` from the
 releases, or with the GitHub Action in CI.
 
 ## Choose a host
