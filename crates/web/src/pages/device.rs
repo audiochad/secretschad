@@ -5,9 +5,9 @@ use secrets_core::id::{Env, Id, Project};
 use secrets_core::keys::PublicKeys;
 use secrets_core::log::{Access, EnvStatus, Role};
 
-use crate::ctx::Ctx;
+use crate::ctx::{Ctx, Place};
 use crate::login::{Chosen, Login};
-use crate::ui::{Act, Field};
+use crate::ui::{Act, Field, Refused};
 
 #[derive(Clone)]
 struct Request {
@@ -153,6 +153,7 @@ pub fn Device(code: String) -> impl IntoView {
             },
         );
     };
+    let refused = Place::new("This project has as many machines as this server allows.");
     let accept = move || {
         let code = code.get_untracked().trim().to_uppercase();
         let Some(r) = request.get_untracked() else { return };
@@ -160,7 +161,8 @@ pub fn Device(code: String) -> impl IntoView {
         let chosen = project
             .get_untracked()
             .map(|project| Chosen { project, envs: envs.get_untracked().into_iter().map(|e| (e, access)).collect() });
-        ctx.run(
+        ctx.run_at(
+            refused,
             async move |login: &mut Login| login.approve(ctx, &code, &r.view, &r.keys, chosen).await,
             move |()| {
                 request.set(None);
@@ -211,8 +213,18 @@ pub fn Device(code: String) -> impl IntoView {
                     <Act id="approve" class="lime" label="Approve" on=accept />
                     <Act id="deny" class="plain" label="Deny" on=deny />
                 </div>
+                <Refused place=refused id="approve-refused" />
             </section>
         </Show>
+        <Outcome done />
+    }
+}
+
+/// The answer after an approval or a denial.
+#[component]
+fn Outcome(done: RwSignal<Option<bool>>) -> impl IntoView {
+    let ctx = expect_context::<Ctx>();
+    view! {
         <Show when=move || done.get() == Some(true)>
             <section class="card wide">
                 <h2>"Approved."</h2>

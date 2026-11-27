@@ -874,12 +874,13 @@ configuration and database.
 
 | Item | Default |
 |---|---|
-| Projects owned per user | 25 |
-| Environments per project | 20 |
+| Projects owned per account | No limit; `[limits]` sets one ([§14.3](#143-limits-and-abuse-controls)) |
+| Environments per project | No limit; `[limits]` sets one |
 | Secrets per environment | 1,000 |
 | Versions kept per secret | 100 (older versions are pruned; the record chain restarts with `prev_record_hash` of the oldest kept record allowed to dangle) |
 | Value size | 64 KiB |
-| Members per project | 50 |
+| Members per project | No limit; `[limits]` sets one |
+| Machines per project | No limit; `[limits]` sets one |
 | Devices per user | 50 |
 | Request body | 1 MiB (bulk writes), 8 MiB (identity key replacement), 128 KiB otherwise |
 
@@ -1013,7 +1014,7 @@ key and control of the server can replace the key first, as they can sign any ot
   WebAuthn ceremony starts, and the device authorization request (which carries a proof but no token). The account
   API authenticates every route, this application's own routes included.
 - Errors: one shape on every route, the account API's: a status and `application/json` `{"error": "<code>"}`, with a
-  field for some codes (`head`, `secret_id`). OAuth endpoints use the RFC 6749 error format, which has the same field.
+  field for some codes (`head`, `secret_id`, `limit`, `max`). OAuth endpoints use the RFC 6749 error format, which has the same field.
 - Writes that change the project log carry the client's expected log head: `If-Match: "log:<seq>"`. A mismatch returns
   `412` with the current head (`head` field); the client refetches and retries. A missing `If-Match` returns `428`.
 - Error codes:
@@ -1025,7 +1026,10 @@ key and control of the server can replace the key first, as they can sign any ot
   | 400 | `wraps_mismatch` | Key wraps missing for a recipient, or given for someone who is not one |
   | 400 | `records_mismatch` | A rotation did not re-encrypt exactly the latest record of every secret |
   | 401 | `unauthenticated`, `invalid_dpop_proof`, `use_dpop_nonce`, `step_up_required` | With a `WWW-Authenticate: DPoP …` challenge |
+  | 402 | `payment_required` | An operator's entitlements want a payment first (`limit` field); the default never answers it ([§14.8](#148-entitlements)) |
   | 403 | `forbidden` | Authenticated, but the role or grant does not allow it |
+  | 403 | `limit_reached` | The change would go over a limit of the server (`limit` and `max` fields), for example `{"error":"limit_reached","limit":"projects_per_account","max":3}`. A `user_id` field names another account that would own too many projects ([§14.3](#143-limits-and-abuse-controls)) |
+  | 403 | `projects_admins_only` | `create_projects = "admins"` and the caller is not an admin |
   | 404 | `not_found` | Also returned for projects the caller cannot see, so existence does not leak |
   | 409 | `log_changed` | The log changed during the request; retry |
   | 409 | `version_conflict` | `version` is not latest + 1 |
@@ -1040,7 +1044,8 @@ key and control of the server can replace the key first, as they can sign any ot
   | 503 | `backend` | Storage is unavailable |
 
   The account API has more codes, with the statuses of `auth-chad` (for example `403 on_hold`, `409 last_passkey`,
-  `400 passkey_refused`).
+  `400 passkey_refused`). A refusal of a machine approval through the account API has the code only: `auth-chad`
+  gives its hooks no other fields.
 
 - Every response carries a fresh `DPoP-Nonce`. A request without a valid nonce gets `use_dpop_nonce`, and the client
   retries once.
@@ -1088,7 +1093,7 @@ This application's account routes:
 
 | Method and path | Purpose |
 |---|---|
-| `GET /v1/me` | Profile and admin flag |
+| `GET /v1/me` | Profile, admin flag, and `limits`: `create_projects` (may this account create projects) and the four maximums of [§14.3](#143-limits-and-abuse-controls) (0: no limit) |
 | `GET /v1/me/keys` | For a device: its envelope (user device) or nothing (machine device) |
 | `POST /v1/me/identity/start`, `POST /v1/me/identity` | Replace the identity key ([§9.6](#96-account-reset)); browser session and passkey only |
 | `GET /v1/users/{handle}` | Public keys and display name, to add a member. `404` when no enabled account has this handle |
@@ -1409,7 +1414,8 @@ bias by rejection sampling.
 - Human output by default; `--json` gives machine-readable output for `ls`, `get`, `check`, `project ls`, `env ls`,
   `import --from` and `--dry-run` plans (other commands: **planned**).
 - Exit codes: `0` success, `1` generic error, `2` usage error, `3` no host, not logged in or device revoked, `4` permission
-  denied, `5` not found, `6` integrity error (verification failed, possible rollback or fork), `7` network or server
+  denied (also a limit of the server: `limit_reached`, `projects_admins_only`, `payment_required`; the message names
+  the limit), `5` not found, `6` integrity error (verification failed, possible rollback or fork), `7` network or server
   error, `8` rotation required (writes refused).
 - Every command is non-interactive when stdin is not a TTY or `--yes` is given; it fails instead of prompting.
 - The CLI never prints a secret value unless the command's purpose is to print it (`get`, `export` to stdout).
@@ -1460,7 +1466,8 @@ server, writes no file and asks no question. Each line of the plan is one change
 With `--json`, the plan is `{"dry_run": true, "changes": [{"action": …, "target": …}, …]}`, with `"type"` where the line
 shows one. A plan never holds a value.
 The exit code is `0` when the real command would pass every check that the CLI can make; the server can still refuse
-it, for example after a concurrent change.
+it, for example after a concurrent change. The CLI does not know the limits of the server
+([§14.3](#143-limits-and-abuse-controls)), so a dry run does not check them.
 
 - Commands that only read (`ls`, `get`, `check`, `export` to stdout, `whoami`, `activity`, `audit`, `verify`, `doctor`,
   `docs`, `agent`, `approve`, the `ls` subcommands) run as usual.
@@ -1560,7 +1567,8 @@ rendering, no third-party scripts, fonts or analytics.
    edit with a type picker: a text field for `string`, an item editor for `list`, a text field validated on save for
    `json`; history), members (**Add member** by handle, change role, remove; a handle with no account shows "No account @handle on
    this server. They need an account first." in place, and admins get a link to the server invites), machine devices (grants, revoke), audit log, pending
-   rotations, project log viewer with fingerprints.
+   rotations, project log viewer with fingerprints. Without `limits.create_projects` from `GET /v1/me`, the projects
+   screen has no "New project" action. A refusal of a limit shows next to the action that met it.
 4. **Device approval** at `/device` ([§7.4](#74-cli-and-machines-device-authorization-grant-rfc-8628)).
 5. **Account**: passkeys (the one of this session marked), recovery key (status, a missing key, a hold after a recovery,
    replace), sessions (end one), own devices, own fingerprint, activity, account reset. For a user with the admin flag:
@@ -1674,6 +1682,13 @@ writes_per_minute = 600
 days    = 365
 ip_days = 30                            # 0: store no IP addresses
 
+[limits]                                # see §14.3; 0: no limit
+create_projects      = "everyone"       # or "admins"
+projects_per_account = 0                # projects that the account owns
+envs_per_project     = 0                # environments that are not deleted
+members_per_project  = 0
+machines_per_project = 0                # machine devices with a grant in the project
+
 [request_log]                           # see §14.4
 enabled = false
 format  = "json"                        # "json" or "logfmt"
@@ -1749,6 +1764,27 @@ A release binary includes both. The server refuses to start if the URL scheme na
 - `rate_limits.writes_per_minute` (default 600): changes through this application's own routes, per address (token
   bucket, in memory). Over the limit: `429 rate_limited` with `Retry-After`.
 - Timeouts: 10 s per request, 60 s idle keep-alive.
+- `[limits]`: who creates projects, and maximums for the projects an account owns and for the environments, members
+  and machines of a project. The defaults limit nothing. Unknown keys and other values are refused at startup.
+  - `create_projects = "admins"`: only accounts with the admin flag create projects. Others get
+    `403 projects_admins_only`.
+  - A maximum counts the state after the change. The server refuses a change that makes a count grow past its maximum
+    with `403 limit_reached` and the `limit` and `max` fields. A change that does not make a count grow passes, so a
+    lower maximum never blocks renames, removals or rotations.
+  - `projects_per_account` counts the projects that an account owns. A user who becomes an owner of an existing project
+    (`member_add` or `member_role` with the role `owner`) owns one project more, so that change is counted for that
+    user. Over the maximum: `403 limit_reached` with `user_id`; clients say "@handle already owns the maximum number of
+    projects". `create_projects` concerns new projects only.
+  - The count is exact: it replays the log of each project that the account sees. A project whose log does not replay
+    blocks project creation, and new ownership, for that account with `400 integrity_error`.
+  - The count and the change are one commit. Changes to one project are serialized by the log head, so two concurrent
+    changes cannot both pass a project maximum. A new project, or a change that makes a user an owner, carries the
+    number of projects that each counted account saw when it was counted; the store locks the account (SQLite: the single writer; PostgreSQL: its profile row,
+    `SELECT … FOR UPDATE`, at `READ COMMITTED`; a missing profile row refuses the commit) and refuses the commit if
+    the number changed. The server then counts
+    again, up to three times.
+  - The CLI cannot know these limits in a dry run ([§11.12](#1112-dry-run)): a dry run passes, and the real run can be
+    refused.
 
 ### 14.4 Logging and metrics
 
@@ -1819,6 +1855,21 @@ person to do first, verification, the rules and the exit codes. The server exits
 failure, with one line on stderr.
 
 ---
+
+### 14.8 Entitlements
+
+The server asks an `Entitlements` implementation before each change that makes a count of §14.3 grow: a new project,
+environment, member, machine grant, or owner. It passes an account ID and its admin flag, the limit, and the counts
+before and after the change. The account is:
+
+- for `projects_per_account`: the account that owns one project more, the creator of a new project or a user who
+  becomes an owner of an existing one;
+- for `envs_per_project`, `members_per_project` and `machines_per_project`: the project's first current owner (of the
+  current owners, the one who became an owner first in the log), whoever makes the change.
+ The server needs no secret content for this. The default implementation is the `[limits]` section.
+An operator who charges for the service can build a server binary with another implementation, for example one that
+answers `402 payment_required`. Payment providers are out of scope for this repository. The interface is in
+`docs/wiki/interfaces.md`.
 
 ## 15. Repository, build and release
 

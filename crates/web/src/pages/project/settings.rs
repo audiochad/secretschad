@@ -3,8 +3,9 @@ use secrets_core::id::{Env, Id};
 use secrets_core::log::EntryBody;
 
 use super::{Due, Loaded, Page};
+use crate::ctx::Place;
 use crate::login::Login;
-use crate::ui::{Act, Confirm, Copyable, Field};
+use crate::ui::{Act, Confirm, Copyable, Field, Refused};
 
 #[derive(Clone, PartialEq, Eq)]
 struct Row {
@@ -23,9 +24,11 @@ pub fn Settings(page: Page) -> impl IntoView {
     let sign = move |body: EntryBody| {
         page.change(async move |l: &mut Login, d: &Loaded| l.api.change(&d.ws, &l.identity, body).await, || ());
     };
+    let refused = Place::new("This project has as many environments as this server allows.");
     let create = move || {
         let name = env_name.get_untracked();
-        page.change(
+        page.change_at(
+            refused,
             async move |l: &mut Login, d: &Loaded| l.api.create_env(&d.ws, &l.identity, name.trim()).await.map(|_| ()),
             move || env_name.set(String::new()),
         );
@@ -64,6 +67,7 @@ pub fn Settings(page: Page) -> impl IntoView {
                 <h3>"New environment"</h3>
                 <Field label="Name" id="env-name" value=env_name hint="staging" />
                 <Act id="create-env" label="Create the environment" on=create />
+                <Refused place=refused id="env-refused" />
             </div>
             <div class="panel">
                 <h3>"Rename the project"</h3>

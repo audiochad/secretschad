@@ -5,6 +5,7 @@ use auth_chad_core::store::{Query, RawRow};
 use auth_chad_core::{CommitError, Reader, Writes};
 
 use crate::audit::{AuditBuffer, AuditEvent};
+use crate::entitlements::Entitlements;
 use secrets_core::fingerprint::Fingerprint;
 use secrets_core::id::{Device, Env, Id, Project, Secret, User};
 use secrets_core::keys::PublicKeys;
@@ -196,6 +197,9 @@ pub struct Batch<'a> {
     pub device_envelope: Option<(&'a Id<Device>, &'a Id<User>, &'a Sealed<64>)>,
     pub drop_device_envelopes: &'a [Id<Device>],
     pub rotation_flags: &'a [(Id<Project>, Id<Env>)],
+    /// For each user, sorted by ID, how many projects the user sees before the batch. The store checks each under a
+    /// lock of the user, so two batches that both counted the same projects cannot both commit.
+    pub projects_seen: &'a [(Id<User>, usize)],
 }
 
 impl Batch<'_> {
@@ -300,6 +304,7 @@ pub trait Ports: Send + Sync + 'static {
     type Clock: Clock + Send + Sync + 'static;
     type Random: Random + 'static;
     type Audit: AuditBuffer + 'static;
+    type Entitlements: Entitlements + 'static;
 }
 
 pub trait Store: Health + KeyStore + ProjectStore + ProfileStore + AuditStore + Reader {}

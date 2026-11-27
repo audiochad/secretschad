@@ -2,17 +2,24 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use auth_chad_core::config::ConfigError;
 use auth_chad_core::policy::Policy;
-use auth_chad_core::{Config, Keys, Limits, Writes};
-use secrets_core::id::{Env, Id, Project, Secret};
+use auth_chad_core::{Config, Keys, Limits as AuthLimits, Writes};
+use secrets_core::id::{Env, Id, Project, Secret, User};
 use secrets_core::keys::PublicKeys;
 use secrets_core::log::{EntryBody, Head, ProjectState, SignedEntry, replay};
 use secrets_core::ports::Clock as _;
 use secrets_core::record::{HASH_LEN, Record};
 
 use crate::audit::{Actor, AuditEvent};
+use crate::entitlements::{self, Ask, Entitlements, Limit, Limits};
 use crate::error::AppError;
 use crate::policy::{self, EnvRecords, StoredWraps};
-use crate::ports::{AccessChange, Batch, Commit, KeyStore, Ports, Principal, ProjectStore, Random, Wrap};
+use crate::ports::{
+    AccessChange, Batch, Commit, Conflict, KeyStore, Ports, Principal, ProfileStore, ProjectStore, Random, StoreError,
+    Wrap,
+};
+
+/// How often a new project is counted and committed again when the account's projects changed in between.
+const PROJECT_TRIES: usize = 3;
 
 #[derive(Clone, Debug)]
 pub struct Settings {
@@ -28,8 +35,8 @@ pub struct Settings {
 pub const NAMESPACE: &str = "secrets/v1";
 
 /// Shorter than the profile of `auth-chad` where this application wants it.
-pub const LIMITS: Limits =
-    Limits { browser_idle: 60 * 60, browser_absolute: 12 * 60 * 60, device_code: 10 * 60, ..Limits::PROFILE };
+pub const LIMITS: AuthLimits =
+    AuthLimits { browser_idle: 60 * 60, browser_absolute: 12 * 60 * 60, device_code: 10 * 60, ..AuthLimits::PROFILE };
 
 #[derive(Clone, PartialEq, Eq, Debug, thiserror::Error)]
 pub enum SettingsError {
@@ -44,6 +51,7 @@ pub struct App<P: Ports> {
     pub(crate) clock: P::Clock,
     pub(crate) random: P::Random,
     pub(crate) audit: P::Audit,
+    pub(crate) entitlements: P::Entitlements,
     pub(crate) settings: Settings,
     pub(crate) config: Config,
     pub(crate) keys: Keys,
@@ -64,6 +72,8 @@ pub(crate) struct Prepared {
     pub access: Vec<AccessChange>,
     pub rotated: Vec<Id<Env>>,
     pub audit: Vec<AuditEvent>,
+    /// For each user who becomes an owner, how many projects they saw when counted.
+    pub seen: Vec<(Id<User>, usize)>,
 }
 
 impl Prepared {
@@ -94,13 +104,14 @@ impl<P: Ports> App<P> {
         clock: P::Clock,
         random: P::Random,
         audit: P::Audit,
+        entitlements: P::Entitlements,
     ) -> Result<Self, SettingsError> {
         let keys = Keys::new(master, NAMESPACE).map_err(|_| SettingsError::Keys)?;
         let origins: Vec<&str> = settings.web_origins.iter().map(AsRef::as_ref).collect();
         let config = Config::new(NAMESPACE, &settings.issuer, &settings.rp_id, &settings.rp_id, &origins)?
             .with_limits(LIMITS)
             .with_policy(Policy { key_bound: true, ..Policy::invite_only() });
-        Ok(Self { store, clock, random, audit, settings, config, keys, ticks: AtomicU64::new(0) })
+        Ok(Self { store, clock, random, audit, entitlements, settings, config, keys, ticks: AtomicU64::new(0) })
     }
 
     /// Orders the account events of one second.
@@ -172,8 +183,77 @@ impl<P: Ports> App<P> {
         let access = policy::access_changes(None, &state);
         let audit = actor.changed(self.clock.now(), state.project(), entries);
         let commit = Commit { entries, wraps, access: &access, audit: &audit, ..Commit::new(state.project(), 0) };
-        self.store.commit(Batch { projects: &[commit], ..Batch::default() }).await?;
-        Ok(state.head())
+        let mut tries = 0;
+        loop {
+            tries += 1;
+            let seen = [self.owns_one_more(user, state.project(), true).await?];
+            self.entitled(user, state.project(), &entitlements::grown(None, &state)).await?;
+            let batch = Batch { projects: &[commit], projects_seen: &seen, ..Batch::default() };
+            match self.store.commit(batch).await {
+                Err(StoreError::Conflict(Conflict::Projects)) if tries < PROJECT_TRIES => {}
+                done => return done.map(|()| state.head()).map_err(Into::into),
+            }
+        }
+    }
+
+    /// How many of these projects the user owns.
+    async fn owned(&self, user: &Id<User>, projects: &[Id<Project>]) -> Result<u32, AppError> {
+        let who = Principal::User(*user);
+        let mut owned: u32 = 0;
+        for project in projects {
+            let loaded = self.load(project, &who).await?;
+            if entitlements::is_owner(&loaded.state, user) {
+                owned = owned.saturating_add(1);
+            }
+        }
+        Ok(owned)
+    }
+
+    async fn is_admin_user(&self, user: &Id<User>) -> Result<bool, AppError> {
+        Ok(self.store.profile(user).await?.is_some_and(|p| p.admin))
+    }
+
+    /// Asks the entitlements whether `user` may own one more project: a new one (`creates`), or `project` as a new
+    /// owner. Answers the number of projects that the user sees, for the guard of the commit.
+    async fn owns_one_more(
+        &self,
+        user: &Id<User>,
+        project: &Id<Project>,
+        creates: bool,
+    ) -> Result<(Id<User>, usize), AppError> {
+        let seen = self.store.projects_for(&Principal::User(*user)).await?;
+        let owned = self.owned(user, &seen).await?;
+        let admin = self.is_admin_user(user).await?;
+        let limit = Limit::ProjectsPerAccount;
+        let ask = Ask { account: user, admin, project, limit, before: owned, after: owned.saturating_add(1), creates };
+        let refused = |r| if creates { AppError::Refused(r) } else { AppError::RefusedFor(*user, r) };
+        self.entitlements.check(&ask).await.map_err(refused)?;
+        Ok((*user, seen.len()))
+    }
+
+    /// Asks the entitlements about each number of the project that grows, as `(limit, before, after)`, for the
+    /// account of `owner`: the project's first current owner.
+    pub(crate) async fn entitled(
+        &self,
+        owner: &Id<User>,
+        project: &Id<Project>,
+        grown: &[(Limit, u32, u32)],
+    ) -> Result<(), AppError> {
+        if grown.is_empty() {
+            return Ok(());
+        }
+        let admin = self.is_admin_user(owner).await?;
+        for &(limit, before, after) in grown {
+            let ask = Ask { account: owner, admin, project, limit, before, after, creates: false };
+            self.entitlements.check(&ask).await.map_err(AppError::Refused)?;
+        }
+        Ok(())
+    }
+
+    /// The limits of this account, and its admin flag.
+    pub async fn limits(&self, user: &Id<User>) -> Result<(Limits, bool), AppError> {
+        let admin = self.is_admin_user(user).await?;
+        Ok((self.entitlements.limits(user, admin).await, admin))
     }
 
     pub async fn append_log(
@@ -203,10 +283,18 @@ impl<P: Ports> App<P> {
             return Err(AppError::Forbidden);
         }
         let change = Change { project, entries, wraps, records };
-        let prepared = self.prepare(&actor, expected_seq, change, &[]).await?;
-        let commit = prepared.commit(change);
-        self.store.commit(Batch { projects: &[commit], ..Batch::auth(auth) }).await?;
-        Ok(prepared.after.head())
+        let mut tries = 0;
+        loop {
+            tries += 1;
+            let prepared = self.prepare(&actor, expected_seq, change, &[]).await?;
+            let commit = prepared.commit(change);
+            let batch = Batch { projects: &[commit], projects_seen: &prepared.seen, ..Batch::auth(auth.clone()) };
+            match self.store.commit(batch).await {
+                Err(StoreError::Conflict(Conflict::Projects)) if tries < PROJECT_TRIES && !prepared.seen.is_empty() => {
+                }
+                done => return done.map(|()| prepared.after.head()).map_err(Into::into),
+            }
+        }
     }
 
     pub(crate) async fn prepare(
@@ -242,9 +330,16 @@ impl<P: Ports> App<P> {
             .ok_or(AppError::Forbidden)?;
         let author_keys = keys.iter().find(|k| k.fingerprint() == author_fpr).ok_or(AppError::Forbidden)?;
         policy::check_rotation_records(&after, user, author_keys, &latest, records)?;
+        let mut seen = Vec::new();
+        for owner in entitlements::new_owners(&loaded.state, &after) {
+            seen.push(self.owns_one_more(&owner, project, false).await?);
+        }
+        seen.sort_unstable_by_key(|(u, _)| *u);
+        let first = entitlements::first_owner(loaded.entries.iter().chain(entries), &after).unwrap_or(*user);
+        self.entitled(&first, project, &entitlements::grown(Some(&loaded.state), &after)).await?;
         let access = policy::access_changes(Some(&loaded.state), &after);
         let audit = actor.changed(self.clock.now(), project, entries);
-        Ok(Prepared { head, after, access, rotated, audit })
+        Ok(Prepared { head, after, access, rotated, audit, seen })
     }
 
     pub async fn write_records(

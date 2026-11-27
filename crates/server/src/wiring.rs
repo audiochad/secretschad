@@ -3,7 +3,7 @@ use std::sync::Arc;
 
 use secrets_core::ports::{Clock, UnixTime};
 use secrets_server_app::{
-    AccessOptions, AdminError, App, MemoryAuditBuffer, Ports, Random, Settings, SettingsError, Store,
+    AccessOptions, AdminError, App, Limits, MemoryAuditBuffer, Ports, Random, Settings, SettingsError, Store,
 };
 use secrets_server_http::{
     Accounts, BundleError, HttpOptions, LogField, LogFormat, LogSink, MAX_BUNDLE, RateLimits, RequestLogConfig,
@@ -155,6 +155,7 @@ impl<S: Store + Clone + 'static> Ports for Wired<S> {
     type Clock = SystemClock;
     type Random = OsRandom;
     type Audit = MemoryAuditBuffer;
+    type Entitlements = Limits;
 }
 
 /// The key of ceremonies, nonces and links: new at each start, so a restart ends the open ones.
@@ -178,7 +179,7 @@ fn app<S: Store + Clone + 'static>(
         server_version: env!("CARGO_PKG_VERSION"),
     };
     let audit = MemoryAuditBuffer::default();
-    Ok(Arc::new(App::new(settings, master, store, SystemClock, OsRandom, audit)?))
+    Ok(Arc::new(App::new(settings, master, store, SystemClock, OsRandom, audit, config.limits.limits())?))
 }
 
 /// Stores the audit rows of reads, removes old audit rows and runs the background work of the account API.

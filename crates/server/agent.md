@@ -52,7 +52,7 @@ Read the files and explain them to the person:
 
 | File | Contents |
 |---|---|
-| `server.toml` | The server configuration: `issuer`, `web_origins`, `rp_id`, `client_ip_header`, limits |
+| `server.toml` | The server configuration: `issuer`, `web_origins`, `rp_id`, `client_ip_header`, rate limits, and a commented `[limits]` block (who creates projects, maximums per account and project) |
 | `secrets-server.service` | The systemd unit with its sandbox settings |
 | `web/config.json`, `web/_headers`, `web/.well-known/secrets-server` | The per-domain files of the web app |
 | `worker/worker.js`, `worker/wrangler.jsonc` | Edge only: the Worker that filters what the server sends |
