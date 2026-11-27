@@ -6,13 +6,14 @@ pub const GUIDE: &str = include_str!("../agent.md");
 mod tests {
     use super::GUIDE;
 
-    const PLACEHOLDERS: [(&str, &str); 6] = [
+    const PLACEHOLDERS: [(&str, &str); 7] = [
         ("<deployment>", "edge"),
         ("<domain>", "secrets.example.com"),
         ("<api-domain>", "secrets-api.example.com"),
         ("<dir>", "secrets-setup"),
         ("<database>", "postgres:///secrets?host=/run/postgresql"),
         ("<listen>", "127.0.0.1:9000"),
+        ("<handle>", "alex"),
     ];
 
     fn server_commands() -> Vec<String> {
@@ -36,7 +37,7 @@ mod tests {
     #[test]
     fn every_command_in_the_guide_parses() {
         let commands = server_commands();
-        assert_eq!(commands.len(), 5);
+        assert_eq!(commands.len(), 9);
         for line in commands {
             assert!(!line.contains('<') && !line.contains('>'), "{line}");
             let args: Vec<String> = line.split_whitespace().skip(1).map(str::to_owned).collect();
@@ -46,7 +47,17 @@ mod tests {
 
     #[test]
     fn guide_has_the_rules_and_exit_codes() {
-        for text in ["setup", "--dry-run", "admin invite --admin", "SHA256SUMS", "/healthz", "| 1 |", "Never delete"] {
+        for text in [
+            "setup",
+            "--dry-run",
+            "admin invite --admin",
+            "admin disable",
+            "SHA256SUMS",
+            "/healthz",
+            "| 2 |",
+            "| 5 |",
+            "Never delete",
+        ] {
             assert!(GUIDE.contains(text), "{text}");
         }
     }

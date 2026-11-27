@@ -20,7 +20,7 @@ The key words MUST, MUST NOT, SHOULD, SHOULD NOT and MAY are used as described i
 6. [The project log](#6-the-project-log)
 7. [Identity and authentication](#7-identity-and-authentication)
 8. [Authorization](#8-authorization)
-9. [Key lifecycle: sharing, approval, removal, rotation](#9-key-lifecycle)
+9. [Key lifecycle: members, approval, removal, rotation](#9-key-lifecycle)
 10. [HTTP API](#10-http-api)
 11. [CLI](#11-cli)
 12. [Web app](#12-web-app)
@@ -46,8 +46,8 @@ server to read a secret does not belong here.
    backups, the host's root user, and any reverse proxy or CDN in front of the server see ciphertext only.
 2. **Server cannot grant access.** Adding a member or a device to a project needs a signature from a project owner. A
    malicious server cannot add itself as a reader.
-3. **Multi-user.** People have accounts, own projects, share projects with other people, and approve devices for them.
-4. **Separation of operator and owner.** The instance admin manages accounts and the instance. The admin cannot read
+3. **Multi-user.** People have accounts, own projects, add other people as members, and approve devices for them.
+4. **Separation of operator and owner.** The instance admin manages accounts and the instance from the host. The admin cannot read
    secrets, approve devices, or join projects unless an owner adds them like any other user.
 5. **Standard auth flows.** The CLI uses the OAuth 2.0 Device Authorization Grant (RFC 8628). Access tokens are
    sender-constrained with DPoP (RFC 9449). Machines get tokens with JWT bearer assertions (RFC 7523). People log in
@@ -83,11 +83,12 @@ server to read a secret does not belong here.
 |---|---|
 | **Instance** | One deployment of the server, with its own users. |
 | **User** | A person with an account on an instance. Logs in with passkeys. |
-| **Instance admin** | A flag on a user account that allows invites and instance management through the admin panel. Not a project role. |
+| **Instance admin** | A flag on a user account that allows server invites in the web app. Not a project role. Instance management is the `secrets-server admin` CLI on the host ([§13](#13-instance-admin)). |
+| **Server invite** | A single-use link that creates one account on the instance, valid 7 days. It gives no project access. |
 | **Project** | A named container of environments, owned by one or more users. |
 | **Environment** | A named set of secrets inside a project, for example `dev` or `prod`. Each environment has its own key. |
 | **Secret** | A named value (UTF-8 text) in an environment, with a version history. |
-| **Member** | A user with a role on a project: `owner`, `writer` or `reader`. |
+| **Member** | A user with a role on a project: `owner`, `writer` or `reader`. An owner adds an existing account as a member by handle. |
 | **Device** | A client keypair registered with the server. A **user device** acts as its user. A **machine device** has grants on specific environments only. |
 | **Browser session** | A short-lived, DPoP-bound session created by a passkey login in the web app. |
 | **Grant** | Permission for a machine device to `read` or `read-write` one environment. |
@@ -113,7 +114,7 @@ server to read a secret does not belong here.
 |---|---|---|
 | **Stolen database or backup** (database files or dump, backup replica in object storage, disk snapshot) | Read metadata: user handles and display names, project and environment names, secret IDs and counts, version counts, ciphertext sizes, timestamps, public keys, audit log. | Read any secret name or value, or any private key. Use any credential (tokens are stored hashed; device auth needs private keys the server never has). |
 | **Network or CDN** (TLS-terminating proxy, tunnel provider) | See the same metadata as above, in transit. Drop or delay requests. | Read secret values. Replay requests (DPoP proofs are bound to method, URL, time, token, and a server nonce). |
-| **Malicious or compromised server** (root on the host) | Everything above. Refuse service. Withhold new versions from a client that has not seen them (freeze). Serve stale data to a client with no local state. Offer a wrong public key for a user being invited (mitigated by fingerprints, see below). | Read secret values. Add a member, device or grant (needs an owner signature). Forge or alter a secret value (needs a writer signature). Roll back a client that has seen a newer state (detected by the client's cached log head and versions). |
+| **Malicious or compromised server** (root on the host) | Everything above. Refuse service. Withhold new versions from a client that has not seen them (freeze). Serve stale data to a client with no local state. Offer a wrong public key for a user being added as a member (mitigated by fingerprints, see below). | Read secret values. Add a member, device or grant (needs an owner signature). Forge or alter a secret value (needs a writer signature). Roll back a client that has seen a newer state (detected by the client's cached log head and versions). |
 | **Compromised web app hosting** (whoever can change the JS/WASM served to browsers) | Steal keys from users who log in, sign up or approve a device while the hosting is compromised. | Read anything through a user who does not open the web app in that time. Every user opens it: to sign up, and for each new device. This is why the hardened deployments keep the web app out of the API server's control; see [§4.3](#43-deployments). |
 | **Removed member or revoked device** | Keep any plaintext and keys it already had. | Read anything written after its removal (removal forces key rotation, see [§9.4](#94-removal-and-mandatory-rotation)). Authenticate. |
 | **Other users of the instance** | See user display names and identity fingerprints of users they share projects with. | See anything in projects they are not members of. |
@@ -143,41 +144,42 @@ server to read a secret does not belong here.
 ┌──────────────┐  HTTPS (DPoP)   ┌─────────────────────────┐
 │ CLI          │────────────────▶│ secrets-server          │
 │(secrets-chad)│                 │  public listener        │──▶ storage: SQLite or PostgreSQL ──▶ backups
-└──────────────┘                 │  admin listener         │
-┌──────────────┐  HTTPS (DPoP)   │                         │
-│ Web app      │────────────────▶│                         │
-│ (static WASM)│                 └─────────────────────────┘
-└──────────────┘                        ▲ admin listener: private network only
-       ▲ served by any static host      │
-       │                         ┌─────────────────┐
-     browser                     │ Admin panel     │ (server-rendered HTML, no crypto)
-                                 └─────────────────┘
+└──────────────┘                 │                         │              ▲
+┌──────────────┐  HTTPS (DPoP)   │                         │              │
+│ Web app      │────────────────▶│                         │              │
+│ (static WASM)│                 └─────────────────────────┘              │
+└──────────────┘                                                          │
+       ▲ served by any static host        ┌──────────────────────────────┐ │
+       │                                  │ secrets-server admin (CLI)   │─┘
+     browser                              │ run by the operator on host  │
+                                          └──────────────────────────────┘
 ```
 
 - **`secrets-core`** (Rust library, compiles to native and `wasm32-unknown-unknown`): all cryptography, encodings,
   project log validation, request signing. The CLI, the web app and the server use the same crate.
-- **`secrets-server`** (Rust binary): HTTP API, WebAuthn verification, OAuth endpoints, storage, admin panel. The
+- **`secrets-server`** (Rust binary): HTTP API, WebAuthn verification, OAuth endpoints, storage, and the admin CLI
+  (`secrets-server admin`, [§13](#13-instance-admin)). The
   storage backend is SQLite or PostgreSQL, chosen at build time (cargo features) and at run time (`database` URL); see
   [§14.2](#142-storage). It
   stores ciphertext, public keys and signed records, and validates signatures and rules. It never needs a private key
   of any user, device or environment, and it has no secret configuration of its own (see [§14.5](#145-server-secrets)).
 - **`secrets-chad`** (Rust binary, the CLI): login, device enrollment, read/write, export, run, owner actions.
-- **Web app** (Leptos, client-side rendered, compiled to WASM): login, projects, sharing, approvals, rotation. A static
+- **Web app** (Leptos, client-side rendered, compiled to WASM): login, projects, members, approvals, rotation, server
+  invites for admins. A static
   bundle. It runs all cryptography locally through `secrets-core`.
-- **Admin panel**: served by the server on the admin listener only. Server-rendered HTML; it holds no keys.
+- **Admin CLI**: `secrets-server admin`, run by the operator on the host against the database. The server has no admin
+  listener and no admin web page.
 
 ### 4.2 Hostnames and discovery
 
-A deployment has three origins:
+A deployment has two origins:
 
 | Origin | Serves | Example |
 |---|---|---|
 | **Web origin** | The static web app, and the discovery document | `https://secrets.example.com` |
 | **API origin** | The public listener | `https://secrets-api.example.com` |
-| **Admin origin** | The admin listener, on a private network | `https://secrets-admin.internal.example.com` |
 
-The web origin and the API origin MAY be the same: see the single-origin deployments in [§4.3](#43-deployments). The
-admin origin MUST be different from both.
+The web origin and the API origin MAY be the same: see the single-origin deployments in [§4.3](#43-deployments).
 
 **Discovery.** A client given a host `H` fetches `https://H/.well-known/secrets-server`. The document is JSON:
 
@@ -262,8 +264,7 @@ The rest of this section applies to all three:
 
 - `secrets-server` runs under systemd as its own user on a small VM. The public listener binds `127.0.0.1`; a reverse
   proxy or an outbound tunnel publishes it at the API origin.
-- The admin listener binds `127.0.0.1` on another port, and is published only on a private network (a VPN or an
-  overlay network with HTTPS).
+- The operator runs the admin CLI (`secrets-server admin`) on the host. No admin interface is published.
 - The web app is a release bundle from this repo, with the deployment's `config.json` and discovery document added
   ([§12.3](#123-runtime-configuration)). In the default deployment a static host or CDN serves it at the web origin.
 - Storage is the embedded SQLite backend, and a SQLite replication tool (for example Litestream) copies the database
@@ -859,14 +860,15 @@ A **device credential** export is `sdc1_` followed by base64url of the JCS JSON
 | Leave the project | ✓ (not the last owner) | ✓ | ✓ | — | — |
 
 - A user device has exactly its user's rights. A browser session also.
-- Sharing a project with a user requires that the user exists on the instance. Owners find users by exact handle;
+- Adding a member requires an account on the instance. Owners find users by exact handle;
   there is no user directory.
 
 ### 8.2 Instance admin
 
-The admin flag is a property of a normal user account. It gives access to the admin panel and to invites
-(see [§13](#13-instance-admin)). It gives no project rights. The admin panel has no API to read key material, envelopes
-or secret records, and the public API uses the admin flag for invites only.
+The admin flag is a property of a normal user account. In the web app it gives access to server invites
+(see [§13](#13-instance-admin)). It gives no project rights, and the public API uses the admin flag for server invites
+only. The other admin actions are the `secrets-server admin` CLI on the host, which needs access to the server's
+configuration and database.
 
 ### 8.3 Quotas (defaults, configurable per instance and per user by the admin)
 
@@ -891,9 +893,12 @@ The creator's client generates `project_id`, writes `genesis`, `env_create` for 
 `default`), and a `rotate` entry with epoch 1, and seals EK epoch 1 to the creator. The server stores all of it in one
 transaction.
 
-### 9.2 Share a project with a user
+### 9.2 Add a member
 
-1. The owner enters the user's handle. The client fetches the user's public keys and shows the fingerprint (with a
+The person needs an account on the instance first: a server invite creates one ([§13](#13-instance-admin)).
+
+1. The owner enters the user's handle. If no account has this handle, the client says so: "No account @handle on this
+   server. They need an account first." The client fetches the user's public keys and shows the fingerprint (with a
    TOFU warning if it differs from a cached one).
 2. The client appends `member_add` and seals the current EK of every environment to the new member.
 3. The server stores the entry and the wraps in one transaction.
@@ -936,7 +941,7 @@ The server enforces this: it rejects a removal entry without the matching rotati
 
 **Removals the owner cannot do at once.** Three cases have no owner client at hand:
 
-- The instance admin disables a user or deletes a machine device.
+- The instance admin disables a user (`secrets-server admin disable`, [§13](#13-instance-admin)).
 - A user revokes one of their own devices, but they are not the owner of every project the user is a member of.
 - A member leaves a project (a `member_remove` they author, with empty `rotations`).
 
@@ -988,7 +993,7 @@ key and control of the server can replace the key first, as they can sign any ot
 
 **A user who lost every passkey and the recovery key** has no old key to sign with:
 
-1. The admin starts a reset. The user signs up again through a reset invite with the same handle.
+1. The admin starts a reset (**planned**). The user signs up again through a reset invite with the same handle.
 2. Each owner of each affected project compares the new fingerprint and re-adds the user (`member_remove` with rotation,
    then `member_add` with the new fingerprint). If the user is the only owner of a project, that project is lost. The UI
    says so before the reset starts.
@@ -1071,7 +1076,7 @@ this application adds:
 | `GET/DELETE {auth}/sessions`, `DELETE {auth}/sessions/{id}` | List the sessions (with the passkey that opened each), end all, end one |
 | `GET/POST {auth}/passkeys`, `POST {auth}/passkeys/start`, `DELETE {auth}/passkeys/{id}` | Passkeys and their envelopes |
 | `GET {auth}/recovery`, `PUT {auth}/recovery/key`, `POST {auth}/recovery/key/start`, `/finish`, `POST {auth}/recovery/undo` | Recovery status, a new recovery key, recovery with it, undo ([§7.3](#73-people-passkeys-webauthn)) |
-| `GET/POST {auth}/invites`, `GET/DELETE {auth}/invites/{id}` | Invites, for users with the admin flag. `GET` with a token checks it. An invite from the API never makes an admin |
+| `GET/POST {auth}/invites`, `GET/DELETE {auth}/invites/{id}` | Server invites, for users with the admin flag. `GET` with a token checks it. An invite from the API never makes an admin |
 | `GET {auth}/events?before=` | Own account activity ([§10.3](#103-audit-log)) |
 | `GET {auth}/device/{user_code}`, `POST …/approve`, `POST …/deny` | Device approval ([§7.4](#74-cli-and-machines-device-authorization-grant-rfc-8628)) |
 | `GET {auth}/devices?kind=user`, `DELETE {auth}/devices/{id}` | Own devices; revoking a user device triggers [§9.4](#94-removal-and-mandatory-rotation) |
@@ -1083,7 +1088,7 @@ This application's account routes:
 | `GET /v1/me` | Profile and admin flag |
 | `GET /v1/me/keys` | For a device: its envelope (user device) or nothing (machine device) |
 | `POST /v1/me/identity/start`, `POST /v1/me/identity` | Replace the identity key ([§9.6](#96-account-reset)); browser session and passkey only |
-| `GET /v1/users/{handle}` | Public keys and display name, for sharing |
+| `GET /v1/users/{handle}` | Public keys and display name, to add a member. `404` when no enabled account has this handle |
 
 Projects:
 
@@ -1130,7 +1135,7 @@ written secret). It does not record the user agent: a client can send any text t
 - **Account:** `auth-chad`'s events, one row per account action, in the same transaction as the action: `signup`, `login`
   (passkey), `logout`, `step_up`, `recovered`, `recovery_key_set`, `passkey_add`, `passkey_remove`, `session_end`,
   `device_approve`, `device_deny`, `device_login` (the approved device collects its first token), `device_revoke`,
-  `invite_create`, `invite_cancel`, and this application's `identity_replace`. Approve, deny and revoke rows name the
+  `invite_create`, `invite_cancel`, `disable`, `enable` (by the admin CLI), and this application's `identity_replace`. Approve, deny and revoke rows name the
   target device (`target`, base64url). These rows belong to no project. A machine device's approval is also the
   `device_grant` row of its project, with the approver's IP address.
 - **Retention:** rows 365 days, IP addresses 30 days, by default (`[audit]` in the server config). `ip_days = 0` stores no
@@ -1142,7 +1147,8 @@ written secret). It does not record the user agent: a client can send any text t
 - The audit log is the server's statement: it is not signed, and a malicious server can change it. The project log
   ([§6](#6-the-project-log)) is the signed record of changes.
 
-The admin sees instance-level entries (logins, invites, disables) and per-project counts in the admin panel.
+The operator reads instance-level entries (logins, invites, disables) with `secrets-server admin activity`
+([§13](#13-instance-admin)).
 
 ---
 
@@ -1346,8 +1352,8 @@ first three fails. A missing `gh` is a note, because only `--github` needs it.
 |---|---|
 | `secrets-chad project create NAME[/ENV]` / `ls` / `rename` (**planned**) | Projects. |
 | `secrets-chad env create NAME` / `ls` / `rename`, `rm` (**planned**) | Environments. |
-| `secrets-chad share @handle --role owner\|writer\|reader` | Add a member ([§9.2](#92-share-a-project-with-a-user)). |
-| `secrets-chad unshare @handle [--revoke MACHINE[,M2] \| --keep-machines]` | Remove a member, with rotation. At a terminal, it shows the machines and asks which to revoke too. Otherwise it refuses if the member approved machines and neither option is given. |
+| `secrets-chad share @handle --role owner\|writer\|reader` | Add a member to the project ([§9.2](#92-add-a-member)). A handle with no account exits with `5` and says that they need an account first, and that an admin creates a server invite in the web app. |
+| `secrets-chad unshare @handle [--revoke MACHINE[,M2] \| --keep-machines]` | Remove a member from the project, with rotation. At a terminal, it shows the machines and asks which to revoke too. Otherwise it refuses if the member approved machines and neither option is given. |
 | `secrets-chad approve USER_CODE` | Prints where to approve: a device has no passkey, so it cannot approve another one. |
 | `secrets-chad generate NAME [--kind KIND] [--length N] [--encoding E] [--format F] [--url TEMPLATE] [--overwrite]` | Creates a random value or key pair and stores it without showing it ([kinds](#generated-values)). |
 | `secrets-chad request NAME… [--no-wait] [--timeout S]` | Prints a web app link where a person enters the values, and waits for them. |
@@ -1413,7 +1419,7 @@ at a third party. The CLI detects an agent by `SECRETS_AGENT` (`1` or `0`), or b
 - `run` replaces each value in the output of the command with `[NAME]`: the value, each of its lines, and its JSON and
   base64 forms, from 6 characters on, also across write boundaries. `--mask` does the same for a person. The exit code is
   the command's.
-- `share` is refused: a person compares the fingerprint.
+- `share` (add a member) is refused: a person compares the fingerprint.
 
 An agent that wants to can defeat this: it can run a program that transforms a value. It prevents accidents. The
 boundary is access: give an agent's machine a device with read access to one environment.
@@ -1461,16 +1467,17 @@ rendering, no third-party scripts, fonts or analytics.
 
 ### 12.1 Screens
 
-1. **Invite / signup** with recovery key display and confirmation.
+1. **Signup** from a server invite, with recovery key display and confirmation.
 2. **Login** with passkey; **recovery** with the recovery key.
 3. **Projects**: list, create; per project: environments, secrets (names, types, versions, reveal and copy on demand,
    edit with a type picker: a text field for `string`, an item editor for `list`, a text field validated on save for
-   `json`; history), members (share by handle, change role, remove), machine devices (grants, revoke), audit log, pending
+   `json`; history), members (**Add member** by handle, change role, remove; a handle with no account shows "No account @handle on
+   this server. They need an account first." in place, and admins get a link to the server invites), machine devices (grants, revoke), audit log, pending
    rotations, project log viewer with fingerprints.
 4. **Device approval** at `/device` ([§7.4](#74-cli-and-machines-device-authorization-grant-rfc-8628)).
 5. **Account**: passkeys (the one of this session marked), recovery key (status, a missing key, a hold after a recovery,
    replace), sessions (end one), own devices, own fingerprint, activity, account reset. For a user with the admin flag:
-   invites. A user without a recovery key, or on hold, sees it on every page.
+   **Invite people to this server** (create, list and cancel server invites). A user without a recovery key, or on hold, sees it on every page.
 
 ### 12.2 Security requirements
 
@@ -1504,38 +1511,48 @@ serves.
 
 ## 13. Instance admin
 
-### 13.1 Admin listener and panel
+The server has no admin listener and no admin web page. Instance admin has two tools:
 
-- The server serves the admin panel on a separate listener (`admin_listen`), which MUST NOT be exposed to the
-  internet. The recommended deployment binds it to `127.0.0.1` and publishes it on a private network with HTTPS.
-- The admin panel uses its own WebAuthn relying party (the admin origin's host), so admin passkeys are separate from
-  user passkeys. Admin passkeys need no PRF: the admin panel holds no keys.
-- Server-rendered HTML with `htmx`-style forms (no client-side crypto). Sessions use a `__Host-` cookie with
-  `Secure`, `HttpOnly`, `SameSite=Strict`, 1 hour idle, 8 hours absolute; every form has a CSRF token.
+- **The admin CLI** on the host: `secrets-server [--config PATH] admin …`. It reads the server's configuration and works
+  on the database directly, with the same store code as the server. Whoever can run it can read the database: it needs
+  no passkey.
+- **The web app's server invites**, for a logged-in user with the admin flag (`{auth}/invites`).
 
-### 13.2 Bootstrap
+### 13.1 Admin CLI
 
-`secrets-server admin bootstrap` (run on the host) prints a one-time link (valid 1 hour) on the admin origin to
-register the first admin passkey and link it to a user handle. It also prints a user invite link for that person.
-`secrets-server admin add-admin <handle>` does the same for another admin.
+| Command | Does |
+|---|---|
+| `admin invite [--admin]` | Creates a server invite (valid 7 days, single use) and prints the signup link `<web origin>/signup?invite=<token>`. With `--admin`, the account it creates has the admin flag. Only this command creates such invites. |
+| `admin users [--json]` | Lists every account by handle: handle, display name, created, last seen (the newest account event), admin flag, disabled, project count, and count of user devices that are not revoked. It names no project. |
+| `admin disable HANDLE [--dry-run]` | In one transaction: marks the account disabled, ends its sessions, tokens, grants and API keys, revokes its user devices and deletes their identity envelopes, and marks every environment of every project of the user `rotation_required` ([§9.4](#94-removal-and-mandatory-rotation)). Refuses to disable the last enabled admin. An account that is disabled already is not changed. |
+| `admin enable HANDLE [--dry-run]` | Clears the disabled mark: the user can log in with a passkey again. Revoked devices stay revoked; the user approves new ones. |
+| `admin activity [--limit N] [--json]` | Instance-level account events (logins, invites, disables, device approvals and revocations), newest first, default 50, at most 1,000: time, handle, action, and the IP address only when `[audit] ip_days` is not `0`. No project, environment or secret appears. |
 
-Until the admin panel exists, `secrets-server [--config PATH] admin invite [--admin]` creates an invite (valid 7 days,
-single use) and prints the signup link `<web origin>/signup?invite=<token>`. With `--admin`, the account it creates has
-the admin flag. Only this command creates such invites.
+- The commands are safe while the server runs: SQLite runs in WAL mode with a busy timeout, and PostgreSQL in
+  transactions. A change is one transaction, or nothing.
+- `--dry-run` makes every read and check, prints the plan and changes nothing, as `setup --dry-run` does.
+- A machine device does not follow the person who approved it ([§9.4](#94-removal-and-mandatory-rotation)): disabling
+  that person leaves it. An owner ends it through its project.
+- Text output is one tab-separated line per row. `--json` prints one JSON array.
+- Exit codes: `0` success, `1` failure (configuration, database, the last enabled admin), `2` usage error, `5` no account
+  with this handle.
 
-### 13.3 Admin actions
+### 13.2 Server invites in the web app
+
+The account page of a user with the admin flag has the card **Invite people to this server**: create, list and cancel
+server invites (single use, 7 days). The server stores a hash of the token, so it shows a link once. An invite from the
+API never gives the admin flag. A signup that started stops when its invite is cancelled.
+
+### 13.3 Planned admin actions
 
 | Action | Notes |
 |---|---|
-| Create, list and cancel invite links (single use, 7 days) | Also in the web app, for a logged-in user with the admin flag (`{auth}/invites`). The server stores a hash of the token, so it shows a link once. An invite from the API never gives the admin flag. A signup that started stops when its invite is cancelled. |
-| List users (handle, display name, created, last seen, project and device counts) | No project names. |
-| Disable / enable a user | Disable revokes tokens and devices at once and marks affected environments `rotation_required` ([§9.4](#94-removal-and-mandatory-rotation)). |
 | Delete a user | Only when the user is in no project, or after a 30-day disable. |
 | Start a reset invite for a user who lost all passkeys | [§9.6](#96-account-reset). |
 | Set quotas (instance defaults, per user) | |
-| View instance audit log, server version, storage backend, database size, replication status | Replication status from Litestream's metrics, if configured (SQLite only). |
+| Show server version, storage backend, database size, replication status | Replication status from Litestream's metrics, if configured (SQLite only). |
 
-The admin panel cannot approve devices, add members, read secret names, or see envelopes, wraps or records.
+No admin tool can approve devices, add members, read secret names, or see envelopes, wraps or records.
 
 ---
 
@@ -1548,7 +1565,6 @@ variables:
 
 ```toml
 public_listen = "127.0.0.1:8470"
-admin_listen  = "127.0.0.1:8471"
 database      = "sqlite:///var/lib/secrets/secrets.db"   # or "postgres:///secrets?host=/run/postgresql"
 database_password_file = ""             # PostgreSQL password auth only; see §14.5
 
@@ -1556,8 +1572,6 @@ issuer        = "https://secrets-api.example.com"   # public URL of the API; use
 web_origins   = ["https://secrets.example.com"]     # CORS and WebAuthn origins
 rp_id         = "secrets.example.com"   # default: host of the first web origin; must cover every web origin
 auth_path     = "/v1/auth"              # where the account API is; not a path of the other routes
-admin_origin  = "https://secrets-admin.internal.example.com"   # planned, with admin_listen and admin_rp_id
-admin_rp_id   = "secrets-admin.internal.example.com"
 
 client_ip_header = "X-Real-IP"          # one address, set by the proxy (not a list); omit to use the socket address
 serve_web_bundle = ""                   # a web bundle directory to serve from the public listener (server single origin, §4.3)
@@ -1582,9 +1596,6 @@ an exact path). `/dir` and `/dir/` serve `dir/index.html`. It never lists a dire
 segment that starts with `.` or `_`, an encoded character, or `..`. It refuses to start when the directory has no
 `index.html` or `_headers`, a link, a file of an unknown type, a file on an API path, or more than 64 MiB. Other
 methods and unknown paths reach the API, which answers `404`.
-
-The server refuses to start if `admin_listen` binds a non-loopback, non-private address, unless
-`allow_public_admin = true`.
 
 ### 14.2 Storage
 
@@ -1671,13 +1682,13 @@ A release binary includes both. The server refuses to start if the URL scheme na
 
 - No configuration can add other fields. Tokens, DPoP proofs, envelopes, wraps, ciphertexts, secret IDs, project or
   environment IDs, query strings and WebAuthn payloads are never logged.
-- `GET /metrics` on the admin listener only (Prometheus text format).
+- `GET /metrics` (Prometheus text format) is **planned**. The public listener will not serve it.
 
 ### 14.5 Server secrets
 
 The server needs no secret key material: tokens and device codes are stored as SHA-256 hashes, and WebAuthn and
-DPoP verification use public keys. The only sensitive files are the database (metadata) and the bootstrap links it
-prints. A deployment needs no KMS or secret store for the server.
+DPoP verification use public keys. The only sensitive files are the database (metadata) and the server invite links that
+`secrets-server admin invite` prints. A deployment needs no KMS or secret store for the server.
 
 The one exception is a PostgreSQL password. Prefer authentication without one (a Unix socket with `peer`
 authentication, or a client certificate). With password authentication, put the password in a file named by
@@ -1799,6 +1810,6 @@ test vector check, and an end-to-end test (server + CLI + headless browser for t
 | **M1 Core** | `secrets-core` with all formats, log validation, DPoP; test vectors. | Test vectors pass on native and WASM. |
 | **M2 Server** | Storage (SQLite and PostgreSQL), OAuth device grant, JWT bearer, DPoP, projects, log, secrets, audit. WebAuthn signup and login. | API integration tests pass; both storage backends pass the conformance suite. |
 | **M3 CLI** | login, init, ls/get/set/rm/history, import, export (all formats, merge), run, device enroll/export, approve, share, rotate. | End-to-end test: two users, one machine device, removal with rotation. |
-| **M4 Web app** | Signup, login, recovery, projects, sharing, approvals, rotation, account. | Headless end-to-end test passes; CSP has no violations. |
-| **M5 Admin** | Admin panel, bootstrap, invites, disable/reset, quotas, metrics. | Manual test on a staging instance. |
+| **M4 Web app** | Signup, login, recovery, projects, members, approvals, rotation, account. | Headless end-to-end test passes; CSP has no violations. |
+| **M5 Admin** | Admin CLI (invite, users, disable/enable, activity), server invites in the web app, reset, quotas, metrics. | Manual test on a staging instance. |
 | **M6 Release** | Release pipeline, install script, Homebrew tap, self-hosting guide with a sample deployment. | `v0.1.0` tagged; a staging instance runs from release artifacts with backups and a tested restore. |
