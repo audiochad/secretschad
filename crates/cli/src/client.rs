@@ -5,6 +5,7 @@ use secrets_core::id::{Device, Env, Id, Project as ProjectKind, User};
 use secrets_core::keys::PublicKeys;
 use secrets_core::log::{Access, EnvStatus, Role};
 use secrets_core::record::Writer;
+use secrets_core::value::{SecretType, TypedValue};
 
 use crate::adapters::{Net, OsEntropy, SystemClock};
 use crate::commands::say;
@@ -71,14 +72,20 @@ pub fn may_own(open: &Open, identity: &Identity) -> Result<()> {
     }
 }
 
-/// The changes of a write, by name and version.
-pub fn write_changes(existing: &[Secret], changes: &[(&str, Option<&str>)]) -> Vec<Change> {
+/// The changes of a write, by name and version, with the type when it is new or changes.
+pub fn write_changes(existing: &[Secret], changes: &[(&str, Option<TypedValue<'_>>)]) -> Vec<Change> {
     let live = |name: &str| existing.iter().find(|s| s.name.as_str() == name && s.value.is_some());
     changes
         .iter()
         .map(|(name, value)| match (live(name), value) {
-            (Some(s), Some(_)) => Change::Replace { name: (*name).into(), from: s.record.body.version },
-            (None, Some(_)) => Change::Create((*name).into()),
+            (Some(s), Some(v)) => Change::Replace {
+                name: (*name).into(),
+                from: s.record.body.version,
+                kind: (v.kind != s.kind).then_some(v.kind),
+            },
+            (None, Some(v)) => {
+                Change::Create { name: (*name).into(), kind: (v.kind != SecretType::String).then_some(v.kind) }
+            }
             (_, None) => Change::Delete((*name).into()),
         })
         .collect()
@@ -170,7 +177,7 @@ impl<'a> Client<'a> {
         open: &Open,
         env: &Id<Env>,
         existing: &[Secret],
-        changes: &[(&str, Option<&str>)],
+        changes: &[(&str, Option<TypedValue<'_>>)],
     ) -> Result<()> {
         let identity = &self.session.identity;
         may_write(open, identity, env)?;

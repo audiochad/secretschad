@@ -479,6 +479,7 @@ label.check input {
 }
 .panel > label,
 .panel > .generate,
+.panel > .list-items,
 .panel > #gen-public,
 .panel > .head,
 .panel > .rows,
@@ -504,6 +505,28 @@ label.check input {
 #gen-public {
   display: grid;
   gap: 0.5rem;
+}
+.list-items {
+  display: grid;
+  justify-items: start;
+  gap: 0.6rem;
+}
+.list-items .label {
+  font-weight: 600;
+  font-size: 0.95rem;
+}
+.list-item {
+  display: flex;
+  align-items: center;
+  gap: 0.6rem;
+  width: 100%;
+}
+.list-item input {
+  flex: 1 1 auto;
+  min-width: 0;
+}
+.list-item button {
+  flex: none;
 }
 .copyable {
   display: flex;

@@ -141,7 +141,7 @@ pub fn record(signer: &KeyPair, writer: Writer, spec: &RecordSpec<'_>) -> Record
         &signer.sig,
         ctx,
         spec.name,
-        spec.value,
+        spec.value.map(secrets_core::value::TypedValue::string),
     )
     .unwrap()
 }

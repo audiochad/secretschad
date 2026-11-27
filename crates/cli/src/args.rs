@@ -13,7 +13,7 @@ source aws:NAME.db.host. AWS names and keys become upper case. A file keeps its 
 FILE:db.host; a file key that is not a valid name is refused, and --rename FILE:KEY=NEW fixes it. In a source, a key
 outside [A-Za-z0-9_-] and an AWS name outside [A-Za-z0-9_/-] are JSON strings: aws:\"a.b\".port is the key port of the
 secret a.b. A number or a boolean keeps its JSON text. An array of strings, numbers and
-booleans is one secret with its compact JSON text. null, an empty object, and an array that holds an object, an array
+booleans is one list secret with its compact JSON text, and an object kept with --whole is one json secret. null, an empty object, and an array that holds an object, an array
 or null are refused. At most 8 levels and 1000 secrets. A refusal writes nothing.";
 
 #[derive(Parser)]
@@ -31,7 +31,7 @@ pub struct Cli {
     /// Answer yes to every question
     #[arg(long, global = true)]
     pub yes: bool,
-    /// JSON output, for ls, check, project ls, env ls and --dry-run plans
+    /// JSON output, for ls, get, check, project ls, env ls and --dry-run plans. For set: the value is JSON
     #[arg(long, global = true)]
     pub json: bool,
     /// Check everything and print the changes, without making them
@@ -127,10 +127,15 @@ pub enum Command {
     Env(EnvCommand),
     /// List secrets
     Ls,
-    /// Print one value
+    /// Print one value. With --json: {"name","type","value"}, a list or a json value as JSON
     Get { name: String },
-    /// Set one value from a prompt or stdin
-    Set { name: String },
+    /// Set one value from a prompt or stdin. With --json: a JSON value from stdin, stored as type json
+    Set {
+        name: String,
+        /// Read one item per line from stdin and store a list (a JSON array of strings)
+        #[arg(long)]
+        list: bool,
+    },
     /// Create a random value or key pair and store it, without showing it
     ///
     /// A key pair stores the private key as `NAME` and the public key as `NAME_PUBLIC`.
@@ -186,7 +191,7 @@ pub enum Command {
         /// Join the parts of a nested JSON key with SEP: one or more of A-Z, a-z, 0-9 and _ [default: __]
         #[arg(long, value_name = "SEP")]
         separator: Option<String>,
-        /// Keep the JSON object at this source path as one secret with its compact JSON text
+        /// Keep the JSON object at this source path as one json secret with its compact JSON text
         #[arg(long, value_name = "PATH")]
         whole: Vec<String>,
         /// For aws

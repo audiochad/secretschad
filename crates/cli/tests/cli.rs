@@ -753,6 +753,8 @@ fn a_dry_run_checks_everything_and_changes_nothing() {
     for (args, stdin, want) in [
         (&["set", "A"][..], "value-5", "replace A v1 -> v2\n".to_owned()),
         (&["set", "NEW"], "value-5", "create NEW\n".into()),
+        (&["set", "NEW", "--list"], "value-5", "create NEW (list)\n".into()),
+        (&["set", "A", "--list"], "value-5", "replace A v1 -> v2 (list)\n".into()),
         (&["rm", "B"], "", "delete B\n".into()),
         (&["generate", "TOKEN"], "", "create TOKEN\n".into()),
         (&["generate", "SIGNER", "--kind", "ed25519"], "", "create SIGNER\ncreate SIGNER_PUBLIC\n".into()),
@@ -774,8 +776,8 @@ fn a_dry_run_checks_everything_and_changes_nothing() {
     ] {
         assert_eq!(dry(&jane, args, stdin), want, "{args:?}");
     }
-    let json: serde_json::Value = serde_json::from_str(&dry(&jane, &["--json", "set", "A"], "value-5")).unwrap();
-    let change = serde_json::json!({ "action": "replace", "target": "A", "from": 1, "to": 2 });
+    let json: serde_json::Value = serde_json::from_str(&dry(&jane, &["--json", "set", "A"], "[\"value-5\"]")).unwrap();
+    let change = serde_json::json!({ "action": "replace", "target": "A", "from": 1, "to": 2, "type": "json" });
     assert_eq!(json, serde_json::json!({ "dry_run": true, "changes": [change] }));
     let json: serde_json::Value = serde_json::from_str(&dry(&jane, &["--json", "rotate"], "")).unwrap();
     assert_eq!(json["changes"][0], serde_json::json!({ "action": "rotate", "target": "shop/production" }));
@@ -917,7 +919,7 @@ fn import_from_aws_maps_every_value_to_a_name() {
     assert_eq!(code, 0);
     assert_eq!(
         rows[0],
-        serde_json::json!({ "source": "aws:prod/stripe-key", "name": "STRIPE_KEY", "version": null, "status": "skipped" })
+        serde_json::json!({ "source": "aws:prod/stripe-key", "name": "STRIPE_KEY", "type": "string", "version": null, "status": "skipped" })
     );
     let (code, _, all) = import(&["--from", "aws:prod/blob"], path);
     assert!(code == 2 && all.contains("aws:prod/blob") && all.contains("Nothing was written"), "{all}");
@@ -928,7 +930,7 @@ fn import_from_aws_maps_every_value_to_a_name() {
     let args = ["--from", "aws:prod/app", "--whole", "aws:prod/app.sa", "--rename", "aws:prod/app.db.port=DB_PORT"];
     let (code, out, all) = import(&args, path);
     assert_eq!(code, 0, "{all}");
-    assert_eq!(out, "aws:prod/app.db.port -> DB_PORT v1\naws:prod/app.sa -> SA v1\n");
+    assert_eq!(out, "aws:prod/app.db.port -> DB_PORT v1\naws:prod/app.sa -> SA v1 (json)\n");
     assert_eq!(w.ok(&jane, &["get", "DB_PORT"], ""), "5432");
     assert_eq!(w.ok(&jane, &["get", "SA"], ""), r#"{"type":"t","n":1.50}"#);
     assert_eq!(import(&["--from", "aws:prod/app", "--whole", "aws:prod/app.nope"], path).0, 2);
@@ -939,6 +941,55 @@ fn import_from_aws_maps_every_value_to_a_name() {
     let calls = std::fs::read_to_string(&log).unwrap();
     assert!(calls.contains("secretsmanager list-secrets --filters=Key=name,Values=prod/ --output=json"), "{calls}");
     assert!(calls.contains("--secret-id=prod/db --output=json --region=eu-west-1"), "{calls}");
+}
+
+#[cfg(unix)]
+#[test]
+fn typed_secrets_are_validated_and_read_back() {
+    let w = world("types");
+    let jane = w.device_for(1, "jane");
+    w.ok(&jane, &["project", "create", "shop/production"], "");
+    w.ok(&jane, &["init", "-e", "shop/production"], "");
+    w.ok(&jane, &["set", "HOSTS", "--list"], "a.example.com\nb \"x\"\r\n");
+    w.ok(&jane, &["set", "CONF", "--json"], "{ \"retries\": [1, 2] }\n");
+    w.ok(&jane, &["set", "PLAIN"], "[not json");
+    assert_eq!(w.ok(&jane, &["get", "HOSTS"], ""), r#"["a.example.com","b \"x\""]"#);
+    assert_eq!(w.ok(&jane, &["get", "CONF"], ""), r#"{ "retries": [1, 2] }"#);
+    let got: serde_json::Value = serde_json::from_str(&w.ok(&jane, &["get", "HOSTS", "--json"], "")).unwrap();
+    assert_eq!(got, serde_json::json!({ "name": "HOSTS", "type": "list", "value": ["a.example.com", "b \"x\""] }));
+    let got: serde_json::Value = serde_json::from_str(&w.ok(&jane, &["get", "CONF", "--json"], "")).unwrap();
+    assert_eq!(got, serde_json::json!({ "name": "CONF", "type": "json", "value": { "retries": [1, 2] } }));
+    let got: serde_json::Value = serde_json::from_str(&w.ok(&jane, &["get", "PLAIN", "--json"], "")).unwrap();
+    assert_eq!(got, serde_json::json!({ "name": "PLAIN", "type": "string", "value": "[not json" }));
+    let ls = w.ok(&jane, &["ls"], "");
+    assert!(ls.contains("CONF\tv1\t") && ls.lines().all(|l| l.starts_with("CONF") == l.ends_with("\tjson")), "{ls}");
+    let rows: serde_json::Value = serde_json::from_str(&w.ok(&jane, &["ls", "--json"], "")).unwrap();
+    let types: Vec<&str> = rows.as_array().unwrap().iter().map(|r| r["type"].as_str().unwrap()).collect();
+    assert_eq!(types, ["json", "list", "string"]);
+    let script = "printf '%s|%s' \"$HOSTS\" \"$CONF\"";
+    assert_eq!(
+        w.ok(&jane, &["run", "--", "sh", "-c", script], ""),
+        r#"["a.example.com","b \"x\""]|{ "retries": [1, 2] }"#
+    );
+    let exported: serde_json::Value = serde_json::from_str(&w.ok(&jane, &["export", "--format", "json"], "")).unwrap();
+    assert_eq!(exported["HOSTS"], r#"["a.example.com","b \"x\""]"#, "export keeps strings");
+    for (args, stdin, why) in [
+        (&["set", "X", "--json"][..], "{\"secret-value\"", "the value is not valid JSON"),
+        (&["set", "X", "--json"], &format!("{}{}", "[".repeat(33), "]".repeat(33)), "deeper than 32"),
+        (&["set", "X", "--list"], "a\n\nb", "line 2 of the list is empty"),
+        (&["set", "X", "--list", "--json"], "a", "do not go together"),
+    ] {
+        let out = w.run(&jane, args, stdin);
+        let err = String::from_utf8_lossy(&out.stderr);
+        assert!(out.status.code() == Some(2) && err.contains(why) && !err.contains("secret-value"), "{args:?}: {err}");
+    }
+    assert_eq!(w.ok(&jane, &["set", "EMPTY", "--list"], ""), "");
+    assert_eq!(w.ok(&jane, &["get", "EMPTY"], ""), "[]");
+    w.ok(&jane, &["set", "HOSTS"], "now a string");
+    assert!(w.ok(&jane, &["get", "HOSTS", "--json"], "").contains(r#""type":"string""#));
+    w.ok(&jane, &["rotate"], "");
+    let got: serde_json::Value = serde_json::from_str(&w.ok(&jane, &["get", "CONF", "--json"], "")).unwrap();
+    assert_eq!(got["type"], "json", "a rotation keeps the type");
 }
 
 #[test]
@@ -957,6 +1008,10 @@ fn import_json_unpacks_nested_objects() {
     assert!(!printed.contains("db.example.com") && !printed.contains("k-1"), "{printed}");
     let out = import(&["--whole", "in.json:sa", "--rename", "in.json:hosts=HOST_LIST"]);
     assert_eq!(out.status.code(), Some(0), "{}", String::from_utf8_lossy(&out.stderr));
+    let printed = String::from_utf8(out.stdout).unwrap();
+    assert!(printed.contains("in.json:hosts -> HOST_LIST v1 (list)\nin.json:sa -> sa v1 (json)\n"), "{printed}");
+    let got: serde_json::Value = serde_json::from_str(&w.ok(&jane, &["get", "HOST_LIST", "--json"], "")).unwrap();
+    assert_eq!(got["type"], "list");
     assert_eq!(w.ok(&jane, &["get", "db__host"], ""), "db.example.com");
     assert_eq!(w.ok(&jane, &["get", "db__port"], ""), "5432");
     assert_eq!(w.ok(&jane, &["get", "sa"], ""), r#"{"key":"k-1"}"#);
