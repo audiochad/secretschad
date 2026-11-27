@@ -178,6 +178,7 @@ mod tests {
             assert_eq!(c.database, DEFAULT_DATABASE);
             assert_eq!(c.public_listen.to_string(), DEFAULT_LISTEN);
             assert_ne!(c.client_ip_header, "");
+            assert_eq!(c.serve_web_bundle.is_empty(), deployment != Deployment::Server);
         }
     }
 }
