@@ -1570,7 +1570,7 @@ authentication, or a client certificate). With password authentication, put the 
 ### 14.7 Setup
 
 `secrets-server setup --deployment separate|edge|server --domain NAME [--api-domain NAME] --out DIR [--database URL]
-[--listen ADDR]` writes the files of a deployment ([§4.3](#43-deployments)) into `DIR` and prints the next commands:
+[--listen ADDR] [--dry-run]` writes the files of a deployment ([§4.3](#43-deployments)) into `DIR` and prints the next commands:
 
 | File | Contents |
 |---|---|
@@ -1584,6 +1584,14 @@ authentication, or a client certificate). With password authentication, put the 
 names with at least two labels. `--database` is `sqlite://` with an absolute path or `postgres://` without a password
 (default `sqlite:///var/lib/secrets/secrets.db`). `--listen` is a loopback address (default `127.0.0.1:8470`). Setup
 refuses to run when any of the files exists, and writes nothing then.
+
+With `--dry-run`, setup makes every check of a real run and writes nothing. It prints one line `write DIR/FILE` per
+file instead of the next commands, and fails with the same message and exit code as the real run.
+
+`secrets-server agent` prints the guide for a coding agent that sets up or runs a server for a person
+(`crates/server/agent.md`). It covers the choice of deployment, the steps the agent does alone, the steps it asks the
+person to do first, verification, the rules and the exit codes. The server exits with `0` on success and `1` on any
+failure, with one line on stderr.
 
 ---
 
