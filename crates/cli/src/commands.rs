@@ -1033,6 +1033,54 @@ async fn secret_command<F: Fn(&str) -> Option<String>>(ctx: &Ctx<'_, F>) -> Resu
     Ok(0)
 }
 
+/// The live secrets of a fetch, moved out without a copy.
+#[cfg(unix)]
+fn entries(list: Vec<Secret>) -> Vec<crate::serve::Entry> {
+    let mut out: Vec<crate::serve::Entry> = list
+        .into_iter()
+        .filter_map(|s| {
+            let version = s.record.body.version;
+            s.value.map(|value| crate::serve::Entry { name: s.name, kind: s.kind, version, value })
+        })
+        .collect();
+    out.sort_by(|a, b| a.name.cmp(&b.name));
+    out
+}
+
+#[cfg(unix)]
+fn serve<F: Fn(&str) -> Option<String>>(ctx: &Ctx<'_, F>, socket: &Path, ttl: u64, group: Option<&str>) -> Result<u8> {
+    use crate::sidecar;
+    if ctx.agent() {
+        return Err(agent::refuse(
+            "serve",
+            "Use `secrets-chad run -- COMMAND`. `secrets-chad docs runtime` shows a person how to set up the sidecar.",
+        ));
+    }
+    let (project, env) = (ctx.project_name()?, ctx.env_name()?);
+    ctx.credential()?;
+    let group = group.map(sidecar::group).transpose()?;
+    let (listener, uid) = sidecar::bind(socket, group.as_ref().map(|g| g.gid))?;
+    let peers = crate::serve::Peers { uid, group };
+    let mut ids: Option<(String, String)> = None;
+    let mut fetch = || {
+        crate::adapters::block_on(async {
+            let mut c = ctx.connect().await?;
+            let (p, e) = ids.as_ref().map_or((project.as_str(), env.as_str()), |(p, e)| (p.as_str(), e.as_str()));
+            let open = c.open(p).await?;
+            let found = find_env(&open, e)?;
+            let list = c.secrets(&open, &found).await?;
+            ids = Some((open.project.state.project().to_string(), found.to_string()));
+            Ok(entries(list))
+        })
+    };
+    sidecar::run(listener, socket, peers, ttl, sidecar::Since::now(), &mut fetch)
+}
+
+#[cfg(not(unix))]
+fn serve<F: Fn(&str) -> Option<String>>(_: &Ctx<'_, F>, _: &Path, _: u64, _: Option<&str>) -> Result<u8> {
+    Err(Failure::new(2, "serve needs Unix domain sockets, which this system does not have"))
+}
+
 async fn list_machines(c: &mut Client<'_>, open: &Open) -> Result<()> {
     let state = &open.project.state;
     for m in secrets_client::machines(state, &c.machines(state.project()).await?) {
@@ -1372,6 +1420,7 @@ async fn execute<F: Fn(&str) -> Option<String>>(ctx: &Ctx<'_, F>) -> Result<u8> 
         }
         Command::Doctor => return doctor(ctx).await,
         Command::Import { .. } => import(ctx, &SystemAws).await?,
+        Command::Serve { socket, ttl, group } => return serve(ctx, socket, *ttl, group.as_deref()),
         Command::Ls
         | Command::Get { .. }
         | Command::Set { .. }

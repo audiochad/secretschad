@@ -82,7 +82,7 @@ secrets-chad --dry-run rotate --all
 ```
 
 Dry-run every change before you make it. When the plan is large (many secrets, a rotation, a removed member), show it to
-the person and wait for their go. `login`, `machine create`, `request`, `run` and `docs --open` refuse `--dry-run` with exit 2.
+the person and wait for their go. `login`, `machine create`, `request`, `run`, `serve` and `docs --open` refuse `--dry-run` with exit 2.
 
 ## Use it
 
@@ -97,6 +97,10 @@ In code, read the environment variable. Do not add a library for this. Do not pr
 A `list` or `json` secret is JSON text in its variable: parse it with the language's JSON parser. `set NAME --type list`
 (one item per line) or `--type json` stores one. When a program must see a rotated value without a restart, read
 `secrets-chad docs runtime` first.
+
+Never run `secrets-chad serve` (the sidecar). It answers any local process with values, and in your shell it exits 9.
+When a program needs the sidecar, write the code that reads the socket, and give the person `secrets-chad docs sidecar`:
+they set up the service with its own machine key.
 
 ## Move from AWS Secrets Manager
 
