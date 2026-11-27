@@ -59,6 +59,37 @@ pub fn read_private(path: &Path) -> Result<Option<Zeroizing<String>>> {
     Ok(read_optional(path)?.map(Zeroizing::new))
 }
 
+/// A device credential file may be read by its group, and by nobody else; only its owner may write it.
+pub const fn device_file_mode_ok(mode: u32) -> bool {
+    mode & 0o027 == 0
+}
+
+/// The credential in the file of `SECRETS_DEVICE_FILE`.
+pub fn read_device_file(path: &Path) -> Result<Zeroizing<String>> {
+    use std::io::Read as _;
+    let shown = path.display();
+    let file = fs::File::open(path).map_err(|_| Failure::new(2, format!("cannot read SECRETS_DEVICE_FILE {shown}")))?;
+    let meta = file.metadata().map_err(|_| Failure::new(2, format!("cannot read SECRETS_DEVICE_FILE {shown}")))?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        if !device_file_mode_ok(meta.permissions().mode()) {
+            return Err(Failure::new(
+                2,
+                format!(
+                    "SECRETS_DEVICE_FILE {shown} must not be writable by its group or usable by others (chmod 600)"
+                ),
+            ));
+        }
+    }
+    let size = usize::try_from(meta.len()).unwrap_or(0).min(64 * 1024);
+    let mut text = Zeroizing::new(String::with_capacity(size + 1));
+    file.take(64 * 1024)
+        .read_to_string(&mut text)
+        .map_err(|_| Failure::new(2, format!("SECRETS_DEVICE_FILE {shown} is not UTF-8 text")))?;
+    Ok(text)
+}
+
 #[derive(Default, Serialize, Deserialize)]
 pub struct Config {
     #[serde(default)]
@@ -189,4 +220,19 @@ pub fn project_file(start: &Path) -> Result<ProjectFile> {
         }
     }
     Ok(ProjectFile::default())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_device_file_is_private_or_read_by_its_group() {
+        for mode in [0o600, 0o400, 0o640, 0o440, 0o100_600] {
+            assert!(device_file_mode_ok(mode), "{mode:o}");
+        }
+        for mode in [0o604, 0o602, 0o601, 0o660, 0o644, 0o666] {
+            assert!(!device_file_mode_ok(mode), "{mode:o}");
+        }
+    }
 }

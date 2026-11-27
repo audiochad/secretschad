@@ -9,13 +9,16 @@ RUN test -n "$VERSION" \
  && base="https://github.com/audiochad/secrets/releases/download/v$VERSION" \
  && wget -q "$base/$asset" "$base/SHA256SUMS" \
  && grep " $asset\$" SHA256SUMS | sha256sum -c - \
- && tar -xzf "$asset" secrets-chad
+ && tar -xzf "$asset" secrets-chad \
+ && mkdir -m 0700 state \
+ && mkdir -m 0750 socket
 
-FROM alpine:3.22
-COPY --from=fetch /fetch/secrets-chad /usr/local/bin/secrets-chad
-RUN install -d -o 10001 -g 10001 -m 0700 /var/lib/secrets-sidecar \
- && install -d -o 10001 -g 10001 -m 0750 /run/secrets-sidecar
+FROM scratch
+COPY --from=fetch /fetch/secrets-chad /secrets-chad
+COPY --from=fetch --chown=10001:10001 /fetch/state /var/lib/secrets-sidecar
+COPY --from=fetch --chown=10001:10001 /fetch/socket /run/secrets-sidecar
 USER 10001:10001
 ENV XDG_CONFIG_HOME=/var/lib/secrets-sidecar
+ENV SECRETS_DEVICE_FILE=/run/secrets/machine_key
 VOLUME /var/lib/secrets-sidecar /run/secrets-sidecar
-ENTRYPOINT ["/bin/sh", "-c", "export SECRETS_DEVICE=\"$(cat /run/secrets/machine_key)\" && exec secrets-chad serve --socket /run/secrets-sidecar/secrets.sock --group 10001"]
+ENTRYPOINT ["/secrets-chad", "serve", "--socket", "/run/secrets-sidecar/secrets.sock", "--group", "10001"]

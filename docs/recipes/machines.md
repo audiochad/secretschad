@@ -11,7 +11,8 @@ secrets-chad machine create worker -e shop/prod --access read-write --out worker
 secrets-chad machine create box1 --out box1.key                         # the approver chooses the environments
 ```
 
-Copy the key file to the machine (mode `0600`), and point `SECRETS_DEVICE` at its content, or keep it as the device file.
+Copy the key file to the machine (mode `0600`). Point `SECRETS_DEVICE_FILE` at the file, or give its content in
+`SECRETS_DEVICE`.
 Then, on the machine:
 
 ```sh

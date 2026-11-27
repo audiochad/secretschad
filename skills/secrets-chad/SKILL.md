@@ -132,7 +132,8 @@ secrets-chad machine create server1 --out machine.key               # anything e
 ```
 
 Ask the person before `--github`: it writes a secret to their repository. It prints the lines for the workflow. A `.key` file
-is a credential: put it where the machine reads `SECRETS_DEVICE`, and never into the repository or your context.
+is a credential: put it where the machine reads it (a `0600` file named by `SECRETS_DEVICE_FILE`, or `SECRETS_DEVICE`),
+and never into the repository or your context.
 
 ## When something fails
 
