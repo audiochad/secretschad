@@ -47,7 +47,7 @@ fn main() -> ExitCode {
         "deny" => cargo(&["deny", "check"]),
         "web" => web(rest),
         _ => Err(String::from(
-            "usage: cargo xtask <ci [--all] [--base REF] | affected [--linux-only] [--base REF] | check [--native-only] PKG... | fmt | deny | web --issuer URL --web URL [--auth-path PATH]>",
+            "usage: cargo xtask <ci [--all] [--base REF] | affected [--linux-only] [--base REF] | check [--native-only] PKG... | fmt | deny | web [--issuer URL --web URL [--auth-path PATH]]>",
         )),
     };
     match result {
@@ -65,8 +65,12 @@ fn option<'a>(args: &'a [String], name: &str) -> Result<&'a str, String> {
 }
 
 fn web(args: &[String]) -> Result<(), String> {
-    let (issuer, web) = (option(args, "--issuer")?, option(args, "--web")?);
-    let auth_path = if args.iter().any(|a| a == "--auth-path") { option(args, "--auth-path")? } else { "/v1/auth" };
+    let site = if args.is_empty() {
+        None
+    } else {
+        let auth_path = if args.iter().any(|a| a == "--auth-path") { option(args, "--auth-path")? } else { "/v1/auth" };
+        Some((option(args, "--issuer")?, option(args, "--web")?, auth_path))
+    };
     cargo(&["build", "-p", "secrets-web", "--profile", "release-wasm", "--target", WASM_TARGET])?;
     let dist = Path::new("target/web");
     std::fs::remove_dir_all(dist).ok();
@@ -79,6 +83,27 @@ fn web(args: &[String]) -> Result<(), String> {
     if !ok {
         return Err("wasm-bindgen failed (install wasm-bindgen-cli with the version in Cargo.lock)".into());
     }
+    for name in ["style.css", "icon.svg", "lock.svg", "geist-pixel.woff2", "geist-mono.woff2", "geist-license.txt"] {
+        let path = Path::new("crates/web/assets").join(name);
+        std::fs::copy(&path, dist.join(name)).map_err(|e| format!("{}: {e}", path.display()))?;
+    }
+    let index = read("crates/web/index.html")?;
+    let mut files = vec![
+        (String::from("index.html"), index.clone()),
+        (String::from("boot.js"), read("crates/web/boot.js")?),
+        (String::from("theme.js"), read("crates/web/theme.js")?),
+        (String::from("vault.js"), read("crates/web/vault.js")?),
+        (String::from("signup/index.html"), index.clone()),
+        (String::from("device/index.html"), index.clone()),
+        (String::from("recover/index.html"), index),
+    ];
+    if let Some((issuer, web, auth_path)) = site {
+        files.extend(site_files(issuer, web, auth_path));
+    }
+    write_all(dist, &files)
+}
+
+fn site_files(issuer: &str, web: &str, auth_path: &str) -> Vec<(String, String)> {
     let version = env!("CARGO_PKG_VERSION");
     let json = |v: serde_json::Value| v.to_string() + "\n";
     let config =
@@ -98,23 +123,15 @@ fn web(args: &[String]) -> Result<(), String> {
     let headers = format!(
         "/*\n  Content-Security-Policy: default-src 'none'; script-src 'self' 'wasm-unsafe-eval'; style-src 'self'; font-src 'self'; img-src 'self' data:; connect-src 'self' {issuer}; manifest-src 'self'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'\n  Strict-Transport-Security: max-age=63072000\n  X-Content-Type-Options: nosniff\n  Referrer-Policy: no-referrer\n  Cross-Origin-Opener-Policy: same-origin\n  Permissions-Policy: publickey-credentials-create=(self), publickey-credentials-get=(self), camera=(), microphone=(), geolocation=()\n  Cache-Control: public, no-cache, no-transform\n/.well-known/secrets-server\n  Content-Type: application/json\n"
     );
-    for name in ["style.css", "icon.svg", "lock.svg", "geist-pixel.woff2", "geist-mono.woff2", "geist-license.txt"] {
-        let path = Path::new("crates/web/assets").join(name);
-        std::fs::copy(&path, dist.join(name)).map_err(|e| format!("{}: {e}", path.display()))?;
-    }
-    let index = read("crates/web/index.html")?;
-    for (name, text) in [
-        ("index.html", &index),
-        ("boot.js", &read("crates/web/boot.js")?),
-        ("theme.js", &read("crates/web/theme.js")?),
-        ("vault.js", &read("crates/web/vault.js")?),
-        ("config.json", &config),
-        ("_headers", &headers),
-        (".well-known/secrets-server", &discovery),
-        ("signup/index.html", &index),
-        ("device/index.html", &index),
-        ("recover/index.html", &index),
-    ] {
+    vec![
+        (String::from("config.json"), config),
+        (String::from("_headers"), headers),
+        (String::from(".well-known/secrets-server"), discovery),
+    ]
+}
+
+fn write_all(dist: &Path, files: &[(String, String)]) -> Result<(), String> {
+    for (name, text) in files {
         let path = dist.join(name);
         let dir = path.parent().ok_or("bad path")?;
         std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;

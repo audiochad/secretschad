@@ -66,6 +66,10 @@ jobs:
             cargo $build --locked --release -p secrets-cli --target "$t"
             cp LICENSE "target/$t/release/"
             tar -czf "dist/secrets-chad-$t.tar.gz" -C "target/$t/release" secrets-chad LICENSE
+            if [ "$RUNNER_OS" = Linux ]; then
+              cargo $build --locked --release -p secrets-server --target "$t"
+              tar -czf "dist/secrets-server-$t.tar.gz" -C "target/$t/release" secrets-server LICENSE
+            fi
           done
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
@@ -73,8 +77,47 @@ jobs:
           path: dist/
           if-no-files-found: error
 
+  web:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        with:
+          persist-credentials: false
+      # auth-chad is private for now: a read-only deploy key. Remove this step and the secret when it is public.
+      - env:
+          KEY: ${{ secrets.AUTH_CHAD_READ }}
+        run: |
+          [ -n "$KEY" ] || exit 0
+          ssh-agent -a "$RUNNER_TEMP/agent.sock" > /dev/null
+          export SSH_AUTH_SOCK="$RUNNER_TEMP/agent.sock"
+          printf '%s\n' "$KEY" | ssh-add -q -
+          printf '%s\n' "$GITHUB_HOST_KEY" > "$RUNNER_TEMP/known_hosts"
+          echo "SSH_AUTH_SOCK=$SSH_AUTH_SOCK" >> "$GITHUB_ENV"
+          git config --global core.sshCommand "ssh -o UserKnownHostsFile=$RUNNER_TEMP/known_hosts"
+          git config --global url."ssh://git@github.com/audiochad/auth-chad".insteadOf \
+            "https://github.com/audiochad/auth-chad"
+      - name: Tools
+        run: |
+          rustup toolchain install "$RUST_TOOLCHAIN" --profile minimal --no-self-update
+          rustup target add --toolchain "$RUST_TOOLCHAIN" wasm32-unknown-unknown
+          version=$(sed -n '/^name = "wasm-bindgen"$/{n;s/^version = "\(.*\)"$/\1/p}' Cargo.lock)
+          cargo install --locked wasm-bindgen-cli --version "$version"
+      # One generic bundle: the page reads /config.json at run time, and `secrets-server setup` writes it.
+      - name: Build
+        run: |
+          export RUSTFLAGS="--remap-path-prefix=$HOME/.cargo=/cargo --remap-path-prefix=$PWD=/src"
+          cargo xtask web
+          test ! -e target/web/config.json
+          mkdir dist
+          tar -czf dist/secrets-web.tar.gz -C target/web .
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: web
+          path: dist/
+          if-no-files-found: error
+
   publish:
-    needs: build
+    needs: [build, web]
     runs-on: ubuntu-24.04
     permissions:
       contents: write
@@ -88,7 +131,7 @@ jobs:
           TAG: ${{ github.ref_name }}
         run: |
           cd dist
-          test "$(ls | wc -l)" = 4
+          test "$(ls | wc -l)" = 7
           sha256sum ./*.tar.gz | sed 's# \./# #' > SHA256SUMS
           pre=
           case "$TAG" in *-*) pre=--prerelease ;; esac

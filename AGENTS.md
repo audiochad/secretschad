@@ -66,7 +66,7 @@ transport and database details; keep adapters free of rules.
 
 ## Web bundle
 
-`cargo xtask web --issuer URL --web URL [--auth-path PATH]` writes `target/web` (needs `wasm-bindgen-cli` with the version in `Cargo.lock`).
+`cargo xtask web [--issuer URL --web URL [--auth-path PATH]]` writes `target/web` (without the options: the generic bundle of a release) (needs `wasm-bindgen-cli` with the version in `Cargo.lock`).
 `node crates/web/e2e/run.mjs` tests it in headless Chromium with a virtual passkey, the real server and the real CLI. It is
 not in CI yet.
 
