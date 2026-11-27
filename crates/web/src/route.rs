@@ -37,6 +37,30 @@ impl Tab {
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Screen {
+    Projects,
+    Project(Id<Project>),
+    Account,
+}
+
+impl Route {
+    pub const fn screen(self) -> Screen {
+        match self {
+            Self::Projects => Screen::Projects,
+            Self::Project(id, _) => Screen::Project(id),
+            Self::Account => Screen::Account,
+        }
+    }
+
+    pub const fn tab(self) -> Tab {
+        match self {
+            Self::Project(_, tab) => tab,
+            Self::Projects | Self::Account => Tab::Secrets,
+        }
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
 pub enum Route {
     Projects,
     Project(Id<Project>, Tab),

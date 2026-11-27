@@ -185,7 +185,9 @@ async function screens(page) {
   for (const m of ["shared-ci", "janes-server"]) { await page.confirm((await page.mark("#machines", m)) + ".revoke-machine"); await until(m + " revoked", () => page.js(`!document.querySelector("#machines").textContent.includes(${JSON.stringify(m)})`)); }
   assert.ok((await page.text("main")).includes("No machine can read this project")); assert.ok((await page.text(".copyable")).includes("machine create my-server --host " + WEB));
   await page.go(WEB + "/"); await page.enter(); await page.js(`[...document.querySelectorAll(".tile")].find((t) => t.textContent.includes("shop")).click()`); await page.has("#secrets li");
+  await page.js(`window.__title = document.querySelector("#project-title")`);
   await page.go(`${WEB}/${(await page.js("location.hash")).replace(/secrets$/, "machines")}`); await page.mark("#machines", "production");
+  assert.ok(await page.js(`window.__title === document.querySelector("#project-title") && window.__title.isConnected && window.__title.textContent.length > 0`), "the title stays when the tab changes");
   console.log("project screens ok");
 
   await page.go(WEB + "/#/account"); await page.enter(); await page.click("#new-recovery"); recoveryKey = ((await page.has("#recovery"), await page.js(`document.querySelector("#recovery").dataset.key`)));
