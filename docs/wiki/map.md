@@ -69,7 +69,7 @@ flowchart TB
 | `secrets-store-postgres` | server | `Store` on PostgreSQL (`tokio-postgres`) |
 | `secrets-store-tests` | test | The `Store` conformance suite (`conformance!`), the in-memory `MemStore`, shared fixtures |
 | `secrets-server` | server | The composition root: configuration, backend choice, real clock and randomness, the SMTP transport (`lettre`), listeners, shutdown, `setup` |
-| `secrets-deploy` | server | The files of a deployment: the web bundle's per-domain files, `server.toml`, the systemd unit, the edge Worker, the Caddyfile. No I/O |
+| `secrets-deploy` | server | The files of a deployment: the web bundle's per-domain files, `server.toml`, the systemd unit, the edge Worker, the Caddyfile, the brand files and the logo check. No I/O |
 | `secrets-test-vectors` | test | Generates and checks `docs/test-vectors/` |
 | `xtask` | tool | CI checks for changed crates, the web bundle, release packaging |
 
@@ -92,6 +92,7 @@ flowchart TB
 | A rule the server enforces | `crates/server-app/src/policy.rs` or `app.rs` |
 | A table or column | Both stores (`crates/store-sqlite/src/schema.sql`, `crates/store-postgres/src`: the schema, a step from the previous version, and a test on a database of that version) and the conformance suite |
 | A mail or its words | `crates/server-app/mail/` (templates), `crates/server-app/src/mail.rs`, and [spec §14.8](../spec.md#148-mail) |
+| The brand of a deployment | `crates/core/src/brand.rs` (rules), `crates/api/src/brand.rs` (`config.json`), `crates/web/src/brand.rs`, `crates/deploy/src/brand.rs` (setup), `[brand]` in `crates/server/src/config.rs`, and [spec §12.4](../spec.md#124-branding) |
 | A route | `crates/server-http/src/routes.rs`, the types in `crates/api`, and [spec §10](../spec.md#10-http-api) |
 | Signup, device approval or revocation rules | The hooks in `crates/server-http/src/auth.rs` |
 | A CLI command | `crates/cli/src/args.rs` and `commands.rs`, and [spec §11](../spec.md#11-cli) |

@@ -1649,6 +1649,67 @@ generic bundle before it publishes it. `secrets-server setup` ([§14.7](#147-set
 --web URL [--auth-path PATH]` write these files with the same code. Each release publishes the bundle as a `.tar.gz` with its SHA-256, so a deployment can prove which code it
 serves.
 
+`config.json` can also hold a `brand` object ([§12.4](#124-branding)). The page reads the other fields as before.
+
+### 12.4 Branding
+
+A deployment can show its own product name, logo and colors in the web app and in the mails. Without any of the
+settings below, both show secretschad.
+
+**Web app.** The `brand` object of `config.json` has four optional fields:
+
+```json
+{ "brand": { "name": "Example Vault", "dot": false, "logo": "/brand/logo.svg", "css": true } }
+```
+
+| Field | Meaning | Rule |
+|---|---|---|
+| `name` | The product name in the `<title>` and the header wordmark | 1 to 40 characters, no control character, no `<` or `>`, no space at either end |
+| `dot` | Whether the wordmark ends with the accent dot | Boolean, default `true` |
+| `logo` | A path of the web app that replaces the key icon in the header | `/` and then letters, digits, `-`, `_`, `.` and `/`, ending in `.svg` or `.png`; no `.` or `..` segment |
+| `css` | Whether the page loads `/brand.css` after `style.css` | Boolean, default `false` |
+
+An unknown field, or a field that breaks its rule, makes the page ignore the whole `brand` object. Without `css`, the
+page requests no `/brand.css`, and without `logo`, no logo, so a deployment without brand files causes no failed
+request. The page fetches `config.json` once for the brand and shows no wordmark until it has it.
+
+`/brand.css` overrides color tokens of `style.css` on `:root`. The tokens are `--ink`, `--cream`, `--lime`,
+`--coral`, `--blue`, `--page`, `--card`, `--field`, `--text`, `--soft`, `--line`, `--edge`, `--dash` and `--dot`.
+`--lime` is the accent: the primary buttons, the code boxes and the dot in the dark theme. `--dot` is the dot in the
+light theme. The dark theme sets `--page`, `--card`, `--field`, `--text`, `--soft`, `--line`, `--edge` and `--dash`
+again with more specific selectors, so a `brand.css` that changes them for the dark theme repeats those selectors.
+`brand.css` changes only these tokens; other rules are not supported and can break with any release.
+
+The CSP stays the same: `img-src 'self' data:` and `style-src 'self'` allow only files of the web app's origin, so the
+logo and `brand.css` are files of the bundle. An `<img>` element shows the logo: the browser runs no script and loads
+no other resource in an SVG image.
+
+**Mails.** The optional `[brand]` section of `server.toml` ([§14.1](#141-configuration)) sets the product name, the dot
+and the colors of the mail templates ([§14.8](#148-mail)):
+
+```toml
+[brand]
+name  = "Example Vault"   # same rule as the web app's name; default "secretschad"
+dot   = false             # default true
+ink   = "#1a1917"         # text, borders and shadows
+cream = "#f9f3e5"         # the card and the text of the button
+page  = "#ede5d8"         # the background
+soft  = "#5c584e"         # secondary text
+dash  = "#b5ac99"         # the dashed rule
+lime  = "#d5f33d"         # the box of a mailed code
+coral = "#fd7450"
+blue  = "#3855cb"         # the dot and the button
+```
+
+Each color is `#rrggbb` and nothing else. An unknown key, a bad color or a bad name stops the server at startup with
+one line on stderr. The wordmark of a mail is text: a mail has no logo image, because mail clients block remote images
+and the server attaches none. Every value is HTML-escaped as before.
+
+**Security.** The brand files (`config.json`, `brand.css`, the logo) are files of the web bundle. In the two hardened
+deployments ([§4.3](#43-deployments)) root on the server machine therefore cannot change the brand, as it cannot change
+the rest of the page. A brand must not make the page look like another service; that is the operator's
+responsibility.
+
 ---
 
 ## 13. Instance admin
@@ -1746,6 +1807,10 @@ machines_per_project = 0                # machine devices with a grant in the pr
 enabled = false
 format  = "json"                        # "json" or "logfmt"
 fields  = ["time", "method", "route", "status", "duration_ms", "actor"]
+
+[brand]                                 # optional: the product name and colors of the mails. See §12.4
+name = "secretschad"
+dot  = true
 
 [mail]                                  # optional; without it, the server sends nothing. See §14.8
 host          = "smtp.example.com"
@@ -1897,7 +1962,7 @@ credentials: some providers use an access key as the user name.
 ### 14.7 Setup
 
 `secrets-server setup --deployment separate|edge|server --domain NAME [--api-domain NAME] --out DIR [--database URL]
-[--listen ADDR] [--dry-run]` writes the files of a deployment ([§4.3](#43-deployments)) into `DIR` and prints the next commands:
+[--listen ADDR] [--brand-name NAME] [--logo FILE] [--accent #RRGGBB] [--dry-run]` writes the files of a deployment ([§4.3](#43-deployments)) into `DIR` and prints the next commands:
 
 | File | Contents |
 |---|---|
@@ -1906,11 +1971,22 @@ credentials: some providers use an access key as the user name.
 | `web/config.json`, `web/_headers`, `web/.well-known/secrets-server` | The per-domain files of [§12.3](#123-runtime-configuration) |
 | `worker/worker.js`, `worker/wrangler.jsonc` | `edge` only: a Worker that applies the edge proxy rules, on the route `<domain>/*` with `run_worker_first` for `/v1/*`, `/oauth/*` and `/.well-known/*`, and no `workers.dev` or preview origin |
 | `Caddyfile` | `server` only: a site for `<domain>` that sets `X-Real-IP` and passes every path to the server |
+| `web/brand.css` | `--accent` only: `:root { --lime: <accent>; }` |
+| `web/brand/logo.svg` or `web/brand/logo.png` | `--logo` only: a copy of the file |
 
 `--api-domain` is required for `separate`, refused otherwise, and differs from `--domain`. Both are lower-case DNS
 names with at least two labels. `--database` is `sqlite://` with an absolute path or `postgres://` without a password
 (default `sqlite:///var/lib/secrets/secrets.db`). `--listen` is a loopback address (default `127.0.0.1:8470`). Setup
 refuses to run when any of the files exists, and writes nothing then.
+
+The brand options ([§12.4](#124-branding)) write the web app's `brand` object and the `[brand]` section together.
+`--brand-name` sets `brand.name` in `config.json` and `name` in `[brand]`. `--accent` (`#rrggbb`) writes
+`web/brand.css` with the accent as `--lime`, sets `brand.css` in `config.json` and `lime` in `[brand]`. `--logo` copies
+a `.svg` or `.png` file of at most 100 KiB to `web/brand/` and sets `brand.logo`. A PNG file must start with the PNG
+signature. An SVG file must be UTF-8 with an `<svg` element and must not contain `<script`, an `on…=` attribute, an
+`href` or `url(` that does not start with `#`, `<!DOCTYPE`, `<!ENTITY`, `<foreignObject`, `<iframe`, `<embed`,
+`<object`, `<?xml-stylesheet`, `@import`, `javascript:`, `data:` or a numeric character reference. Setup refuses such a
+file and never changes it. Without brand options, `server.toml` has a commented `[brand]` example.
 
 With `--dry-run`, setup makes every check of a real run and writes nothing. It prints one line `write DIR/FILE` per
 file instead of the next commands, and fails with the same message and exit code as the real run.

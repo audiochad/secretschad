@@ -1,7 +1,7 @@
 # Operation
 
-> **Summary:** how to deploy and run a secretschad server: the two origins, the three deployments, configuration, instance admin, storage and backups, limits, logging, hardening, and the capacity of one process.\
-> **Key terms:** web origin, API origin, edge proxy, instance admin, admin CLI, server invite, mail, notice, discovery, setup, dry run, server agent guide, server.toml, serve_web_bundle, SQLite, PostgreSQL, backup, request log, one process per database.\
+> **Summary:** how to deploy and run a secretschad server: the two origins, the three deployments, configuration, instance admin, mail, branding, storage and backups, limits, logging, hardening, and the capacity of one process.\
+> **Key terms:** web origin, API origin, edge proxy, instance admin, admin CLI, server invite, mail, notice, discovery, setup, dry run, server agent guide, server.toml, serve_web_bundle, brand, brand.css, SQLite, PostgreSQL, backup, request log, one process per database.\
 > **Related:** [Self-host recipe](../recipes/self-host.md) · [Data](data.md) · [Spec §14](../spec.md#14-server-operation)
 
 A secretschad deployment is one `secrets-server` process, one database (SQLite or PostgreSQL), and a static web app. The
@@ -177,6 +177,18 @@ link.
 - Mails wait in the outbox of the account API and are sent within seconds of the change; a failed send is tried again
   each minute, five times. Check the settings with `admin mail-test you@example.com`.
 - The templates are in `crates/server-app/mail/`: a text part and an HTML part with the secretschad look, no images.
+  `[brand]` changes the product name, the dot and the colors ([Branding](#branding)).
+
+## Branding
+
+A deployment can show its own product name, logo and colors. The web app reads a `brand` object in `config.json`
+(`name`, `dot`, `logo`, `css`) and, with `css`, a `brand.css` that overrides the color tokens of `style.css`. The mails
+read `[brand]` in `server.toml`: `name`, `dot` and the colors `ink`, `cream`, `page`, `soft`, `dash`, `lime`, `coral`
+and `blue`, each `#rrggbb`. A mail has a text wordmark and no logo. `secrets-server setup --brand-name NAME --logo FILE
+--accent '#rrggbb'` writes both sides together and checks the logo. The brand files are part of the web bundle, so in
+the hardened deployments the server cannot change them. A brand must not make the page look like another service;
+that is the operator's responsibility. The [branding recipe](../recipes/branding.md) has the steps, and
+[spec §12.4](../spec.md#124-branding) the rules.
 
 ## Storage and backups
 

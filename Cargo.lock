@@ -2647,6 +2647,7 @@ name = "secrets-deploy"
 version = "0.1.0-alpha.2"
 dependencies = [
  "secrets-api",
+ "secrets-core",
  "serde_json",
  "thiserror 2.0.21",
 ]

@@ -168,7 +168,7 @@ The full contract of each hook is on auth-chad's [interfaces page](https://githu
 |---|---|
 | `Fail` | Turns an application failure into the `{"error": code}` answer of a route |
 | `LogSink` | Receives the optional request log, one line per request; `NoLog` discards it |
-| `Disk` | The files `secrets-server setup` writes: it checks that none exists, then creates each one new, or with `--dry-run` lists them; `StdDisk` in the binary, a map in tests |
+| `Disk` | The files `secrets-server setup` writes: it reads the `--logo` file (at most a given size), checks that no output file exists, then creates each one new, or with `--dry-run` lists them; `StdDisk` in the binary, a map in tests |
 
 ## Shared traits in `secrets-core`
 

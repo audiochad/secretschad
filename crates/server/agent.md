@@ -46,7 +46,8 @@ one `write <dir>/<file>` line per file. Then run it without `--dry-run`. Setup n
 ```
 
 `--database` is `sqlite://` with an absolute path or `postgres://` without a password (default
-`sqlite:///var/lib/secrets/secrets.db`). `--listen` is a loopback address (default `127.0.0.1:8470`).
+`sqlite:///var/lib/secrets/secrets.db`). `--listen` is a loopback address (default `127.0.0.1:8470`). For the person's
+own name, logo and accent, add `--brand-name`, `--logo` and `--accent` (see `docs/recipes/branding.md`).
 
 Read the files and explain them to the person:
 

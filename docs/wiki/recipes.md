@@ -1,7 +1,7 @@
 # Recipes
 
 > **Summary:** one short page per task, from a first login to CI, machines, coding agents and your own server.\
-> **Key terms:** recipe, login, host, project, machine device, SECRETS_DEVICE, run time, sidecar, type, GitHub Action, agent, self-host, migration.\
+> **Key terms:** recipe, login, host, project, machine device, SECRETS_DEVICE, run time, sidecar, type, GitHub Action, agent, self-host, branding, migration.\
 > **Related:** [Flows](flows.md) · [Operation](operation.md) · [agent skill](../../skills/secrets-chad/SKILL.md)
 
 Each recipe shows the commands for one task. Find the task in the table, copy the commands, and adapt the names. The
@@ -19,6 +19,7 @@ Each recipe shows the commands for one task. Find the task in the table, copy th
 | A GitHub Actions workflow with secrets | [github-actions](../recipes/github-actions.md) |
 | A coding agent that uses secrets without seeing them | [agents](../recipes/agents.md) |
 | Your own server | [self-host](../recipes/self-host.md) |
+| Your own product name, logo and colors on your server | [branding](../recipes/branding.md) |
 | Secrets that are in AWS Secrets Manager now | [migrate](../recipes/migrate.md) |
 
 ## Common commands

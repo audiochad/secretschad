@@ -18,7 +18,8 @@ const USAGE: &str = "usage: secrets-server [--config PATH] | agent | --version
        secrets-server [--config PATH] admin set-email EMAIL|HANDLE NEW_EMAIL
        secrets-server [--config PATH] admin mail-test EMAIL
        secrets-server [--config PATH] admin activity [--limit N] [--json]
-       secrets-server setup --deployment separate|edge|server --domain NAME [--api-domain NAME] --out DIR [--database URL] [--listen ADDR] [--dry-run]";
+       secrets-server setup --deployment separate|edge|server --domain NAME [--api-domain NAME] --out DIR [--database URL] [--listen ADDR]
+         [--brand-name NAME] [--logo FILE] [--accent #RRGGBB] [--dry-run]";
 
 const USAGE_ERROR: u8 = 2;
 

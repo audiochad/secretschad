@@ -20,7 +20,7 @@ use crate::app::App;
 use crate::auth::{Caller, from_user, user_id};
 use crate::email::{self, Address};
 use crate::error::AppError;
-use crate::mail::{self, Brand, Mail, Notice, Sender};
+use crate::mail::{self, Mail, Notice, Sender};
 use crate::ports::{AuthStore, Batch, Conflict, MailTransport, Ports, ProfileStore, ProjectStore};
 
 /// How long a mailed code works.
@@ -124,7 +124,7 @@ fn taken_by_other(found: Option<&Stored<Account>>, user: UserId) -> bool {
 
 impl<P: Ports> App<P> {
     pub(crate) fn sender(&self) -> Sender<'_> {
-        Sender { origin: &self.settings.web_app, brand: &Brand::SECRETSCHAD }
+        Sender { origin: &self.settings.web_app, brand: &self.settings.brand }
     }
 
     /// The account with this lookup key.

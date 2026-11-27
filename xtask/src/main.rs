@@ -103,7 +103,10 @@ fn web(args: &[String]) -> Result<(), String> {
     ];
     if let Some((issuer, web, auth_path)) = site {
         let site = secrets_deploy::Site { issuer, web, auth_path };
-        files.extend(secrets_deploy::web_files(&site).map(|(name, text)| (String::from(name), text)));
+        files.extend(
+            secrets_deploy::web_files(&site, &secrets_deploy::WebBrand::default())
+                .map(|(name, text)| (String::from(name), text)),
+        );
     }
     write_all(dist, &files)
 }

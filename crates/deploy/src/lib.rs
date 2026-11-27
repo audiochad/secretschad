@@ -1,8 +1,11 @@
 //! What a deployment adds to the generic web bundle, and the files `secrets-server setup` writes. No I/O.
 #![forbid(unsafe_code)]
 
+mod brand;
 mod setup;
 
+pub use brand::{BrandError, BrandOptions, LOGO_MAX, Logo, svg_ok};
+pub use secrets_api::WebBrand;
 pub use setup::{
     BINARY_PATH, CONFIG_PATH, DEFAULT_DATABASE, DEFAULT_LISTEN, Deployment, Options, Setup, SetupError, WORKER, setup,
 };
@@ -41,9 +44,14 @@ fn page_headers(issuer: &str) -> [(&'static str, String); 7] {
 }
 
 /// `config.json`, `_headers` and `.well-known/secrets-server`: the files that make the generic bundle one site's.
-pub fn web_files(site: &Site<'_>) -> [(&'static str, String); 3] {
+/// `config.json` has a `brand` object when `brand` sets a field.
+pub fn web_files(site: &Site<'_>, brand: &WebBrand<'_>) -> [(&'static str, String); 3] {
     let Site { issuer, web, auth_path } = *site;
-    let config = serde_json::json!({ "api_base": format!("{issuer}/v1"), "auth_path": auth_path, "issuer": issuer });
+    let mut config =
+        serde_json::json!({ "api_base": format!("{issuer}/v1"), "auth_path": auth_path, "issuer": issuer });
+    if let (false, Some(fields), Ok(value)) = (brand.is_empty(), config.as_object_mut(), serde_json::to_value(brand)) {
+        fields.insert("brand".into(), value);
+    }
     let discovery = serde_json::json!({
         "issuer": issuer,
         "api_base": format!("{issuer}/v1"),
@@ -75,7 +83,7 @@ mod tests {
 
     #[test]
     fn config_names_the_api() {
-        let [(name, config), ..] = web_files(&SITE);
+        let [(name, config), ..] = web_files(&SITE, &WebBrand::default());
         assert_eq!(name, "config.json");
         assert_eq!(
             config,
@@ -84,8 +92,17 @@ mod tests {
     }
 
     #[test]
+    fn config_has_the_brand_it_is_given() {
+        let brand = WebBrand { name: Some("Example Vault".into()), css: true, ..WebBrand::default() };
+        let [(_, config), ..] = web_files(&SITE, &brand);
+        assert!(config.contains(",\"brand\":{\"css\":true,\"name\":\"Example Vault\"},"), "{config}");
+        let read: secrets_api::WebBrandConfig<'_> = serde_json::from_str(&config).unwrap();
+        assert_eq!(read.valid(), Some(brand));
+    }
+
+    #[test]
     fn discovery_is_the_wire_type() {
-        let [.., (name, text)] = web_files(&SITE);
+        let [.., (name, text)] = web_files(&SITE, &WebBrand::default());
         assert_eq!(name, ".well-known/secrets-server");
         let doc: secrets_api::Discovery<'_> = serde_json::from_str(&text).unwrap();
         assert_eq!(doc.issuer, SITE.issuer);
@@ -97,7 +114,7 @@ mod tests {
 
     #[test]
     fn headers_allow_only_the_api() {
-        let [_, (name, headers), _] = web_files(&SITE);
+        let [_, (name, headers), _] = web_files(&SITE, &WebBrand::default());
         assert_eq!(name, "_headers");
         assert!(headers.starts_with("/*\n  Content-Security-Policy: default-src 'none'; "));
         assert!(headers.contains("connect-src 'self' https://secrets-api.example.com;"));

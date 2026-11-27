@@ -1,7 +1,9 @@
+use std::borrow::Cow;
 use std::net::SocketAddr;
 use std::path::PathBuf;
 
-use secrets_server_app::{CreateProjects, Limits};
+use secrets_core::brand::{self, Color};
+use secrets_server_app::{Brand, Colors, CreateProjects, Limits};
 use serde::Deserialize;
 
 pub const DEFAULT_PATH: &str = "/etc/secrets/server.toml";
@@ -39,6 +41,53 @@ pub struct Config {
     pub mail: Option<Mail>,
     #[serde(default)]
     pub limits: LimitsConfig,
+    /// The product name and the colors of the mails. Without it, the mails are secretschad's.
+    #[serde(default)]
+    pub brand: BrandConfig,
+}
+
+/// `[brand]`: every key is optional, and replaces the value of secretschad's brand.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct BrandConfig {
+    pub name: Option<String>,
+    pub dot: Option<bool>,
+    pub ink: Option<String>,
+    pub cream: Option<String>,
+    pub page: Option<String>,
+    pub soft: Option<String>,
+    pub dash: Option<String>,
+    pub lime: Option<String>,
+    pub coral: Option<String>,
+    pub blue: Option<String>,
+}
+
+impl BrandConfig {
+    /// The brand of the mails, or why it is not valid.
+    pub fn brand(&self) -> Result<Brand, ConfigError> {
+        let base = Brand::SECRETSCHAD;
+        let name = match &self.name {
+            Some(name) if brand::name_ok(name) => Cow::Owned(name.clone()),
+            Some(_) => return Err(ConfigError::BrandName),
+            None => base.name,
+        };
+        let color = |value: &Option<String>, default: Color| match value {
+            Some(text) => Color::parse(text).ok_or(ConfigError::BrandColor),
+            None => Ok(default),
+        };
+        let d = base.colors;
+        let colors = Colors {
+            ink: color(&self.ink, d.ink)?,
+            cream: color(&self.cream, d.cream)?,
+            page: color(&self.page, d.page)?,
+            soft: color(&self.soft, d.soft)?,
+            dash: color(&self.dash, d.dash)?,
+            lime: color(&self.lime, d.lime)?,
+            coral: color(&self.coral, d.coral)?,
+            blue: color(&self.blue, d.blue)?,
+        };
+        Ok(Brand { name, dot: self.dot.unwrap_or(base.dot), colors })
+    }
 }
 
 /// How the connection to the SMTP server is encrypted. Plaintext is refused.
@@ -280,6 +329,12 @@ pub enum ConfigError {
         "[mail] needs host, from (\"name <address>\" or an address), absolute username_file and password_file or neither, a valid reply_to, tls = \"implicit\" or \"starttls\", and notices from device, recovery, disabled, member"
     )]
     Mail,
+    #[error(
+        "brand.name must be 1 to 40 characters, without control characters, '<' or '>', and without spaces at either end"
+    )]
+    BrandName,
+    #[error("the colors of [brand] must be #rrggbb, such as #d5f33d")]
+    BrandColor,
     #[error("this build has no {0} support")]
     NotBuilt(&'static str),
 }
@@ -356,6 +411,7 @@ pub fn load(text: &str, env: impl Fn(&str) -> Option<String>) -> Result<Config, 
     if let Some(mail) = &config.mail {
         mail.check()?;
     }
+    config.brand.brand()?;
     Ok(config)
 }
 
@@ -597,6 +653,33 @@ mod tests {
             Some(Mailbox { name: Some("secrets chad".into()), address: "S@example.com".into() })
         );
         assert_eq!(Mailbox::parse("s@example.com").map(|m| m.name), Some(None));
+    }
+
+    #[test]
+    fn brand_is_optional_and_strict() {
+        assert_eq!(load(MINIMAL, no_env).unwrap().brand.brand(), Ok(Brand::SECRETSCHAD));
+        let with = |text: &str| load(&format!("{MINIMAL}\n[brand]\n{text}"), no_env).map(|c| c.brand.brand());
+        let b = with("name = \"Example Vault\"\ndot = false\nlime = \"#FFCC00\"\nblue = \"#123456\"").unwrap().unwrap();
+        assert_eq!((b.name.as_ref(), b.dot), ("Example Vault", false));
+        assert_eq!((b.colors.lime, b.colors.blue), (Color([0xff, 0xcc, 0x00]), Color([0x12, 0x34, 0x56])));
+        assert_eq!(b.colors.ink, Colors::SECRETSCHAD.ink);
+        for bad in [
+            "name = \"\"",
+            "name = \"<b>x</b>\"",
+            "name = \"a\\nb\"",
+            "name = \" x\"",
+            &format!("name = \"{}\"", "x".repeat(41)),
+        ] {
+            assert_eq!(with(bad).err(), Some(ConfigError::BrandName), "{bad}");
+        }
+        for bad in
+            ["lime = \"red\"", "ink = \"#fff\"", "page = \"#1234567\"", "coral = \"1a1917\"", "soft = \"#12345g\""]
+        {
+            assert_eq!(with(bad).err(), Some(ConfigError::BrandColor), "{bad}");
+        }
+        for bad in ["logo = \"/brand/logo.svg\"", "font = \"serif\"", "dot = \"yes\""] {
+            assert!(matches!(with(bad), Err(ConfigError::Parse(_))), "{bad}");
+        }
     }
 
     #[test]

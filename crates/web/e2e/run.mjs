@@ -24,8 +24,13 @@ const headers = Object.fromEntries(readFileSync(join(dist, "_headers"), "utf8").
   .map((l) => { const i = l.indexOf(":"); return [l.slice(2, i), l.slice(i + 1).trim()]; }));
 delete headers["Strict-Transport-Security"];
 const types = { ".html": "text/html", ".js": "text/javascript", ".wasm": "application/wasm", ".json": "application/json", ".css": "text/css", ".svg": "image/svg+xml", ".woff2": "font/woff2", ".txt": "text/plain" };
+let brand = null;
+const branded = { "/brand.css": [":root {\n  --lime: #ffcc00;\n}\n", ".css"], "/brand/logo.svg": ['<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1 1"><path d="M0 0h1v1H0z"/></svg>', ".svg"] };
 const web = createServer((req, res) => {
-  let p = join(dist, normalize(new URL(req.url, WEB).pathname));
+  const path = new URL(req.url, WEB).pathname;
+  if (brand && path === "/config.json") branded[path] = [JSON.stringify({ ...JSON.parse(readFileSync(join(dist, "config.json"), "utf8")), brand }), ".json"];
+  if (brand && branded[path]) { res.writeHead(200, { ...headers, "Content-Type": types[branded[path][1]] }); return res.end(branded[path][0]); }
+  let p = join(dist, normalize(path));
   if (existsSync(p) && statSync(p).isDirectory()) p = join(p, "index.html");
   if (!p.startsWith(dist) || !existsSync(p)) { res.writeHead(404); return res.end(); }
   res.writeHead(200, { ...headers, "Content-Type": types[extname(p)] ?? "application/json" });
@@ -272,6 +277,17 @@ try {
     await page.send("Page.addScriptToEvaluateOnNewDocument", { source: SPY });
     return page;
   };
+  const look = (p) => p.js(`({ title: document.title, mark: document.querySelector("#wordmark")?.textContent, logo: document.querySelector(".brand img")?.getAttribute("src") ?? null, lime: getComputedStyle(document.documentElement).getPropertyValue("--lime").trim(), sheets: [...document.styleSheets].map((s) => new URL(s.href).pathname) })`);
+  const plain = await newPage(); await plain.go(WEB + "/"); await until("wordmark", async () => (await look(plain)).mark);
+  assert.deepEqual(await look(plain), { title: "secretschad", mark: "secretschad.", logo: null, lime: "#d5f33d", sheets: ["/style.css"] });
+  brand = { name: "Example Vault", dot: false, logo: "/brand/logo.svg", css: true };
+  const own = await newPage(); await own.go(WEB + "/"); await until("brand", async () => (await look(own)).lime === "#ffcc00");
+  assert.deepEqual(await look(own), { title: "Example Vault", mark: "Example Vault", logo: "/brand/logo.svg", lime: "#ffcc00", sheets: ["/style.css", "/brand.css"] });
+  await until("logo loaded", () => own.js(`document.querySelector(".brand img").naturalWidth > 0`));
+  brand = { name: "<b>bad</b>" }; await own.js("location.reload()"); await sleep(300); await until("fallback", async () => (await look(own)).mark === "secretschad.");
+  brand = null;
+  assert.deepEqual([...plain.problems, ...own.problems], [], "no missing file, CSP violation or exception");
+  console.log("brand ok");
   const page = (globalThis.page = await newPage()), auth = page.auth;
   await page.go(invite);
   await page.type("#new-name", "Jane Doe"); await page.click("#signup");
