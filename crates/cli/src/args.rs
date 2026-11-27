@@ -242,15 +242,15 @@ pub enum Command {
         #[arg(long, value_name = "GROUP")]
         group: Option<String>,
     },
-    /// Add a member to the project
+    /// Add a member to the project, by the exact email address of their account
     Share {
-        handle: String,
+        email: String,
         #[arg(long)]
         role: RoleArg,
     },
-    /// Remove a member from the project and rotate keys
+    /// Remove a member from the project, by email address, and rotate keys
     Unshare {
-        handle: String,
+        email: String,
         /// Revoke these machines too: a name or an ID
         #[arg(long, value_name = "MACHINE", value_delimiter = ',')]
         revoke: Vec<String>,

@@ -1,7 +1,7 @@
 # Operation
 
 > **Summary:** how to deploy and run a secretschad server: the two origins, the three deployments, configuration, instance admin, storage and backups, limits, logging, hardening, and the capacity of one process.\
-> **Key terms:** web origin, API origin, edge proxy, instance admin, admin CLI, server invite, discovery, setup, dry run, server agent guide, server.toml, serve_web_bundle, SQLite, PostgreSQL, backup, request log, one process per database.\
+> **Key terms:** web origin, API origin, edge proxy, instance admin, admin CLI, server invite, mail, notice, discovery, setup, dry run, server agent guide, server.toml, serve_web_bundle, SQLite, PostgreSQL, backup, request log, one process per database.\
 > **Related:** [Self-host recipe](../recipes/self-host.md) · [Data](data.md) · [Spec §14](../spec.md#14-server-operation)
 
 A secretschad deployment is one `secrets-server` process, one database (SQLite or PostgreSQL), and a static web app. The
@@ -117,6 +117,14 @@ projects_per_account = 0                # projects that the account owns
 envs_per_project     = 0
 members_per_project  = 0
 machines_per_project = 0
+
+[mail]                                  # optional: see Mail below
+host          = "smtp.example.com"
+port          = 465
+tls           = "implicit"              # or "starttls"
+username      = "secrets@example.com"
+password_file = "/etc/secrets/smtp-password"
+from          = "secretschad <secrets@example.com>"
 ```
 
 ## Instance admin
@@ -124,21 +132,51 @@ machines_per_project = 0
 The server has no admin listener and no admin web page. The operator runs `secrets-server admin` on the host, with the
 server's configuration, against the database. These commands are safe while the server runs: they use the same store
 code as the server, in transactions (SQLite in WAL mode, or PostgreSQL). A logged-in user with the admin flag also
-creates and cancels server invites in the web app, under Account.
+creates and cancels server invites in the web app, under Account. An account is named by its email address in any
+case; an account from before addresses also by its old handle, until it has an address.
 
 | Command | Does |
 |---|---|
-| `secrets-server [--config PATH] admin invite [--admin]` | Prints a server invite link: one account, valid 7 days. `--admin` gives the account the admin flag |
-| `secrets-server [--config PATH] admin users [--json]` | Lists every account: handle, display name, created, last seen, admin flag, disabled, project count, device count. It names no project |
-| `secrets-server [--config PATH] admin disable HANDLE [--revoke-machines] [--dry-run]` | Ends every session and token, deletes the user's open server invites, revokes the user devices, and marks every environment of the user's projects `rotation_required`, in one transaction. `--revoke-machines` also revokes the machine devices that the user approved. Refuses the last enabled admin |
-| `secrets-server [--config PATH] admin enable HANDLE [--dry-run]` | Lets the account log in again. Revoked devices stay revoked |
-| `secrets-server [--config PATH] admin activity [--limit N] [--json]` | Account events of the instance (logins, invites, disables), newest first. IP addresses only when `[audit] ip_days` keeps them |
+| `secrets-server [--config PATH] admin invite EMAIL [--admin]` | Prints a server invite link for one address: one account with that address, valid 7 days. With `[mail]`, it also mails the link. `--admin` gives the account the admin flag |
+| `secrets-server [--config PATH] admin users [--json]` | Lists every account: email address (or `@handle (no email)`), display name, created, last seen, admin flag, disabled, project count, device count. It names no project |
+| `secrets-server [--config PATH] admin disable EMAIL [--revoke-machines] [--dry-run]` | Mails a notice (with `[mail]`), ends every session and token, deletes the user's open server invites, revokes the user devices, and marks every environment of the user's projects `rotation_required`, in one transaction. `--revoke-machines` also revokes the machine devices that the user approved. Refuses the last enabled admin |
+| `secrets-server [--config PATH] admin enable EMAIL [--dry-run]` | Lets the account log in again. Revoked devices stay revoked |
+| `secrets-server [--config PATH] admin activity [--limit N] [--json]` | Account events of the instance (logins, invites, disables, address changes), newest first. IP addresses only when `[audit] ip_days` keeps them |
+| `secrets-server [--config PATH] admin set-email WHO EMAIL` | Gives an account a new address. `WHO` is its address, or its old handle while it has none |
+| `secrets-server [--config PATH] admin mail-test EMAIL` | Sends one test mail now and says whether the SMTP server took it |
 
-`--dry-run` prints the plan and changes nothing. Exit codes: `0` success, `1` failure, `2` usage error, `5` no account
-with this handle. Without `--revoke-machines`, a machine device stays when its approver is disabled. The output counts
+`--dry-run` prints the plan and changes nothing. Exit codes: `0` success, `1` failure, `2` usage error or an invalid
+address, `5` no account with this address. Without `--revoke-machines`, a machine device stays when its approver is disabled. The output counts
 and names these machines. With `--revoke-machines`, the plan lists each machine with its projects and environments, and
 the server marks those environments `rotation_required`. A disabled user stays a member of their projects. An owner
 should remove them as a member, so that later rotations do not seal keys to their identity.
+
+### Accounts from before addresses
+
+Accounts made before email addresses have a handle and no address. They log in and use their projects, but nobody can
+add them as a member. Give each one an address:
+
+```sh
+secrets-server --config /etc/secrets/server.toml admin users              # shows "@handle (no email)"
+secrets-server --config /etc/secrets/server.toml admin set-email @handle person@example.com
+```
+
+With `[mail]`, the person can also add it on the account page, with a mailed code. The address replaces the handle.
+
+## Mail
+
+Mail is optional. Without `[mail]`, nothing is sent: an admin sends invite links, and only `admin set-email` changes an
+address. With it, the server sends the invite link, the code for a new address, and notices to the account's address: a
+new device or machine approved, the recovery key used, the account disabled, added to a project. `notices = [...]` in
+`[mail]` turns notices off one by one (default: all four). A mail never holds a secret value, a login link or a recovery
+link.
+
+- SMTP over TLS only: `tls = "implicit"` (port 465) or `"starttls"` (port 587, the default). No plaintext.
+- The password is in the file named by `password_file` (mode `0600`, owned by the server's user), never in
+  `server.toml`.
+- Mails wait in the outbox of the account API and are sent within seconds of the change; a failed send is tried again
+  each minute, five times. Check the settings with `admin mail-test you@example.com`.
+- The templates are in `crates/server-app/mail/`: a text part and an HTML part with the secretschad look, no images.
 
 ## Storage and backups
 

@@ -1,0 +1,11 @@
+{{wordmark}}{{dot}}  {{host}}
+
+{{title}}
+
+{{body}}
+{{action}}
+Not you? {{not_you}}
+
+--
+{{time}}. Sent by the {{product}} server at {{origin}}.
+{{product}} never mails a secret value, a login link or a recovery link.

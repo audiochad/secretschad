@@ -20,6 +20,7 @@ auth-chad-passkey.workspace = true
 auth-chad-signup.workspace = true
 auth-chad-session.workspace = true
 auth-chad-device.workspace = true
+auth-chad-recovery.workspace = true
 serde_json = { workspace = true, features = ["std"] }
 serde.workspace = true
 thiserror.workspace = true
@@ -28,6 +29,7 @@ thiserror.workspace = true
 auth-chad-testing.workspace = true
 secrets-core = { workspace = true, features = ["testing"] }
 secrets-store-tests.workspace = true
+proptest.workspace = true
 
 [lints]
 workspace = true

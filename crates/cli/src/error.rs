@@ -12,15 +12,15 @@ impl Failure {
     }
 }
 
-/// A handle with no account, when an owner adds a member.
-pub fn no_account(handle: &str, failure: Failure) -> Failure {
+/// An address with no account, when an owner adds a member.
+pub fn no_account(email: &str, failure: Failure) -> Failure {
     if failure.code != 5 {
         return failure;
     }
     Failure::new(
         5,
         format!(
-            "No account @{handle} on this server. They need an account first. An admin can create an invite link in the web app under Account → Invite people to this server."
+            "No account with the email address {email} on this server. Check the address: it must match exactly. A person who has no account needs an invite: an admin creates one for their address in the web app under Account → Invite people to this server."
         ),
     )
 }

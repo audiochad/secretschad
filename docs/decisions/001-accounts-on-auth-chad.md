@@ -13,8 +13,9 @@
 - **auth-chad's formats.** IDs in the account API are base64url, and errors on every route are `{"error": code}`. The
   web app and the CLI changed in one release (`v0.1.0-alpha.2`).
 - **auth-chad's end-to-end encryption mode** (`Auth::with_e2ee`): envelopes at signup, login, passkey add and remove,
-  and recovery, with a recovery verifier. Recovery for an unknown handle returns a decoy, so handles do not leak.
-- **Rules through hooks.** `Rules` implements auth-chad's `Hooks`: profile at signup, handle rules, invite rules,
+  and recovery, with a recovery verifier. Recovery for an unknown account returns a decoy, so identifiers do not leak. (Handles were the identifier
+  until [004](004-email-identity.md) replaced them with email addresses.)
+- **Rules through hooks.** `Rules` implements auth-chad's `Hooks`: profile at signup, identifier rules, invite rules,
   device scopes and kinds, machine grants at approval, rotation marks at revocation and at undo.
 - **Admin invites from the host only.** The `invite_data` hook refuses an admin flag from the API; the server's
   `admin invite --admin` command makes admins.

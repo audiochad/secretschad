@@ -5,13 +5,14 @@ use auth_chad_core::policy::Policy;
 use auth_chad_core::{Config, Keys, Limits as AuthLimits, Writes};
 use secrets_core::id::{Env, Id, Project, Secret, User};
 use secrets_core::keys::PublicKeys;
-use secrets_core::log::{EntryBody, Head, ProjectState, SignedEntry, replay};
+use secrets_core::log::{EntryBody, Head, ProjectState, Role, SignedEntry, replay};
 use secrets_core::ports::Clock as _;
 use secrets_core::record::{HASH_LEN, Record};
 
 use crate::audit::{Actor, AuditEvent};
 use crate::entitlements::{self, Ask, Entitlements, Limit, Limits};
 use crate::error::AppError;
+use crate::mail::{Mail, MailSettings, Notice};
 use crate::policy::{self, EnvRecords, StoredWraps};
 use crate::ports::{
     AccessChange, Batch, Commit, Conflict, KeyStore, Ports, Principal, ProfileStore, ProjectStore, Random, StoreError,
@@ -30,6 +31,8 @@ pub struct Settings {
     /// Where the account API is, for example `/v1/auth`.
     pub auth_path: Box<str>,
     pub server_version: &'static str,
+    /// `None`: the server sends no mail.
+    pub mail: Option<MailSettings>,
 }
 
 pub const NAMESPACE: &str = "secrets/v1";
@@ -51,6 +54,7 @@ pub struct App<P: Ports> {
     pub(crate) clock: P::Clock,
     pub(crate) random: P::Random,
     pub(crate) audit: P::Audit,
+    pub(crate) mail: P::Mail,
     pub(crate) entitlements: P::Entitlements,
     pub(crate) settings: Settings,
     pub(crate) config: Config,
@@ -97,6 +101,7 @@ pub(crate) struct Loaded {
 
 impl<P: Ports> App<P> {
     /// `master` is the key of ceremonies, nonces and links. The account API must use the same one.
+    #[allow(clippy::too_many_arguments)]
     pub fn new(
         settings: Settings,
         master: &[u8; 32],
@@ -105,13 +110,14 @@ impl<P: Ports> App<P> {
         random: P::Random,
         audit: P::Audit,
         entitlements: P::Entitlements,
+        mail: P::Mail,
     ) -> Result<Self, SettingsError> {
         let keys = Keys::new(master, NAMESPACE).map_err(|_| SettingsError::Keys)?;
         let origins: Vec<&str> = settings.web_origins.iter().map(AsRef::as_ref).collect();
         let config = Config::new(NAMESPACE, &settings.issuer, &settings.rp_id, &settings.rp_id, &origins)?
             .with_limits(LIMITS)
             .with_policy(Policy { key_bound: true, ..Policy::invite_only() });
-        Ok(Self { store, clock, random, audit, entitlements, settings, config, keys, ticks: AtomicU64::new(0) })
+        Ok(Self { store, clock, random, audit, entitlements, mail, settings, config, keys, ticks: AtomicU64::new(0) })
     }
 
     /// Orders the account events of one second.
@@ -287,14 +293,49 @@ impl<P: Ports> App<P> {
         loop {
             tries += 1;
             let prepared = self.prepare(&actor, expected_seq, change, &[]).await?;
+            let mut writes = auth.clone();
+            writes.extend(self.member_notices(&actor, &prepared.after, entries).await?);
             let commit = prepared.commit(change);
-            let batch = Batch { projects: &[commit], projects_seen: &prepared.seen, ..Batch::auth(auth.clone()) };
+            let batch = Batch { projects: &[commit], projects_seen: &prepared.seen, ..Batch::auth(writes) };
             match self.store.commit(batch).await {
                 Err(StoreError::Conflict(Conflict::Projects)) if tries < PROJECT_TRIES && !prepared.seen.is_empty() => {
                 }
                 done => return done.map(|()| prepared.after.head()).map_err(Into::into),
             }
         }
+    }
+
+    /// A notice to each person that these entries add as a member.
+    async fn member_notices(
+        &self,
+        actor: &Actor,
+        after: &ProjectState,
+        entries: &[SignedEntry],
+    ) -> Result<Writes, AppError> {
+        let added: Vec<(Id<User>, Role)> = entries
+            .iter()
+            .filter_map(|e| match &e.entry.body {
+                EntryBody::MemberAdd { user_id, role, .. } => Some((*user_id, *role)),
+                _ => None,
+            })
+            .collect();
+        let Principal::User(by) = &actor.principal else { return Ok(Vec::new()) };
+        if added.is_empty() {
+            return Ok(Vec::new());
+        }
+        let by = self.store.profile(by).await?.map_or_default(|p| p.display_name);
+        let (ctx, mut dice) = (self.ctx(None), self.dice());
+        let mut writes = Vec::new();
+        for (user, role) in added {
+            let role = match role {
+                Role::Owner => "owner",
+                Role::Writer => "writer",
+                Role::Reader => "reader",
+            };
+            let mail = Mail::Member { by: by.clone(), project: after.name().into(), role: role.into() };
+            writes.extend(self.notice(&ctx, &mut dice, &user, Notice::Member, mail).await?);
+        }
+        Ok(writes)
     }
 
     pub(crate) async fn prepare(

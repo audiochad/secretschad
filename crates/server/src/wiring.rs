@@ -3,7 +3,8 @@ use std::sync::Arc;
 
 use secrets_core::ports::{Clock, UnixTime};
 use secrets_server_app::{
-    AccessOptions, AdminError, App, Limits, MemoryAuditBuffer, Ports, Random, Settings, SettingsError, Store,
+    AccessOptions, AdminError, App, AppError, Limits, MailSettings, MemoryAuditBuffer, Ports, Random, Settings,
+    SettingsError, Store,
 };
 use secrets_server_http::{
     Accounts, BundleError, HttpOptions, LogField, LogFormat, LogSink, MAX_BUNDLE, RateLimits, RequestLogConfig,
@@ -13,6 +14,7 @@ use tokio::net::TcpListener;
 
 use crate::admin::{self, Admin};
 use crate::config::{Audit, Config, ConfigError, Database};
+use crate::smtp::{Bounded, SEND_TIMEOUT, ServerMail, Smtp};
 
 const AUDIT_FLUSH: std::time::Duration = std::time::Duration::from_secs(1);
 const AUDIT_PRUNE: std::time::Duration = std::time::Duration::from_secs(3600);
@@ -120,7 +122,6 @@ pub enum StartError {
     Accounts,
     #[error("cannot read {0}")]
     Read(String),
-    #[cfg(feature = "postgres")]
     #[error("{0} must not be readable by group or others (chmod 600)")]
     Permissions(String),
     #[error("{0}")]
@@ -133,16 +134,27 @@ pub enum StartError {
     Random,
     #[error("server stopped with an I/O error")]
     Serve,
-    #[error("no account @{0} on this server")]
+    #[error("no account {0} on this server")]
     NoAccount(String),
-    #[error("@{0} is the last enabled admin: give another account the admin flag first")]
+    #[error("{0} is the last enabled admin: give another account the admin flag first")]
     LastAdmin(String),
+    #[error("not a valid email address: {0} (use ASCII only, and write an internationalized domain in its xn-- form)")]
+    Address(String),
+    #[error("another account has the address {0}")]
+    Taken(String),
+    #[error("this server sends no mail: configure [mail] in server.toml")]
+    MailOff,
+    #[error("the mail server did not take the message: check [mail] and the server's network")]
+    MailFailed,
+    #[error("the [mail] settings do not make an SMTP client")]
+    Mail,
 }
 
 impl StartError {
     pub const fn exit_code(&self) -> u8 {
         match self {
             Self::NoAccount(_) => 5,
+            Self::Address(_) => 2,
             _ => 1,
         }
     }
@@ -155,6 +167,7 @@ impl<S: Store + Clone + 'static> Ports for Wired<S> {
     type Clock = SystemClock;
     type Random = OsRandom;
     type Audit = MemoryAuditBuffer;
+    type Mail = ServerMail;
     type Entitlements = Limits;
 }
 
@@ -170,6 +183,19 @@ fn app<S: Store + Clone + 'static>(
     config: &Config,
     master: &[u8; 32],
 ) -> Result<Arc<App<Wired<S>>>, StartError> {
+    let mail = match &config.mail {
+        None => ServerMail::Off,
+        Some(m) => {
+            let password = if m.password_file.is_empty() {
+                None
+            } else {
+                Some(String::from_utf8(read_secret_file(&m.password_file)?).map_err(|_| StartError::Mail)?)
+            };
+            let hello = config.issuer.split_once("://").map_or("localhost", |(_, h)| h.split(':').next().unwrap_or(h));
+            let smtp = Smtp::new(m, password, hello).ok_or(StartError::Mail)?;
+            ServerMail::Smtp(Box::new(Bounded::new(smtp, SEND_TIMEOUT)))
+        }
+    };
     let settings = Settings {
         issuer: config.issuer.as_str().into(),
         web_app: config.web_origins.first().map_or("", String::as_str).into(),
@@ -177,9 +203,11 @@ fn app<S: Store + Clone + 'static>(
         rp_id: config.rp_id.as_str().into(),
         auth_path: config.auth_path.as_str().into(),
         server_version: env!("CARGO_PKG_VERSION"),
+        mail: config.mail.as_ref().map(|m| MailSettings { notices: m.notices() }),
     };
     let audit = MemoryAuditBuffer::default();
-    Ok(Arc::new(App::new(settings, master, store, SystemClock, OsRandom, audit, config.limits.limits())?))
+    let limits = config.limits.limits();
+    Ok(Arc::new(App::new(settings, master, store, SystemClock, OsRandom, audit, limits, mail)?))
 }
 
 /// Stores the audit rows of reads, removes old audit rows and runs the background work of the account API.
@@ -233,7 +261,6 @@ async fn serve<S: Store + Clone + 'static>(
     served
 }
 
-#[cfg(feature = "postgres")]
 fn read_secret_file(path: &str) -> Result<Vec<u8>, StartError> {
     #[cfg(unix)]
     {
@@ -255,11 +282,23 @@ pub enum Task<'a> {
     Admin(Admin<'a>),
 }
 
-fn admin_error(handle: &str, e: AdminError) -> StartError {
+fn admin_error(who: &str, email: &str, e: AdminError) -> StartError {
     match e {
-        AdminError::NotFound => StartError::NoAccount(handle.into()),
-        AdminError::LastAdmin => StartError::LastAdmin(handle.into()),
-        AdminError::App(_) => StartError::Database,
+        AdminError::NotFound => StartError::NoAccount(who.into()),
+        AdminError::LastAdmin => StartError::LastAdmin(who.into()),
+        AdminError::Address => StartError::Address(email.into()),
+        AdminError::Taken => StartError::Taken(email.into()),
+        AdminError::App(e) => app_error(email, e),
+    }
+}
+
+fn app_error(email: &str, e: AppError) -> StartError {
+    match e {
+        AppError::Auth(auth_chad_core::Code::InvalidRequest) => StartError::Address(email.into()),
+        AppError::Conflict(secrets_server_app::Conflict::Duplicate) => StartError::Taken(email.into()),
+        AppError::MailOff => StartError::MailOff,
+        AppError::MailFailed => StartError::MailFailed,
+        _ => StartError::Database,
     }
 }
 
@@ -273,18 +312,25 @@ async fn run_task<S: Store + Clone + 'static>(store: S, config: &Config, task: T
     };
     let app = app(store, config, &master()?)?;
     match admin {
-        Admin::Invite { admin } => {
-            let token = app.host_invite(admin).await.map_err(|_| StartError::Database)?;
-            let web = config.web_origins.first().map_or("", String::as_str);
-            Ok(format!("{web}/signup?invite={token}\n"))
+        Admin::Invite { email, admin } => {
+            let made = app.host_invite(email, admin).await.map_err(|e| app_error(email, e))?;
+            Ok(admin::invite(&made))
+        }
+        Admin::SetEmail { who, email } => {
+            let change = app.set_email(who, email).await.map_err(|e| admin_error(who, email, e))?;
+            Ok(admin::email_change(&change))
+        }
+        Admin::MailTest { email } => {
+            let to = app.mail_test(email).await.map_err(|e| app_error(email, e))?;
+            Ok(format!("sent a test mail to {to}\n"))
         }
         Admin::Users { json } => {
             let users = app.users().await.map_err(|_| StartError::Database)?;
             Ok(admin::users(&users, json))
         }
-        Admin::Access { handle, disable, dry_run, revoke_machines } => {
+        Admin::Access { who, disable, dry_run, revoke_machines } => {
             let options = AccessOptions { disable, revoke_machines, apply: !dry_run };
-            let plan = app.set_access(handle, options).await.map_err(|e| admin_error(handle, e))?;
+            let plan = app.set_access(who, options).await.map_err(|e| admin_error(who, who, e))?;
             Ok(admin::plan(&plan, dry_run))
         }
         Admin::Activity { limit, json } => {
@@ -398,7 +444,8 @@ mod tests {
     async fn admin_commands_on_a_sqlite_database() {
         use secrets_server_app::ProjectStore;
         use secrets_store_tests::fixtures::{
-            DEVICE, ENV, PROJECT, Person, device_keys, new_project, seed_device, seed_session, seed_user,
+            DEVICE, ENV, PROJECT, Person, device_keys, new_project, seed_device, seed_legacy_user, seed_session,
+            seed_user,
         };
         let dir = std::env::temp_dir().join(format!("secrets-admin-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
@@ -406,9 +453,10 @@ mod tests {
         let config =
             crate::config::load(&format!("{TEXT}\ndatabase = \"sqlite://{}\"", db.display()), |_| None).unwrap();
         let store = SqliteStore::open(&db, 2).unwrap();
-        let (alice, root) = (Person::new(1), Person::new(2));
+        let (alice, root, carol) = (Person::new(1), Person::new(2), Person::new(3));
         seed_user(&store, &root, "root", true).await;
         seed_user(&store, &alice, "alice", false).await;
+        seed_legacy_user(&store, &carol, "carol", false).await;
         let (entries, wraps) = new_project(&alice, &PROJECT);
         app(store.clone(), &config, &[1; 32])
             .unwrap()
@@ -419,28 +467,48 @@ mod tests {
         seed_session(&store, &alice, "alice-token", &[5; 32]).await;
         let run = |a| start(config.clone(), Task::Admin(a));
         let users = run(Admin::Users { json: false }).await.unwrap();
-        assert!(users.starts_with("@alice\talice\t1970-01-01T00:00:01Z\t-\t-\tenabled\t1\t1\n@root\t"), "{users}");
-        let dry =
-            run(Admin::Access { handle: "alice", disable: true, dry_run: true, revoke_machines: false }).await.unwrap();
+        assert!(users.contains("\n@carol (no email)\tcarol\t1970-01-01T00:00:01Z\t"), "{users}");
+        assert!(users.starts_with("alice@example.com\talice\t1970-01-01T00:00:01Z\t-\t-\tenabled\t1\t1\n"), "{users}");
+        let set = run(Admin::SetEmail { who: "@carol", email: "Carol@Example.com" }).await.unwrap();
+        assert_eq!(set, "the account now has the address Carol@example.com\n");
+        let taken = run(Admin::SetEmail { who: "carol@example.com", email: "alice@example.com" }).await;
+        assert!(matches!(taken, Err(StartError::Taken(_))));
+        let handle_gone = run(Admin::SetEmail { who: "carol", email: "c@example.com" }).await;
+        assert!(matches!(handle_gone, Err(StartError::NoAccount(_))), "the handle works only until an address");
+        let bad = run(Admin::SetEmail { who: "carol@example.com", email: "carol" }).await;
+        assert!(matches!(bad, Err(StartError::Address(_))));
+        let users = run(Admin::Users { json: false }).await.unwrap();
+        assert!(users.contains("Carol@example.com\tcarol\t") && !users.contains("@carol"), "{users}");
+        let mail = run(Admin::MailTest { email: "alice@example.com" }).await;
+        assert!(matches!(mail, Err(StartError::MailOff)));
+        let dry = run(Admin::Access { who: "alice@example.com", disable: true, dry_run: true, revoke_machines: false })
+            .await
+            .unwrap();
         assert!(
             dry.contains(
-                "revoke 1 user devices\ndelete 0 open server invites of @alice\nmark 1 environments in 1 projects"
+                "revoke 1 user devices\ndelete 0 open server invites of alice@example.com\nmark 1 environments in 1 projects"
             ),
             "{dry}"
         );
         assert_eq!(store.rotation_required(&PROJECT).await.unwrap(), Vec::new());
-        run(Admin::Access { handle: "alice", disable: true, dry_run: false, revoke_machines: false }).await.unwrap();
+        run(Admin::Access { who: "alice@example.com", disable: true, dry_run: false, revoke_machines: false })
+            .await
+            .unwrap();
         assert_eq!(store.rotation_required(&PROJECT).await.unwrap(), vec![ENV]);
         let users = run(Admin::Users { json: false }).await.unwrap();
         assert!(
-            users.starts_with("@alice\talice\t1970-01-01T00:00:01Z\t") && users.contains("\tdisabled\t1\t0\n"),
+            users.contains("alice@example.com\talice\t1970-01-01T00:00:01Z\t") && users.contains("\tdisabled\t1\t0\n"),
             "{users}"
         );
-        let last = run(Admin::Access { handle: "root", disable: true, dry_run: false, revoke_machines: false }).await;
+        let last =
+            run(Admin::Access { who: "root@example.com", disable: true, dry_run: false, revoke_machines: false }).await;
         assert!(matches!(last, Err(StartError::LastAdmin(_))));
-        run(Admin::Access { handle: "alice", disable: false, dry_run: false, revoke_machines: false }).await.unwrap();
+        run(Admin::Access { who: "alice@example.com", disable: false, dry_run: false, revoke_machines: false })
+            .await
+            .unwrap();
         let activity = run(Admin::Activity { limit: 10, json: false }).await.unwrap();
-        assert!(activity.contains("\t@alice\tenable\t"), "{activity}");
+        assert!(activity.contains("\talice@example.com\tenable\t"), "{activity}");
+        assert!(activity.contains("\tCarol@example.com\temail_set\t"), "{activity}");
         std::fs::remove_dir_all(&dir).unwrap();
     }
 

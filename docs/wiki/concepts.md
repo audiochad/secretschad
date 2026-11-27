@@ -1,7 +1,7 @@
 # Concepts
 
 > **Summary:** the model behind secretschad in seven ideas, what the server can and cannot see, and the vocabulary of the code and the spec.\
-> **Key terms:** project, environment, member, machine device, project log, environment key, epoch, wrap, record, type, fingerprint, rotation.\
+> **Key terms:** project, environment, member, email address, machine device, project log, environment key, epoch, wrap, record, type, fingerprint, rotation.\
 > **Related:** [Data](data.md) · [Flows](flows.md) · [Spec §2](../spec.md#2-concepts-and-terms)
 
 A **project** holds **environments** (for example `dev` and `prod`), and each environment holds named **secrets**.
@@ -70,7 +70,7 @@ A copy of the database shows the same as the server.
 
 | Readable by the server | Not readable by the server |
 |---|---|
-| User handles and display names | Secret names |
+| Users' email addresses and display names | Secret names |
 | Project and environment names | Secret values |
 | Members and their roles; machine devices and their grants | Environment keys |
 | Device names, public keys, IP addresses, times | Identity keys, device keys, recovery keys |
@@ -108,7 +108,13 @@ fn same_person(sig_pub: &[u8; 32], enc_pub: &[u8; 32], shown_elsewhere: &str) ->
 | **User** | A person with an account; logs in with passkeys | `Id<User>`, `usr_…` |
 | **Instance admin** | A flag on a user account. An admin creates server invites in the web app. It gives no project rights; with `create_projects = "admins"`, only admins create projects | `Profile::admin` |
 | **Admin CLI** | `secrets-server admin`: the commands that the operator runs on the host to invite, list, disable and enable accounts and to read instance activity | `crates/server/src/admin.rs`, `App::set_access` |
-| **Server invite** | A link that creates one account on the server. It works once, for 7 days, and gives no project access | `host_invite`, `{auth}/invites` |
+| **Server invite** | A link that creates one account on the server, with the email address it was made for. It works once, for 7 days, and gives no project access | `host_invite`, `App::invite`, `POST /v1/invites` |
+| **Email address** | The identifier of an account: how owners add a member, and where notices go. Never a login factor and never a recovery path | `email::parse`, `Profile::email` |
+| **Lookup key** | An address in lower case: the account identifier, unique, used for every lookup | `Address::key`, `User::identifier` (auth-chad) |
+| **Display form** | An address as written, with a lower-case domain: shown and mailed to | `Address::display` |
+| **Email code** | Six digits mailed to a new address. It proves the address once and logs no one in | `App::email_start`, `App::email_finish` |
+| **Notice** | A mail to an account about a security event: device approved, recovery key used, account disabled, added to a project | `Notice`, `Mail` |
+| **Outbox** | auth-chad's table of work after a commit; it holds the queued mails until they are sent | `Outbox`, `mail::queue` |
 | **Disabled account** | An account that cannot log in. Disabling ends its sessions and tokens and revokes its user devices | `User::disabled` (auth-chad) |
 | **Limits** | Who creates projects, and maximums for the projects an account owns and the environments, members and machines of a project. 0 is no limit | `Limits`, `[limits]` in `server.toml` |
 | **Entitlements** | The server port that decides what an account may create; `Limits` is the default | `Entitlements`, `Refusal` |
@@ -116,7 +122,7 @@ fn same_person(sig_pub: &[u8; 32], enc_pub: &[u8; 32], shown_elsewhere: &str) ->
 | **Environment** | A named set of secrets in a project, with its own key | `Id<Env>`, `env_…` |
 | **Secret** | A named UTF-8 value in an environment, with a type and a version history | `Id<Secret>`, `sec_…` |
 | **Type** | What a value holds: `string` (any text), `list` (a JSON array of strings, numbers and booleans) or `json` (a JSON value). Encrypted with the value; every type is text in the environment | `SecretType`, `TypedValue` |
-| **Member** | A user with a role in a project: `owner`, `writer` or `reader`. An owner adds an existing account by handle | `Member`, `Role` |
+| **Member** | A user with a role in a project: `owner`, `writer` or `reader`. An owner adds an existing account by its exact email address | `Member`, `Role` |
 | **User device** | A CLI login that acts as its user and holds the user's identity key | `DeviceOwner::User` |
 | **Machine device** | A device with grants on specific environments only, for servers, CI and agents | `DeviceOwner::Machine` |
 | **Grant** | Permission for a machine device to `read` or `read-write` one environment | `device_grant`, `Access` |

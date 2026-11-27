@@ -25,6 +25,14 @@ pub enum AppError {
     Auth(Code),
     #[error("storage backend failed")]
     Backend,
+    #[error("this server sends no mail")]
+    MailOff,
+    #[error("the mail server did not take the message")]
+    MailFailed,
+    #[error("wrong code")]
+    WrongCode,
+    #[error("too many codes for this address or account today: try again tomorrow")]
+    TooManyCodes,
     #[error("refused by the entitlements")]
     Refused(Refusal),
     /// The change would make this user own more projects than the entitlements allow.

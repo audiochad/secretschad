@@ -18,7 +18,7 @@ pub enum Change {
     Write(String),
     Remove(String),
     Rotate(String),
-    Share { handle: String, role: &'static str },
+    Share { email: String, role: &'static str },
     Unshare(String),
     CreateProject(String),
     CreateEnv(String),
@@ -36,8 +36,8 @@ impl Change {
             Self::Write(path) => format!("write {path}"),
             Self::Remove(path) => format!("remove {path}"),
             Self::Rotate(env) => format!("rotate {env}"),
-            Self::Share { handle, role } => format!("share @{handle} {role}"),
-            Self::Unshare(handle) => format!("unshare @{handle}"),
+            Self::Share { email, role } => format!("share {email} {role}"),
+            Self::Unshare(email) => format!("unshare {email}"),
             Self::CreateProject(name) => format!("create project {name}"),
             Self::CreateEnv(path) => format!("create env {path}"),
             Self::RevokeDevice(id) => format!("revoke device {id}"),
@@ -57,14 +57,12 @@ impl Change {
             }
             Self::Create { name, kind: Some(k) } => return json!({ "action": "create", "target": name, "type": k }),
             Self::Create { name, kind: None } => ("create", name),
-            Self::Share { handle, role } => {
-                return json!({ "action": "share", "target": format!("@{handle}"), "role": role });
-            }
+            Self::Share { email, role } => return json!({ "action": "share", "target": email, "role": role }),
             Self::Delete(t) => ("delete", t),
             Self::Write(t) => ("write", t),
             Self::Remove(t) => ("remove", t),
             Self::Rotate(t) => ("rotate", t),
-            Self::Unshare(t) => return json!({ "action": "unshare", "target": format!("@{t}") }),
+            Self::Unshare(t) => ("unshare", t),
             Self::CreateProject(t) => ("create-project", t),
             Self::CreateEnv(t) => ("create-env", t),
             Self::RevokeDevice(t) => ("revoke-device", t),
@@ -220,13 +218,13 @@ mod tests {
             Change::Delete("OLD_NAME".into()),
             Change::Write(".secrets.toml".into()),
             Change::Rotate("shop/prod".into()),
-            Change::Share { handle: "bob".into(), role: "writer" },
+            Change::Share { email: "bob@example.com".into(), role: "writer" },
         ];
         assert_eq!(
             render(&changes, false),
             "create DATABASE_URL\nreplace SESSION_KEY v3 -> v4\ncreate HOSTS (list)\nreplace CONF v2 -> v3 (json)\n\
              delete OLD_NAME\nwrite .secrets.toml\nrotate shop/prod\n\
-             share @bob writer\n"
+             share bob@example.com writer\n"
         );
         assert_eq!(render(&[], false), "nothing to change\n");
         let body: Value = serde_json::from_str(&render(&changes[1..2], true)).unwrap();

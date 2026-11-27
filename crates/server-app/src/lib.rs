@@ -4,12 +4,15 @@ mod app;
 mod audit;
 mod auth;
 mod devices;
+pub mod email;
 mod entitlements;
 mod error;
+mod identity;
+pub mod mail;
 pub mod policy;
 pub mod ports;
 
-pub use accounts::{NewIdentity, ProjectRekey, UserRecord, invite_data, valid_handle, valid_names};
+pub use accounts::{NewIdentity, ProjectRekey, UserRecord, valid_handle, valid_names};
 pub use admin::{AccessOptions, AccessPlan, Activity, AdminError, MachinePlan, MachineProject, UserSummary};
 pub use app::{App, LIMITS, NAMESPACE, Settings, SettingsError};
 pub use audit::{AUDIT_BUFFER, AUDIT_PAGE, Actor, AuditAction, AuditBuffer, AuditEvent, AuditFull, MemoryAuditBuffer};
@@ -19,9 +22,14 @@ pub use entitlements::{
     Ask, CreateProjects, Entitlements, Limit, Limits, Refusal, check, first_owner, grown, is_owner, new_owners, usage,
 };
 pub use error::AppError;
+pub use identity::{
+    CODE_MINUTES, CODES_PER_DAY, EmailChange, LOOKUPS_PER_MINUTE, NewInvite, WRONG_CODES_PER_DAY, makes_admin,
+};
+pub use mail::{Brand, Mail, MailSettings, MemoryMail, Message, Notice, Notices};
 pub use ports::{
     AccessChange, AuditStore, AuthStore, Batch, Commit, Conflict, DeviceOwner, DeviceRecord, EnvAccess, Health,
-    KeyStore, Ports, Principal, Profile, ProfileStore, ProjectStore, Random, Scope, Store, StoreError, Wrap,
+    KeyStore, MailError, MailTransport, Ports, Principal, Profile, ProfileStore, ProjectStore, Random, Scope, Store,
+    StoreError, Wrap,
 };
 
 #[cfg(doctest)]

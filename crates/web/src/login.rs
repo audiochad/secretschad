@@ -55,7 +55,9 @@ pub struct Login {
     pub api: WebApi,
     pub identity: Identity,
     pub pins: Pins,
-    pub handle: String,
+    /// The account's address, `None` for an account from before addresses.
+    pub email: Option<String>,
+    pub name: String,
     user: Id<User>,
     mount: String,
     started: u64,
@@ -104,7 +106,8 @@ impl Login {
             identity,
             kept: pins.clone(),
             pins,
-            handle: me.user.handle,
+            email: me.user.email,
+            name: me.user.display_name,
             user,
             mount,
             started: now(),
@@ -135,7 +138,8 @@ impl Login {
             token: token.to_owned(),
             expires: expires.0,
             started: self.started,
-            handle: self.handle.clone(),
+            email: self.email.clone(),
+            name: self.name.clone(),
             user: self.user,
             identity: *self.identity.keys().secret_bytes(),
             key: *self.api.session_key(),
@@ -161,7 +165,8 @@ impl Login {
             identity: Identity::User { id: stored.user, keys: KeyPair::from_secret_bytes(&stored.identity) },
             kept: pins.clone(),
             pins,
-            handle: stored.handle.clone(),
+            email: stored.email.clone(),
+            name: stored.name.clone(),
             user: stored.user,
             mount: stored.mount.clone(),
             started: stored.started,
@@ -200,17 +205,28 @@ impl Login {
         }
     }
 
+    /// The passkey manager shows the account's address, so an account adds an address first.
     pub async fn add_passkey(&mut self, ctx: Ctx) -> Result<(), Error> {
-        let (handle, name) = (self.handle.clone(), self.api.me().await?.user.display_name);
+        let me = self.api.me().await?.user;
+        let email = me.email.ok_or(Error::Invalid("Add an email address to your account first."))?;
         let keys = Keys(ctx);
-        match self.api.add_passkey(&keys, &self.identity, &handle, &name).await {
+        match self.api.add_passkey(&keys, &self.identity, &email, &me.display_name).await {
             Err(Error::StepUp) => {
                 self.step_up(ctx, "add passkey").await?;
                 ctx.tap("Create the new passkey.").await?;
-                self.api.add_passkey(&keys, &self.identity, &handle, &name).await
+                self.api.add_passkey(&keys, &self.identity, &email, &me.display_name).await
             }
             other => other,
         }
+    }
+
+    /// Takes a fresh copy of the account's address and name.
+    pub async fn reload_me(&mut self) -> Result<(), Error> {
+        let me = self.api.me().await?.user;
+        self.email = me.email;
+        self.name = me.display_name;
+        self.saved = None;
+        Ok(())
     }
 
     pub async fn replace_identity(&mut self, ctx: Ctx, new: NewIdentity) -> Result<(), Error> {
@@ -276,15 +292,15 @@ pub async fn sign_in(ctx: Ctx) -> Result<Login, Error> {
     Login::new(api, mount, identity).await
 }
 
-pub async fn sign_up(ctx: Ctx, invite: &str, handle: &str, name: &str) -> Result<(Login, String), Error> {
+pub async fn sign_up(ctx: Ctx, invite: &str, name: &str) -> Result<(Login, String), Error> {
     let (mut api, mount) = connect().await?;
-    let (identity, recovery) = api.signup(&Keys(ctx), invite, handle, name).await?;
+    let (identity, recovery) = api.signup(&Keys(ctx), invite, name).await?;
     let recovery = recovery.display().as_str().to_owned();
     Ok((Login::new(api, mount, identity).await?, recovery))
 }
 
-pub async fn recover(ctx: Ctx, handle: &str, key: &str) -> Result<Login, Error> {
+pub async fn recover(ctx: Ctx, email: &str, key: &str) -> Result<Login, Error> {
     let (mut api, mount) = connect().await?;
-    let identity = api.recover(&Keys(ctx), handle, handle, key).await?;
+    let identity = api.recover(&Keys(ctx), email, email, key).await?;
     Login::new(api, mount, identity).await
 }

@@ -70,13 +70,18 @@ Ask before each of these steps, and let the person run the commands that need ro
 - DNS records.
 - The Cloudflare account, the tunnel and `npx wrangler deploy`.
 - Opening ports or changing a firewall.
-- The first admin account. The person runs this command in their own terminal and opens the link that it prints:
+- The first admin account. The person runs this command in their own terminal, with their own email address, and opens
+  the link that it prints (with `[mail]`, the server also mails the link to that address):
 
   ```sh
-  sudo -u secrets /usr/local/bin/secrets-server --config /etc/secrets/server.toml admin invite --admin
+  sudo -u secrets /usr/local/bin/secrets-server --config /etc/secrets/server.toml admin invite <email> --admin
   ```
 
-  The link creates an account with the admin flag. Do not run the command yourself, and do not read or copy the link.
+  The link creates an account with the admin flag and that address. Do not run the command yourself, and do not read
+  or copy the link.
+- Mail (`[mail]` in `server.toml`, optional): the SMTP host, port, TLS mode, username and the path of a password file.
+  The person writes the password file (`chmod 600`, owned by `secrets`); never read or print it. Without `[mail]`, the
+  server sends nothing. After a change, the person checks it with `admin mail-test <email>`.
 - Disabling or enabling an account (see below).
 - Backups of the database.
 - Any deletion of data: the database, its directory, a volume, a backup or an account.
@@ -89,17 +94,24 @@ the admin flag also creates server invites in the web app, under Account. The co
 ```sh
 sudo -u secrets /usr/local/bin/secrets-server --config /etc/secrets/server.toml admin users --json
 sudo -u secrets /usr/local/bin/secrets-server --config /etc/secrets/server.toml admin activity --limit 20 --json
-sudo -u secrets /usr/local/bin/secrets-server --config /etc/secrets/server.toml admin disable <handle> --dry-run
-sudo -u secrets /usr/local/bin/secrets-server --config /etc/secrets/server.toml admin enable <handle> --dry-run
+sudo -u secrets /usr/local/bin/secrets-server --config /etc/secrets/server.toml admin disable <email> --dry-run
+sudo -u secrets /usr/local/bin/secrets-server --config /etc/secrets/server.toml admin enable <email> --dry-run
+sudo -u secrets /usr/local/bin/secrets-server --config /etc/secrets/server.toml admin set-email <handle> <email>
+sudo -u secrets /usr/local/bin/secrets-server --config /etc/secrets/server.toml admin mail-test <email>
 ```
+
+An account is named by its email address. Accounts from before addresses have only a handle: `admin users` shows them
+as `@handle (no email)`, and `set-email` gives them an address. After that, the handle is gone.
 
 | Command | Does |
 |---|---|
-| `admin users [--json]` | Every account: handle, display name, created, last seen, admin flag, disabled, project and device counts. No project names |
+| `admin users [--json]` | Every account: email address (or `@handle (no email)`), display name, created, last seen, admin flag, disabled, project and device counts. No project names |
 | `admin activity [--limit N] [--json]` | Account events of the instance, newest first. IP addresses only when `[audit] ip_days` keeps them |
-| `admin disable <handle> [--revoke-machines] [--dry-run]` | Ends every session and token, deletes the user's open server invites, revokes the user devices, and marks every environment of the user's projects `rotation_required`. `--revoke-machines` also revokes the machines that the user approved. Refuses the last enabled admin |
-| `admin enable <handle> [--dry-run]` | The account can log in again. Revoked devices stay revoked |
-| `admin invite [--admin]` | Prints a server invite link. Never run it for the person, and never read the link |
+| `admin disable <email> [--revoke-machines] [--dry-run]` | Ends every session and token, mails a notice to the account (with `[mail]`), deletes the user's open server invites, revokes the user devices, and marks every environment of the user's projects `rotation_required`. `--revoke-machines` also revokes the machines that the user approved. Refuses the last enabled admin |
+| `admin enable <email> [--dry-run]` | The account can log in again. Revoked devices stay revoked |
+| `admin invite <email> [--admin]` | Prints a server invite link for one address, and mails it with `[mail]`. The account gets that address. Never run it for the person, and never read the link |
+| `admin set-email <email-or-handle> <new-email>` | Gives an account a new address, for example an account from before addresses. Ask the person first |
+| `admin mail-test <email>` | Sends one test mail now and says whether the SMTP server took it |
 
 Run `disable` and `enable` with `--dry-run` first and show the plan to the person. Run them without `--dry-run` only
 when the person asks. The dry run names the machines that the user approved: ask the person whether to add
@@ -121,7 +133,10 @@ In the separate deployment, check the discovery document on both host names. Its
 ## Rules
 
 - `server.toml` holds no secret. Never add one: a PostgreSQL password goes in the file named by
-  `database_password_file`. Never print, copy or commit that file.
+  `database_password_file`, an SMTP password in the file named by `[mail] password_file`. Never print, copy or commit
+  these files.
+- Email addresses of accounts are personal data. Do not copy them out of `admin users` or `admin activity` into notes,
+  issues or other tools.
 - Never print, copy or query the contents of the database or of a backup.
 - Never weaken the sandbox settings of the systemd unit. If the server does not start, ask the person for the output of
   `journalctl -u secrets-server`, and fix the cause.
@@ -137,8 +152,8 @@ Every failure prints one line on stderr that starts with `secrets-server:`.
 |---|---|---|
 | 0 | Success | |
 | 1 | A refused option, a file that exists, a server that cannot start, or the last enabled admin | Read the message |
-| 2 | Usage error: an unknown command or option | Read the usage line it prints |
-| 5 | No account with this handle | Check the handle with `admin users` |
+| 2 | Usage error: an unknown command or option, or not a valid email address | Read the usage line it prints |
+| 5 | No account with this address | Check the address with `admin users` |
 
 ## More
 

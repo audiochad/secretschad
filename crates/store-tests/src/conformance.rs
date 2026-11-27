@@ -401,7 +401,14 @@ async fn marked<S: Store>(store: &S, n: u8) -> bool {
 
 fn profile(n: u8) -> Profile {
     let person = Person::new(n);
-    Profile { user: person.id, display_name: "Jane Doe".into(), fpr: person.public().fingerprint(), admin: n == 1 }
+    let email = (n == 1).then(|| "Jane.Doe@example.com".into());
+    Profile {
+        user: person.id,
+        display_name: "Jane Doe".into(),
+        fpr: person.public().fingerprint(),
+        admin: n == 1,
+        email,
+    }
 }
 
 pub async fn project_index<S: Store>(store: S) {
@@ -537,6 +544,28 @@ pub async fn identity_replacement<S: Store>(store: S) {
     assert_eq!(store.device_envelope(&his).await.unwrap(), Some(sealed));
 }
 
+pub async fn addresses_change_with_their_key<S: Store>(store: S) {
+    let (jane, bob) = (profile(1), profile(2));
+    for p in [&jane, &bob] {
+        store.commit(Batch { new_profile: Some(p), ..Batch::default() }).await.unwrap();
+    }
+    let twice = Batch { auth: vec![Write::insert(mark(1)), Write::insert(mark(1))], ..Batch::default() };
+    let refused = Batch { new_email: Some((&bob.user, "bob@example.com")), ..twice };
+    assert_eq!(store.commit(refused).await, Err(StoreError::Conflict(Conflict::Duplicate)));
+    assert_eq!(store.profile(&bob.user).await.unwrap(), Some(bob.clone()), "all or nothing");
+    let change = Batch {
+        auth: vec![Write::insert(mark(2))],
+        new_email: Some((&bob.user, "Bob@example.com")),
+        ..Batch::default()
+    };
+    store.commit(change).await.unwrap();
+    assert_eq!(store.profile(&bob.user).await.unwrap(), Some(Profile { email: Some("Bob@example.com".into()), ..bob }));
+    assert_eq!(store.profile(&jane.user).await.unwrap(), Some(jane));
+    let nobody = Person::new(9).id;
+    let missing = Batch { new_email: Some((&nobody, "x@example.com")), ..Batch::default() };
+    assert_eq!(store.commit(missing).await, Err(StoreError::Conflict(Conflict::State)));
+}
+
 pub async fn audit_rows<S: Store>(store: S) {
     let owner = Person::new(1);
     let (entries, wraps) = new_project(&owner, &PROJECT);
@@ -622,6 +651,7 @@ macro_rules! conformance {
             batches_are_atomic,
             flags_stop_writes_until_a_rotation,
             identity_replacement,
+            addresses_change_with_their_key,
             audit_rows
         );
     };

@@ -1,11 +1,11 @@
 # Interfaces
 
 > **Summary:** the traits where the parts of secretschad meet: the server's ports, the hooks into auth-chad, the client's transport, and the CLI's adapters.\
-> **Key terms:** port, Ports, Store, ProjectStore, Random, AuditBuffer, Entitlements, Limits, Rules, Hooks, Http, KeyDirectory, Gh, Aws, Opener, Monotonic.\
+> **Key terms:** port, Ports, Store, ProjectStore, Random, AuditBuffer, Entitlements, Limits, MailTransport, Rules, Hooks, Http, KeyDirectory, Gh, Aws, Opener, Monotonic.\
 > **Related:** [Map](map.md) · [Data](data.md) · [AGENTS.md](../../AGENTS.md)
 
 Every side effect in secretschad is a trait that the caller injects, used through generic parameters. On the server, the
-use cases in `App<P: Ports>` name five ports: a store, a clock, a random source, an audit buffer and the entitlements. The stores and the
+use cases in `App<P: Ports>` name six ports: a store, a clock, a random source, an audit buffer, the entitlements and a mail transport. The stores and the
 test fakes implement them. auth-chad's account API calls back into this application through its `Hooks` trait, which
 `Rules` implements. Clients reach the server through auth-chad's `Http` trait, so the same client code runs in the CLI
 and in the browser.
@@ -23,19 +23,21 @@ flowchart LR
     C[Clock + Random]
     B[AuditBuffer]
     E[Entitlements: Limits]
+    M[MailTransport: SMTP, MemoryMail]
     R --> A
     H --> A
     A --> S
     A --> C
     A --> B
     A --> E
+    A --> M
 ```
 
 ## Server ports
 
 | Trait | Methods | Implemented by |
 |---|---|---|
-| `Ports` | Names the five types: `Store`, `Clock`, `Random`, `Audit`, `Entitlements` | `secrets-server`'s wiring; `MemPorts` in tests |
+| `Ports` | Names the six types: `Store`, `Clock`, `Random`, `Audit`, `Entitlements`, `Mail` | `secrets-server`'s wiring; `MemPorts` in tests |
 | `Store` | `Health` + `KeyStore` + `ProjectStore` + `ProfileStore` + `AuditStore` + auth-chad's `Reader` | Blanket: any type with all six |
 | `Health` | `ping` | Both stores, `MemStore` |
 | `KeyStore` | `keys` by fingerprint, `put_keys` | Both stores, `MemStore` |
@@ -45,6 +47,7 @@ flowchart LR
 | `Random` | `fill(buf)` | The OS random source; `SeqRandom` in tests |
 | `AuditBuffer` | `push`, `take`, `restore`: read events wait in memory and are stored once per second | `MemoryAuditBuffer` |
 | `Entitlements` | `limits` of an account; `check` of one `Ask` (default: the limits) | `Limits`, the `[limits]` of `server.toml` |
+| `MailTransport` | `send(message)`: one message with a text and an HTML part; an error tries again later | `Smtp` (lettre, TLS only) and `ServerMail::Off` in `secrets-server`; `MemoryMail` in tests, which keeps the messages |
 
 A new storage backend implements these traits and runs `secrets_store_tests::conformance!` in its tests.
 
@@ -63,7 +66,7 @@ A test assembles the ports from fakes:
 use std::sync::atomic::{AtomicU8, Ordering};
 
 use secrets_core::ports::FixedClock;
-use secrets_server_app::{Limits, MemoryAuditBuffer, Ports, Random};
+use secrets_server_app::{Limits, MemoryAuditBuffer, MemoryMail, Ports, Random};
 use secrets_store_tests::MemStore;
 
 struct Counting(AtomicU8);
@@ -82,6 +85,7 @@ impl Ports for TestPorts {
     type Random = Counting;
     type Audit = MemoryAuditBuffer;
     type Entitlements = Limits;
+    type Mail = MemoryMail;
 }
 ```
 
@@ -145,12 +149,15 @@ impl Entitlements for Plans {
 
 | Hook | What secretschad does there |
 |---|---|
-| `commit_signup` | Reads the identity public keys from the signup's `app` field and stores the profile with auth-chad's writes |
-| `valid_names` | Handle `^[a-z0-9_-]{3,32}$` and a display name |
-| `invite_data`, `may_invite` | Only users with the admin flag create server invites; an invite from the API never makes an admin |
+| `commit_signup` | Reads the identity public keys from the signup's `app` field and stores the profile, with the address of the invite, with auth-chad's writes. An invite without an address creates nothing |
+| `valid_names` | No identifier (a signup takes the invite's address), an email address, or an old handle; and a display name |
+| `invite_data`, `may_invite` | `invite_data` refuses every invite of the account API: invites come from `POST /v1/invites` and the host. `may_invite` lets users with the admin flag list and cancel them |
+| `find_account` | A recovery names the account by its address in any case, or by its old handle while it has none |
+| `commit_recovery` | Adds the "recovery key used" notice to the commit of a recovery |
+| `send` | Sends a queued mail of this application (`Mail::App`): renders the template and calls the `MailTransport` |
 | `may_request_device`, `device_kind` | Checks the scope grammar and the device keys; the scope decides user or machine |
 | `may_approve` | A machine request for a project is visible only to its owners |
-| `commit_approve` | A user device: the sealed identity key. A machine: the signed `device_grant` entries and wraps. One transaction |
+| `commit_approve` | A user device: the sealed identity key. A machine: the signed `device_grant` entries and wraps. With the "new device" notice. One transaction |
 | `commit_revoke`, `commit_undo` | Deletes envelopes and marks the user's environments `rotation_required` |
 
 The full contract of each hook is on auth-chad's [interfaces page](https://authchad.rfelix13.com/docs/wiki/interfaces.html#hooks).

@@ -209,7 +209,9 @@ pub struct ProjectsResponse<'a> {
 #[derive(Clone, PartialEq, Eq, Debug, Serialize, Deserialize)]
 pub struct UserDto {
     pub user_id: Id<User>,
-    pub handle: String,
+    /// The address as the person wrote it. Shown to the account itself and to the members of its projects. An account
+    /// from before addresses has none until it adds one.
+    pub email: Option<String>,
     pub display_name: String,
 }
 
@@ -218,9 +220,46 @@ pub struct MeResponse {
     #[serde(flatten)]
     pub user: UserDto,
     pub admin: bool,
+    /// The server sends mail: a new address is proved with a mailed code.
+    pub mail: bool,
     /// Absent from older servers: then nothing is limited.
     #[serde(default)]
     pub limits: LimitsDto,
+}
+
+/// A server invite for one address. Admins only.
+#[derive(Clone, PartialEq, Eq, Debug, Serialize, Deserialize)]
+pub struct InviteRequest {
+    pub email: String,
+}
+
+#[derive(Clone, PartialEq, Eq, Debug, Serialize, Deserialize)]
+pub struct InviteResponse {
+    pub email: String,
+    /// A secret: it creates one account with `email`.
+    pub link: String,
+    pub expires: u64,
+    /// The server mailed the link to `email`.
+    pub mailed: bool,
+}
+
+/// A new address of the caller: the server mails a code to it.
+#[derive(Clone, PartialEq, Eq, Debug, Serialize, Deserialize)]
+pub struct EmailStartRequest {
+    pub email: String,
+}
+
+#[derive(Clone, PartialEq, Eq, Debug, Serialize, Deserialize)]
+pub struct EmailStartResponse {
+    /// The state of the change, for `EmailFinishRequest`.
+    pub state: String,
+    pub minutes: u64,
+}
+
+#[derive(Clone, PartialEq, Eq, Debug, Serialize, Deserialize)]
+pub struct EmailFinishRequest {
+    pub state: String,
+    pub code: String,
 }
 
 /// What the account may create. A maximum of 0 is no limit.

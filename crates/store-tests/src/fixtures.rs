@@ -10,7 +10,8 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use secrets_core::testing::ManualClock;
 use secrets_server_app::{
-    App, Batch, Caller, Limits, MemoryAuditBuffer, Ports, Principal, Profile, Random, Settings, Store, Wrap,
+    App, Batch, Caller, Limits, MailSettings, MemoryAuditBuffer, MemoryMail, Notices, Ports, Principal, Profile,
+    Random, Settings, Store, Wrap,
 };
 
 use auth_chad_core::proof::Claims;
@@ -188,6 +189,7 @@ impl Ports for MemPorts {
     type Clock = Arc<ManualClock>;
     type Random = SeqRandom;
     type Audit = MemoryAuditBuffer;
+    type Mail = Arc<MemoryMail>;
     type Entitlements = Limits;
 }
 
@@ -195,13 +197,21 @@ pub struct MemApp {
     pub app: App<MemPorts>,
     pub store: MemStore,
     pub clock: Arc<ManualClock>,
+    /// What the server sent.
+    pub mail: Arc<MemoryMail>,
 }
 
+/// An application that mails every notice.
 pub fn mem_app() -> MemApp {
-    limited_app(Limits::default())
+    mem_app_with(Limits::default(), Some(MailSettings { notices: Notices::ALL }))
 }
 
+/// An application with these limits, and that mails every notice.
 pub fn limited_app(limits: Limits) -> MemApp {
+    mem_app_with(limits, Some(MailSettings { notices: Notices::ALL }))
+}
+
+pub fn mem_app_with(limits: Limits, mail_settings: Option<MailSettings>) -> MemApp {
     let store = MemStore::default();
     let clock = Arc::new(ManualClock::new(NOW));
     let settings = Settings {
@@ -211,12 +221,14 @@ pub fn limited_app(limits: Limits) -> MemApp {
         rp_id: "secrets.example.com".into(),
         auth_path: "/v1/auth".into(),
         server_version: "0.0.0",
+        mail: mail_settings,
     };
     let random = SeqRandom::default();
-    let app =
-        App::new(settings, &MASTER, store.clone(), Arc::clone(&clock), random, MemoryAuditBuffer::default(), limits)
-            .unwrap();
-    MemApp { app, store, clock }
+    let mail = Arc::new(MemoryMail::default());
+    let audit = MemoryAuditBuffer::default();
+    let app = App::new(settings, &MASTER, store.clone(), Arc::clone(&clock), random, audit, limits, Arc::clone(&mail))
+        .unwrap();
+    MemApp { app, store, clock, mail }
 }
 
 /// A caller that was authenticated, with a passkey used now.
@@ -243,18 +255,38 @@ pub fn caller_at(principal: Principal, proved_at: Option<u64>) -> Caller {
     Caller { who, ip: None }
 }
 
-/// A user with an account and a profile. A second call changes nothing.
-pub async fn seed_user(store: &impl Store, person: &Person, handle: &str, admin: bool) {
+/// The address of a seeded user: `alice@example.com` for `alice`.
+pub fn email_of(name: &str) -> String {
+    format!("{name}@example.com")
+}
+
+/// A user with an account, the address `<name>@example.com` and a profile. A second call changes nothing.
+pub async fn seed_user(store: &impl Store, person: &Person, name: &str, admin: bool) {
+    seed_account(store, person, name, Some(&email_of(name)), admin).await;
+}
+
+/// A user from before addresses: the account's identifier is a handle, and the profile has no address.
+pub async fn seed_legacy_user(store: &impl Store, person: &Person, handle: &str, admin: bool) {
+    seed_account(store, person, handle, None, admin).await;
+}
+
+async fn seed_account(store: &impl Store, person: &Person, name: &str, email: Option<&str>, admin: bool) {
     store.put_keys(&person.public()).await.unwrap();
     let account = rows::User {
         id: UserId(*person.id.as_bytes()),
-        identifier: Some(handle.into()),
+        identifier: Some(email.map_or_else(|| name.into(), str::to_lowercase)),
         created: auth_chad_core::UnixTime(1),
         disabled: false,
         hold_until: None,
         recovered_at: None,
     };
-    let profile = Profile { user: person.id, display_name: handle.into(), fpr: person.public().fingerprint(), admin };
+    let profile = Profile {
+        user: person.id,
+        display_name: name.into(),
+        fpr: person.public().fingerprint(),
+        admin,
+        email: email.map(Into::into),
+    };
     let batch = Batch { new_profile: Some(&profile), ..Batch::auth(vec![Write::insert(account)]) };
     store.commit(batch).await.ok();
 }
@@ -341,4 +373,21 @@ pub async fn seed_machine(store: &impl Store, approver: &Person, id: &Id<Device>
 /// The keys of a second device.
 pub fn machine_keys() -> KeyPair {
     KeyPair::generate(&mut SeqRng(201))
+}
+
+/// The mails in the outbox, oldest first: recipient and mail.
+pub fn queued(store: &MemStore) -> Vec<(String, secrets_server_app::Mail)> {
+    let mut rows: Vec<rows::Outbox> = crate::block_on(auth_chad_core::Reader::find_by::<rows::Outbox>(
+        store,
+        "attempts",
+        auth_chad_core::row::Field::store(0u32),
+    ))
+    .unwrap()
+    .into_iter()
+    .map(|r| r.row)
+    .collect();
+    rows.sort_by_key(|r| r.id);
+    rows.iter()
+        .filter_map(|r| secrets_server_app::mail::unqueue(&r.kind, &r.data).map(|(_, m)| (r.to.clone(), m)))
+        .collect()
 }

@@ -1,0 +1,8 @@
+Your recovery key was used on {{host}}
+---
+Your recovery key was used
+---
+Your recovery key added a new passkey to your {{product}} account. Every other session, passkey and device of the account ended.
+---
+---
+Someone has your recovery key. Tell the admin of {{host}} at once.

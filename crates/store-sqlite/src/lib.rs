@@ -22,7 +22,9 @@ use secrets_server_app::{
 
 const SCHEMA: &str = include_str!("schema.sql");
 /// Versions 1 to 8 were drafts with their own account tables.
-const VERSION: i64 = 100;
+const VERSION: i64 = 101;
+/// From version 100: the address of a profile.
+const TO_101: &str = "ALTER TABLE profiles ADD COLUMN email TEXT;";
 const KIND_USER: i64 = 0;
 const KIND_DEVICE: i64 = 1;
 
@@ -57,6 +59,10 @@ fn migrate(conn: &mut Connection, sql: &Sql) -> Result<(), StoreError> {
     match version {
         0 => {
             tx.execute_batch(SCHEMA).map_err(backend)?;
+            tx.pragma_update(None, "user_version", VERSION).map_err(backend)?;
+        }
+        100 => {
+            tx.execute_batch(TO_101).map_err(backend)?;
             tx.pragma_update(None, "user_version", VERSION).map_err(backend)?;
         }
         VERSION => {}
@@ -591,6 +597,7 @@ struct OwnedBatch {
     auth: Writes,
     profile: Option<Profile>,
     fingerprint: Option<([u8; 16], [u8; 20])>,
+    email: Option<([u8; 16], String)>,
     envelope: Option<([u8; 16], [u8; 16], Vec<u8>)>,
     drop_envelopes: Vec<[u8; 16]>,
     flags: Vec<([u8; 16], [u8; 16])>,
@@ -604,6 +611,7 @@ impl OwnedBatch {
             auth: batch.auth,
             profile: batch.new_profile.cloned(),
             fingerprint: batch.new_fingerprint.map(|(u, f)| (blob(u), *f.as_bytes())),
+            email: batch.new_email.map(|(u, e)| (blob(u), e.to_owned())),
             envelope: batch.device_envelope.map(|(d, u, sealed)| (blob(d), blob(u), sealed.to_vec())),
             drop_envelopes: batch.drop_device_envelopes.iter().map(blob).collect(),
             flags: batch.rotation_flags.iter().map(|(p, e)| (blob(p), blob(e))).collect(),
@@ -625,8 +633,8 @@ impl OwnedBatch {
         }
         let run = |sql: &str, params: &[&dyn rusqlite::ToSql]| tx.execute(sql, params).map_err(backend);
         if let Some(p) = &self.profile {
-            let sql = "INSERT INTO profiles (owner, display_name, fpr, admin) VALUES (?1, ?2, ?3, ?4)";
-            match tx.execute(sql, params![blob(&p.user), p.display_name, p.fpr.as_bytes(), p.admin]) {
+            let sql = "INSERT INTO profiles (owner, display_name, fpr, admin, email) VALUES (?1, ?2, ?3, ?4, ?5)";
+            match tx.execute(sql, params![blob(&p.user), p.display_name, p.fpr.as_bytes(), p.admin, p.email]) {
                 Err(e) if is_constraint(&e) => return Err(StoreError::Conflict(Conflict::Duplicate)),
                 other => other.map_err(backend)?,
             };
@@ -641,6 +649,12 @@ impl OwnedBatch {
                 return Err(StoreError::Conflict(Conflict::State));
             }
             run("DELETE FROM device_envelopes WHERE owner = ?1", &[user])?;
+        }
+        if let Some((user, email)) = &self.email
+            && tx.execute("UPDATE profiles SET email = ?1 WHERE owner = ?2", params![email, user]).map_err(backend)?
+                != 1
+        {
+            return Err(StoreError::Conflict(Conflict::State));
         }
         if let Some((device, owner, sealed)) = &self.envelope {
             let sql = "INSERT INTO device_envelopes (device, owner, sealed) VALUES (?1, ?2, ?3)";
@@ -689,12 +703,19 @@ impl ProfileStore for SqliteStore {
     async fn profile(&self, user: &Id<User>) -> Result<Option<Profile>, StoreError> {
         let (user, id) = (*user, blob(user));
         self.read(move |c| {
-            let sql = "SELECT display_name, fpr, admin FROM profiles WHERE owner = ?1";
+            let sql = "SELECT display_name, fpr, admin, email FROM profiles WHERE owner = ?1";
             let mut stmt = c.prepare_cached(sql).map_err(backend)?;
-            let row: Option<(String, [u8; 20], bool)> =
-                stmt.query_row([id], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?))).optional().map_err(backend)?;
-            let profile =
-                |(display_name, fpr, admin)| Profile { user, display_name, fpr: Fingerprint::from_bytes(fpr), admin };
+            let row: Option<(String, [u8; 20], bool, Option<String>)> = stmt
+                .query_row([id], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))
+                .optional()
+                .map_err(backend)?;
+            let profile = |(display_name, fpr, admin, email)| Profile {
+                user,
+                display_name,
+                fpr: Fingerprint::from_bytes(fpr),
+                admin,
+                email,
+            };
             Ok(row.map(profile))
         })
         .await
@@ -839,10 +860,41 @@ mod tests {
         let conn = rusqlite::Connection::open(&path).unwrap();
         let mode: String = conn.pragma_query_value(None, "journal_mode", |r| r.get(0)).unwrap();
         let version: i64 = conn.pragma_query_value(None, "user_version", |r| r.get(0)).unwrap();
-        assert_eq!((mode.as_str(), version), ("wal", 100));
+        assert_eq!((mode.as_str(), version), ("wal", 101));
         drop((store, conn));
         std::fs::remove_dir_all(&dir).unwrap();
     }
+    #[test]
+    fn a_version_100_database_gets_addresses_and_keeps_its_profiles() {
+        use secrets_server_app::{Batch, Profile, ProfileStore};
+        let dir = std::env::temp_dir().join(format!("secrets-store-sqlite-v100-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("test.db");
+        let jane = secrets_store_tests::fixtures::Person::new(3);
+        let fpr = jane.public().fingerprint();
+        {
+            let conn = rusqlite::Connection::open(&path).unwrap();
+            conn.execute_batch(include_str!("schema-100.sql")).unwrap();
+            conn.pragma_update(None, "user_version", 100).unwrap();
+            let sql = "INSERT INTO profiles (owner, display_name, fpr, admin) VALUES (?1, 'Jane Doe', ?2, 1)";
+            conn.execute(sql, rusqlite::params![jane.id.as_bytes(), fpr.as_bytes()]).unwrap();
+        }
+        let store = super::SqliteStore::open(&path, 1).unwrap();
+        let old = Profile { user: jane.id, display_name: "Jane Doe".into(), fpr, admin: true, email: None };
+        assert_eq!(block_on(store.profile(&jane.id)).unwrap(), Some(old.clone()));
+        let batch = Batch { new_email: Some((&jane.id, "Jane@example.com")), ..Batch::default() };
+        block_on(secrets_server_app::ProjectStore::commit(&store, batch)).unwrap();
+        let email = Some("Jane@example.com".into());
+        assert_eq!(block_on(store.profile(&jane.id)).unwrap(), Some(Profile { email, ..old }));
+        drop(store);
+        let conn = rusqlite::Connection::open(&path).unwrap();
+        let version: i64 = conn.pragma_query_value(None, "user_version", |r| r.get(0)).unwrap();
+        assert_eq!(version, 101);
+        drop(conn);
+        assert!(super::SqliteStore::open(&path, 1).is_ok(), "migrates once");
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
     #[test]
     fn auth_schema_4_gets_the_core_tables_only_and_keeps_its_rows() {
         use secrets_server_app::KeyStore;
