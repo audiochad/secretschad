@@ -1,0 +1,184 @@
+use std::fs;
+use std::io::{ErrorKind, Write};
+use std::path::{Path, PathBuf};
+
+use serde::{Deserialize, Serialize};
+use zeroize::Zeroizing;
+
+use crate::error::Failure;
+
+type Result<T> = std::result::Result<T, Failure>;
+
+fn io(path: &Path, what: &str) -> Failure {
+    Failure::new(1, format!("cannot {what} {}", path.display()))
+}
+
+pub fn read_optional(path: &Path) -> Result<Option<String>> {
+    match fs::read_to_string(path) {
+        Ok(t) => Ok(Some(t)),
+        Err(e) if e.kind() == ErrorKind::NotFound => Ok(None),
+        Err(_) => Err(io(path, "read")),
+    }
+}
+
+pub fn write_private(path: &Path, text: &[u8]) -> Result<()> {
+    let dir = path.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or_else(|| Path::new("."));
+    let mut suffix = [0u8; 8];
+    getrandom::fill(&mut suffix).map_err(|_| io(path, "write"))?;
+    let name = path.file_name().unwrap_or_default().to_string_lossy();
+    let tmp = dir.join(format!(".{name}.{}.tmp", secrets_core::encoding::b64_encode(&suffix)));
+    let mut options = fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    let result = options
+        .open(&tmp)
+        .and_then(|mut f| f.write_all(text).and_then(|()| f.sync_all()))
+        .and_then(|()| fs::rename(&tmp, path));
+    if result.is_err() {
+        fs::remove_file(&tmp).ok();
+        return Err(io(path, "write"));
+    }
+    Ok(())
+}
+
+pub fn read_private(path: &Path) -> Result<Option<Zeroizing<String>>> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        if let Ok(meta) = fs::metadata(path)
+            && meta.permissions().mode() & 0o077 != 0
+        {
+            return Err(Failure::new(1, format!("{} must not be readable by others (chmod 600)", path.display())));
+        }
+    }
+    Ok(read_optional(path)?.map(Zeroizing::new))
+}
+
+#[derive(Default, Serialize, Deserialize)]
+pub struct Config {
+    #[serde(default)]
+    pub default_host: String,
+    #[serde(default)]
+    pub hosts: std::collections::BTreeMap<String, HostConfig>,
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+pub struct HostConfig {
+    pub issuer: String,
+    pub device: String,
+}
+
+pub struct Store {
+    root: PathBuf,
+}
+
+impl Store {
+    pub fn new(env: &impl Fn(&str) -> Option<String>) -> Result<Self> {
+        let root = if let Some(d) = env("XDG_CONFIG_HOME").filter(|d| !d.is_empty()) {
+            PathBuf::from(d)
+        } else if cfg!(target_os = "macos") {
+            PathBuf::from(env("HOME").unwrap_or_default()).join("Library/Application Support")
+        } else if cfg!(windows) {
+            PathBuf::from(env("APPDATA").unwrap_or_default())
+        } else {
+            PathBuf::from(env("HOME").unwrap_or_default()).join(".config")
+        };
+        if !root.is_absolute() {
+            return Err(Failure::new(1, "cannot find the configuration directory (set HOME or XDG_CONFIG_HOME)"));
+        }
+        Ok(Self { root: root.join("secrets-chad") })
+    }
+
+    fn ensure(&self, sub: &str) -> Result<PathBuf> {
+        let dir = self.root.join(sub);
+        let mut builder = fs::DirBuilder::new();
+        builder.recursive(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::DirBuilderExt;
+            builder.mode(0o700);
+        }
+        builder.create(&dir).map_err(|_| io(&dir, "create"))?;
+        Ok(dir)
+    }
+
+    pub fn config(&self) -> Result<Config> {
+        let path = self.root.join("config.toml");
+        match read_optional(&path)? {
+            Some(t) => toml::from_str(&t).map_err(|_| io(&path, "parse")),
+            None => Ok(Config::default()),
+        }
+    }
+
+    pub fn save_config(&self, config: &Config) -> Result<()> {
+        let path = self.ensure("")?.join("config.toml");
+        let text = toml::to_string(config).map_err(|_| io(&path, "write"))?;
+        write_private(&path, text.as_bytes())
+    }
+
+    pub fn device(&self, device: &str) -> Result<Option<Zeroizing<String>>> {
+        read_private(&self.root.join("devices").join(format!("{device}.key")))
+    }
+
+    pub fn save_device(&self, device: &str, credential: &str) -> Result<()> {
+        write_private(&self.ensure("devices")?.join(format!("{device}.key")), credential.as_bytes())
+    }
+
+    pub fn remove_device(&self, device: &str) -> Result<()> {
+        let path = self.root.join("devices").join(format!("{device}.key"));
+        match fs::remove_file(&path) {
+            Err(e) if e.kind() != ErrorKind::NotFound => Err(io(&path, "delete")),
+            _ => Ok(()),
+        }
+    }
+
+    fn pins_path(issuer: &str, dir: &Path) -> PathBuf {
+        let safe: String =
+            issuer.chars().map(|c| if c.is_ascii_alphanumeric() || c == '.' { c } else { '_' }).collect();
+        dir.join(format!("{safe}.pins.json"))
+    }
+
+    pub fn pins(&self, issuer: &str) -> Result<secrets_client::Pins> {
+        let path = Self::pins_path(issuer, &self.root.join("state"));
+        match read_optional(&path)? {
+            Some(t) => serde_json::from_str(&t).map_err(|_| Failure::new(6, format!("{} is damaged", path.display()))),
+            None => Ok(secrets_client::Pins::default()),
+        }
+    }
+
+    pub fn save_pins(&self, issuer: &str, pins: &secrets_client::Pins) -> Result<()> {
+        let path = Self::pins_path(issuer, &self.ensure("state")?);
+        let text = serde_json::to_vec(pins).map_err(|_| io(&path, "write"))?;
+        write_private(&path, &text)
+    }
+}
+
+#[derive(Default, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ProjectFile {
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub host: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub project: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub env: String,
+    /// Names that the program needs, for `check`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub required: Vec<String>,
+}
+
+pub const PROJECT_FILE: &str = ".secrets.toml";
+
+pub fn project_file(start: &Path) -> Result<ProjectFile> {
+    for dir in start.ancestors() {
+        let path = dir.join(PROJECT_FILE);
+        if let Some(text) = read_optional(&path)? {
+            return toml::from_str(&text).map_err(|_| io(&path, "parse"));
+        }
+    }
+    Ok(ProjectFile::default())
+}

@@ -1,0 +1,330 @@
+use std::collections::BTreeSet;
+
+use auth_chad_core::encoding::unb64_array;
+use auth_chad_core::rows::{Device as Row, DeviceKind, DeviceRequest};
+use auth_chad_core::{Authenticated, Writes};
+use auth_chad_keys::PublicKey;
+use secrets_core::fingerprint::Fingerprint;
+use secrets_core::id::{Device, Env, Id, Project, User};
+use secrets_core::keys::{EncryptionPublic, PublicKeys, VerifyingKey};
+use secrets_core::log::{Access, EntryBody, Head, ProjectState, Role, SignedEntry};
+use secrets_core::ports::UnixTime;
+use secrets_core::wrap::Sealed;
+use serde::{Deserialize, Serialize};
+
+use crate::app::App;
+use crate::audit::Actor;
+use crate::auth::{Caller, from_device, from_user};
+use crate::error::AppError;
+use crate::ports::{
+    Batch, DeviceOwner, DeviceRecord, EnvAccess, KeyStore, Ports, Principal, ProfileStore, ProjectStore, Scope, Wrap,
+};
+
+pub const MAX_SCOPE_ENVS: usize = 20;
+const MAX_CLIENT_INFO: usize = 128;
+
+/// What this application keeps with a device: the `data` of its request.
+#[derive(Serialize, Deserialize)]
+pub struct DeviceData {
+    pub enc_key: String,
+    #[serde(default)]
+    pub client_info: String,
+}
+
+/// What the person who approves a device adds to the approval.
+#[derive(Clone, Copy, Debug)]
+pub enum Approval<'a> {
+    /// The identity key of the person, sealed to the device.
+    User(&'a Sealed<64>),
+    /// The grants of a machine, with the environment keys sealed to it.
+    Machine { entries: &'a [SignedEntry], wraps: &'a [Wrap] },
+}
+
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub struct MeKeys {
+    pub device: DeviceRecord,
+    pub envelope: Option<Sealed<64>>,
+}
+
+pub fn parse_scope(scope: &str) -> Option<Scope> {
+    match scope {
+        "user" => return Some(Scope::User),
+        "machine" => return Some(Scope::Unassigned),
+        _ => {}
+    }
+    let mut project: Option<Id<Project>> = None;
+    let mut envs: Vec<EnvAccess> = Vec::new();
+    for item in scope.split(' ').filter(|s| !s.is_empty()) {
+        let (path, access) = item.strip_prefix("env:")?.rsplit_once(':')?;
+        let access = match access {
+            "read" => Access::Read,
+            "read-write" => Access::ReadWrite,
+            _ => return None,
+        };
+        let (p, e) = path.split_once('/')?;
+        let p: Id<Project> = Id::parse(p).ok()?;
+        let env: Id<Env> = Id::parse(e).ok()?;
+        if project.is_some_and(|x| x != p) || envs.iter().any(|x| x.env == env) {
+            return None;
+        }
+        project = Some(p);
+        envs.push(EnvAccess { env, access });
+    }
+    let project = project.filter(|_| envs.len() <= MAX_SCOPE_ENVS)?;
+    Some(Scope::Machine { project, envs })
+}
+
+/// May a device ask for this scope, with this data? The data has its encryption key.
+pub fn valid_request(scope: &str, data: &str) -> bool {
+    let Ok(data) = serde_json::from_str::<DeviceData>(data) else { return false };
+    let info_ok = data.client_info.len() <= MAX_CLIENT_INFO && !data.client_info.chars().any(char::is_control);
+    parse_scope(scope).is_some() && info_ok && unb64_array::<32>(&data.enc_key).is_ok()
+}
+
+/// The kind of device that a scope gives.
+pub fn device_kind(scope: &str) -> Option<DeviceKind> {
+    match parse_scope(scope)? {
+        Scope::User => Some(DeviceKind::User),
+        Scope::Machine { .. } | Scope::Unassigned => Some(DeviceKind::Machine),
+    }
+}
+
+/// The keys of a device: its signing key is the key of its `DPoP` proofs, and must be Ed25519.
+pub fn device_keys(key: &str, data: &str) -> Option<PublicKeys> {
+    let data: DeviceData = serde_json::from_str(data).ok()?;
+    let jwk = auth_chad_keys::from_canonical(key).ok().map(|k: PublicKey| k.jwk())?;
+    let sig = jwk.x.filter(|_| jwk.kty == "OKP" && jwk.crv.as_deref() == Some("Ed25519"))?;
+    Some(PublicKeys {
+        sig: VerifyingKey::from_bytes(&unb64_array(&sig).ok()?).ok()?,
+        enc: EncryptionPublic(unb64_array(&data.enc_key).ok()?),
+    })
+}
+
+fn record(row: Row) -> Result<DeviceRecord, AppError> {
+    let keys = device_keys(&row.public_key, &row.data).ok_or(AppError::Backend)?;
+    let user = from_user(row.user);
+    Ok(DeviceRecord {
+        id: from_device(row.id),
+        owner: match row.kind {
+            DeviceKind::User => DeviceOwner::User(user),
+            DeviceKind::Machine => DeviceOwner::Machine(user),
+        },
+        name: row.name,
+        fpr: keys.fingerprint(),
+        created: UnixTime(row.created.0),
+        revoked: row.revoked,
+    })
+}
+
+/// The environments that these entries give to this device, if they give nothing else.
+fn granted(device: Id<Device>, fpr: Fingerprint, entries: &[SignedEntry]) -> Option<Vec<EnvAccess>> {
+    let one = |e: &SignedEntry| match e.entry.body {
+        EntryBody::DeviceGrant { device_id, device_fpr, env_id, access }
+            if device_id == device && device_fpr == fpr =>
+        {
+            Some(EnvAccess { env: env_id, access })
+        }
+        _ => None,
+    };
+    entries.iter().map(one).collect()
+}
+
+/// The project that the entries give, if it is what the request allows.
+fn chosen(
+    scope: &Scope,
+    device: Id<Device>,
+    fpr: Fingerprint,
+    entries: &[SignedEntry],
+) -> Result<Id<Project>, AppError> {
+    let given = granted(device, fpr, entries);
+    match scope {
+        Scope::User => Err(AppError::Forbidden),
+        Scope::Machine { project, envs } if given.as_ref() == Some(envs) => Ok(*project),
+        Scope::Unassigned if given.is_some_and(|g| !g.is_empty() && g.len() <= MAX_SCOPE_ENVS) => {
+            entries.first().map(|e| e.entry.project_id).ok_or(AppError::Invalid(secrets_core::Error::Integrity))
+        }
+        Scope::Machine { .. } | Scope::Unassigned => Err(AppError::Invalid(secrets_core::Error::Integrity)),
+    }
+}
+
+impl<P: Ports> App<P> {
+    pub(crate) async fn require_owner(&self, caller: &Caller, project: &Id<Project>) -> Result<ProjectState, AppError> {
+        let loaded = self.load(project, &caller.principal()).await?;
+        let Principal::User(u) = caller.principal() else { return Err(AppError::Forbidden) };
+        match loaded.state.member(&u) {
+            Some(m) if m.role == Role::Owner => Ok(loaded.state),
+            _ => Err(AppError::Forbidden),
+        }
+    }
+
+    /// Who may see, approve and deny a device request: the person for a user device, an owner of the project for a
+    /// machine with a project, anyone who is logged in for a machine that asks for none.
+    pub async fn may_approve(&self, who: &Authenticated, scope: &str) -> bool {
+        if who.in_person().is_err() {
+            return false;
+        }
+        match parse_scope(scope) {
+            None => false,
+            Some(Scope::User | Scope::Unassigned) => true,
+            Some(Scope::Machine { project, .. }) => {
+                let caller = Caller { who: who.clone(), ip: None };
+                self.require_owner(&caller, &project).await.is_ok()
+            }
+        }
+    }
+
+    /// Commits the approval of a device with what the approving client adds: the identity envelope of a user device,
+    /// or the signed grants and the key wraps of a machine.
+    pub async fn commit_approve(
+        &self,
+        caller: &Caller,
+        request: &DeviceRequest,
+        approval: Approval<'_>,
+        writes: Writes,
+    ) -> Result<Option<Head>, AppError> {
+        let user = caller.user()?;
+        let scope = parse_scope(&request.scope).ok_or(AppError::Forbidden)?;
+        let keys = device_keys(&request.public_key, &request.data).ok_or(AppError::Forbidden)?;
+        let device = from_device(request.device);
+        self.store.put_keys(&keys).await?;
+        match approval {
+            Approval::User(envelope) if scope == Scope::User => {
+                let envelope = Some((&device, &user, envelope));
+                self.store.commit(Batch { device_envelope: envelope, ..Batch::auth(writes) }).await?;
+                Ok(None)
+            }
+            Approval::User(_) => Err(AppError::Forbidden),
+            Approval::Machine { entries, wraps } => {
+                let project = chosen(&scope, device, keys.fingerprint(), entries)?;
+                let actor = Actor::from(caller);
+                self.append(actor, &project, None, entries, wraps, &[], writes).await.map(Some)
+            }
+        }
+    }
+
+    /// Commits the revocation of one of the person's user devices. Its envelope goes, and every environment of every
+    /// project of the person waits for a rotation. Machines end through their projects.
+    pub async fn commit_revoke(&self, caller: &Caller, device: &Row, writes: Writes) -> Result<(), AppError> {
+        let user: Id<User> = caller.user()?;
+        if device.kind != DeviceKind::User || from_user(device.user) != user {
+            return Err(AppError::Forbidden);
+        }
+        self.commit_revoked(user, &[from_device(device.id)], writes).await
+    }
+
+    /// The undo of a recovery revoked these devices: every environment that the user sees needs a rotation, and the
+    /// envelopes of the user devices go, in the same commit.
+    pub async fn commit_undo(&self, caller: &Caller, revoked: &[Row], writes: Writes) -> Result<(), AppError> {
+        if revoked.is_empty() {
+            return Ok(self.store.commit(Batch::auth(writes)).await?);
+        }
+        let user: Id<User> = caller.user()?;
+        let users: Vec<Id<Device>> =
+            revoked.iter().filter(|d| d.kind == DeviceKind::User).map(|d| from_device(d.id)).collect();
+        self.commit_revoked(user, &users, writes).await
+    }
+
+    async fn commit_revoked(&self, user: Id<User>, envelopes: &[Id<Device>], writes: Writes) -> Result<(), AppError> {
+        let mut flags = Vec::new();
+        for project in self.store.projects_for(&Principal::User(user)).await? {
+            let loaded = self.load(&project, &Principal::User(user)).await?;
+            flags.extend(crate::policy::wrap_slots(&loaded.state).map(|(env, _)| (project, env)));
+        }
+        let batch = Batch { rotation_flags: &flags, drop_device_envelopes: envelopes, ..Batch::auth(writes) };
+        Ok(self.store.commit(batch).await?)
+    }
+
+    pub async fn me_keys(&self, caller: &Caller) -> Result<MeKeys, AppError> {
+        let id = caller.device().ok_or(AppError::NotFound)?;
+        let row = self.device_row(&id).await?.filter(|d| !d.revoked).ok_or(AppError::NotFound)?;
+        let device = record(row)?;
+        let envelope = match device.owner {
+            DeviceOwner::User(_) => self.store.device_envelope(&id).await?,
+            DeviceOwner::Machine(_) => None,
+        };
+        Ok(MeKeys { device, envelope })
+    }
+
+    /// The machines with a grant in this project, for its owners.
+    pub async fn project_devices(&self, caller: &Caller, project: &Id<Project>) -> Result<Vec<DeviceRecord>, AppError> {
+        let state = self.require_owner(caller, project).await?;
+        let ids: BTreeSet<Id<Device>> = state.grants().iter().map(|g| g.device).collect();
+        let mut out = Vec::with_capacity(ids.len());
+        for id in ids {
+            if let Some(row) = self.device_row(&id).await? {
+                out.push(record(row)?);
+            }
+        }
+        Ok(out)
+    }
+
+    pub async fn pending_rotations(&self, caller: &Caller, project: &Id<Project>) -> Result<Vec<Id<Env>>, AppError> {
+        self.load(project, &caller.principal()).await?;
+        Ok(self.store.rotation_required(project).await?)
+    }
+
+    pub async fn projects(&self, caller: &Caller) -> Result<Vec<Id<Project>>, AppError> {
+        Ok(self.store.projects_for(&caller.principal()).await?)
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn scopes() {
+        assert_eq!(parse_scope("user"), Some(Scope::User));
+        assert_eq!(parse_scope("machine"), Some(Scope::Unassigned));
+        let p = "prj_00000000000000000000000001";
+        let (e1, e2) = ("env_00000000000000000000000002", "env_00000000000000000000000003");
+        let s = parse_scope(&format!("env:{p}/{e1}:read env:{p}/{e2}:read-write")).unwrap();
+        let Scope::Machine { envs, .. } = s else { unreachable!() };
+        assert_eq!(envs.iter().map(|e| e.access).collect::<Vec<_>>(), vec![Access::Read, Access::ReadWrite]);
+        for bad in [
+            String::new(),
+            "admin".into(),
+            format!("env:{p}/{e1}:write"),
+            format!("env:{p}/{e1}:read env:{p}/{e1}:read-write"),
+            format!("env:{p}/{e1}:read env:prj_00000000000000000000000009/{e2}:read"),
+            format!("env:{p}:read"),
+            format!("user env:{p}/{e1}:read"),
+            format!("machine env:{p}/{e1}:read"),
+            "machine user".into(),
+            "machine ".into(),
+        ] {
+            assert_eq!(parse_scope(&bad), None, "{bad}");
+        }
+        let many: Vec<String> = (0..21).map(|i| format!("env:{p}/env_000000000000000000000000{i:02}:read")).collect();
+        assert_eq!(parse_scope(&many.join(" ")), None);
+    }
+
+    #[test]
+    fn requests_and_kinds() {
+        let key = "A".repeat(43);
+        let data = |info: &str| format!(r#"{{"enc_key":"{key}","client_info":"{info}"}}"#);
+        assert!(valid_request("user", &data("secrets-chad/0.1.0 linux-aarch64")));
+        assert!(valid_request("machine", &data("")));
+        assert!(!valid_request("admin", &data("")), "a scope of this application");
+        assert!(!valid_request("user", &data(&"x".repeat(129))), "a short client_info");
+        assert!(!valid_request("user", &data("a\\nb")), "no control characters");
+        assert!(!valid_request("user", r#"{"enc_key":"AAAA"}"#), "a whole key");
+        assert!(!valid_request("user", ""), "the key is needed");
+        assert_eq!(device_kind("user"), Some(DeviceKind::User));
+        assert_eq!(device_kind("machine"), Some(DeviceKind::Machine));
+        let p = "prj_00000000000000000000000001";
+        assert_eq!(device_kind(&format!("env:{p}/env_00000000000000000000000002:read")), Some(DeviceKind::Machine));
+        assert_eq!(device_kind("other"), None);
+    }
+
+    #[test]
+    fn only_ed25519_device_keys() {
+        let ed = auth_chad_keys::SigningKey::ed25519(&[4; 32]).public();
+        let p256 = auth_chad_keys::SigningKey::es256(&[4; 32]).unwrap().public();
+        let data = format!(r#"{{"enc_key":"{}"}}"#, "A".repeat(43));
+        assert!(device_keys(&auth_chad_keys::canonical(&ed), &data).is_some());
+        assert!(device_keys(&auth_chad_keys::canonical(&p256), &data).is_none());
+        assert!(device_keys(&auth_chad_keys::canonical(&ed), "{}").is_none());
+    }
+}

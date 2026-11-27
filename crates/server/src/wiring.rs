@@ -1,0 +1,318 @@
+use std::future::Future;
+use std::sync::Arc;
+
+use secrets_core::ports::{Clock, UnixTime};
+use secrets_server_app::{App, MemoryAuditBuffer, Ports, Random, Settings, SettingsError, Store};
+use secrets_server_http::{
+    Accounts, HttpOptions, LogField, LogFormat, LogSink, RateLimits, RequestLogConfig, accounts, router_with, work,
+};
+use tokio::net::TcpListener;
+
+use crate::config::{Audit, Config, ConfigError, Database};
+
+const AUDIT_FLUSH: std::time::Duration = std::time::Duration::from_secs(1);
+const AUDIT_PRUNE: std::time::Duration = std::time::Duration::from_secs(3600);
+/// How often the account API removes expired rows.
+const ACCOUNT_WORK: std::time::Duration = std::time::Duration::from_secs(5);
+
+#[derive(Clone, Copy, Debug, Default)]
+pub struct SystemClock;
+
+impl Clock for SystemClock {
+    fn now(&self) -> UnixTime {
+        UnixTime(std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs()))
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default)]
+pub struct StdoutSink;
+
+impl LogSink for StdoutSink {
+    fn write_line(&self, line: &str) {
+        use std::io::Write;
+        let mut out = std::io::stdout().lock();
+        writeln!(out, "{line}").ok();
+    }
+}
+
+fn http_options(config: &Config) -> HttpOptions {
+    let log = &config.request_log;
+    HttpOptions {
+        request_log: log.enabled.then(|| RequestLogConfig {
+            format: if log.format == "logfmt" { LogFormat::Logfmt } else { LogFormat::Json },
+            fields: log.fields.iter().filter_map(|f| LogField::parse(f)).collect(),
+        }),
+        client_ip_header: (!config.client_ip_header.is_empty())
+            .then(|| axum::http::HeaderName::try_from(config.client_ip_header.as_str()).ok())
+            .flatten(),
+        rate_limits: RateLimits {
+            auth_per_minute: config.rate_limits.auth_per_minute,
+            writes_per_minute: config.rate_limits.writes_per_minute,
+        },
+        hide_ips: config.audit.ip_days == 0,
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default)]
+pub struct OsRandom;
+
+impl Random for OsRandom {
+    fn fill(&self, buf: &mut [u8]) {
+        if getrandom::fill(buf).is_err() {
+            std::process::abort();
+        }
+    }
+}
+
+#[derive(Debug, thiserror::Error)]
+pub enum StartError {
+    #[error("{0}")]
+    Config(#[from] ConfigError),
+    #[error("{0}")]
+    Settings(#[from] SettingsError),
+    #[error("the account API refused its configuration")]
+    Accounts,
+    #[error("cannot read {0}")]
+    Read(String),
+    #[cfg(feature = "postgres")]
+    #[error("{0} must not be readable by group or others (chmod 600)")]
+    Permissions(String),
+    #[error("cannot listen on the public address")]
+    Listen,
+    #[error("cannot open the database")]
+    Database,
+    #[error("the operating system random source failed")]
+    Random,
+    #[error("server stopped with an I/O error")]
+    Serve,
+}
+
+pub struct Wired<S>(std::marker::PhantomData<S>);
+
+impl<S: Store + Clone + 'static> Ports for Wired<S> {
+    type Store = S;
+    type Clock = SystemClock;
+    type Random = OsRandom;
+    type Audit = MemoryAuditBuffer;
+}
+
+/// The key of ceremonies, nonces and links: new at each start, so a restart ends the open ones.
+fn master() -> Result<[u8; 32], StartError> {
+    let mut master = [0u8; 32];
+    getrandom::fill(&mut master).map_err(|_| StartError::Random)?;
+    Ok(master)
+}
+
+fn app<S: Store + Clone + 'static>(
+    store: S,
+    config: &Config,
+    master: &[u8; 32],
+) -> Result<Arc<App<Wired<S>>>, StartError> {
+    let settings = Settings {
+        issuer: config.issuer.as_str().into(),
+        web_app: config.web_origins.first().map_or("", String::as_str).into(),
+        web_origins: config.web_origins.iter().map(|o| o.as_str().into()).collect(),
+        rp_id: config.rp_id.as_str().into(),
+        auth_path: config.auth_path.as_str().into(),
+        server_version: env!("CARGO_PKG_VERSION"),
+    };
+    let audit = MemoryAuditBuffer::default();
+    Ok(Arc::new(App::new(settings, master, store, SystemClock, OsRandom, audit)?))
+}
+
+/// Stores the audit rows of reads, removes old audit rows and runs the background work of the account API.
+async fn housekeeping<P: Ports>(
+    app: Arc<App<P>>,
+    accounts: Arc<Accounts<P>>,
+    keep: Audit,
+    mut stopped: tokio::sync::oneshot::Receiver<()>,
+) {
+    let mut tick = tokio::time::interval(AUDIT_FLUSH);
+    tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    let (mut last_prune, mut last_work) = (None, None);
+    let due = |last: Option<tokio::time::Instant>, every| last.is_none_or(|t| t.elapsed() >= every);
+    loop {
+        tokio::select! {
+            _ = &mut stopped => break,
+            _ = tick.tick() => {}
+        }
+        app.flush_audit().await.ok();
+        if due(last_work, ACCOUNT_WORK) {
+            work(accounts.as_ref()).await.ok();
+            last_work = Some(tokio::time::Instant::now());
+        }
+        if due(last_prune, AUDIT_PRUNE) {
+            app.prune_audit(keep.days, keep.ip_days).await.ok();
+            last_prune = Some(tokio::time::Instant::now());
+        }
+    }
+    app.flush_audit().await.ok();
+}
+
+async fn serve<S: Store + Clone + 'static>(
+    store: S,
+    config: &Config,
+    listener: TcpListener,
+    shutdown: impl Future<Output = ()> + Send + 'static,
+) -> Result<(), StartError> {
+    let master = master()?;
+    let app = app(store, config, &master)?;
+    let options = http_options(config);
+    let accounts = accounts(&app, &master, &options).map_err(|_| StartError::Accounts)?;
+    let (stop, stopped) = tokio::sync::oneshot::channel();
+    let work = tokio::spawn(housekeeping(Arc::clone(&app), Arc::clone(&accounts), config.audit, stopped));
+    let routes = router_with(app, &accounts, options, StdoutSink);
+    let served = axum::serve(listener, routes.into_make_service_with_connect_info::<std::net::SocketAddr>())
+        .with_graceful_shutdown(shutdown)
+        .await
+        .map_err(|_| StartError::Serve);
+    drop(stop);
+    work.await.map_err(|_| StartError::Serve)?;
+    served
+}
+
+#[cfg(feature = "postgres")]
+fn read_secret_file(path: &str) -> Result<Vec<u8>, StartError> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let meta = std::fs::metadata(path).map_err(|_| StartError::Read(path.into()))?;
+        if meta.permissions().mode() & 0o077 != 0 {
+            return Err(StartError::Permissions(path.into()));
+        }
+    }
+    let mut bytes = std::fs::read(path).map_err(|_| StartError::Read(path.into()))?;
+    while bytes.last().is_some_and(|b| *b == b'\n' || *b == b'\r') {
+        bytes.pop();
+    }
+    Ok(bytes)
+}
+
+pub enum Task {
+    Serve(TcpListener, std::pin::Pin<Box<dyn Future<Output = ()> + Send>>),
+    Invite { admin: bool },
+}
+
+async fn run_task<S: Store + Clone + 'static>(
+    store: S,
+    config: &Config,
+    task: Task,
+) -> Result<Option<String>, StartError> {
+    match task {
+        Task::Serve(listener, shutdown) => serve(store, config, listener, shutdown).await.map(|()| None),
+        Task::Invite { admin } => {
+            let app = app(store, config, &master()?)?;
+            let token = app.host_invite(admin).await.map_err(|_| StartError::Database)?;
+            let web = config.web_origins.first().map_or("", String::as_str);
+            Ok(Some(format!("{web}/signup?invite={token}")))
+        }
+    }
+}
+
+pub async fn start(config: Config, task: Task) -> Result<Option<String>, StartError> {
+    match Database::parse(&config.database)? {
+        #[cfg(feature = "sqlite")]
+        Database::Sqlite(path) => {
+            let store = secrets_store_sqlite::SqliteStore::open(&path, 4).map_err(|_| StartError::Database)?;
+            run_task(store, &config, task).await
+        }
+        #[cfg(feature = "postgres")]
+        Database::Postgres(url) => {
+            let mut pg: secrets_store_postgres::PostgresConfig = url.parse().map_err(|_| StartError::Database)?;
+            if !config.database_password_file.is_empty() {
+                pg.password(read_secret_file(&config.database_password_file)?);
+            }
+            let store = secrets_store_postgres::PostgresStore::connect(&pg, "secrets", 8)
+                .await
+                .map_err(|_| StartError::Database)?;
+            run_task(store, &config, task).await
+        }
+        #[allow(unreachable_patterns)]
+        _ => Err(StartError::Database),
+    }
+}
+
+pub async fn bind(config: &Config) -> Result<TcpListener, StartError> {
+    TcpListener::bind(config.public_listen).await.map_err(|_| StartError::Listen)
+}
+
+pub async fn shutdown_signal() {
+    let interrupt = tokio::signal::ctrl_c();
+    #[cfg(unix)]
+    {
+        let mut term = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()).ok();
+        let terminate = async {
+            match term.as_mut() {
+                Some(t) => {
+                    t.recv().await;
+                }
+                None => std::future::pending::<()>().await,
+            }
+        };
+        tokio::select! {
+            _ = interrupt => {}
+            () = terminate => {}
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        interrupt.await.ok();
+    }
+}
+
+#[cfg(all(test, feature = "sqlite"))]
+#[allow(clippy::unwrap_used)]
+mod tests {
+    use secrets_core::id::Id;
+    use secrets_server_app::{AuditAction, AuditBuffer, AuditEvent, AuditStore};
+    use secrets_store_sqlite::SqliteStore;
+
+    use super::*;
+
+    const TEXT: &str = "issuer = \"https://api.example.com\"\nweb_origins = [\"https://secrets.example.com\"]";
+
+    #[tokio::test]
+    async fn buffered_audit_rows_are_stored_at_shutdown() {
+        let config = crate::config::load(TEXT, |_| None).unwrap();
+        let dir = std::env::temp_dir().join(format!("secrets-audit-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let store = SqliteStore::open(&dir.join("s.db"), 2).unwrap();
+        let app = app(store.clone(), &config, &[1; 32]).unwrap();
+        let accounts = accounts(&app, &[1; 32], &http_options(&config)).unwrap();
+        let project = Id::from_bytes([1; 16]);
+        let event = |time, ip: Option<[u8; 4]>| AuditEvent {
+            time: UnixTime(time),
+            actor: None,
+            device: None,
+            ip: ip.map(Into::into),
+            action: AuditAction::SecretRead,
+            project: Some(project),
+            env: None,
+            secret: None,
+            number: None,
+        };
+        let now = SystemClock.now().0;
+        let last_week = event(now - 7 * 86_400, Some([203, 0, 113, 7]));
+        let last_month = event(now - 40 * 86_400, Some([203, 0, 113, 7]));
+        store.append_audit(&[event(now - 400 * 86_400, None), last_month, last_week]).await.unwrap();
+        let (stop, stopped) = tokio::sync::oneshot::channel();
+        let task = tokio::spawn(housekeeping(Arc::clone(&app), accounts, config.audit, stopped));
+        while store.audit(&project, None, 10).await.unwrap().len() != 2 {
+            tokio::task::yield_now().await;
+        }
+        app.audit_buffer().push(event(now, None)).unwrap();
+        drop(stop);
+        task.await.unwrap();
+        let rows: Vec<AuditEvent> =
+            store.audit(&project, None, 10).await.unwrap().into_iter().map(|(_, e)| e).collect();
+        assert_eq!(rows, vec![event(now, None), last_week, AuditEvent { ip: None, ..last_month }]);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn zero_ip_days_hides_addresses() {
+        let options = |extra: &str| http_options(&crate::config::load(&format!("{TEXT}{extra}"), |_| None).unwrap());
+        assert!(!options("").hide_ips);
+        assert!(options("\n[audit]\nip_days = 0").hide_ips);
+    }
+}

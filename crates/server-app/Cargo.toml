@@ -1,0 +1,31 @@
+[package]
+name = "secrets-server-app"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[package.metadata.xtask]
+inputs = ["docs/wiki"]
+
+[dependencies]
+secrets-core.workspace = true
+auth-chad-core.workspace = true
+auth-chad-dpop.workspace = true
+auth-chad-e2ee.workspace = true
+auth-chad-keys.workspace = true
+auth-chad-passkey.workspace = true
+auth-chad-signup.workspace = true
+serde_json = { workspace = true, features = ["std"] }
+serde.workspace = true
+thiserror.workspace = true
+
+[dev-dependencies]
+auth-chad-testing.workspace = true
+secrets-core = { workspace = true, features = ["testing"] }
+secrets-store-tests.workspace = true
+
+[lints]
+workspace = true

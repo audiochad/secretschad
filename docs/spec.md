@@ -1,12 +1,12 @@
 # secrets: specification
 
-- **Status:** draft 1, 2026-11-23. Nothing is built yet.
+- **Status:** draft 1, 2026-11-23. The implementation is in progress.
 - **Audience:** implementers of this repo, reviewers, and anyone who wants to write a compatible client or server.
-- **Working name:** the product has no name yet (see the "Choose a name" issue). This document uses `secrets` as a placeholder for the CLI binary
-  (`secrets`), the server binary (`secrets-server`), environment variables (`SECRETS_*`), the project file
-  (`.secrets.toml`), the well-known path (`/.well-known/secrets-server`) and domain-separation strings
-  (`secrets/v1/...`). All of them change together when the name is chosen. Domain-separation strings MUST be final
-  before the first release, because they are part of the cryptographic format.
+- **Names:** the project is `secrets` and the CLI is `secrets-chad`. The protocol uses `secrets` in the server binary
+  (`secrets-server`), environment variables (`SECRETS_*`), the project file (`.secrets.toml`), the well-known path
+  (`/.well-known/secrets-server`) and the domain-separation strings (`secrets/v1/...`).
+
+Parts marked **planned** do not exist yet.
 
 The key words MUST, MUST NOT, SHOULD, SHOULD NOT and MAY are used as described in RFC 2119 and RFC 8174.
 
@@ -34,6 +34,12 @@ The key words MUST, MUST NOT, SHOULD, SHOULD NOT and MAY are used as described i
 
 ## 1. Goals and non-goals
 
+### Purpose
+
+**Programs get their secrets from a server that cannot read them.** People share projects, machines get only the
+environments that an owner gave them, and the server can neither read a secret nor give access. A feature that needs the
+server to read a secret does not belong here.
+
 ### Goals
 
 1. **End-to-end encryption.** Only clients (CLI, web app) see plaintext secret values. The server, its database, its
@@ -48,7 +54,7 @@ The key words MUST, MUST NOT, SHOULD, SHOULD NOT and MAY are used as described i
    with passkeys (WebAuthn Level 3).
 6. **Easy to use in deploys.** One CLI call runs a command with secrets in its environment, or writes them to a `.env`
    or JSON file, or merges them into an existing file.
-7. **Self-hostable.** One server binary, SQLite, a static web app. Any client can point at any compliant server.
+7. **Self-hostable.** One server binary, an embedded SQLite database or a PostgreSQL server, a static web app. Any client can point at any compliant server.
 8. **Open protocol.** This spec is precise enough for an independent compatible implementation. The reference
    implementation (this repo) is the source of truth where the two disagree, until the spec is fixed.
 9. **Small and fast.** A small VM (1 vCPU, 1 GB RAM) serves hundreds of users. A bulk read of an environment
@@ -56,7 +62,8 @@ The key words MUST, MUST NOT, SHOULD, SHOULD NOT and MAY are used as described i
 
 ### Non-goals (v1)
 
-- Dynamic secrets (generated database credentials, cloud STS credentials).
+- Credentials that the server makes or rotates (database users, cloud STS credentials). The server would need admin rights
+  at the other system, and would see each credential. A client can make a value and store it, as any other value.
 - Secret values larger than 64 KiB, or binary files. (Encode them as base64 text if you must.)
 - Hiding project names, environment names, user handles, or the number and sizes of secrets from the server. (Secret
   names and values are encrypted; see [§5.6](#56-secret-names-and-values).)
@@ -65,7 +72,8 @@ The key words MUST, MUST NOT, SHOULD, SHOULD NOT and MAY are used as described i
 - Workload identity federation (for example CI OIDC tokens). CI uses an exported machine-device credential
   ([§7.6](#76-device-credential-storage)).
 - Secret references (a value that points at another secret). Each value is plain text.
-- High availability. One server process with one SQLite database.
+- High availability. One server process per database. (PostgreSQL can be made highly available on its own, but the
+  server does not coordinate several processes.)
 
 ---
 
@@ -75,7 +83,7 @@ The key words MUST, MUST NOT, SHOULD, SHOULD NOT and MAY are used as described i
 |---|---|
 | **Instance** | One deployment of the server, with its own users. |
 | **User** | A person with an account on an instance. Logs in with passkeys. |
-| **Instance admin** | A user flag that allows instance management through the admin panel only. Not a project role. |
+| **Instance admin** | A flag on a user account that allows invites and instance management through the admin panel. Not a project role. |
 | **Project** | A named container of environments, owned by one or more users. |
 | **Environment** | A named set of secrets inside a project, for example `dev` or `prod`. Each environment has its own key. |
 | **Secret** | A named value (UTF-8 text) in an environment, with a version history. |
@@ -103,10 +111,10 @@ The key words MUST, MUST NOT, SHOULD, SHOULD NOT and MAY are used as described i
 
 | Adversary | Can | Cannot (guaranteed by design) |
 |---|---|---|
-| **Stolen database or backup** (SQLite file, backup replica in object storage, disk snapshot) | Read metadata: user handles and display names, project and environment names, secret IDs and counts, version counts, ciphertext sizes, timestamps, public keys, audit log. | Read any secret name or value, or any private key. Use any credential (tokens are stored hashed; device auth needs private keys the server never has). |
+| **Stolen database or backup** (database files or dump, backup replica in object storage, disk snapshot) | Read metadata: user handles and display names, project and environment names, secret IDs and counts, version counts, ciphertext sizes, timestamps, public keys, audit log. | Read any secret name or value, or any private key. Use any credential (tokens are stored hashed; device auth needs private keys the server never has). |
 | **Network or CDN** (TLS-terminating proxy, tunnel provider) | See the same metadata as above, in transit. Drop or delay requests. | Read secret values. Replay requests (DPoP proofs are bound to method, URL, time, token, and a server nonce). |
 | **Malicious or compromised server** (root on the host) | Everything above. Refuse service. Withhold new versions from a client that has not seen them (freeze). Serve stale data to a client with no local state. Offer a wrong public key for a user being invited (mitigated by fingerprints, see below). | Read secret values. Add a member, device or grant (needs an owner signature). Forge or alter a secret value (needs a writer signature). Roll back a client that has seen a newer state (detected by the client's cached log head and versions). |
-| **Compromised web app hosting** (whoever can change the JS/WASM served to browsers) | Steal keys from users who log in while the hosting is compromised. | Nothing for CLI-only users. This is why the recommended deployment serves the web app from a host separate from the API server; see [§4.3](#43-recommended-deployment). |
+| **Compromised web app hosting** (whoever can change the JS/WASM served to browsers) | Steal keys from users who log in, sign up or approve a device while the hosting is compromised. | Read anything through a user who does not open the web app in that time. Every user opens it: to sign up, and for each new device. This is why the recommended deployment serves the web app from a host separate from the API server; see [§4.3](#43-recommended-deployment). |
 | **Removed member or revoked device** | Keep any plaintext and keys it already had. | Read anything written after its removal (removal forces key rotation, see [§9.4](#94-removal-and-mandatory-rotation)). Authenticate. |
 | **Other users of the instance** | See user display names and identity fingerprints of users they share projects with. | See anything in projects they are not members of. |
 | **Instance admin** | Disable users and devices (denial of service), see instance-wide metadata, read the database (same as a stolen database). | Read secret values. Grant access. |
@@ -134,7 +142,7 @@ The key words MUST, MUST NOT, SHOULD, SHOULD NOT and MAY are used as described i
 ```
 ┌──────────────┐  HTTPS (DPoP)   ┌─────────────────────────┐
 │ CLI          │────────────────▶│ secrets-server          │
-│ (secrets)    │                 │  public listener        │──▶ SQLite (WAL) ──▶ replication ──▶ object storage
+│(secrets-chad)│                 │  public listener        │──▶ storage: SQLite or PostgreSQL ──▶ backups
 └──────────────┘                 │  admin listener         │
 ┌──────────────┐  HTTPS (DPoP)   │                         │
 │ Web app      │────────────────▶│                         │
@@ -148,10 +156,12 @@ The key words MUST, MUST NOT, SHOULD, SHOULD NOT and MAY are used as described i
 
 - **`secrets-core`** (Rust library, compiles to native and `wasm32-unknown-unknown`): all cryptography, encodings,
   project log validation, request signing. The CLI, the web app and the server use the same crate.
-- **`secrets-server`** (Rust binary): HTTP API, WebAuthn verification, OAuth endpoints, storage, admin panel. It
+- **`secrets-server`** (Rust binary): HTTP API, WebAuthn verification, OAuth endpoints, storage, admin panel. The
+  storage backend is SQLite or PostgreSQL, chosen at build time (cargo features) and at run time (`database` URL); see
+  [§14.2](#142-storage). It
   stores ciphertext, public keys and signed records, and validates signatures and rules. It never needs a private key
   of any user, device or environment, and it has no secret configuration of its own (see [§14.5](#145-server-secrets)).
-- **`secrets`** (Rust binary, the CLI): login, device enrollment, read/write, export, run, owner actions.
+- **`secrets-chad`** (Rust binary, the CLI): login, device enrollment, read/write, export, run, owner actions.
 - **Web app** (Leptos, client-side rendered, compiled to WASM): login, projects, sharing, approvals, rotation. A static
   bundle. It runs all cryptography locally through `secrets-core`.
 - **Admin panel**: served by the server on the admin listener only. Server-rendered HTML; it holds no keys.
@@ -175,12 +185,13 @@ The web origin and the API origin MAY be the same (the server can serve the web 
 {
   "issuer": "https://secrets-api.example.com",
   "api_base": "https://secrets-api.example.com/v1",
+  "auth_path": "/v1/auth",
   "web_app": "https://secrets.example.com",
   "device_authorization_endpoint": "https://secrets-api.example.com/oauth/device_authorization",
   "token_endpoint": "https://secrets-api.example.com/oauth/token",
   "verification_uri": "https://secrets.example.com/device",
   "protocol_versions": ["1"],
-  "dpop_signing_alg_values_supported": ["EdDSA"],
+  "dpop_signing_alg_values_supported": ["ES256", "EdDSA"],
   "server_version": "0.1.0"
 }
 ```
@@ -189,6 +200,7 @@ The web origin and the API origin MAY be the same (the server can serve the web 
 - A client MUST use HTTPS, except for `localhost`, `127.0.0.1` and `::1` with an explicit `http://` host (development).
 - A client MUST reject a document that does not list a protocol version it supports.
 - A client stores the `issuer` with its login. Every token and every key is scoped to an issuer.
+- `auth_path` is where the account API is, below the issuer; a document without it means `/v1/auth`.
 
 ### 4.3 Recommended deployment
 
@@ -198,7 +210,8 @@ The web origin and the API origin MAY be the same (the server can serve the web 
   overlay network with HTTPS).
 - The web app is a release bundle from this repo, served by a static host or CDN at the web origin, with the
   deployment's `config.json` and discovery document added ([§12.3](#123-runtime-configuration)).
-- A SQLite replication tool (for example Litestream) copies the database to object storage
+- Storage is the embedded SQLite backend, and a SQLite replication tool (for example Litestream) copies the database
+  to object storage. A deployment that already runs PostgreSQL can use it instead, with its own backups
   ([§14.2](#142-storage)).
 
 Two reasons to host the web app separately from the API server:
@@ -238,7 +251,7 @@ No other algorithms are allowed in protocol version 1. A new algorithm needs a n
   `"secrets/v1/sig/" || <purpose> || 0x00 || JCS(object)`, where the object excludes the `sig` field.
 - **Associated data (AAD) and HPKE `info`:** a domain string followed by length-prefixed fields:
   `domain || for each field: u32_be(len(field)) || field`. Fields are UTF-8 strings or raw bytes as listed.
-- **IDs:** 128-bit random values, encoded as 26-character Crockford base32, with a type prefix: `usr_`, `prj_`,
+- **IDs:** 128-bit random values, encoded big-endian as 26 lower-case Crockford base32 characters (the first is `0`–`7`), with a type prefix: `usr_`, `prj_`,
   `env_`, `dev_`, `sec_`, `inv_`. Example: `prj_01jd8k3x9w7q2m5n4p6r8t0v2y`.
 
 ### 5.3 Key types
@@ -246,13 +259,13 @@ No other algorithms are allowed in protocol version 1. A new algorithm needs a n
 | Key | Material | Where the private part lives |
 |---|---|---|
 | **Identity key** (per user) | Ed25519 signing key + X25519 encryption key | Wrapped on the server (see [§5.4](#54-identity-key-protection)); unwrapped in the web app memory and in user devices. |
-| **Device key** (per device) | Ed25519 signing key (also the DPoP key) + X25519 encryption key | On the device only: OS keyring, a `0600` file, or a CI secret. Never sent anywhere. |
-| **Browser DPoP key** (per browser session) | Ed25519, WebCrypto, non-extractable | Browser IndexedDB, deleted at logout or expiry. |
+| **Device key** (per device) | Ed25519 signing key (also the DPoP key) + X25519 encryption key | On the device only: a `0600` file, a CI secret, or the OS keyring (**planned**). Never sent anywhere. |
+| **Browser DPoP key** (per browser session) | Ed25519 | WASM memory, and encrypted in IndexedDB ([§7.3](#73-people-passkeys-webauthn)), deleted at logout or expiry. |
 | **Environment key (EK)** | 32 random bytes, one per (environment, epoch) | Wrapped to each recipient with HPKE. |
 | **Recovery key** (per user) | 32 random bytes | Shown once to the user (to store in a password manager or on paper). |
 
 **Fingerprint** of a public key set: `SHA-256("secrets/v1/fpr" || ed25519_pub || x25519_pub)`, first 20 bytes,
-shown as 8 groups of 4 base32 characters (`7KQ2-M9XA-…`). Clients MUST show fingerprints in exactly this form so
+shown as 8 groups of 4 upper-case Crockford base32 characters (`7KQ2-M9XA-…`), most significant bits first. Clients MUST show fingerprints in exactly this form so
 people can compare them across clients.
 
 ### 5.4 Identity key protection
@@ -261,23 +274,29 @@ The server stores the identity private keys (`ed25519_priv || x25519_priv`, 64 b
 **key envelope**:
 
 ```
-envelope = { kid, method, salt (32 B), nonce (24 B), ciphertext }
-wrapping_key = HKDF-SHA256(ikm = unlock_secret, salt = salt, info = "secrets/v1/identity-wrap" || user_id)
+envelope = { kid, method, salt (32 B), nonce (24 B), ciphertext (64 B), tag (16 B) }
+wrapping_key = HKDF-SHA256(ikm = unlock_secret, salt = salt, info = AAD("secrets/v1/identity-wrap", user_id))
 ciphertext = XChaCha20-Poly1305(wrapping_key, nonce, identity_priv, aad = AAD("secrets/v1/identity", user_id, kid, method))
 ```
 
 Unlock methods:
 
 1. **Passkey PRF.** `unlock_secret` is the output of the WebAuthn `prf` extension (`hmac-secret` on CTAP2
-   authenticators), evaluated with a per-credential random 32-byte `prf_salt` stored on the server. One envelope per
-   registered passkey.
+   authenticators), evaluated with the fixed input `secrets/v1/passkey-prf` (22 ASCII bytes). Each credential has its
+   own PRF secret, so the output is different for each passkey, and the random envelope salt makes each wrapping key
+   different. A fixed input lets any browser get the PRF output in the login assertion. One envelope per registered
+   passkey.
    - The web app MUST NOT send PRF output to the server. (It appears in `clientExtensionResults`, which the client
      controls; the web app strips it before it sends the assertion.)
    - Registration requires an authenticator that supports PRF. If the authenticator does not return PRF output, the
      web app refuses the registration and explains why.
-2. **Recovery key.** `unlock_secret` is the 32-byte recovery key. One envelope. The recovery key is shown to the user
-   once, at signup, as 52 base32 characters in groups of 4, with a checksum (last 4 characters = base32 of the first 2
-   bytes of SHA-256 of the key). The user can replace it later from the web app (new envelope, old one deleted).
+2. **Recovery key.** `unlock_secret` is the 32-byte recovery key. One envelope. The recovery key also gives the key that
+   proves a recovery (`auth-chad`'s `recovery_signer`): the server keeps its public key, the **recovery verifier**, and
+   replaces it with the envelope. The recovery key is shown to the user
+   once, at signup, as 56 upper-case Crockford base32 characters in 14 groups of 4, joined by `-`: 52 characters for
+   the key, then 4 for a checksum (the first 2 bytes of SHA-256 of the key). Each part is encoded most significant bit
+   first and padded with zero bits. A client that reads a recovery key ignores case, `-` and white space, reads `O` as
+   `0` and `I`/`L` as `1`, and rejects a wrong length, non-zero padding bits or a wrong checksum. The user can replace it later from the web app (new envelope, old one deleted).
 3. **User device.** When a user device is approved, the approving browser seals the identity private key to the
    device's X25519 public key with HPKE (`info = AAD("secrets/v1/identity-to-device", user_id, device_id)`). One
    envelope per user device.
@@ -292,6 +311,14 @@ If a user loses all passkeys, the recovery key and all user devices, the identit
   - each project member (to the member's identity X25519 key), and
   - each machine device with a grant on that environment (to the device's X25519 key).
 - `info = AAD("secrets/v1/ek-wrap", project_id, env_id, u32_be(epoch), recipient_id)`.
+- Every HPKE wrap in this spec uses single-shot base mode with empty AAD (the context is in `info`) and is encoded as
+  `enc (32 B) || ciphertext || tag (16 B)`, the RFC 9180 single-shot output. An EK wrap is 80 bytes; an identity
+  key sealed to a device is 112 bytes.
+- **Key commitment.** HPKE base mode does not authenticate the sender, so a wrap alone proves nothing about who made
+  the key: the server could seal a key of its own to a member. Every `rotate` entry therefore carries
+  `key_commitment = HKDF-SHA256(ikm = EK, salt = none, info = AAD("secrets/v1/ek-commit", project_id, env_id,
+  u32_be(epoch)))`, 32 bytes in base64url, signed by the owner with the entry. A client MUST check every EK it unwraps
+  against the commitment in the verified log before it uses the key to read or write.
 - A recipient gets wraps for the epochs from its join epoch onward. History before a recipient joined stays unreadable
   to it, by design.
 - User devices do not get their own EK wraps: they hold the user's identity key and use the member wraps.
@@ -344,6 +371,10 @@ Each stored version is a **secret record**, signed by its writer:
 }
 ```
 
+- `name_ciphertext` and `ciphertext` are the AEAD output with the 16-byte tag appended. `name_hmac`, the nonces,
+  ciphertexts, `prev_record_hash` and `sig` are base64url. `created_at` is RFC 3339 UTC with whole seconds
+  (`2026-11-23T20:14:00Z`). `version` and `log_seq` are integers below 2^53.
+- The record hash is `SHA-256(JCS(record))`, over the whole record including `sig`.
 - A delete is a record with `deleted: true`, empty `nonce` and `ciphertext`, and the name still encrypted (so owners
   can see and restore deleted names).
 - On rotation (see [§9.5](#95-rotation)), the rotating owner re-encrypts the latest record of every secret, deleted
@@ -358,7 +389,10 @@ A client that reads a secret record MUST check, before it uses the value:
 1. The signature is valid for the writer's key.
 2. The writer had write access to the environment at the time of the record, according to the verified project log
    (an `owner` or `writer` member, or a machine device with a `read-write` grant). The record's `log_seq` field
-   (the log head the writer saw) fixes "at the time".
+   (the log head the writer saw) fixes "at the time". In the state after entry `log_seq`:
+   - the writer's pinned fingerprint matches the key that signed the record,
+   - the environment exists, its current epoch equals the record's `epoch`, and no rotation is pending or required
+     for it (a removal entry or a leave makes an environment read-only until its `rotate` entry).
 3. `prev_record_hash` matches the previous version the client has, if it has one.
 4. The version is not lower than a version the client cached before (rollback detection).
 5. Decryption of the name and the value with the AADs above succeeds.
@@ -401,20 +435,43 @@ Entry types and bodies:
 
 | Type | Body | Who may author |
 |---|---|---|
-| `genesis` | `project_name`, creator `user_id`, creator `identity_fpr` | Any user (creates the project) |
+| `genesis` | `project_name`, creator `user_id`, creator `identity_fpr`, `nonce` (32 random bytes) | Any user (creates the project) |
 | `member_add` | `user_id`, `identity_fpr`, `role` | Owner |
 | `member_role` | `user_id`, `role` | Owner (an owner may not demote the last owner) |
-| `member_remove` | `user_id`, `rotations` (see below) | Owner; or the member itself (leave), except the last owner |
+| `member_remove` | `user_id`, `devices` (absent if empty), `rotations` (see below) | Owner (another member); or the member itself (leave). Never the last owner. |
+| `member_rekey` | `user_id`, `identity_fpr`, `rotations` | The member itself, signed with the old identity key ([§9.6](#96-account-reset)) |
 | `env_create` | `env_id`, `env_name` | Owner |
 | `env_rename` | `env_id`, `env_name` | Owner |
 | `env_delete` | `env_id` | Owner |
 | `device_grant` | `device_id`, `device_fpr`, `env_id`, `access` (`read` / `read-write`) | Owner |
 | `device_ungrant` | `device_id`, `env_id`, `rotations` | Owner |
-| `rotate` | `env_id`, `epoch`, `reason` | Owner |
+| `rotate` | `env_id`, `epoch`, `reason` (`create` / `manual` / `removal`), `key_commitment` | Owner |
 | `project_rename` | `project_name` | Owner |
 
-`rotations` lists `{env_id, epoch}` for each environment the removed party could read. A removal entry is valid only if
-those rotation epochs are committed in the same request (see [§9.4](#94-removal-and-mandatory-rotation)).
+Field encodings: fingerprints (`identity_fpr`, `device_fpr`) are the 20 fingerprint bytes in base64url; `prev_hash` is
+base64url; `project_name` and `env_name` match `^[a-z0-9][a-z0-9_-]{0,63}$`; `created_at` is whole-second UTC
+(`YYYY-MM-DDTHH:MM:SSZ`). The entry hash is `SHA-256(JCS(entry including sig))`.
+
+**The project ID is bound to its first owner:** `project_id` is the first 16 bytes of
+`SHA-256(AAD("secrets/v1/project-id", user_id, identity_fpr, nonce))` over the genesis fields (`identity_fpr` and
+`nonce` as raw bytes). The server and every client MUST check it. A server can therefore not invent a log for a project
+ID that a client got from a source it trusts (a project file, a flag, a device scope). It can still list an invented
+project under a familiar *name*, so clients MUST store and use IDs after the first lookup.
+
+`rotations` lists `{env_id, epoch}` for each environment the removed party could read, in the order the environments
+were created, each with the epoch after the current one:
+
+- An owner removes another member: every environment that is not deleted.
+- `device_ungrant`: that environment.
+- A member leaves: `rotations` is empty. The leaving member cannot rotate for the others, so every environment becomes
+  `rotation_required` until an owner appends a `manual` rotation for it (see [§9.4](#94-removal-and-mandatory-rotation)).
+
+`devices` lists the machine devices that lose every grant in this project together with the member, each once, each with a
+grant. A member who leaves lists none. An empty list is absent from the signed JSON.
+
+A removal entry with non-empty `rotations` must be followed directly, in the same request, by one `rotate` entry per
+listed rotation, in the same order, with `reason: "removal"`, by the same author. An `env_create` must be followed
+directly by its `rotate` entry with `epoch: 1` and `reason: "create"`. No other entry may come between them.
 
 ### 6.2 Validation
 
@@ -425,6 +482,14 @@ The server and every client validate the log from `genesis`:
 3. The author had the required role in the state after entry `seq - 1`.
 4. The body is consistent with that state (no duplicate member, no grant on a deleted environment, epochs increase by
    1, a project always has at least one owner).
+   - Environment IDs are never reused, and names are unique among environments that are not deleted.
+   - A device's grants in one project all pin the same `device_fpr`.
+   - A rename or role change must change something. `env_delete` ends every grant on that environment.
+5. The rotation rules in [§6.1](#61-entries) hold. A log (or a batch of new entries) that ends while rotations are
+   still due is invalid.
+
+A removed member's old entries stay valid: the client verifies each entry with the key whose fingerprint was pinned at
+the time, which it fetches with `GET /v1/projects/{p}/keys` and checks against the fingerprint.
 
 The server rejects an invalid entry. A client that sees an invalid log stops with an integrity error.
 
@@ -437,8 +502,10 @@ The server rejects an invalid entry. A client that sees an invalid log stops wit
 
 ### 6.4 Identity key pinning
 
-- `member_add` pins the member's identity fingerprint. A member's identity key cannot change without a new
-  `member_add` after a `member_remove` (see [§9.6](#96-account-reset)).
+- `member_add` pins the member's identity fingerprint. It changes only with a
+  `member_rekey` that the old identity key signs, or with a `member_remove` and a new `member_add`
+  (see [§9.6](#96-account-reset)). A client that sees a `member_rekey` of another member after its cached log head MUST
+  warn the user and show the new fingerprint.
 - When an owner adds a user, the owner's client fetches the user's public keys from the server, shows the fingerprint,
   and pins it in the entry. If the client has seen this user before (in another project, or cached), it MUST warn
   loudly when the fingerprint differs.
@@ -451,11 +518,18 @@ The server rejects an invalid entry. A client that sees an invalid log stops wit
 
 | Client | How it gets an access token | Token binding |
 |---|---|---|
-| Web app | Passkey login → browser session | DPoP, browser Ed25519 key (non-extractable WebCrypto) |
+| Web app | Passkey login → browser session | DPoP, browser Ed25519 key |
 | User device (CLI on a laptop) | Device grant once; then JWT bearer assertions | DPoP, device Ed25519 key |
 | Machine device (server, CI) | Device grant once; then JWT bearer assertions | DPoP, device Ed25519 key |
 
-- **Access tokens** are opaque, 32 random bytes, prefixed `sat_`, valid 15 minutes. The server stores only their
+- **Accounts, sessions, invites, devices and tokens are `auth-chad`** (its specification, profile `AC1`), with namespace
+  `secrets/v1`, invite-only signup, key-bound sessions only, end-to-end encryption (its spec 12), and the limits of this
+  section. Its account API is mounted below `/v1/auth` (the server's `auth_path`, written `{auth}` here) and its OAuth
+  endpoints at `/oauth/*`. This document has what is different or added: the rules of this application are its hooks.
+  `auth-chad` knows nothing of projects or secrets.
+- IDs in the account API are base64url of their 16 bytes. This application's own routes and its signed log use the
+  `usr_…`/`dev_…` text of the same bytes. Clients map between the two.
+- **Access tokens** are opaque, 32 random bytes, valid 15 minutes. The server stores only their
   SHA-256 hash. Every access token is DPoP-bound (`cnf.jkt` semantics, RFC 9449); a request with a token and no valid
   proof is rejected.
 - **There are no refresh tokens.** A device proves possession of its device key to get a new access token (RFC 7523,
@@ -466,14 +540,18 @@ The server rejects an invalid entry. A client that sees an invalid log stops wit
 
 The server implements RFC 9449 with these choices:
 
-- Algorithm `EdDSA` with `Ed25519` keys only. The JWK thumbprint (RFC 7638) of the OKP key identifies it.
-- Proofs MUST include `jti`, `htm`, `htu`, `iat`, and `ath` when an access token is present.
+- Algorithms `EdDSA` (Ed25519) and `ES256`. The key fixes the algorithm. The JWK thumbprint (RFC 7638) identifies it. A
+  device's key is Ed25519, because it also signs records.
+- Proofs MUST include `jti`, `htm`, `htu`, `iat`, and `ath` when an access token is present. A proof without an access
+  token MUST NOT carry `ath`.
+- The header has `typ` = `dpop+jwt`, `alg` and a public `jwk`; a `jwk` with a private member (`d`) is rejected. `jti` is 1–64 characters (clients use 16 random bytes in base64url). A proof is at most
+  4096 bytes.
 - The server requires a **server nonce** (`DPoP-Nonce`). Nonces rotate every 5 minutes; the server accepts the current
   and previous nonce. A request with a missing or old nonce gets `401` with `use_dpop_nonce` and a fresh nonce; clients
   retry once.
 - `iat` must be within ±60 seconds of server time. The server rejects a reused `jti` within the nonce window.
-- `htu` is compared to the public URL the server is configured with (not to the `Host` header), because the server
-  sits behind a proxy.
+- `htu` is compared exactly, without query and fragment (RFC 9449 §4.3), to the public URL the server is configured
+  with plus the request path (not to the `Host` header), because the server sits behind a proxy.
 
 ### 7.3 People: passkeys (WebAuthn)
 
@@ -482,29 +560,67 @@ The server implements RFC 9449 with these choices:
 - **Signup** is by invite only (see [§13](#13-instance-admin)). Flow:
   1. The user opens the invite link in the web app and chooses a display name and a handle (unique, `^[a-z0-9_-]{3,32}$`).
   2. The web app creates a passkey with `residentKey: required`, `userVerification: required`, and the `prf`
-     extension. If the create response has no PRF output, it runs one `get` to evaluate PRF.
-  3. The web app generates the identity key and the recovery key, builds two envelopes (passkey PRF, recovery key),
-     and sends the public keys and the envelopes with the attestation. Attestation format `none` is accepted.
+     extension. If the create response has no PRF output, it runs one `get` to evaluate PRF, started by a new user
+     gesture: some browsers refuse a second passkey prompt without one.
+  3. The web app generates the identity key and the recovery key, builds two envelopes (passkey PRF, recovery key), and
+     sends them with the recovery verifier and the attestation (`POST {auth}/signup/finish`, field `e2ee`). The public
+     keys of the identity key are in the signup's `app` field: `{"identity": {"sig_pub", "enc_pub"}}`. The server stores
+     the profile (handle, display name, fingerprint, and the admin flag of a host's admin invite) in the same commit.
+     Attestation format `none` is accepted.
   4. The web app shows the recovery key once and asks the user to confirm that they saved it (by typing 4 random
      groups of it).
 - **Login:**
   1. The web app creates a browser DPoP key, then asks for a discoverable-credential assertion with
-     `userVerification: required` and PRF evaluation for each allowed credential's `prf_salt` (via
-     `evalByCredential` when credentials are known, else after a first assertion that identifies the user).
+     `userVerification: required` and PRF evaluation (`prf.eval`) with the fixed input of
+     [§5.4](#54-identity-key-protection). One prompt signs and gives the PRF output.
   2. The server verifies the assertion and returns a **browser session**: an access token bound to the browser DPoP
      key, the user's envelope for that credential, and the user's public data.
   3. The web app unwraps the identity key in memory.
-- **Browser session lifetime:** access token 15 minutes, renewable with `POST /v1/session/renew` (DPoP proof only) for
-  up to 1 hour idle and 12 hours absolute. After that, the user logs in again with a passkey.
-- **Keeping the identity key across page reloads:** the web app stores the identity private key in IndexedDB
-  encrypted with a non-extractable WebCrypto AES-GCM key, for the life of the browser session, and MUST delete both at
-  logout or expiry.
+- **Credential algorithms and attestation:** the server offers ES256 (`-7`), EdDSA (`-8`) and RS256 (`-257`) in
+  `pubKeyCredParams` and accepts attestation format `none` only. It follows WebAuthn Level 3 §7.1 and §7.2 with this
+  policy:
+  - UP and UV are required. BS without BE is rejected.
+  - `crossOrigin: true` and any `topOrigin` are rejected. The origin must match exactly.
+  - The credential public key has exactly the required COSE parameters. Duplicate or optional parameters are rejected.
+  - The signature counter starts at the registered value. It must increase when either side is non-zero.
+  - Authenticator data has no trailing bytes. Extension data, if present, is one CBOR map. An assertion carries no
+    attested credential data.
+  - Client data that is not valid UTF-8 is rejected (stricter than WebAuthn, which replaces invalid sequences).
+  - The WebAuthn user handle is the 16 raw bytes of the user ID. `login/finish` MUST carry it (`user_handle`), and it
+    MUST match the owner of the credential.
+- **Ceremonies are stateless:** `…/start` returns an opaque `ceremony` token (a MAC over the challenge, its kind and
+  expiry, valid 5 minutes) that the client sends back to `…/finish`. Each challenge is accepted once.
+- **Envelope key IDs:** a passkey envelope uses `kid` = base64url of the credential ID; the recovery envelope uses
+  `kid` = `recovery` ([§5.4](#54-identity-key-protection)). The user text in the envelope's AAD is the `usr_…` form of
+  the user ID.
+- **Login response** (`POST {auth}/login/finish`): the user, the session, the access token, and the envelope of the
+  passkey that signed.
+- **Browser session lifetime:** access token 15 minutes, renewable with `POST {auth}/session` (the current token in
+  `Authorization` and a DPoP proof over it; the token may already be expired) for up to 1 hour idle and 12 hours
+  absolute. After that, the user logs in again with a passkey.
+- **Keeping the identity key across page reloads:** the web app stores the identity private key, the browser DPoP key
+  and the session token in IndexedDB, encrypted with a non-extractable WebCrypto AES-GCM key, for the life of the
+  browser session. It MUST delete them at logout, and when it finds that the session ended.
+  The encryption protects a copy of the browser profile that does not include the non-extractable key. It does not
+  protect against a script that runs on the web origin: such a script can read the stored keys and use them until the
+  session ends (the token and the DPoP key), and later (the identity key). A non-extractable WebCrypto DPoP key would
+  not change this, because the same script can read the identity key, which is worth more. The defence against such
+  a script is the CSP and the absence of third-party code ([§12.2](#122-security-requirements)). After a suspected
+  compromise, the user replaces the identity key ([§9.6](#96-account-reset)).
+- **Fresh login:** adding or removing a passkey, setting the recovery key and approving a device need a passkey assertion
+  that is at most 15 minutes old. Otherwise the answer is `401 step_up_required`, and the client asks for the passkey
+  with `POST {auth}/step-up/start` and `/finish`, for a named action. A device can never do these things.
 - **More passkeys:** a logged-in user can add passkeys (each with its own PRF envelope) and remove them, as long as one
   passkey remains.
-- **Recovery:** a user with the recovery key logs in with any new passkey: the server issues a one-time
-  `recovery_challenge`; the web app downloads the recovery envelope, unwraps it, signs the challenge with the identity
-  key to prove possession, and registers the new passkey with a new PRF envelope. Recovery login also needs the
-  handle, and is rate-limited per account.
+- **Recovery** (`auth-chad`'s recovery with the key, end-to-end): `POST {auth}/recovery/key/start` with the handle
+  returns the options of a new passkey and the recovery envelope (for an unknown handle, a decoy of the same shape, the
+  same each time). The web app opens the envelope with the recovery key, signs the challenge with the recovery key's
+  signer, and finishes (`/recovery/key/finish`) with the new passkey and its envelope. The account is then on hold
+  (72 hours): an older passkey can undo the recovery, and the recovery key cannot change. Recovery by email or by an
+  owner is refused: it cannot restore the identity key.
+- **Recovery status:** `GET {auth}/recovery` returns `has_key` and `hold_until`. Accounts from before the recovery
+  verifier have a recovery envelope but no verifier (`has_key` is false): the web app and the CLI tell such a user to make
+  a new recovery key. The web app shows a hold on every page.
 
 ### 7.4 CLI and machines: Device Authorization Grant (RFC 8628)
 
@@ -516,16 +632,12 @@ and machine devices.
 
 | Parameter | Value |
 |---|---|
-| `client_id` | `secrets-cli` (a public client; no client secret) |
-| `scope` | `user` for a user device, or `env:<project_id>/<env_id>:read` / `:read-write` (space-separated, all in one project) for a machine device |
+| `scope` | `user` for a user device. `env:<project_id>/<env_id>:read` / `:read-write` (space-separated, all in one project, at most 20) for a machine device. `machine` for a machine device whose approver chooses the project, the environments and the access |
 | `device_name` | A label chosen by the user, for example `alice-laptop` or `shop-prod-web` (1–64 chars) |
-| `device_sig_key` | Ed25519 public key, base64url |
-| `device_enc_key` | X25519 public key, base64url |
-| `dpop_jkt` | JWK thumbprint of `device_sig_key` (as in RFC 9449 §10) |
-| `client_info` | CLI name, version, OS and architecture, for example `secrets/0.1.0 linux-aarch64` |
+| `data` | JSON: `{"enc_key": <X25519 public key, base64url>, "client_info": <CLI name, version, OS and architecture, at most 128 characters, for example "secrets-chad/0.1.0 linux-aarch64">}` |
 
-The request MUST carry a DPoP proof made with `device_sig_key`; the server checks it matches `dpop_jkt`. This proves
-the requester holds the key it asks to register.
+The request MUST carry a DPoP proof made with the device's Ed25519 signing key: that key is the device key. A request
+with another scope or data is refused with `invalid_scope`. An approval of a device whose key is not Ed25519 is refused.
 
 **Step 1 response** (RFC 8628 §3.2):
 
@@ -536,23 +648,36 @@ the requester holds the key it asks to register.
   "verification_uri": "https://secrets.example.com/device",
   "verification_uri_complete": "https://secrets.example.com/device?user_code=WDJB-MJHT",
   "expires_in": 600,
-  "interval": 5
+  "interval": 5,
+  "device_id": "…"                          // base64url
 }
 ```
 
-The CLI prints the URI, the user code, and the device fingerprint, and offers to open the browser. It MUST NOT treat
-`verification_uri_complete` as a substitute for showing the code (RFC 8628 §3.3.1).
+The server assigns the `device_id` at this step; the approving owner signs it into `device_grant` entries. The DPoP
+nonce rules of [§7.2](#72-dpop) apply to both OAuth endpoints; a missing or stale nonce returns
+`400 {"error": "use_dpop_nonce"}` with a fresh `DPoP-Nonce` header (RFC 9449 §8).
+
+The CLI prints the URI, the user code, and the device fingerprint. It MUST NOT treat `verification_uri_complete` as a
+substitute for showing the code (RFC 8628 §3.3.1). If a person looks at the terminal, it also shows
+`verification_uri_complete` as a QR code, and opens it in the browser unless `--no-browser` is given, the session is
+remote (SSH) or there is no desktop. It does both only if that link is `<web_app>/device?user_code=<user_code>`, with the
+`web_app` of the discovery document: a server must not make the CLI open another address.
 
 **Step 2: user interaction** (in the web app at `verification_uri`):
 
 1. The user logs in with a passkey (if not already logged in) and enters or confirms the user code.
-2. The web app fetches the pending request and shows: device name, device fingerprint, requested scope (project and
-   environment names, access level), the requester's IP address, `client_info`, and the time of the request.
+2. The web app fetches the pending request (`GET {auth}/device/{user_code}`: `device`, `name`, `public_key`, `scope`,
+   `data`, `ip`, `created`) and shows: device name, device fingerprint (from `public_key` and `enc_key`), requested scope
+   (project and environment names, access level), the requester's IP address, `client_info`, and the time of the
+   request.
 3. The page shows a warning: *"Approve only if you started this on a device you control, just now."*
 4. The user clicks **Approve** or **Deny**.
    - **User device (`scope=user`):** any logged-in user may approve, for their own account. The web app seals the
      identity private key to `device_enc_key` (see [§5.4](#54-identity-key-protection)) and uploads the envelope with
      the approval.
+   - **Machine device (`scope=machine`):** the approver first chooses one project that they own, at least one of its
+     environments, and the access. Anyone who is logged in and has the user code can see or deny the request, as for a
+     user device. The rest is the same as below.
    - **Machine device (`scope=env:…`):** the approver MUST be an owner of the project. The web app appends one signed
      `device_grant` log entry per environment, and seals the current EK of each environment to `device_enc_key`.
      The server checks the approver's role and the log entries.
@@ -562,25 +687,41 @@ The CLI prints the URI, the user code, and the device fingerprint, and offers to
 ```
 grant_type=urn:ietf:params:oauth:grant-type:device_code
 device_code=…
-client_id=secrets-cli
 ```
 
-with a DPoP proof made with the device key (it MUST match `dpop_jkt`). Responses follow RFC 8628 §3.5:
+with a DPoP proof made with the device key. Responses follow RFC 8628 §3.5:
 `authorization_pending`, `slow_down` (the client adds 5 seconds to its interval), `access_denied`, `expired_token`.
 On success:
 
 ```json
 {
-  "access_token": "sat_…",
+  "access_token": "…",
   "token_type": "DPoP",
   "expires_in": 900,
-  "scope": "user",
-  "device_id": "dev_…",
-  "user_id": "usr_…"               // user devices only
+  "scope": "user",                 // the requested scope
+  "device_id": "…"                 // base64url
 }
 ```
 
-The device then fetches its key material (`GET /v1/me/keys`) and verifies it.
+The device then fetches its key material (`GET /v1/me/keys`) and verifies it. The envelope that holds the identity key is
+not authenticated: the server could seal an identity of its own. A client MUST therefore make the user enter the
+identity fingerprint that the approving browser shows, and compare it, before it stores anything. No flag skips this. The response has `device_id`,
+`device_name`, `user_id` (user devices) and `envelope` (the identity key sealed to the device, user devices only).
+A machine device lists its projects with `GET /v1/projects` and fetches its EK wraps per project.
+
+The approval API used by the web app is `auth-chad`'s, with this application's rules in its hooks:
+
+- `GET {auth}/device/{user_code}`, as above. For a machine scope with a project, only an owner of the project sees it;
+  anyone else gets `403`.
+- `POST {auth}/device/{user_code}/approve` with `{"app": {"kind":"user","envelope":…}}` or
+  `{"app": {"kind":"machine","entries":[…],"wraps":[…]}}`. The scope decides the kind of the device. The machine
+  entries MUST be exactly one `device_grant` per requested environment, in scope order, with the request's `device_id`,
+  fingerprint and access. For an unassigned request they MUST be 1 to 20 `device_grant` entries of one project, with the
+  request's `device_id` and fingerprint. The server commits them, the wraps, the device and the approval in one
+  transaction. A refusal of the entries or wraps has the codes of the project routes, for example `integrity_error` or
+  `wraps_mismatch`.
+- `POST {auth}/device/{user_code}/deny`.
+- A request that is no longer pending returns `404` (or `409 conflict` if it changed during the call).
 
 **Abuse limits (RFC 8628 §5):**
 
@@ -598,8 +739,10 @@ grant_type=urn:ietf:params:oauth:grant-type:jwt-bearer
 assertion=<JWT>
 ```
 
-- The JWT is signed with the device's Ed25519 key (`alg: EdDSA`). Claims: `iss` and `sub` = `device_id`, `aud` = the
-  token endpoint URL, `iat`, `exp` (at most 5 minutes after `iat`), `jti`.
+- `iss` and `sub` are the device ID as base64url of its 16 bytes. The JWT is signed with the device's Ed25519 key. Header: `alg` = `EdDSA`, `typ` = `JWT` or absent, no `jwk`.
+  Claims: `iss` and `sub` = `device_id`, `aud` = the token endpoint URL (a string, or an array that contains it),
+  `iat`, `exp`, `jti` (1–64 characters).
+- The server accepts it when `iat < exp <= iat + 300`, `iat <= now + 60` and `now < exp`.
 - The request carries a DPoP proof with the same key. The issued token is bound to it.
 - The server rejects the request if the device is revoked, its user is disabled, or the `jti` was used before.
 - Response as in step 3, without `device_code` semantics.
@@ -608,9 +751,9 @@ assertion=<JWT>
 
 | Client | Storage |
 |---|---|
-| CLI on a desktop OS | OS keyring (macOS Keychain, Windows Credential Manager, Secret Service on Linux) through the `keyring` crate. Keyed by `issuer` + `device_id`. |
-| CLI on a server (no keyring) | A file, default `$XDG_CONFIG_HOME/secrets/devices/<issuer-hash>.key`, mode `0600`, owner-only directory `0700`. The CLI refuses a file with looser permissions. |
-| CI | A single environment variable `SECRETS_DEVICE` holding an exported device credential (see [§11.7](#117-device-commands)). |
+| CLI on a desktop OS (**planned**; today: as on a server) | OS keyring (macOS Keychain, Windows Credential Manager, Secret Service on Linux) through the `keyring` crate. Keyed by `issuer` + `device_id`. |
+| CLI on a server (no keyring) | A file, default `$XDG_CONFIG_HOME/secrets-chad/devices/<device-id>.key`, mode `0600`, owner-only directory `0700`. The CLI refuses a file with looser permissions. |
+| CI | A single environment variable `SECRETS_DEVICE` holding an exported device credential (see [§11.7](#117-machine-and-device-commands)). |
 
 A **device credential** export is `sdc1_` followed by base64url of the JCS JSON
 `{issuer, device_id, sig_priv, enc_priv}`. It is a secret; the CLI warns before printing it.
@@ -639,8 +782,9 @@ A **device credential** export is `sdc1_` followed by base64url of the JCS JSON
 
 ### 8.2 Instance admin
 
-The admin flag gives access to the admin panel only (see [§13](#13-instance-admin)). It gives no project rights. The
-admin panel has no API to read key material, envelopes or secret records, and the public API ignores the admin flag.
+The admin flag is a property of a normal user account. It gives access to the admin panel and to invites
+(see [§13](#13-instance-admin)). It gives no project rights. The admin panel has no API to read key material, envelopes
+or secret records, and the public API uses the admin flag for invites only.
 
 ### 8.3 Quotas (defaults, configurable per instance and per user by the admin)
 
@@ -653,7 +797,7 @@ admin panel has no API to read key material, envelopes or secret records, and th
 | Value size | 64 KiB |
 | Members per project | 50 |
 | Devices per user | 50 |
-| Request body | 1 MiB (bulk writes), 128 KiB otherwise |
+| Request body | 1 MiB (bulk writes), 8 MiB (identity key replacement), 128 KiB otherwise |
 
 ---
 
@@ -675,8 +819,8 @@ transaction.
 ### 9.3 Approve a device
 
 See [§7.4](#74-cli-and-machines-device-authorization-grant-rfc-8628). An owner can also add a grant to an existing
-machine device (`device_grant` + EK wrap) from the web app or CLI, for another environment or another project they
-own. A device can have grants in several projects; an owner of each project approves its own grants.
+machine device (`device_grant` + EK wrap), for another environment or another project they own (**planned** in the web
+app and the CLI). A device can have grants in several projects; an owner of each project approves its own grants.
 
 ### 9.4 Removal and mandatory rotation
 
@@ -690,6 +834,13 @@ change MUST rotate the keys it affects, **in the same request**:
 4. It appends the removal entry (with `rotations`) and the `rotate` entries.
 5. The server commits all of it in one transaction, or nothing.
 
+A machine device does not follow the person who approved it: it keeps its grants until an owner ends them. A removed owner
+can therefore still hold the key of a machine. So when an owner removes a member, the client MUST show the machine devices
+of the project with the owner who signed each grant (the `author` of the `device_grant` entry), and let the owner choose
+which to end in the same `member_remove` (`devices`). It preselects those that the removed member approved. Device names
+come from the server and are not signed; the client shows the fingerprint too. The machine list of a project marks a grant
+whose author is no longer an owner.
+
 Affected environments:
 
 | Removal | Rotated |
@@ -697,14 +848,21 @@ Affected environments:
 | Member removed or left | All environments of the project |
 | Machine device grant revoked | That environment |
 | Machine device deleted | Every environment it had a grant on (across projects, one request per project) |
-| User device revoked | All environments of all projects the user is a member of. The user's identity key is also replaced (see [§9.6](#96-account-reset)), because the device held it. |
+| User device revoked | All environments of all projects the user is a member of. The device held the user's identity key, so clients tell the user to replace it (see [§9.6](#96-account-reset)). |
 
 The server enforces this: it rejects a removal entry without the matching rotation.
 
-**Removals the owner cannot do at once.** Two cases have no owner client at hand:
+**Removals the owner cannot do at once.** Three cases have no owner client at hand:
 
 - The instance admin disables a user or deletes a machine device.
 - A user revokes one of their own devices, but they are not the owner of every project the user is a member of.
+- A member leaves a project (a `member_remove` they author, with empty `rotations`).
+
+`DELETE {auth}/devices/{id}` revokes one of the caller's user devices (a machine is refused: it ends through its
+projects). In one transaction the server marks the device revoked, deletes its tokens and its identity envelope, and
+marks every environment of every project of that user `rotation_required`. Clients read them with
+`GET /v1/projects/{p}/pending`. A commit that rotates an environment clears its mark. Every request
+checks that its device is not revoked and that its user is not disabled.
 
 In those cases the server cuts access at once: it revokes tokens and refuses new ones. It then marks every affected
 environment `rotation_required`, and the web app and CLI show this to the owners until an owner completes the
@@ -717,20 +875,41 @@ copied values. The UI lists the secrets the removed party could read, so owners 
 
 ### 9.5 Rotation
 
-An owner can rotate an environment at any time (`secrets rotate`, or the web app). This is the same procedure as in
+An owner can rotate an environment at any time (`secrets-chad rotate`, or the web app). This is the same procedure as in
 [§9.4](#94-removal-and-mandatory-rotation) with `reason: "manual"`.
 
 ### 9.6 Account reset
 
-When a user's identity key must change (lost all unlock methods, or a user device was compromised):
+**Replacing the identity key** (a user device was compromised, and the user still has a passkey):
 
-1. The user (logged in with a passkey) or the admin starts a reset. The admin can only start a reset when the user
-   has lost all passkeys; the user then signs up again through a reset invite with the same handle.
-2. The user's client generates a new identity key and new envelopes.
-3. The server marks the user's memberships `reset_pending`. The old identity key can no longer author log entries.
-4. Each owner of each affected project sees the reset, compares the new fingerprint, and re-adds the user
-   (`member_remove` with rotation, then `member_add` with the new fingerprint). If the user is the only owner of a
-   project and has lost the old key, that project is lost. The UI says so before the reset starts.
+1. The user logs in with a passkey in the browser. The client generates a new identity key and a new recovery key, and
+   the user saves the recovery key.
+2. The client asks for a challenge (`POST /v1/me/identity/start`, which answers WebAuthn request options) and signs it
+   with the passkey, with the PRF extension.
+3. For every project of the user, the client builds one change:
+   - a `member_rekey` entry with the new fingerprint, signed with the **old** identity key;
+   - if the user is an owner: a `rotate` entry with reason `removal` for every live environment, signed with the
+     **new** key, with the new wraps and the re-encrypted records. `rotations` lists them, as for `member_remove`;
+   - if the user is not an owner: no rotations. The entry makes every live environment `rotation_required`;
+   - a new wrap, sealed to the new key, for every EK wrap that the user holds, old epochs included.
+4. The request carries the passkey assertion (`ceremony`, `credential`), the new public keys, a signature with the
+   **new** key over `{"challenge": <base64url challenge>, "user_id": …}` (purpose `identity-proof`), the two new
+   envelopes, the new recovery verifier, and the changes.
+5. In one transaction the server checks and appends every change, replaces the user's wraps and fingerprint, stores the
+   envelopes and the recovery verifier, deletes the user's other passkeys and other sessions, and revokes all user
+   devices. If the changes do not
+   cover exactly the user's projects, it refuses with `projects_changed`. It accepts `member_rekey` in no other request.
+
+After the `member_rekey`, the old key can sign nothing in that project, and the old key opens no EK of a later epoch.
+Records that the old key wrote before stay valid. The old key signs the change itself, so until then a thief with the old
+key and control of the server can replace the key first, as they can sign any other entry.
+
+**A user who lost every passkey and the recovery key** has no old key to sign with:
+
+1. The admin starts a reset. The user signs up again through a reset invite with the same handle.
+2. Each owner of each affected project compares the new fingerprint and re-adds the user (`member_remove` with rotation,
+   then `member_add` with the new fingerprint). If the user is the only owner of a project, that project is lost. The UI
+   says so before the reset starts.
 
 ---
 
@@ -741,12 +920,40 @@ When a user's identity key must change (lost all unlock methods, or a user devic
 - Base path `/v1`. JSON request and response bodies (`application/json`), except OAuth endpoints, which use
   `application/x-www-form-urlencoded` requests as RFC 6749 requires.
 - Auth: `Authorization: DPoP <access_token>` and a `DPoP` proof header on every request except discovery, health, the
-  WebAuthn ceremony starts, and the device authorization request (which carries a proof but no token).
-- Errors: RFC 9457 `application/problem+json` with a stable `type` URI under `https://<issuer>/problems/…` and a
-  `code` field (for example `integrity_error`, `rotation_required`, `quota_exceeded`). OAuth endpoints use the
-  RFC 6749 error format.
+  WebAuthn ceremony starts, and the device authorization request (which carries a proof but no token). The account
+  API authenticates every route, this application's own routes included.
+- Errors: one shape on every route, the account API's: a status and `application/json` `{"error": "<code>"}`, with a
+  field for some codes (`head`, `secret_id`). OAuth endpoints use the RFC 6749 error format, which has the same field.
 - Writes that change the project log carry the client's expected log head: `If-Match: "log:<seq>"`. A mismatch returns
-  `412` with the current head; the client refetches and retries.
+  `412` with the current head (`head` field); the client refetches and retries. A missing `If-Match` returns `428`.
+- Error codes:
+
+  | Status | `code` | Meaning |
+  |---|---|---|
+  | 400 | `invalid_request` | Malformed JSON, query or header, or a refused request of the account API |
+  | 400 | `integrity_error` | A signature, log rule or record check failed |
+  | 400 | `wraps_mismatch` | Key wraps missing for a recipient, or given for someone who is not one |
+  | 400 | `records_mismatch` | A rotation did not re-encrypt exactly the latest record of every secret |
+  | 401 | `unauthenticated`, `invalid_dpop_proof`, `use_dpop_nonce`, `step_up_required` | With a `WWW-Authenticate: DPoP …` challenge |
+  | 403 | `forbidden` | Authenticated, but the role or grant does not allow it |
+  | 404 | `not_found` | Also returned for projects the caller cannot see, so existence does not leak |
+  | 409 | `log_changed` | The log changed during the request; retry |
+  | 409 | `version_conflict` | `version` is not latest + 1 |
+  | 409 | `rotation_required` | An owner must rotate the environment before it can be written |
+  | 409 | `projects_changed` | The request does not cover exactly the user's projects ([§9.6](#96-account-reset)) |
+  | 409 | `conflict` | The state changed during the request, for example a device request that was decided |
+  | 409 | `name_exists` | A secret with this `name_hmac` exists (`secret_id` field) |
+  | 412 | `log_head_mismatch` | `If-Match` does not match the log head (`head` field) |
+  | 413 | `payload_too_large` | Body over the limit |
+  | 428 | `precondition_required` | `If-Match` missing on a log write |
+  | 429 | `rate_limited` | Too many requests; see `Retry-After` |
+  | 503 | `backend` | Storage is unavailable |
+
+  The account API has more codes, with the statuses of `auth-chad` (for example `403 on_hold`, `409 last_passkey`,
+  `400 passkey_refused`).
+
+- Every response carries a fresh `DPoP-Nonce`. A request without a valid nonce gets `use_dpop_nonce`, and the client
+  retries once.
 - Lists are paginated with `?limit=` (max 500) and an opaque `?cursor=`.
 - Every response has `Cache-Control: no-store`.
 - CORS: the API allows the configured web origin(s) only, without credentials (there are no cookies), with the
@@ -764,30 +971,37 @@ Discovery, health and OAuth:
 | `POST /oauth/token` | RFC 8628 device code grant, RFC 7523 JWT bearer grant |
 | `POST /oauth/revoke` | Revoke the current access token (RFC 7009) |
 
-Accounts and sessions:
+`auth-chad`'s OAuth router also serves its metadata (`/.well-known/oauth-authorization-server`,
+`/.well-known/oauth-protected-resource`, `/.well-known/openid-configuration`, `/oauth/jwks`) and the routes for connected
+apps (`/oauth/authorize`, `/oauth/par`, `/oauth/register`, and `{auth}/consent`, `{auth}/apps`). This application
+registers no connected app and has dynamic registration off, so these routes give no access. Its own routes accept
+first-party callers only.
+
+The account API (`auth-chad`, below `{auth}`, by default `/v1/auth`). Bodies and answers are those of `auth-chad`; what
+this application adds:
 
 | Method and path | Purpose |
 |---|---|
-| `GET /v1/invites/{token}` | Check an invite |
-| `POST /v1/signup/start`, `POST /v1/signup/finish` | WebAuthn registration + identity key upload |
-| `POST /v1/login/start`, `POST /v1/login/finish` | WebAuthn assertion → browser session |
-| `POST /v1/recovery/start`, `POST /v1/recovery/finish` | Recovery-key login ([§7.3](#73-people-passkeys-webauthn)) |
-| `POST /v1/session/renew` | Renew a browser session token |
-| `POST /v1/logout` | End the browser session |
-| `GET /v1/me` | Profile, roles, quotas |
-| `GET /v1/me/keys` | Identity public keys, and for the caller: its envelope (user device) or its EK wraps (machine device) |
-| `GET/POST/DELETE /v1/me/passkeys[/{id}]` | Manage passkeys and their envelopes |
-| `PUT /v1/me/recovery` | Replace the recovery envelope |
-| `GET /v1/me/devices`, `DELETE /v1/me/devices/{id}` | List and revoke own user devices (revoke triggers [§9.4](#94-removal-and-mandatory-rotation)) |
+| `POST {auth}/signup/start`, `/signup/finish` | Invite-only signup. Needs a valid handle and display name. `finish` carries the envelopes, the recovery verifier and, in `app`, the identity public keys |
+| `POST {auth}/login/start`, `/login/finish` | Passkey login; the answer has the passkey's envelope |
+| `GET/POST/DELETE {auth}/session` | The session; renewal; logout |
+| `POST {auth}/step-up/start`, `/step-up/finish` | A new passkey assertion in a session, for a named action |
+| `GET/DELETE {auth}/sessions`, `DELETE {auth}/sessions/{id}` | List the sessions (with the passkey that opened each), end all, end one |
+| `GET/POST {auth}/passkeys`, `POST {auth}/passkeys/start`, `DELETE {auth}/passkeys/{id}` | Passkeys and their envelopes |
+| `GET {auth}/recovery`, `PUT {auth}/recovery/key`, `POST {auth}/recovery/key/start`, `/finish`, `POST {auth}/recovery/undo` | Recovery status, a new recovery key, recovery with it, undo ([§7.3](#73-people-passkeys-webauthn)) |
+| `GET/POST {auth}/invites`, `GET/DELETE {auth}/invites/{id}` | Invites, for users with the admin flag. `GET` with a token checks it. An invite from the API never makes an admin |
+| `GET {auth}/events?before=` | Own account activity ([§10.3](#103-audit-log)) |
+| `GET {auth}/device/{user_code}`, `POST …/approve`, `POST …/deny` | Device approval ([§7.4](#74-cli-and-machines-device-authorization-grant-rfc-8628)) |
+| `GET {auth}/devices?kind=user`, `DELETE {auth}/devices/{id}` | Own devices; revoking a user device triggers [§9.4](#94-removal-and-mandatory-rotation) |
+
+This application's account routes:
+
+| Method and path | Purpose |
+|---|---|
+| `GET /v1/me` | Profile and admin flag |
+| `GET /v1/me/keys` | For a device: its envelope (user device) or nothing (machine device) |
+| `POST /v1/me/identity/start`, `POST /v1/me/identity` | Replace the identity key ([§9.6](#96-account-reset)); browser session and passkey only |
 | `GET /v1/users/{handle}` | Public keys and display name, for sharing |
-
-Device approval (web app):
-
-| Method and path | Purpose |
-|---|---|
-| `GET /v1/device_requests/{user_code}` | Show a pending device request |
-| `POST /v1/device_requests/{user_code}/approve` | Approve; body has the identity envelope (user device) or the log entries and EK wraps (machine device) |
-| `POST /v1/device_requests/{user_code}/deny` | Deny |
 
 Projects:
 
@@ -797,10 +1011,12 @@ Projects:
 | `POST /v1/projects` | Create (genesis + first environment + EK wrap) |
 | `GET /v1/projects/{p}/log?after_seq=` | Project log |
 | `POST /v1/projects/{p}/log` | Append entries, with the EK wraps and re-encrypted records they need, in one transaction (member add/remove/role, env create/rename/delete, device grant/ungrant, rotate) |
+| `GET /v1/projects/{p}/keys` | Every public key set the log pins (members, past members, devices), to verify the log |
+| `GET /v1/projects/{p}/people` | User ID, handle and display name of members and past members (users only). Names only: the log pins the keys |
 | `GET /v1/projects/{p}/wraps?env=` | EK wraps for the caller |
-| `GET /v1/projects/{p}/devices` | Machine devices with grants (owners) |
+| `GET /v1/projects/{p}/devices` | Machine devices with grants: ID, name, fingerprint (owners) |
 | `GET /v1/projects/{p}/audit?cursor=` | Audit log (owners) |
-| `GET /v1/projects/{p}/pending` | Pending rotations and resets (owners) |
+| `GET /v1/projects/{p}/pending` | Environments that wait for a rotation (members) |
 
 Secrets:
 
@@ -819,16 +1035,38 @@ log, and secret names to IDs through `name_hmac` or a full listing.
 
 ### 10.3 Audit log
 
-The server records, without values: time, actor (user, device or browser session), IP address, user agent, action,
-project, environment, `secret_id` and version. Owners see their projects' entries, and their clients show secret names
-by decrypting them. The admin sees instance-level entries (logins, invites, disables) and per-project counts.
-Retention: 365 days by default.
+The server records, without names or values: time, actor (user or machine device), device (none for a browser session),
+IP address, action, project, environment, `secret_id`, and a number (the log `seq` of an entry, or the version of a
+written secret). It does not record the user agent: a client can send any text there.
+
+- **Changes:** one row per log entry (the action is the entry type) and one `secret_write` row per written record, in the
+  same transaction as the change. Re-encrypted records of a rotation get no row of their own.
+- **Reads:** one `secret_read` row per request that returns records. `secret_id` is set when the request names one secret.
+  The server keeps these rows in memory and stores them at least once per second and at shutdown. A crash can lose the
+  last second of reads, but never a change. When the rows cannot be stored and the memory buffer (16,384 rows) is
+  full, the server answers reads with `503`: it does not serve what it cannot record.
+- **Account:** `auth-chad`'s events, one row per account action, in the same transaction as the action: `signup`, `login`
+  (passkey), `logout`, `step_up`, `recovered`, `recovery_key_set`, `passkey_add`, `passkey_remove`, `session_end`,
+  `device_approve`, `device_deny`, `device_login` (the approved device collects its first token), `device_revoke`,
+  `invite_create`, `invite_cancel`, and this application's `identity_replace`. Approve, deny and revoke rows name the
+  target device (`target`, base64url). These rows belong to no project. A machine device's approval is also the
+  `device_grant` row of its project, with the approver's IP address.
+- **Retention:** rows 365 days, IP addresses 30 days, by default (`[audit]` in the server config). `ip_days = 0` stores no
+  IP addresses.
+- `GET /v1/projects/{p}/audit` returns up to 100 rows, newest first, to owners: `{"events": […], "next": <cursor>}`. `next`
+  is null on the last page. Clients show environment and secret names by decrypting them.
+- `GET {auth}/events` returns the caller's own account rows, up to 100, newest first: `id`, `time`, `action`,
+  `target`, `ip`, `device`. `?before=<id>` gives the next page. Machine devices cannot read it.
+- The audit log is the server's statement: it is not signed, and a malicious server can change it. The project log
+  ([§6](#6-the-project-log)) is the signed record of changes.
+
+The admin sees instance-level entries (logins, invites, disables) and per-project counts in the admin panel.
 
 ---
 
 ## 11. CLI
 
-Working binary name: `secrets`. Rust, single static binary per platform.
+Binary name: `secrets-chad`. Rust, single static binary per platform.
 
 ### 11.1 Host resolution
 
@@ -837,14 +1075,14 @@ The CLI resolves the server in this order (first match wins):
 1. `--host <host>` flag.
 2. `SECRETS_HOST` environment variable.
 3. `host` in the nearest `.secrets.toml` (searched from the current directory up to the filesystem root).
-4. The default host in the user config (`$XDG_CONFIG_HOME/secrets/config.toml`), set by the first `login`.
+4. The default host in the user config (`$XDG_CONFIG_HOME/secrets-chad/config.toml`), set by the first `login`.
 
 There is no built-in default host. With no host, the CLI fails with a message that names the four options. The CLI
 can hold logins to several hosts at once.
 
 ### 11.2 Project file
 
-`secrets init` writes `.secrets.toml` in the current directory. It contains no secret and is safe to commit:
+`secrets-chad init` writes `.secrets.toml` in the current directory. It contains no secret and is safe to commit:
 
 ```toml
 host = "secrets.example.com"
@@ -852,8 +1090,10 @@ project = "prj_01jd8k3x9w7q2m5n4p6r8t0v2y"   # IDs, not names, so renames do not
 env = "env_01jd8k4b2c3d4e5f6g7h8j9k0m"       # default environment
 ```
 
-`--project` and `--env` flags (names or IDs) override the file. A project name resolves among the projects the caller
-can see; if two match, the CLI fails and asks for `@owner-handle/name` or the ID. Environment names are unique within a
+`--project` and `--env` flags (names or IDs) override the file. `--env shop/prod` gives both: names have no `/`. `SECRETS_ENV`
+can have both too. A project from `--env` or `SECRETS_ENV` and one from an option of the same or a higher rank is an error.
+A project name resolves among the projects the caller can see; if two match, the CLI fails and asks for the ID
+(`@owner-handle/name` is **planned**). Environment names are unique within a
 project. The environment variables `SECRETS_PROJECT` and
 `SECRETS_ENV` sit between the flags and the file.
 
@@ -861,41 +1101,41 @@ project. The environment variables `SECRETS_PROJECT` and
 
 | Command | Does |
 |---|---|
-| `secrets login [--host H] [--name N] [--no-browser]` | Device grant with `scope=user` ([§7.4](#74-cli-and-machines-device-authorization-grant-rfc-8628)). Stores the device key in the keyring. |
-| `secrets logout [--host H]` | Revokes this user device (with the rotation it requires, see [§9.4](#94-removal-and-mandatory-rotation)) and deletes local keys. `--local` deletes local keys only. |
-| `secrets whoami` | Host, user, device, fingerprints. |
-| `secrets fingerprint [@handle]` | Show own or another user's identity fingerprint, and whether it is pinned. |
+| `secrets-chad login [--host H] [--name N] [--no-browser]` | Device grant with `scope=user` ([§7.4](#74-cli-and-machines-device-authorization-grant-rfc-8628)). Stores the device key in a `0600` file (in the keyring: **planned**). |
+| `secrets-chad logout [--host H]` | Revokes this user device (with the rotation it requires, see [§9.4](#94-removal-and-mandatory-rotation)) and deletes local keys. `--local` deletes local keys only. |
+| `secrets-chad whoami` | Host, user, device, fingerprints. |
+| `secrets-chad fingerprint [@handle]` (**planned**) | Show own or another user's identity fingerprint, and whether it is pinned. |
 
 ### 11.4 Secret commands
 
 | Command | Does |
 |---|---|
-| `secrets init` | Choose a project and environment interactively; write `.secrets.toml`. |
-| `secrets ls` | Names, versions, last writer, time. |
-| `secrets get NAME` | Print the value to stdout (no trailing newline added when stdout is not a TTY). |
-| `secrets set NAME` | Read the value from a hidden prompt, or from stdin when stdin is not a TTY. `secrets set NAME=VALUE` is refused (values in argv leak to shell history and `ps`), unless `--allow-argv`. |
-| `secrets rm NAME` | Delete (tombstone). |
-| `secrets history NAME` | Versions, writers, times. `--show` decrypts. |
-| `secrets import FILE [--format env\|json] [--overwrite]` | Write all keys from a file in one atomic request. Without `--overwrite`, existing names are skipped and listed. |
-| `secrets export ...` | See [§11.5](#115-export). |
-| `secrets run [--] CMD ARGS...` | See [§11.6](#116-run). |
+| `secrets-chad init` | Write `.secrets.toml` for the project and environment of `-p` and `-e` (an interactive choice is **planned**). |
+| `secrets-chad ls` | Names, versions, last writer, time. |
+| `secrets-chad get NAME` | Print the value to stdout (no trailing newline added when stdout is not a TTY). |
+| `secrets-chad set NAME` | Read the value from a hidden prompt, or from stdin when stdin is not a TTY. `secrets-chad set NAME=VALUE` is refused (values in argv leak to shell history and `ps`), unless `--allow-argv` (**planned**). |
+| `secrets-chad rm NAME` | Delete (tombstone). |
+| `secrets-chad history NAME` (**planned**) | Versions, writers, times. `--show` decrypts. |
+| `secrets-chad import FILE [--format env\|json] [--overwrite]` | Write all keys from a file in one atomic request. Without `--overwrite`, existing names are skipped and listed. |
+| `secrets-chad export ...` | See [§11.5](#115-export). |
+| `secrets-chad run [--] CMD ARGS...` | See [§11.6](#116-run). |
 
 ### 11.5 Export
 
 ```
-secrets export [--project P] [--env E] --format env|json|docker [--out FILE] [--merge] [--only NAME,...] [--prefix PFX]
+secrets-chad export [--project P] [--env E] --format env|json|docker [--out FILE] [--merge] [--only NAME,...] [--prefix PFX]
 ```
 
 - Without `--out`, export writes to stdout.
 - With `--out`, the CLI writes to a temporary file in the same directory with mode `0600`, calls `fsync`, and renames it
   over `FILE` (atomic replace). It keeps `FILE`'s owner and group when it can, and sets the mode to `0600` unless
-  `--mode` says otherwise.
+  `--mode` says otherwise (**planned**).
 - `--only` limits the export to the listed names. `--prefix` adds a prefix to every key in the output.
 - **`--merge`** (requires `--out`) reads the existing file and:
   - replaces the value of every key that is also in the export, in place (same line position);
   - keeps every other key, comment and blank line as it is;
   - appends exported keys that are not in the file at the end, after a comment line
-    `# added by secrets <ISO-8601 time>`;
+    `# added by secrets-chad <ISO-8601 time>`;
   - for JSON, the file must contain one object; keys keep their order, new keys are appended, other values are kept.
   - If the file does not exist, `--merge` behaves like a plain write.
 - Exit status is non-zero, and the file is untouched, if any record fails verification ([§5.7](#57-verification-rules-for-clients)).
@@ -917,62 +1157,94 @@ export fails if a value contains a newline.
 Example deploy step:
 
 ```sh
-SECRETS_DEVICE="$DEPLOY_DEVICE" secrets export --host secrets.example.com \
+SECRETS_DEVICE="$DEPLOY_DEVICE" secrets-chad export --host secrets.example.com \
   --project shop --env prod --format env --out /opt/apps/shop/.env --merge
 ```
 
 ### 11.6 Run
 
-`secrets run [--project P] [--env E] [--only …] [--prefix …] [--no-override] -- CMD ARGS...`
+`secrets-chad run [--project P] [--env E] [--only …] [--prefix …] [--no-override] -- CMD ARGS...`
 
 - Fetches and verifies the environment, sets the variables, and replaces itself with `CMD` (`execvp` on Unix; spawn and
   forward exit code and signals on Windows). No plaintext touches the disk.
 - By default secret values override variables already in the environment. `--no-override` keeps existing variables.
 
-### 11.7 Device commands
+### 11.7 Machine and device commands
 
 | Command | Does |
 |---|---|
-| `secrets device enroll --project P --env E[,E2] [--access read\|read-write] --name N` | Machine device grant. Prints the user code and fingerprint, then waits for an owner to approve. Stores the device key in a file (or the keyring with `--keyring`). |
-| `secrets device export` | Print the current machine device credential as `sdc1_…` for a CI secret. Asks for confirmation; refuses when stdout is a TTY unless `--yes`. |
-| `secrets device ls` | Own user devices, and (owners) machine devices of the current project. |
-| `secrets device revoke ID` | Revoke, with the rotation it requires. |
-| `secrets device grant ID --env E [--access …]` | Owner: add a grant to an existing machine device. |
+| `secrets-chad machine create NAME [--env P/E[,E2]] [--access read\|read-write] [--no-browser] [--github[=OWNER/REPO] [--github-env NAME] \| --out FILE]` | Machine device grant. With names, the CLI looks them up, and needs a login. With IDs (also from `.secrets.toml`), it needs none. With neither, the approver chooses. Prints the user code and fingerprint, waits for an owner to approve, then prints what the machine can use. Stores the credential in `--out`, gives it to GitHub, or prints it (in the keyring: **planned**). |
+| `secrets-chad device export` (**planned**) | Print the current machine device credential as `sdc1_…` for a CI secret. Asks for confirmation; refuses when stdout is a TTY unless `--yes`. |
+| `secrets-chad device ls` / `revoke ID` | Own user devices; revoke one, with the rotation it requires. |
+| `secrets-chad machine ls` / `revoke NAME\|ID` | Owner: machine devices of the project; revoke one in the environment of `--env`, or in the whole project, with rotation. |
+| `secrets-chad machine grant ID --env E [--access …]` (**planned**) | Owner: add a grant to an existing machine device. |
 
-When `SECRETS_DEVICE` is set, the CLI uses that credential and ignores the keyring and device files.
+When `SECRETS_DEVICE` is set, the CLI uses that credential and ignores the device files.
+
+`machine create --github` uses the GitHub CLI `gh` (installed and logged in by the person):
+
+1. Before it asks the server for anything, it checks that `gh` can store secrets in the repository and, with
+   `--github-env`, in that GitHub environment. It names the repository, says if `SECRETS_DEVICE` exists there, and asks.
+2. After the approval, it gives the credential to `gh secret set SECRETS_DEVICE` on standard input. The credential is in no
+   argument, file or output. If `gh` fails, the key is gone, and the CLI says how to revoke the machine.
+3. It prints the lines for the workflow.
+
+`secrets-chad doctor` checks the server, the login, the chosen project with its log, and `gh`. Exit code `1` if one of the
+first three fails. A missing `gh` is a note, because only `--github` needs it.
 
 ### 11.8 Owner commands
 
 | Command | Does |
 |---|---|
-| `secrets project create NAME` / `ls` / `rename` | Projects. |
-| `secrets env create NAME` / `ls` / `rename` / `rm` | Environments. |
-| `secrets share @handle --role owner\|writer\|reader` | Add a member ([§9.2](#92-share-a-project-with-a-user)). |
-| `secrets unshare @handle` | Remove a member, with rotation. |
-| `secrets approve [USER_CODE]` | Approve a device request from the terminal (same checks and display as the web app). |
-| `secrets rotate [--env E \| --all]` | Rotate keys, and complete pending required rotations. |
-| `secrets audit` | Project audit log. |
-| `secrets verify` | Fetch and verify the whole project log and every latest record; print the result. |
+| `secrets-chad project create NAME[/ENV]` / `ls` / `rename` (**planned**) | Projects. |
+| `secrets-chad env create NAME` / `ls` / `rename`, `rm` (**planned**) | Environments. |
+| `secrets-chad share @handle --role owner\|writer\|reader` | Add a member ([§9.2](#92-share-a-project-with-a-user)). |
+| `secrets-chad unshare @handle [--revoke MACHINE[,M2] \| --keep-machines]` | Remove a member, with rotation. At a terminal, it shows the machines and asks which to revoke too. Otherwise it refuses if the member approved machines and neither option is given. |
+| `secrets-chad approve USER_CODE` | Prints where to approve: a device has no passkey, so it cannot approve another one. |
+| `secrets-chad generate NAME [--kind alnum\|hex\|base64url] [--length N] [--overwrite]` | Creates a random value and stores it without showing it. |
+| `secrets-chad request NAME… [--no-wait] [--timeout S]` | Prints a web app link where a person enters the values, and waits for them. |
+| `secrets-chad check [NAME…] [--json]` | Which names are missing: these, or `required` in `.secrets.toml`. Exit code 1 if any is. |
+| `secrets-chad agent` | Prints the guide for coding agents ([§11.11](#1111-coding-agents)). |
+| `secrets-chad rotate [--env E \| --all]` | Rotate keys, and complete pending required rotations. |
+| `secrets-chad activity [--limit N]` | Own account activity, newest first, one tab-separated line per row: time, acting device, IP address, action, target device. |
+| `secrets-chad audit [--limit N]` | Project audit log, newest first, one tab-separated line per row: time, actor, device, IP address, action, environment, secret, number. Showing secret names fetches them, which is itself a recorded read. |
+| `secrets-chad verify` | Fetch and verify the whole project log and every latest record; print the result. |
 
 ### 11.9 Output and exit codes
 
-- Human output by default; `--json` gives machine-readable output for every command.
+- Human output by default; `--json` gives machine-readable output for `ls`, `check`, `project ls` and `env ls` (other commands:
+  **planned**).
 - Exit codes: `0` success, `1` generic error, `2` usage error, `3` not logged in or device revoked, `4` permission
   denied, `5` not found, `6` integrity error (verification failed, possible rollback or fork), `7` network or server
   error, `8` rotation required (writes refused).
 - Every command is non-interactive when stdin is not a TTY or `--yes` is given; it fails instead of prompting.
-- The CLI never prints a secret value unless the command's purpose is to print it (`get`, `export` to stdout,
-  `history --show`).
+- The CLI never prints a secret value unless the command's purpose is to print it (`get`, `export` to stdout).
 
 ### 11.10 Local state
 
-`$XDG_CONFIG_HOME/secrets/` (on macOS `~/Library/Application Support/secrets/`, on Windows `%APPDATA%\secrets\`):
+`$XDG_CONFIG_HOME/secrets-chad/` (on macOS `~/Library/Application Support/secrets-chad/`, on Windows `%APPDATA%\secrets-chad\`):
 
 - `config.toml`: default host, per-host issuer and device ID.
 - `state/<issuer-hash>/pins.json`: pinned user fingerprints, verified log heads, highest seen secret versions.
-- `devices/`: device key files (machine devices without a keyring).
+- `devices/<device-id>.key`: device key files, mode `0600`.
 
 No local cache of secret values or EKs.
+
+### 11.11 Coding agents
+
+A coding agent runs commands and reads their output, so a value that a command prints is in the agent's context, and often
+at a third party. The CLI detects an agent by `SECRETS_AGENT` (`1` or `0`), or by variables that known agents set. Then:
+
+- `get`, `export` to stdout and `machine create` without `--out` or `--github` are refused with exit code 9.
+- `run` replaces each value in the output of the command with `[NAME]`: the value, each of its lines, and its JSON and
+  base64 forms, from 6 characters on, also across write boundaries. `--mask` does the same for a person. The exit code is
+  the command's.
+- `share` is refused: a person compares the fingerprint.
+
+An agent that wants to can defeat this: it can run a program that transforms a value. It prevents accidents. The
+boundary is access: give an agent's machine a device with read access to one environment.
+
+`skills/secrets-chad/SKILL.md` is the guide for agents.
 
 ---
 
@@ -989,16 +1261,19 @@ rendering, no third-party scripts, fonts or analytics.
    history), members (share by handle, change role, remove), machine devices (grants, revoke), audit log, pending
    rotations, project log viewer with fingerprints.
 4. **Device approval** at `/device` ([§7.4](#74-cli-and-machines-device-authorization-grant-rfc-8628)).
-5. **Account**: passkeys, recovery key replace, own devices, own fingerprint, account reset.
+5. **Account**: passkeys (the one of this session marked), recovery key (status, a missing key, a hold after a recovery,
+   replace), sessions (end one), own devices, own fingerprint, activity, account reset. For a user with the admin flag:
+   invites. A user without a recovery key, or on hold, sees it on every page.
 
 ### 12.2 Security requirements
 
 - Content Security Policy:
-  `default-src 'none'; script-src 'self' 'wasm-unsafe-eval'; style-src 'self'; img-src 'self' data:;
+  `default-src 'none'; script-src 'self' 'wasm-unsafe-eval'; style-src 'self'; font-src 'self'; img-src 'self' data:;
   connect-src <api origin>; manifest-src 'self'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'`.
   The build MUST NOT use inline scripts (Trunk's loader is emitted as a file, not inline).
 - Headers: `Strict-Transport-Security`, `X-Content-Type-Options: nosniff`, `Referrer-Policy: no-referrer`,
-  `Cross-Origin-Opener-Policy: same-origin`, `Permissions-Policy` denying everything not used. Static hosts set these
+  `Cross-Origin-Opener-Policy: same-origin`, `Permissions-Policy` denying everything not used, and
+  `Cache-Control: public, no-cache, no-transform`, so that a CDN does not change the page. Static hosts set these
   from the `_headers` file shipped in the bundle.
 - Subresource Integrity on every script and stylesheet the HTML references.
 - Revealed values are hidden again after 30 seconds and on tab blur. Copy-to-clipboard clears the clipboard after 30
@@ -1010,8 +1285,10 @@ rendering, no third-party scripts, fonts or analytics.
 The bundle is generic. At startup it loads `/config.json` from its own origin:
 
 ```json
-{ "api_base": "https://secrets-api.example.com/v1", "issuer": "https://secrets-api.example.com" }
+{ "api_base": "https://secrets-api.example.com/v1", "auth_path": "/v1/auth", "issuer": "https://secrets-api.example.com" }
 ```
+
+`cargo xtask web --issuer URL --web URL [--auth-path PATH]` writes it.
 
 A deployment adds `config.json`, `/.well-known/secrets-server`, and the CSP `connect-src` value to the bundle before it
 uploads it. Each release publishes the bundle as a `.tar.gz` with its SHA-256, so a deployment can prove which code it
@@ -1036,17 +1313,21 @@ serves.
 register the first admin passkey and link it to a user handle. It also prints a user invite link for that person.
 `secrets-server admin add-admin <handle>` does the same for another admin.
 
+Until the admin panel exists, `secrets-server [--config PATH] admin invite [--admin]` creates an invite (valid 7 days,
+single use) and prints the signup link `<web origin>/signup?invite=<token>`. With `--admin`, the account it creates has
+the admin flag. Only this command creates such invites.
+
 ### 13.3 Admin actions
 
 | Action | Notes |
 |---|---|
-| Create invite links (single use, 7 days by default) | Optional note for the admin. |
+| Create, list and cancel invite links (single use, 7 days) | Also in the web app, for a logged-in user with the admin flag (`{auth}/invites`). The server stores a hash of the token, so it shows a link once. An invite from the API never gives the admin flag. A signup that started stops when its invite is cancelled. |
 | List users (handle, display name, created, last seen, project and device counts) | No project names. |
 | Disable / enable a user | Disable revokes tokens and devices at once and marks affected environments `rotation_required` ([§9.4](#94-removal-and-mandatory-rotation)). |
 | Delete a user | Only when the user is in no project, or after a 30-day disable. |
 | Start a reset invite for a user who lost all passkeys | [§9.6](#96-account-reset). |
 | Set quotas (instance defaults, per user) | |
-| View instance audit log, server version, database size, replication status | Replication status from Litestream's metrics, if configured. |
+| View instance audit log, server version, storage backend, database size, replication status | Replication status from Litestream's metrics, if configured (SQLite only). |
 
 The admin panel cannot approve devices, add members, read secret names, or see envelopes, wraps or records.
 
@@ -1062,17 +1343,31 @@ variables:
 ```toml
 public_listen = "127.0.0.1:8470"
 admin_listen  = "127.0.0.1:8471"
-database      = "/var/lib/secrets/secrets.db"
+database      = "sqlite:///var/lib/secrets/secrets.db"   # or "postgres:///secrets?host=/run/postgresql"
+database_password_file = ""             # PostgreSQL password auth only; see §14.5
 
 issuer        = "https://secrets-api.example.com"   # public URL of the API; used for htu and aud checks
 web_origins   = ["https://secrets.example.com"]     # CORS and WebAuthn origins
-rp_id         = "secrets.example.com"
-admin_origin  = "https://secrets-admin.example.ts.net"
-admin_rp_id   = "secrets-admin.example.ts.net"
+rp_id         = "secrets.example.com"   # default: host of the first web origin; must cover every web origin
+auth_path     = "/v1/auth"              # where the account API is; not a path of the other routes
+admin_origin  = "https://secrets-admin.internal.example.com"
+admin_rp_id   = "secrets-admin.internal.example.com"
 
-client_ip_header = "CF-Connecting-IP"   # trusted only from the proxy; omit to use the socket address
+client_ip_header = "X-Real-IP"          # one address, set by the proxy (not a list); omit to use the socket address
 serve_web_bundle = ""                   # path to a web bundle to serve from the public listener (self-hosting option)
-log_format       = "json"
+
+[rate_limits]                           # see §14.3
+auth_per_minute   = 20
+writes_per_minute = 600
+
+[audit]                                 # see §10.3
+days    = 365
+ip_days = 30                            # 0: store no IP addresses
+
+[request_log]                           # see §14.4
+enabled = false
+format  = "json"                        # "json" or "logfmt"
+fields  = ["time", "method", "route", "status", "duration_ms", "actor"]
 ```
 
 The server refuses to start if `admin_listen` binds a non-loopback, non-private address, unless
@@ -1080,26 +1375,89 @@ The server refuses to start if `admin_listen` binds a non-loopback, non-private 
 
 ### 14.2 Storage
 
-- SQLite (bundled through `rusqlite`), one file.
-- Pragmas: `journal_mode=WAL`, `synchronous=NORMAL`, `foreign_keys=ON`, `busy_timeout=5000`.
-- The server does not run `wal_checkpoint(TRUNCATE)` or `VACUUM` on its own, so Litestream can manage checkpoints.
-- One writer connection behind a single async task; a pool of read connections (default 4). All SQLite calls run on
-  blocking threads.
-- Migrations are embedded and run at startup in a transaction. The schema version is in `PRAGMA user_version`.
-- Backups: any tool that copies a SQLite WAL database consistently. Litestream is one such tool. Backups
-  contain no plaintext secrets and no credentials (see [§3](#3-threat-model)).
+The protocol does not depend on a database engine. A storage backend MUST provide:
+
+1. **Atomic transactions over many rows.** A log append commits its entries, EK wraps, re-encrypted records and audit
+   rows together, or nothing ([§9.4](#94-removal-and-mandatory-rotation)). A batch secret write is atomic.
+2. **Serialized appends per project.** Two concurrent appends to one project's log cannot both commit the same `seq`.
+   The losing request gets `409` and retries on the new head.
+3. **Uniqueness:** `(project_id, seq)` for log entries, `(env_id, secret_id, version)` for records,
+   `(env_id, name_hmac)` for the latest record of each live secret, the user handle, and every token, device-code and
+   user-code hash. A violated constraint maps to `409` (or to a new random value, for server-generated codes).
+4. **Durability** of a commit before the server answers.
+5. **Read-your-writes** for a client that reads after its own write.
+
+Every backend passes the same conformance test suite.
+
+Backends in this repo:
+
+| Backend | Cargo feature | `database` URL | Notes |
+|---|---|---|---|
+| SQLite (default) | `sqlite` | `sqlite:///path/to/secrets.db` | Bundled through `rusqlite`; one file. |
+| PostgreSQL | `postgres` | `postgres://…` (libpq-style URL, no password in it) | Through `tokio-postgres`, TLS through rustls. PostgreSQL 15 or later. |
+
+A release binary includes both. The server refuses to start if the URL scheme names a backend it was built without.
+
+**SQLite:**
+
+- Pragmas: `journal_mode=WAL`, `synchronous=FULL`, `foreign_keys=ON`, `busy_timeout=5000`.
+- The server does not run `wal_checkpoint(TRUNCATE)` or `VACUUM` on its own, so a replication tool can manage
+  checkpoints.
+- One writer connection behind a single task, which serializes appends; a pool of read connections (default 4). All
+  SQLite calls run on blocking threads.
+- Backups: any tool that copies a SQLite WAL database consistently. Litestream is one such tool.
+
+**PostgreSQL:**
+
+- A connection pool (default 8). Log appends lock the project row (`SELECT … FOR UPDATE`) and run at
+  `READ COMMITTED`; the uniqueness constraints are the final guard.
+- TLS: for a host that is not a Unix socket or loopback, the default (`sslmode=prefer`) becomes `require`, with the
+  certificate checked against the bundled Mozilla roots. It never falls back to plaintext. `sslmode=disable` turns
+  TLS off explicitly. Private certificate authorities are not supported yet.
+- The server needs a database it owns (it creates its tables in the `secrets` schema).
+- Backups are the operator's job (for example `pg_dump`, or WAL archiving).
+
+**Both:**
+
+- Account tables are those of `auth-chad`, with the prefix `auth_`, in the same database. A change that needs both, such as
+  a signup, a device approval or a new identity key, is one transaction. The server runs `auth-chad`'s background work
+  every 5 seconds: it removes expired tokens, challenges, invites, marks and limits.
+- Migrations are embedded per backend and run at startup in a transaction. The schema version is stored in the
+  database (`PRAGMA user_version` for SQLite, a `schema_version` table for PostgreSQL).
+- Backups and dumps contain no plaintext secrets and no credentials (see [§3](#3-threat-model)).
 
 ### 14.3 Limits and abuse controls
 
 - Request body limits as in [§8.3](#83-quotas-defaults-configurable-per-instance-and-per-user-by-the-admin).
-- Per-IP and per-account rate limits (token bucket, in memory) on login, signup, recovery, device authorization, user
-  code entry, token requests and writes. Defaults in the config.
+- `rate_limits.auth_per_minute` (default 20): calls of the account API without a login (login, signup, recovery,
+  invite checks, device authorization and token requests), per client address and minute, counted in the database for
+  every server process. The lookup of user codes has the same limit per user. Over the limit: `429 rate_limited`.
+- `rate_limits.writes_per_minute` (default 600): changes through this application's own routes, per address (token
+  bucket, in memory). Over the limit: `429 rate_limited` with `Retry-After`.
 - Timeouts: 10 s per request, 60 s idle keep-alive.
 
 ### 14.4 Logging and metrics
 
-- Structured logs (`tracing`), one line per request: method, route template (not the full path with names), status,
-  duration, actor ID. Never tokens, DPoP proofs, envelopes, wraps, ciphertexts or WebAuthn payloads.
+- The server writes nothing to its logs about request content. The only log output is the optional **request log**:
+  one structured line per request, written to stdout.
+- The request log is **off by default** (`request_log.enabled = false`).
+- `request_log.format` is `json` (one object per line) or `logfmt`.
+- `request_log.fields` selects the fields and their order, from this fixed set only:
+
+  | Field | Value |
+  |---|---|
+  | `time` | RFC 3339 UTC time the request started |
+  | `method` | HTTP method |
+  | `route` | Route template, for example `/v1/projects/{p}/envs/{e}/secrets` (never the concrete path) |
+  | `status` | HTTP status code |
+  | `duration_ms` | Time to the response, in milliseconds |
+  | `actor` | Actor ID (`usr_…`, `dev_…`) or `-` |
+  | `client_ip` | Client IP address (from `client_ip_header` or the socket) |
+  | `request_id` | A random ID per request, also sent as the `X-Request-Id` response header |
+  | `bytes_in`, `bytes_out` | Body sizes |
+
+- No configuration can add other fields. Tokens, DPoP proofs, envelopes, wraps, ciphertexts, secret IDs, project or
+  environment IDs, query strings and WebAuthn payloads are never logged.
 - `GET /metrics` on the admin listener only (Prometheus text format).
 
 ### 14.5 Server secrets
@@ -1107,6 +1465,10 @@ The server refuses to start if `admin_listen` binds a non-loopback, non-private 
 The server needs no secret key material: tokens and device codes are stored as SHA-256 hashes, and WebAuthn and
 DPoP verification use public keys. The only sensitive files are the database (metadata) and the bootstrap links it
 prints. A deployment needs no KMS or secret store for the server.
+
+The one exception is a PostgreSQL password. Prefer authentication without one (a Unix socket with `peer`
+authentication, or a client certificate). With password authentication, put the password in a file named by
+`database_password_file` (mode `0600`), never in the `database` URL or the environment.
 
 ### 14.6 Process hardening (recommended systemd settings)
 
@@ -1125,8 +1487,14 @@ prints. A deployment needs no KMS or secret store for the server.
 ```
 Cargo.toml                 # workspace
 crates/
-  core/                    # secrets-core: crypto, encodings, log validation, DPoP, API types (no I/O)
-  server/                  # secrets-server
+  core/                    # secrets-core: crypto, encodings, log validation, DPoP (no I/O)
+  api/                     # secrets-api: HTTP request and response types shared by server, CLI and web (no I/O)
+  server-app/              # application layer: use cases and the ports they need (Store, Clock, Rng, …); no I/O
+  store-tests/             # conformance test suite that every Store adapter runs
+  store-sqlite/            # Store adapter: SQLite
+  store-postgres/          # Store adapter: PostgreSQL
+  server-http/             # HTTP adapter: routes, extractors, DPoP and auth middleware, error mapping
+  server/                  # secrets-server: composition root (config, wiring, listeners, binary)
   cli/                     # secrets (CLI)
   web/                     # Leptos web app (wasm32)
   test-vectors/            # generator and checker for docs/test-vectors/
@@ -1137,14 +1505,20 @@ deploy/                    # sample systemd unit, sample config, sample Litestre
 xtask/                     # build helpers (web bundle, release packaging)
 ```
 
+The server follows a ports-and-adapters (hexagonal) layout. Dependencies point inward only:
+`server` → `server-http`, `store-*` → `server-app` → `core`. The application layer defines the ports as traits, and
+the adapters implement them. Use cases are generic over the ports (static dispatch), so tests run them against
+in-memory fakes without HTTP or a database.
+
 ### 15.2 Toolchain and dependencies
 
 - Stable Rust, MSRV pinned in `rust-toolchain.toml` and `Cargo.toml` (`rust-version`).
 - `#![forbid(unsafe_code)]` in `core`, `cli` and `web`; `server` allows `unsafe` only through dependencies.
-- Planned dependencies: `axum`, `tokio`, `tower`, `tower-http`, `rusqlite` (bundled), `webauthn-rs`, `serde`,
-  `serde_json`, `serde_jcs`, `tracing`, `clap`, `reqwest` (rustls only), `keyring`, `leptos`, crypto crates from
+- Planned dependencies: `axum`, `tokio`, `tower`, `tower-http`, `rusqlite` (bundled), `tokio-postgres`, `rustls`,
+  `auth-chad` (accounts, passkeys, sessions, devices), `serde`,
+  `serde_json`, `tracing`, `clap`, `reqwest` (rustls only), `keyring`, `leptos`, crypto crates from
   [§5.1](#51-primitives). Any new dependency needs a reason in the PR.
-- `cargo-deny` checks licenses (MIT/Apache-2.0/BSD/ISC/Zlib/Unicode only), advisories and duplicate versions.
+- `cargo-deny` checks licenses (permissive only: MIT, Apache-2.0, BSD, ISC, Zlib, Unicode, CC0, BSL-1.0, CDLA-Permissive-2.0), advisories and duplicate versions.
 
 ### 15.3 CI (GitHub Actions)
 
@@ -1183,7 +1557,7 @@ test vector check, and an end-to-end test (server + CLI + headless browser for t
 |---|---|---|
 | **M0 Spec** | This document, reviewed. | The maintainers approve it. |
 | **M1 Core** | `secrets-core` with all formats, log validation, DPoP; test vectors. | Test vectors pass on native and WASM. |
-| **M2 Server** | Storage, OAuth device grant, JWT bearer, DPoP, projects, log, secrets, audit. WebAuthn signup and login. | API integration tests pass. |
+| **M2 Server** | Storage (SQLite and PostgreSQL), OAuth device grant, JWT bearer, DPoP, projects, log, secrets, audit. WebAuthn signup and login. | API integration tests pass; both storage backends pass the conformance suite. |
 | **M3 CLI** | login, init, ls/get/set/rm/history, import, export (all formats, merge), run, device enroll/export, approve, share, rotate. | End-to-end test: two users, one machine device, removal with rotation. |
 | **M4 Web app** | Signup, login, recovery, projects, sharing, approvals, rotation, account. | Headless end-to-end test passes; CSP has no violations. |
 | **M5 Admin** | Admin panel, bootstrap, invites, disable/reset, quotas, metrics. | Manual test on a staging instance. |

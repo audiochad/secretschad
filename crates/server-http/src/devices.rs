@@ -1,0 +1,53 @@
+use std::sync::Arc;
+
+use axum::Json;
+use axum::extract::{Path, State};
+use secrets_api::{DeviceDto, DevicesResponse, EnvRefDto, MeKeysResponse, RotationsResponse};
+use secrets_server_app::{App, DeviceOwner, DeviceRecord, Ports};
+
+use crate::Fail;
+use crate::error::ApiError;
+use crate::extract::Authed;
+use crate::routes::id;
+
+type St<P> = State<Arc<App<P>>>;
+
+pub async fn me_keys<P: Ports>(State(s): St<P>, Authed(caller): Authed) -> Result<Json<MeKeysResponse>, ApiError> {
+    let me = s.me_keys(&caller).await.map_err(|e| s.fail(e))?;
+    let user_id = match me.device.owner {
+        DeviceOwner::User(u) => Some(u),
+        DeviceOwner::Machine(_) => None,
+    };
+    Ok(Json(MeKeysResponse { device_id: me.device.id, device_name: me.device.name, user_id, envelope: me.envelope }))
+}
+
+fn device(d: DeviceRecord) -> DeviceDto {
+    DeviceDto {
+        device_id: d.id,
+        device_name: d.name,
+        fingerprint: d.fpr.display().as_str().into(),
+        created: d.created.0,
+        revoked: d.revoked,
+    }
+}
+
+pub async fn project_devices<P: Ports>(
+    State(s): St<P>,
+    Authed(caller): Authed,
+    Path(project): Path<String>,
+) -> Result<Json<DevicesResponse>, ApiError> {
+    let project = id(&s, &project)?;
+    let list = s.project_devices(&caller, &project).await.map_err(|e| s.fail(e))?;
+    Ok(Json(DevicesResponse { devices: list.into_iter().map(device).collect() }))
+}
+
+pub async fn pending<P: Ports>(
+    State(s): St<P>,
+    Authed(caller): Authed,
+    Path(project): Path<String>,
+) -> Result<Json<RotationsResponse>, ApiError> {
+    let project_id = id(&s, &project)?;
+    let envs = s.pending_rotations(&caller, &project_id).await.map_err(|e| s.fail(e))?;
+    let rotation_required = envs.into_iter().map(|env_id| EnvRefDto { project_id, env_id }).collect();
+    Ok(Json(RotationsResponse { rotation_required }))
+}

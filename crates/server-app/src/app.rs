@@ -1,0 +1,375 @@
+use std::sync::atomic::{AtomicU64, Ordering};
+
+use auth_chad_core::config::ConfigError;
+use auth_chad_core::policy::Policy;
+use auth_chad_core::{Config, Keys, Limits, Writes};
+use secrets_core::id::{Env, Id, Project, Secret};
+use secrets_core::keys::PublicKeys;
+use secrets_core::log::{EntryBody, Head, ProjectState, SignedEntry, replay};
+use secrets_core::ports::Clock as _;
+use secrets_core::record::{HASH_LEN, Record};
+
+use crate::audit::{Actor, AuditEvent};
+use crate::error::AppError;
+use crate::policy::{self, EnvRecords, StoredWraps};
+use crate::ports::{AccessChange, Batch, Commit, KeyStore, Ports, Principal, ProjectStore, Random, Wrap};
+
+#[derive(Clone, Debug)]
+pub struct Settings {
+    pub issuer: Box<str>,
+    pub web_app: Box<str>,
+    pub web_origins: Box<[Box<str>]>,
+    pub rp_id: Box<str>,
+    /// Where the account API is, for example `/v1/auth`.
+    pub auth_path: Box<str>,
+    pub server_version: &'static str,
+}
+
+pub const NAMESPACE: &str = "secrets/v1";
+
+/// Shorter than the profile of `auth-chad` where this application wants it.
+pub const LIMITS: Limits =
+    Limits { browser_idle: 60 * 60, browser_absolute: 12 * 60 * 60, device_code: 10 * 60, ..Limits::PROFILE };
+
+#[derive(Clone, PartialEq, Eq, Debug, thiserror::Error)]
+pub enum SettingsError {
+    #[error("{0}")]
+    Config(#[from] ConfigError),
+    #[error("cannot derive keys")]
+    Keys,
+}
+
+pub struct App<P: Ports> {
+    pub(crate) store: P::Store,
+    pub(crate) clock: P::Clock,
+    pub(crate) random: P::Random,
+    pub(crate) audit: P::Audit,
+    pub(crate) settings: Settings,
+    pub(crate) config: Config,
+    pub(crate) keys: Keys,
+    ticks: AtomicU64,
+}
+
+#[derive(Clone, Copy)]
+pub(crate) struct Change<'a> {
+    pub project: &'a Id<Project>,
+    pub entries: &'a [SignedEntry],
+    pub wraps: &'a [Wrap],
+    pub records: &'a [Record],
+}
+
+pub(crate) struct Prepared {
+    pub head: u64,
+    pub after: ProjectState,
+    pub access: Vec<AccessChange>,
+    pub rotated: Vec<Id<Env>>,
+    pub audit: Vec<AuditEvent>,
+}
+
+impl Prepared {
+    pub fn commit<'a>(&'a self, change: Change<'a>) -> Commit<'a> {
+        Commit {
+            entries: change.entries,
+            wraps: change.wraps,
+            records: change.records,
+            access: &self.access,
+            rotated: &self.rotated,
+            audit: &self.audit,
+            ..Commit::new(change.project, self.head)
+        }
+    }
+}
+
+pub(crate) struct Loaded {
+    pub(crate) entries: Vec<SignedEntry>,
+    pub(crate) state: ProjectState,
+}
+
+impl<P: Ports> App<P> {
+    /// `master` is the key of ceremonies, nonces and links. The account API must use the same one.
+    pub fn new(
+        settings: Settings,
+        master: &[u8; 32],
+        store: P::Store,
+        clock: P::Clock,
+        random: P::Random,
+        audit: P::Audit,
+    ) -> Result<Self, SettingsError> {
+        let keys = Keys::new(master, NAMESPACE).map_err(|_| SettingsError::Keys)?;
+        let origins: Vec<&str> = settings.web_origins.iter().map(AsRef::as_ref).collect();
+        let config = Config::new(NAMESPACE, &settings.issuer, &settings.rp_id, &settings.rp_id, &origins)?
+            .with_limits(LIMITS)
+            .with_policy(Policy { key_bound: true, ..Policy::invite_only() });
+        Ok(Self { store, clock, random, audit, settings, config, keys, ticks: AtomicU64::new(0) })
+    }
+
+    /// Orders the account events of one second.
+    pub(crate) fn tick(&self) -> u16 {
+        u16::try_from(self.ticks.fetch_add(1, Ordering::Relaxed) % 1000).unwrap_or(0)
+    }
+
+    pub const fn store(&self) -> &P::Store {
+        &self.store
+    }
+
+    pub const fn audit_buffer(&self) -> &P::Audit {
+        &self.audit
+    }
+
+    pub const fn settings(&self) -> &Settings {
+        &self.settings
+    }
+
+    /// The configuration of the accounts: namespace, origins, limits and policy.
+    pub const fn auth_config(&self) -> &Config {
+        &self.config
+    }
+
+    pub const fn clock(&self) -> &P::Clock {
+        &self.clock
+    }
+
+    pub fn random_fill(&self, buf: &mut [u8]) {
+        self.random.fill(buf);
+    }
+
+    pub(crate) async fn load(&self, project: &Id<Project>, who: &Principal) -> Result<Loaded, AppError> {
+        let entries = self.store.log_entries(project).await?;
+        if entries.is_empty() {
+            return Err(AppError::NotFound);
+        }
+        let keys = self.store.keys(&policy::pinned_fingerprints(&entries)).await?;
+        let state = replay(&entries, keys.as_slice())?;
+        if !policy::can_see_project(&state, who) {
+            return Err(AppError::NotFound);
+        }
+        Ok(Loaded { entries, state })
+    }
+
+    async fn stored_wraps(&self, project: &Id<Project>, state: &ProjectState) -> Result<Vec<StoredWraps>, AppError> {
+        let mut out = Vec::new();
+        for (env, epoch) in policy::wrap_slots(state) {
+            let recipients = self.store.wrap_recipients(project, &env, epoch).await?;
+            out.push(StoredWraps { env, epoch, recipients });
+        }
+        Ok(out)
+    }
+
+    pub async fn create_project(
+        &self,
+        who: impl Into<Actor>,
+        entries: &[SignedEntry],
+        wraps: &[Wrap],
+    ) -> Result<Head, AppError> {
+        let actor = who.into();
+        let Principal::User(user) = &actor.principal else { return Err(AppError::Forbidden) };
+        if entries.iter().any(|e| e.entry.author != *user) {
+            return Err(AppError::Forbidden);
+        }
+        let keys = self.store.keys(&policy::pinned_fingerprints(entries)).await?;
+        let state = replay(entries, keys.as_slice())?;
+        policy::check_wraps(&state, &[], wraps)?;
+        let access = policy::access_changes(None, &state);
+        let audit = actor.changed(self.clock.now(), state.project(), entries);
+        let commit = Commit { entries, wraps, access: &access, audit: &audit, ..Commit::new(state.project(), 0) };
+        self.store.commit(Batch { projects: &[commit], ..Batch::default() }).await?;
+        Ok(state.head())
+    }
+
+    pub async fn append_log(
+        &self,
+        who: impl Into<Actor>,
+        project: &Id<Project>,
+        expected_seq: u64,
+        entries: &[SignedEntry],
+        wraps: &[Wrap],
+        records: &[Record],
+    ) -> Result<Head, AppError> {
+        self.append(who.into(), project, Some(expected_seq), entries, wraps, records, Vec::new()).await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) async fn append(
+        &self,
+        actor: Actor,
+        project: &Id<Project>,
+        expected_seq: Option<u64>,
+        entries: &[SignedEntry],
+        wraps: &[Wrap],
+        records: &[Record],
+        auth: Writes,
+    ) -> Result<Head, AppError> {
+        if entries.iter().any(|e| matches!(e.entry.body, EntryBody::MemberRekey { .. })) {
+            return Err(AppError::Forbidden);
+        }
+        let change = Change { project, entries, wraps, records };
+        let prepared = self.prepare(&actor, expected_seq, change, &[]).await?;
+        let commit = prepared.commit(change);
+        self.store.commit(Batch { projects: &[commit], ..Batch::auth(auth) }).await?;
+        Ok(prepared.after.head())
+    }
+
+    pub(crate) async fn prepare(
+        &self,
+        actor: &Actor,
+        expected_seq: Option<u64>,
+        change: Change<'_>,
+        rewrapped: &[(Id<Env>, u32)],
+    ) -> Result<Prepared, AppError> {
+        let who = &actor.principal;
+        let Principal::User(user) = who else { return Err(AppError::Forbidden) };
+        let Change { project, entries, wraps, records } = change;
+        let loaded = self.load(project, who).await?;
+        let head = loaded.state.head().seq;
+        if expected_seq.is_some_and(|e| e != head) {
+            return Err(AppError::Precondition(head));
+        }
+        if entries.is_empty() || entries.iter().any(|e| e.entry.author != *user) {
+            return Err(AppError::Forbidden);
+        }
+        let keys = self.store.keys(&policy::pinned_fingerprints(loaded.entries.iter().chain(entries))).await?;
+        let mut after = loaded.state.clone();
+        after.extend(entries, keys.as_slice())?;
+        let new_wraps = policy::split_rewraps(who, rewrapped, wraps)?;
+        policy::check_wraps(&after, &self.stored_wraps(project, &after).await?, &new_wraps)?;
+        let mut latest = Vec::new();
+        let rotated = policy::rotated_envs(&loaded.state, &after);
+        for env in rotated.iter().copied() {
+            latest.push(EnvRecords { env, latest: self.store.latest_records(project, &env).await? });
+        }
+        let author_fpr = policy::current_fingerprint(&after, who)
+            .or_else(|| policy::current_fingerprint(&loaded.state, who))
+            .ok_or(AppError::Forbidden)?;
+        let author_keys = keys.iter().find(|k| k.fingerprint() == author_fpr).ok_or(AppError::Forbidden)?;
+        policy::check_rotation_records(&after, user, author_keys, &latest, records)?;
+        let access = policy::access_changes(Some(&loaded.state), &after);
+        let audit = actor.changed(self.clock.now(), project, entries);
+        Ok(Prepared { head, after, access, rotated, audit })
+    }
+
+    pub async fn write_records(
+        &self,
+        who: impl Into<Actor>,
+        project: &Id<Project>,
+        env: &Id<Env>,
+        records: &[Record],
+    ) -> Result<(), AppError> {
+        let actor = who.into();
+        let who = &actor.principal;
+        let loaded = self.load(project, who).await?;
+        if !policy::can_write(&loaded.state, who, env) {
+            return Err(AppError::Forbidden);
+        }
+        let fpr = policy::current_fingerprint(&loaded.state, who).ok_or(AppError::Forbidden)?;
+        let keys = self.store.keys(&[fpr]).await?;
+        let writer_keys = keys.iter().find(|k| k.fingerprint() == fpr).ok_or(AppError::Forbidden)?;
+        let writer = who.as_writer();
+        for (i, record) in records.iter().enumerate() {
+            let repeated =
+                records.get(..i).is_some_and(|b| b.iter().any(|r| r.body.secret_id == record.body.secret_id));
+            if repeated || record.body.writer != writer {
+                return Err(AppError::Forbidden);
+            }
+            policy::verify_record(&loaded.state, project, env, writer_keys, record)?;
+            let latest = self.store.latest_record(project, env, &record.body.secret_id).await?;
+            policy::check_successor_or_conflict(latest.as_ref(), record)?;
+        }
+        if records.is_empty() {
+            return Ok(());
+        }
+        let audit = actor.wrote(self.clock.now(), project, records);
+        let commit = Commit { records, audit: &audit, ..Commit::new(project, loaded.state.head().seq) };
+        Ok(self.store.commit(Batch { projects: &[commit], ..Batch::default() }).await?)
+    }
+
+    pub async fn project_keys(&self, who: &Principal, project: &Id<Project>) -> Result<Vec<PublicKeys>, AppError> {
+        let loaded = self.load(project, who).await?;
+        Ok(self.store.keys(&policy::pinned_fingerprints(&loaded.entries)).await?)
+    }
+
+    pub async fn log(
+        &self,
+        who: &Principal,
+        project: &Id<Project>,
+        after_seq: u64,
+    ) -> Result<Vec<SignedEntry>, AppError> {
+        let mut loaded = self.load(project, who).await?;
+        loaded.entries.retain(|e| e.entry.seq > after_seq);
+        Ok(loaded.entries)
+    }
+
+    pub async fn wraps(
+        &self,
+        who: &Principal,
+        project: &Id<Project>,
+        env: Option<&Id<Env>>,
+    ) -> Result<Vec<Wrap>, AppError> {
+        let loaded = self.load(project, who).await?;
+        if env.is_some_and(|e| !policy::can_read(&loaded.state, who, e)) {
+            return Err(AppError::NotFound);
+        }
+        Ok(self.store.wraps(project, who, env).await?)
+    }
+
+    async fn readable(&self, who: &Principal, project: &Id<Project>, env: &Id<Env>) -> Result<(), AppError> {
+        let loaded = self.load(project, who).await?;
+        if policy::can_read(&loaded.state, who, env) { Ok(()) } else { Err(AppError::NotFound) }
+    }
+
+    pub async fn latest_records(
+        &self,
+        who: impl Into<Actor>,
+        project: &Id<Project>,
+        env: &Id<Env>,
+    ) -> Result<Vec<Record>, AppError> {
+        let actor = who.into();
+        self.readable(&actor.principal, project, env).await?;
+        self.record_read(&actor, project, env, None)?;
+        Ok(self.store.latest_records(project, env).await?)
+    }
+
+    pub async fn latest_record(
+        &self,
+        who: impl Into<Actor>,
+        project: &Id<Project>,
+        env: &Id<Env>,
+        secret: &Id<Secret>,
+    ) -> Result<Record, AppError> {
+        let actor = who.into();
+        self.readable(&actor.principal, project, env).await?;
+        let record = self.store.latest_record(project, env, secret).await?.ok_or(AppError::NotFound)?;
+        self.record_read(&actor, project, env, Some(secret))?;
+        Ok(record)
+    }
+
+    pub async fn record_by_name(
+        &self,
+        who: impl Into<Actor>,
+        project: &Id<Project>,
+        env: &Id<Env>,
+        name_hmac: &[u8; HASH_LEN],
+    ) -> Result<Record, AppError> {
+        let actor = who.into();
+        self.readable(&actor.principal, project, env).await?;
+        let record = self.store.record_by_name(project, env, name_hmac).await?.ok_or(AppError::NotFound)?;
+        self.record_read(&actor, project, env, Some(&record.body.secret_id))?;
+        Ok(record)
+    }
+
+    pub async fn record_versions(
+        &self,
+        who: impl Into<Actor>,
+        project: &Id<Project>,
+        env: &Id<Env>,
+        secret: &Id<Secret>,
+    ) -> Result<Vec<Record>, AppError> {
+        let actor = who.into();
+        self.readable(&actor.principal, project, env).await?;
+        let versions = self.store.record_versions(project, env, secret).await?;
+        if versions.is_empty() {
+            return Err(AppError::NotFound);
+        }
+        self.record_read(&actor, project, env, Some(secret))?;
+        Ok(versions)
+    }
+}

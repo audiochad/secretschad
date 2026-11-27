@@ -1,0 +1,390 @@
+// Usage: node crates/web/e2e/run.mjs   (after `cargo build` and `cargo xtask web --issuer http://localhost:18470 --web http://localhost:18300`)
+import { spawn, spawnSync } from "node:child_process";
+import { createServer } from "node:http";
+import { mkdtempSync, readFileSync, rmSync, writeFileSync, existsSync, statSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join, extname, normalize } from "node:path";
+import assert from "node:assert/strict";
+
+const API = "http://localhost:18470", WEB = "http://localhost:18300";
+const root = new URL("../../../", import.meta.url).pathname;
+const dist = join(root, "target/web"), bin = (n) => join(root, "target/debug", n);
+const dir = mkdtempSync(join(tmpdir(), "secrets-e2e-"));
+const children = [];
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+async function until(what, f, ms = 15000) {
+  for (const end = Date.now() + ms; Date.now() < end; await sleep(50)) {
+    const v = await Promise.resolve().then(f).catch(() => null);
+    if (v) return v;
+  }
+  throw new Error("timeout: " + what);
+}
+
+const headers = Object.fromEntries(readFileSync(join(dist, "_headers"), "utf8").split("/.well-known/")[0].split("\n").filter((l) => l.startsWith("  "))
+  .map((l) => { const i = l.indexOf(":"); return [l.slice(2, i), l.slice(i + 1).trim()]; }));
+delete headers["Strict-Transport-Security"];
+const types = { ".html": "text/html", ".js": "text/javascript", ".wasm": "application/wasm", ".json": "application/json", ".css": "text/css", ".svg": "image/svg+xml", ".woff2": "font/woff2", ".txt": "text/plain" };
+const web = createServer((req, res) => {
+  let p = join(dist, normalize(new URL(req.url, WEB).pathname));
+  if (existsSync(p) && statSync(p).isDirectory()) p = join(p, "index.html");
+  if (!p.startsWith(dist) || !existsSync(p)) { res.writeHead(404); return res.end(); }
+  res.writeHead(200, { ...headers, "Content-Type": types[extname(p)] ?? "application/json" });
+  res.end(readFileSync(p));
+}).listen(18300, "localhost");
+
+class Page {
+  constructor(ws) {
+    this.ws = ws; this.id = 0; this.waiting = new Map(); this.problems = [];
+    ws.onmessage = (m) => {
+      const d = JSON.parse(m.data);
+      if (d.id) { const [ok, bad] = this.waiting.get(d.id); d.error ? bad(new Error(d.error.message)) : ok(d.result); }
+      else if (d.method === "Log.entryAdded" && ["error", "warning"].includes(d.params.entry.level)) this.problems.push(d.params.entry.text);
+      else if (d.method === "Runtime.exceptionThrown") this.problems.push(d.params.exceptionDetails.exception?.description ?? d.params.exceptionDetails.text);
+    };
+  }
+  send(method, params = {}) { return new Promise((ok, bad) => { this.waiting.set(++this.id, [ok, bad]); this.ws.send(JSON.stringify({ id: this.id, method, params })); }); }
+  async js(expression) {
+    const r = await this.send("Runtime.evaluate", { expression, awaitPromise: true, returnByValue: true, userGesture: true });
+    if (r.exceptionDetails) throw new Error(r.exceptionDetails.text);
+    return r.result.value;
+  }
+  has(sel) { return until(sel, () => this.js(`!!document.querySelector(${JSON.stringify(sel)})`)); }
+  async text(sel) { await this.has(sel); return until(sel + " text", () => this.js(`document.querySelector(${JSON.stringify(sel)})?.textContent`)); }
+  async click(sel) { await until(sel + " enabled", () => this.js(`!!document.querySelector(${JSON.stringify(sel)}) && !document.querySelector(${JSON.stringify(sel)}).disabled`)); await this.js(`document.querySelector(${JSON.stringify(sel)}).click()`); }
+  async confirm(sel) { await this.click(sel); await until(sel + " armed", () => this.js(`document.querySelector(${JSON.stringify(sel)}).textContent.endsWith("?")`)); await this.click(sel); await this.idle(); }
+  idle() { return until("idle", () => this.js(`document.querySelector("main")?.ariaBusy === "false"`)); }
+  async mark(list, text) { await until(text, () => this.js(`{const e=[...document.querySelectorAll(${JSON.stringify(list + " > *")})].find((r) => r.textContent.includes(${JSON.stringify(text)})); document.querySelectorAll("[data-at]").forEach((x) => x.removeAttribute("data-at")); e?.setAttribute("data-at", ""); !!e}`)); return "[data-at] "; }
+  async enter(tap = false) { await until("ready", () => this.js(`!!document.querySelector("#login, #account")`)); if (await this.js(`!!document.querySelector("#login")`)) { await this.click("#login"); if (tap) await this.click("#tap"); } await this.has("#account"); await this.idle(); }
+  async identity() { await this.go(WEB + "/#/account"); await this.enter(); return this.text("#fingerprint"); }
+  async type(sel, v) { await this.has(sel); await this.js(`{const e=document.querySelector(${JSON.stringify(sel)}); e.value=${JSON.stringify(v)}; e.dispatchEvent(new Event("input",{bubbles:true}))}`); }
+  async go(url) { await this.send("Page.bringToFront"); await this.send("Page.navigate", { url }); await until("load " + url, () => this.js(`location.href === ${JSON.stringify(url)} && !!document.querySelector("main")`)); }
+}
+
+function cli(args, input = "") {
+  const r = spawnSync(bin("secrets-chad"), args, { input, encoding: "utf8", cwd: dir, env: { PATH: process.env.PATH, XDG_CONFIG_HOME: join(dir, "cfg"), SECRETS_HOST: WEB } });
+  return { code: r.status, out: r.stdout, err: r.stderr };
+}
+function cliLive(args, cwd = dir, env = {}) {
+  const c = spawn(bin("secrets-chad"), args, { cwd, env: { PATH: process.env.PATH, XDG_CONFIG_HOME: join(dir, "cfg"), SECRETS_HOST: WEB, ...env } });
+  const s = { err: "", out: "", code: null, stdin: c.stdin }; c.stderr.on("data", (d) => (s.err += d)); c.stdout.on("data", (d) => (s.out += d)); c.on("exit", (x) => (s.code = x)); children.push(c); return s;
+}
+
+let recoveryKey = "", newPage;
+const AUTHENTICATOR = { protocol: "ctap2", ctap2Version: "ctap2_1", transport: "internal", hasResidentKey: true, hasUserVerification: true, hasPrf: true, isUserVerified: true, automaticPresenceSimulation: true };
+const SPY = `for (const n of ["create","get"]) { const f = CredentialsContainer.prototype[n]; CredentialsContainer.prototype[n] = function (o) { if (n === "get") window.__gets = (window.__gets ?? 0) + 1; return f.call(this, o).then((r) => { window.__last = n + " ok prf=" + !!r?.getClientExtensionResults()?.prf?.results; return r; }, (e) => { window.__last = n + " " + e.name + ": " + e.message; throw e; }); }; }`;
+async function screens(page) {
+  const texts = (sel) => page.js(`[...document.querySelectorAll(${JSON.stringify(sel)})].map((e) => e.textContent)`);
+  const bob = await newPage();
+  await page.go(WEB + "/#/account"); await page.enter(); await page.click("#invite"); const link = await page.text("#invite-link code"); await page.mark("#invites", "Open until"); await page.idle();
+  assert.ok(link.startsWith(WEB + "/signup?invite=")); await page.click("#invite");
+  await until("second link", async () => (await page.js("document.querySelectorAll('#invites li').length")) === 2 && (await page.text("#invite-link code")) !== link); await page.idle();
+  const cancelled = await page.text("#invite-link code");
+  for (const [l, works] of [[link, true], [cancelled, true]]) assert.equal((await fetch(`${API}/v1/auth/invites/${l.split("=")[1]}`)).ok, works);
+  await page.confirm("#invites li:last-child button"); await until("one invite", async () => (await page.js("document.querySelectorAll('#invites li').length")) === 1); await page.idle();
+  const open = await Promise.all([link, cancelled].map(async (l) => [l, (await fetch(`${API}/v1/auth/invites/${l.split("=")[1]}`)).ok]));
+  assert.equal(open.filter(([, ok]) => ok).length, 1, "one link stays open");
+  await bob.go(open.find(([, ok]) => ok)[0]); await bob.type("#new-handle", "bob"); await bob.type("#new-name", "Bob"); await bob.click("#signup");
+  const bobKey = await bob.text("#recovery"), want = (await bob.text("#wanted")).split(", ").map((i) => bobKey.split("-")[i - 1]);
+  await bob.type("#groups", want.join(" ")); await bob.click("#saved"); await bob.has("#done");
+  const bobPrint = await bob.identity();
+  await bob.go(WEB + "/#/account"); await bob.enter(); await bob.has("#passkeys li"); await bob.idle(); assert.ok(!(await bob.js("!!document.querySelector('#invites-card')")), "only admins invite");
+  console.log("invites ok");
+
+  await page.go(WEB + "/"); await page.enter(); await page.has(".tile"); assert.ok((await page.text(".tile")).includes("shop"));
+  await page.click("#new-project"); await page.type("#project-name", "web-made"); await page.type("#project-env", "dev"); await page.click("#create-project");
+  assert.equal(await until("title", async () => (await page.text("#project-title")) || null), "web-made"); await page.has("#add-secret");
+  const add = async (name, value) => { await page.click("#add-secret"); await page.type("#secret-name", name); await page.type("#secret-value", value); await page.click("#save-secret"); await page.has("#add-secret"); await page.idle(); };
+  await add("WEB_TOKEN", "hidden-from-server"); await add("OTHER", "line one\nline two");
+  assert.equal(cli(["-p", "web-made", "-e", "dev", "get", "WEB_TOKEN"]).out, "hidden-from-server", "the CLI reads what the browser wrote");
+  assert.equal(cli(["-p", "web-made", "-e", "dev", "get", "OTHER"]).out, "line one\nline two");
+  assert.equal(cli(["-p", "web-made", "-e", "dev", "set", "WEB_TOKEN"], "from-cli").code, 0);
+  await page.js("location.reload()"); await sleep(300); await page.has("#secrets li");
+  assert.ok(!(await page.text("#secrets")).includes("from-cli"), "values stay hidden");
+  let row = await page.mark("#secrets", "WEB_TOKEN"); await page.click(row + ".reveal");
+  assert.equal(await page.text(row + ".value"), "from-cli"); await page.js("window.dispatchEvent(new Event('blur'))");
+  await until("hidden", async () => !(await page.text("#secrets")).includes("from-cli"));
+  row = await page.mark("#secrets", "WEB_TOKEN"); await page.click(row + ".edit"); assert.equal(await page.js("document.querySelector('#secret-value').value"), "from-cli");
+  await page.type("#secret-value", "edited"); await page.click("#save-secret"); await page.has("#add-secret"); await page.idle();
+  row = await page.mark("#secrets", "WEB_TOKEN"); await page.click(row + ".history"); await page.has("#history");
+  assert.deepEqual((await texts("#history li .soft")).map((t) => t.split(" ")[0]), ["v3", "v2", "v1"]);
+  row = await page.mark("#history .rows", "v1 "); await page.confirm(row + ".restore"); await until("closed", async () => !(await page.js("!!document.querySelector('#history')")));
+  assert.equal(cli(["-p", "web-made", "-e", "dev", "get", "WEB_TOKEN"]).out, "hidden-from-server", "restored");
+  row = await page.mark("#secrets", "OTHER"); await page.confirm(row + ".delete"); await until("deleted", async () => (await texts("#secrets strong")).join() === "WEB_TOKEN");
+  const asked = cliLive(["-p", "web-made", "-e", "dev", "request", "FIRST_ONE", "SECOND_ONE"]);
+  const askLink = (await until("request link", () => asked.out.match(/http\S+/)))[0];
+  assert.ok(askLink.startsWith(WEB + "/#/p/") && askLink.endsWith("add=FIRST_ONE,SECOND_ONE"), askLink);
+  await page.go(askLink); await page.js("location.reload()"); await sleep(300);
+  for (const [name, value] of [["FIRST_ONE", "1st"], ["SECOND_ONE", "2nd"]]) {
+    await until("asks for " + name, () => page.js(`document.querySelector("#secret-name")?.value === "${name}"`));
+    await page.type("#secret-value", value); await page.click("#save-secret"); await page.idle();
+  }
+  await until("request done", () => asked.code !== null); assert.equal(asked.code, 0, asked.err);
+  assert.equal(cli(["-p", "web-made", "-e", "dev", "get", "SECOND_ONE"]).out, "2nd");
+  for (const n of ["FIRST_ONE", "SECOND_ONE"]) assert.equal(cli(["-p", "web-made", "-e", "dev", "rm", n]).code, 0);
+  console.log("requested secrets ok");
+  console.log("secret screens ok");
+
+  const base = page.base = (await page.js("location.hash")).replace(/secrets.*$/, ""), tab = async (p, t) => { await p.go(`${WEB}/${base}${t}`); await p.enter(); await p.idle(); };
+  await tab(page, "people"); await page.type("#share-handle", "@bob"); await page.click("#share-look");
+  assert.equal(await page.text("#share-fingerprint"), bobPrint, "the fingerprint bob sees"); await page.click("#share"); await page.mark("#people", "@bob"); await page.idle();
+  await bob.go(WEB + "/"); await bob.enter(); await bob.click(".tile"); await bob.has("#secrets li"); assert.equal(await bob.text("#role"), "writer");
+  row = await bob.mark("#secrets", "WEB_TOKEN"); await bob.click(row + ".reveal"); assert.equal(await bob.text(row + ".value"), "hidden-from-server");
+  await bob.click(row + ".edit"); await bob.type("#secret-value", "bob wrote"); await bob.click("#save-secret"); await bob.has("#add-secret"); await bob.idle();
+  await bob.click(await bob.mark("#secrets", "WEB_TOKEN") + ".history"); await bob.has("#history"); assert.equal((await bob.js("document.querySelectorAll('#history li').length")), 5);
+  await tab(bob, "audit"); assert.ok((await bob.text("main")).includes("Only owners"));
+  await tab(page, "people"); row = await page.mark("#people", "@bob");
+  await page.js(`{const e=document.querySelector("[data-at] select"); e.value="reader"; e.dispatchEvent(new Event("change",{bubbles:true}))}`); await page.idle();
+  await tab(bob, "secrets"); await bob.js("location.reload()"); await sleep(300); await bob.has("#secrets li"); assert.equal(await bob.text("#role"), "reader"); assert.ok(!(await bob.js("!!document.querySelector('#add-secret, .edit')")), "a reader cannot write");
+  await tab(page, "settings"); await page.type("#env-name", "staging"); await page.click("#create-env"); await page.mark("#environments", "staging"); await page.idle();
+  row = await page.mark("#environments", "staging"); await page.confirm(row + ".delete-env"); await until("env deleted", async () => !(await page.text("#environments")).includes("staging"));
+  row = await page.mark("#environments", "dev"); await page.confirm(row + ".rotate"); await until("rotated", async () => (await page.text("#environments")).includes("key 2"));
+  await page.type("#rename-project", "renamed"); await page.click("#rename"); await until("renamed", async () => (await page.text("#project-title")) === "renamed"); await page.idle();
+  await tab(page, "people"); await page.mark("#people", "@bob");
+  await page.js(`{const e=document.querySelector("[data-at] select"); e.value="owner"; e.dispatchEvent(new Event("change",{bubbles:true}))}`); await page.idle();
+  const enrolled = async (who, name) => {
+    const at = mkdtempSync(join(tmpdir(), "secrets-e2e-machine-")), run = cliLive(["machine", "create", name, "--out", "m.key"], at);
+    const code = (await until(name + " code", () => run.err.match(/code ([A-Z]{4}-[A-Z]{4})/)))[1];
+    await who.go(`${WEB}/device?user_code=${code}`); await who.enter(); await who.click("#show"); await who.has("#choose");
+    await who.js(`{const e=document.querySelector("#device-project"); e.value=[...e.options].find((o) => o.textContent === "renamed").value; e.dispatchEvent(new Event("change",{bubbles:true}))}`);
+    await who.click("#device-envs li input"); await who.click("#approve"); await who.has("#approved"); await until(name, () => run.code !== null); assert.equal(run.code, 0, run.err);
+    return () => spawnSync(bin("secrets-chad"), ["get", "WEB_TOKEN", "-e", "renamed/dev"], { encoding: "utf8", cwd: at, env: { PATH: process.env.PATH, XDG_CONFIG_HOME: join(at, "c"), SECRETS_DEVICE: readFileSync(join(at, "m.key"), "utf8") } });
+  };
+  const bobs = await enrolled(bob, "bobs-server"), shared = await enrolled(bob, "shared-ci"), janes = await enrolled(page, "janes-server");
+  for (const m of [bobs, shared, janes]) assert.equal(m().stdout, "bob wrote");
+  const refused = cli(["-p", "renamed", "--yes", "unshare", "@bob"]); assert.equal(refused.code, 2, refused.err); assert.ok(refused.err.includes("bobs-server, shared-ci") && !refused.err.includes("janes-server"), refused.err);
+  await tab(page, "people"); row = await page.mark("#people", "@bob"); await page.click(row + ".remove-member"); await page.has("#removal-machines li");
+  const checked = () => page.js(`[...document.querySelectorAll("#removal-machines li")].filter((r) => r.querySelector("input").checked).map((r) => r.querySelector("strong").textContent)`);
+  assert.deepEqual(await checked(), ["bobs-server", "shared-ci"], "the machines that bob approved");
+  await page.click("#check-all"); await until("all", async () => (await checked()).length === 3); await page.click("#check-none"); await until("none", async () => (await checked()).length === 0);
+  await page.click("#keep-member"); await until("panel closed", () => page.js("!document.querySelector('#removal')"));
+  await page.click((await page.mark("#people", "@bob")) + ".remove-member"); await page.click((await page.mark("#removal-machines", "shared-ci")) + "input"); assert.deepEqual(await checked(), ["bobs-server"]);
+  await page.confirm("#removal .coral"); await until("removed", async () => !(await page.text("#people")).includes("@bob")); await until("panel closed", () => page.js("!document.querySelector('#removal')"));
+  assert.notEqual(bobs().status, 0); for (const m of [shared, janes]) assert.equal(m().stdout, "bob wrote", m().stderr);
+  await bob.go(WEB + "/#/"); await bob.js("location.reload()"); await sleep(300); await until("no project", async () => (await bob.text("main")).includes("You have no projects yet"));
+  await tab(page, "audit"); await page.has("#audit .row"); const rows = (await texts("#audit .row")).join("\n");
+  for (const t of ["Removed a member", "@bob", "Wrote WEB_TOKEN in dev", "Read"]) assert.ok(rows.includes(t), t);
+  await tab(page, "log"); await page.has("#log .row"); assert.ok((await texts("#log .row")).join().includes("Added @bob as writer with identity " + bobPrint));
+  await tab(page, "machines"); await page.mark("#machines", "shared-ci"); assert.ok((await page.text("[data-at]")).includes("Approved by @bob no longer an owner"), await page.text("[data-at]"));
+  await page.mark("#machines", "janes-server"); assert.ok(!(await page.text("[data-at]")).includes("no longer")); assert.ok(!(await page.text("#machines")).includes("bobs-server"));
+  for (const m of ["shared-ci", "janes-server"]) { await page.confirm((await page.mark("#machines", m)) + ".revoke-machine"); await until(m + " revoked", () => page.js(`!document.querySelector("#machines").textContent.includes(${JSON.stringify(m)})`)); }
+  assert.ok((await page.text("main")).includes("No machine can read this project")); assert.ok((await page.text(".copyable")).includes("machine create my-server --host " + WEB));
+  await page.go(WEB + "/"); await page.enter(); await page.js(`[...document.querySelectorAll(".tile")].find((t) => t.textContent.includes("shop")).click()`); await page.has("#secrets li");
+  await page.go(`${WEB}/${(await page.js("location.hash")).replace(/secrets$/, "machines")}`); await page.mark("#machines", "production");
+  console.log("project screens ok");
+
+  await page.go(WEB + "/#/account"); await page.enter(); await page.click("#new-recovery"); recoveryKey = await page.text("#recovery");
+  await page.type("#groups", (await page.text("#wanted")).split(", ").map((i) => recoveryKey.split("-")[i - 1]).join(" ")); await page.click("#saved"); await page.has("#recovery-changed"); await page.idle();
+  const { authenticatorId: second } = await page.send("WebAuthn.addVirtualAuthenticator", { options: { ...AUTHENTICATOR, transport: "usb" } });
+  await page.click("#add-passkey"); await until("two passkeys", async () => (await page.js("document.querySelectorAll('#passkeys li').length")) === 2); await page.idle();
+  await page.confirm("#passkeys button"); await until("one passkey", async () => (await page.js("document.querySelectorAll('#passkeys li').length")) === 1);
+  await page.send("WebAuthn.removeVirtualAuthenticator", { authenticatorId: second });
+  assert.deepEqual(bob.problems.filter((p) => !/status of (404|401)|missing at least one/.test(p)), [], "no problem in the other browser");
+  await page.has("#sessions li"); assert.ok((await page.text("#sessions")).includes("this browser"), "the session list");
+  assert.ok((await page.text("#passkeys")).includes("this login"), "the passkey of this session");
+  console.log("account screens ok");
+}
+
+try {
+  const config = join(dir, "server.toml");
+  writeFileSync(config, `public_listen = "127.0.0.1:18470"\ndatabase = "sqlite://${join(dir, "s.db")}"\nissuer = "${API}"\nweb_origins = ["${WEB}"]\n[rate_limits]\nauth_per_minute = 1000\n`);
+  children.push(spawn(bin("secrets-server"), ["--config", config], { stdio: "inherit" }));
+  await until("server", async () => (await fetch(API + "/healthz")).ok);
+  const newInvite = () => spawnSync(bin("secrets-server"), ["--config", config, "admin", "invite", "--admin"], { encoding: "utf8" }).stdout.trim();
+  const invite = newInvite();
+  assert.ok(invite.startsWith(WEB + "/signup?invite="));
+  const served = await (await fetch(API + "/.well-known/secrets-server")).json();
+  assert.deepEqual(await (await fetch(WEB + "/.well-known/secrets-server")).json(), served, "same discovery document at both origins");
+
+  const chrome = spawn(process.env.CHROMIUM ?? "chromium", ["--headless=new", "--remote-debugging-port=0", "--no-first-run", `--user-data-dir=${join(dir, "chrome")}`, "about:blank"], { stdio: "ignore" });
+  children.push(chrome);
+  const port = await until("devtools", () => readFileSync(join(dir, "chrome/DevToolsActivePort"), "utf8").split("\n")[0]);
+  const browser = await until("browser", async () => (await (await fetch(`http://127.0.0.1:${port}/json/version`)).json()).webSocketDebuggerUrl);
+  const bws = new WebSocket(browser); await new Promise((r) => (bws.onopen = r)); const root0 = new Page(bws);
+  newPage = async () => {
+    const { browserContextId } = await root0.send("Target.createBrowserContext");
+    const { targetId } = await root0.send("Target.createTarget", { url: "about:blank", browserContextId });
+    const ws = new WebSocket(`ws://127.0.0.1:${port}/devtools/page/${targetId}`); await new Promise((r) => (ws.onopen = r));
+    const page = new Page(ws);
+    for (const d of ["Page", "Runtime", "Log", "WebAuthn"]) await page.send(d + ".enable");
+    await page.send("Emulation.setFocusEmulationEnabled", { enabled: true });
+    page.auth = (await page.send("WebAuthn.addVirtualAuthenticator", { options: AUTHENTICATOR })).authenticatorId;
+    await page.send("Page.addScriptToEvaluateOnNewDocument", { source: SPY });
+    return page;
+  };
+  const page = (globalThis.page = await newPage()), auth = page.auth;
+  await page.go(invite);
+  await page.type("#new-handle", "jane"); await page.type("#new-name", "Jane Doe"); await page.click("#signup");
+  const key = await page.text("#recovery");
+  assert.match(key, /^([0-9A-HJKMNP-TV-Z]{4}-){13}[0-9A-HJKMNP-TV-Z]{4}$/);
+  const groups = (await page.text("#wanted")).split(", ").map((i) => key.split("-")[i - 1]);
+  await page.type("#groups", "AAAA BBBB CCCC DDDD"); await page.click("#saved");
+  await until("rejected", async () => (await page.text("#message")).includes("do not match"));
+  await page.type("#groups", groups.join(" ").toLowerCase()); await page.click("#saved"); await page.has("#done");
+  let fingerprint = await page.identity();
+  await page.go(WEB + "/"); await page.enter();
+  assert.equal(await page.js(`document.querySelector("main").innerText.includes("You have no projects yet")`), true, "the session survives a reload");
+  await page.go(WEB + "/#/account"); await page.click("#logout"); await page.has("#login");
+  assert.equal(await page.js("vault.load()"), null, "logout forgets the key");
+  await page.click("#login"); await page.has("#account"); assert.ok(!(await page.js(`!!document.querySelector("#tap")`)), "one passkey prompt");
+  assert.equal(await page.identity(), fingerprint, "same identity after a new login"); await page.click("#logout"); await page.has("#login");
+  await page.js("localStorage.clear()"); const gets = (await page.js("window.__gets")) ?? 0; await page.click("#login"); await page.has("#account"); assert.equal(await page.identity(), fingerprint);
+  assert.equal(await page.js("window.__gets"), gets + 1, "one prompt in a new browser");
+  console.log("signup ok");
+
+
+  const login = cliLive(["login", "--name", "laptop", "--yes"]);
+  const code = (await until("user code", () => login.err.match(/code ([A-Z]{4}-[A-Z]{4})/)))[1];
+  const device = login.err.match(/Device fingerprint: (\S+)/)[1];
+  await page.go(`${WEB}/device?user_code=${code}`); await page.enter();
+  assert.equal(await page.js("document.querySelector('#code').value"), code);
+  await page.click("#show");
+  assert.equal(await page.text("#device-fingerprint"), device); assert.equal(await page.text("#device-name"), "laptop");
+  assert.equal(await page.text("#device-scope"), "your full account");
+  assert.ok(["127.0.0.1", "::1"].includes(await page.text("#device-ip")), "the address of the request");
+  await page.click("#approve"); await page.has("#approved"); assert.ok((await page.text("main")).includes(fingerprint), "the fingerprint to compare");
+  const asked = (n) => until("fingerprint prompt " + n, () => login.err.split("from the browser: ").length > n);
+  await asked(1); login.stdin.write("yes\n"); await asked(2); login.stdin.write(fingerprint.toLowerCase() + "\n");
+  await until("cli login", () => login.code !== null); assert.equal(login.code, 0, login.err);
+
+  const wrong = cliLive(["--yes", "login", "--name", "other"]);
+  const code0 = (await until("user code", () => wrong.err.match(/code ([A-Z]{4}-[A-Z]{4})/)))[1];
+  await page.go(`${WEB}/device?user_code=${code0}`); await page.enter(); await page.click("#show"); await page.click("#approve"); await page.has("#approved");
+  await until("prompt", () => wrong.err.includes("from the browser: ")); wrong.stdin.end();
+  await until("refused", () => wrong.code !== null); assert.equal(wrong.code, 6, "--yes does not skip the identity check");
+  console.log("device login ok");
+
+  const made = cli(["project", "create", "shop", "--env", "production"]); assert.equal(made.code, 0, made.err);
+  const [project, env] = made.out.trim().split("\t");
+  assert.equal(cli(["init", "-p", "shop", "-e", "production"]).code, 0);
+  assert.equal(cli(["set", "API_KEY"], "s3cret").code, 0);
+  assert.equal(cli(["get", "API_KEY"]).out, "s3cret");
+
+  const enroll = cliLive(["machine", "create", "server", "-e", "shop/production", "--access", "read", "--out", "machine.key"]);
+  const code2 = (await until("enroll code", () => enroll.err.match(/code ([A-Z]{4}-[A-Z]{4})/)))[1];
+  await page.go(`${WEB}/device?user_code=${code2}`); await page.enter(); await page.click("#show");
+  assert.equal(await page.text("#device-scope"), "project shop: production (read)");
+  await page.click("#approve"); await page.has("#approved");
+  await until("enrolled", () => enroll.code !== null); assert.equal(enroll.code, 0, enroll.err);
+  assert.equal(statSync(join(dir, "machine.key")).mode & 0o777, 0o600);
+  const machine = (args, input) => spawnSync(bin("secrets-chad"), args, { input: input ?? "", encoding: "utf8", cwd: dir, env: { PATH: process.env.PATH, XDG_CONFIG_HOME: join(dir, "m"), SECRETS_DEVICE: readFileSync(join(dir, "machine.key"), "utf8") } });
+  assert.equal(machine(["get", "API_KEY"]).stdout, "s3cret"); assert.equal(machine(["set", "API_KEY"], "x").status, 4);
+  assert.ok(enroll.err.includes("It can use: shop/production (read)"), enroll.err);
+  console.log("machine device ok");
+
+  const bare = mkdtempSync(join(tmpdir(), "secrets-e2e-bare-"));
+  const ghDir = mkdtempSync(join(tmpdir(), "secrets-e2e-gh-")), ghEnv = { PATH: `${ghDir}:${process.env.PATH}` };
+  writeFileSync(join(ghDir, "gh"), `#!/bin/sh\necho "$*" >> ${ghDir}/log\n[ "$1" = repo ] && echo jane/shop\n[ "$1 $2" = "secret set" ] && cat > ${ghDir}/key\nexit 0\n`, { mode: 0o755 });
+  const ci = cliLive(["--yes", "machine", "create", "github-deploy", "-e", "shop/production", "--github", "--github-env", "prod"], dir, ghEnv);
+  const code6 = (await until("ci code", () => ci.err.match(/code ([A-Z]{4}-[A-Z]{4})/)))[1];
+  await page.go(`${WEB}/device?user_code=${code6}`); await page.enter(); await page.click("#show"); await page.click("#approve"); await page.has("#approved");
+  await until("stored", () => ci.code !== null); assert.equal(ci.code, 0, ci.err);
+  const ghKey = readFileSync(join(ghDir, "key"), "utf8"), ghLog = readFileSync(join(ghDir, "log"), "utf8");
+  assert.ok(ghKey.startsWith("sdc1_") && !(ci.out + ci.err + ghLog).includes(ghKey.slice(5, 40)), "the key goes to gh only");
+  assert.ok(ghLog.includes("secret set SECRETS_DEVICE --repo jane/shop --env prod"), ghLog);
+  assert.ok(ci.out.includes("secrets-chad -e shop/production run -- ") && ci.out.includes("environment: prod"), ci.out);
+  const runner = (args) => spawnSync(bin("secrets-chad"), args, { encoding: "utf8", cwd: ghDir, env: { PATH: process.env.PATH, XDG_CONFIG_HOME: join(ghDir, "c"), SECRETS_DEVICE: ghKey } });
+  assert.equal(runner(["-e", "shop/production", "run", "--", "sh", "-c", "printf %s \"$API_KEY\""]).stdout, "s3cret");
+  const listed = cli(["machine", "ls"]); assert.ok(listed.out.includes("github-deploy\tproduction (read)\tdev_"), listed.out);
+  const ended = cli(["--yes", "machine", "revoke", "github-deploy"]); assert.equal(ended.code, 0, ended.err); assert.notEqual(runner(["-e", "shop/production", "get", "API_KEY"]).status, 0);
+  assert.ok(!cli(["machine", "ls"]).out.includes("github-deploy")); rmSync(ghDir, { recursive: true });
+  console.log("machine for github ok");
+
+  const open = cliLive(["machine", "create", "anywhere", "--out", "open.key"], bare);
+  const code5 = (await until("open code", () => open.err.match(/code ([A-Z]{4}-[A-Z]{4})/)))[1];
+  await page.go(`${WEB}/device?user_code=${code5}`); await page.enter(); await page.click("#show");
+  assert.equal(await page.text("#device-scope"), "environments that you choose");
+  await page.click("#approve"); await until("a choice is needed", async () => (await page.text("#message")).includes("Choose a project"));
+  assert.equal(open.code, null, "nothing was approved");
+  await page.js(`{const e=document.querySelector("#device-project"); e.value=[...e.options].find((o) => o.textContent === "shop").value; e.dispatchEvent(new Event("change",{bubbles:true}))}`);
+  await page.click("#device-envs li input"); await page.js(`{const e=document.querySelector("#device-access"); e.value="read-write"; e.dispatchEvent(new Event("change",{bubbles:true}))}`);
+  await page.click("#approve"); await page.has("#approved");
+  await until("enrolled", () => open.code !== null); assert.equal(open.code, 0, open.err);
+  assert.ok(open.err.includes("It can use: shop/production (read and write)"), open.err);
+  const anywhere = (args, input) => spawnSync(bin("secrets-chad"), args, { input: input ?? "", encoding: "utf8", cwd: bare, env: { PATH: process.env.PATH, XDG_CONFIG_HOME: join(dir, "n"), SECRETS_DEVICE: readFileSync(join(bare, "open.key"), "utf8") } });
+  assert.equal(anywhere(["get", "API_KEY", "-e", "shop/production"]).stdout, "s3cret");
+  assert.equal(anywhere(["set", "FROM_MACHINE", "-e", "shop/production"], "x").status, 0);
+  assert.equal(anywhere(["rm", "FROM_MACHINE", "-e", "shop/production"]).status, 0);
+  rmSync(bare, { recursive: true });
+  console.log("machine without a project ok");
+
+  const denied = cliLive(["login", "--name", "thief"]);
+  const code9 = (await until("user code", () => denied.err.match(/code ([A-Z]{4}-[A-Z]{4})/)))[1];
+  await page.go(`${WEB}/device?user_code=${code9}`); await page.enter(); await page.click("#show"); await page.click("#deny"); await page.has("#denied");
+  await until("denied", () => denied.code !== null); assert.notEqual(denied.code, 0);
+
+  await screens(page);
+
+  await page.go(WEB + "/#/account"); await page.enter();
+  await until("device list", async () => (await page.js("document.querySelectorAll('#devices li').length")) === 2);
+  await page.confirm(await page.mark("#devices", "laptop") + ".revoke"); await page.has(".revoked");
+  const theme = () => page.js("document.documentElement.getAttribute('data-theme')");
+  await page.click("#theme"); const first = await theme(); await page.click("#theme"); assert.notEqual(await theme(), first); assert.ok(["light", "dark"].includes(await theme()));
+  assert.equal(await page.js("document.fonts.ready.then(() => [...document.fonts].filter((f) => f.status === 'loaded').length)"), 2, "both fonts load under the CSP");
+  assert.equal(cli(["get", "API_KEY"]).code, 3, "a revoked device loses access");
+  assert.equal(machine(["get", "API_KEY"]).stdout, "s3cret", "machine devices keep working");
+  console.log("revocation ok");
+
+  await page.click("#activity"); await page.has("#events .row");
+  const activity = (await page.js("[...document.querySelectorAll('#events .row span:first-child')].map((e) => e.textContent)")).reverse();
+  const login2 = "Login with a passkey", pair = ["Device approved", "Device logged in"];
+  const out = "Log out"; assert.deepEqual(activity, ["You created the account", out, login2, out, login2, ...pair, ...pair, ...pair, ...pair, ...pair, "Device denied", "Invite created", "Invite created", "Invite cancelled", ...pair, "New recovery key", "Passkey added", "Passkey removed", "Device revoked"]);
+  console.log("activity ok");
+
+  const before = machine(["get", "API_KEY"]).stdout;
+  await page.identity(); await page.click("#rekey");
+  const key2 = await page.text("#recovery"); const ask = (await page.text("#wanted")).split(", ").map(Number);
+  assert.notEqual(key2, key, "a new recovery key");
+  await page.type("#groups", ask.map((i) => key2.split("-")[i - 1]).join(" ")); await page.click("#saved"); await page.click("#tap"); await page.has("#replaced"); await page.idle();
+  const fingerprint2 = await until("new fingerprint", async () => { const f = await page.text("#fingerprint"); return f !== fingerprint && f; });
+  await page.go(WEB + "/"); assert.equal(await page.identity(), fingerprint2, "a reload keeps the new key");
+  assert.equal(cli(["get", "API_KEY"]).code, 3, "the key replacement logs out every device");
+  assert.equal(machine(["get", "API_KEY"]).stdout, before, "machine devices keep working");
+  await page.click("#logout"); await page.has("#login"); await page.enter(); assert.equal(await page.identity(), fingerprint2, "the passkey opens the new key");
+  const third = cliLive(["login", "--name", "laptop3"]);
+  const code4 = (await until("user code", () => third.err.match(/code ([A-Z]{4}-[A-Z]{4})/)))[1];
+  await page.go(`${WEB}/device?user_code=${code4}`); await page.enter(); await page.click("#show"); await page.click("#approve"); await page.has("#approved");
+  await until("prompt", () => third.err.includes("from the browser: ")); third.stdin.write(fingerprint2 + "\n"); await until("login", () => third.code !== null);
+  assert.equal(third.code, 0, third.err);
+  assert.equal(cli(["get", "API_KEY"]).out, before, "the secrets stay"); assert.equal(cli(["set", "API_KEY"], "newer").code, 0);
+  assert.equal(machine(["get", "API_KEY"]).stdout, "newer");
+  recoveryKey = key2; fingerprint = fingerprint2;
+  console.log("identity replacement ok");
+
+  await page.identity(); await page.click("#logout"); await page.has("#login");
+  await page.send("WebAuthn.clearCredentials", { authenticatorId: auth });
+  await page.go(WEB + "/recover/"); await page.type("#recover-handle", "jane");
+  await page.type("#recover-key", recoveryKey.replace(/.$/, (c) => (c === "0" ? "1" : "0"))); await page.click("#recover");
+  await until("bad key", async () => (await page.text("#message")).includes("recovery key"));
+  await page.type("#recover-key", recoveryKey); await page.click("#recover"); await page.has("#account");
+  assert.equal(await page.identity(), fingerprint, "recovery gives the same identity");
+  await page.click("#logout"); await page.has("#login"); await page.enter(); assert.equal(await page.identity(), fingerprint, "the new passkey works");
+  await page.has("#recovery-hold"); assert.ok((await page.js("[...document.querySelectorAll('.notice')].map((e) => e.textContent).join()")).includes("was recovered"), "the hold is shown");
+
+  const again = cliLive(["login", "--name", "laptop2"]);
+  const code3 = (await until("user code", () => again.err.match(/code ([A-Z]{4}-[A-Z]{4})/)))[1];
+  await page.go(`${WEB}/device?user_code=${code3}`); await page.enter(); await page.click("#show"); await page.click("#approve"); await page.has("#approved");
+  await until("prompt", () => again.err.includes("from the browser: ")); again.stdin.write(fingerprint + "\n"); await until("login", () => again.code !== null);
+  assert.equal(again.code, 0, again.err);
+  assert.equal(cli(["set", "API_KEY"], "new").code, 0); assert.equal(machine(["get", "API_KEY"]).stdout, "new");
+  console.log("recovery ok");
+
+  await page.identity(); await page.click("#rekey");
+  const held = await page.text("#recovery"); const wanted = (await page.text("#wanted")).split(", ").map(Number);
+  await page.type("#groups", wanted.map((i) => held.split("-")[i - 1]).join(" ")); await page.click("#saved");
+  await until("hold", async () => (await page.js("document.body.innerText")).includes("72 hours"));
+  console.log("no identity replacement during the hold ok");
+
+
+  const db = ["s.db", "s.db-wal"].map((f) => join(dir, f)).filter(existsSync).map((f) => readFileSync(f, "latin1")).join("");
+  assert.ok(!db.includes("s3cret") && !db.includes("API_KEY"), "the database holds no name or value");
+  const unexpected = page.problems.filter((p) => !/status of (404|401)|missing at least one of the default algorithm/.test(p));
+  assert.equal(unexpected.filter((p) => /status of 403/.test(p)).length, 1, "one 403: the key replacement during the hold");
+  assert.deepEqual(unexpected.filter((p) => !/status of 403/.test(p)), [], "no CSP violation or exception");
+  console.log("all ok");
+} catch (e) {
+  if (globalThis.page) console.error("page:", await page.js("document.querySelector('main')?.innerText").catch(() => ""), page.problems, await page.js("window.__last").catch(() => ""));
+  throw e;
+} finally {
+  for (const c of children) c.kill();
+  web.close(); await sleep(300); rmSync(dir, { recursive: true, force: true, maxRetries: 5 });
+}

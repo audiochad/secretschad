@@ -1,0 +1,287 @@
+//! The account: passkeys, the identity key, recovery, sessions, invites and activity, through the account API.
+
+use auth_chad_client::Signup;
+pub use auth_chad_client::{Created, Passkeys, Prf, Used};
+use auth_chad_core::encoding::{b64, unb64_array};
+use auth_chad_core::{SessionId, UserId};
+pub use auth_chad_e2ee::RecoveryKey;
+use auth_chad_e2ee::{self as e2ee, Context, Envelope, Method, RECOVERY_KID};
+pub use auth_chad_passkey::RequestOptions;
+use secrets_api::auth::{Event, Invite, NewInvite, Passkey, RecoveryStatus, Session};
+use secrets_api::{MeResponse, ProjectRekeyDto, PublicKeysDto, ReplaceIdentityRequest, SignupApp};
+use secrets_core::fingerprint::Fingerprint;
+use secrets_core::id::{Id, User};
+use secrets_core::keys::{KeyPair, Purpose};
+use serde::Serialize;
+use serde_json::json;
+
+use crate::api::{Api, Call, NAMESPACE};
+use crate::error::NO_PRF;
+use crate::plan::{self, Opened, Owner};
+use crate::ports::{Clock, Draws, Http, Rng};
+use crate::{Error, Identity, Pins};
+
+/// Account events per page.
+const EVENTS_PAGE: usize = 100;
+
+/// The input of the passkey PRF.
+pub fn prf_input() -> Vec<u8> {
+    e2ee::prf_input(NAMESPACE)
+}
+
+fn label(user: &Id<User>) -> String {
+    user.encode().as_str().to_owned()
+}
+
+fn seal(
+    rng: &mut impl Draws,
+    unlock: &[u8; 32],
+    user: &Id<User>,
+    kid: &str,
+    method: Method,
+    keys: &KeyPair,
+) -> Result<Envelope, Error> {
+    let user = label(user);
+    let context = Context { namespace: NAMESPACE, user: &user, kid, method };
+    e2ee::seal(rng, unlock, context, &keys.secret_bytes()).map_err(|_| Error::Core(secrets_core::Error::Crypto))
+}
+
+/// The public key of a recovery key's signer, as the server keeps it.
+fn verifier(key: &RecoveryKey) -> Result<[u8; 32], Error> {
+    let signer = auth_chad_recovery::recovery_signer(NAMESPACE, key.as_bytes()).map_err(|_| Error::Response)?;
+    let x = signer.public().jwk().x.ok_or(Error::Response)?;
+    unb64_array(&x).map_err(|_| Error::Response)
+}
+
+fn identity(user: UserId, secret: &[u8; 64]) -> Identity {
+    Identity::User { id: Id::from_bytes(user.0), keys: KeyPair::from_secret_bytes(secret) }
+}
+
+#[derive(Serialize)]
+struct IdentityProof<'a> {
+    challenge: &'a str,
+    user_id: Id<User>,
+}
+
+/// A page of account events, newest first.
+pub struct Events {
+    pub events: Vec<Event>,
+    /// Ask for more with this.
+    pub next: Option<String>,
+}
+
+pub struct NewIdentity {
+    pub recovery: RecoveryKey,
+    keys: KeyPair,
+}
+
+impl NewIdentity {
+    pub fn generate<D: Draws>(draws: D) -> Self {
+        let mut rng = Rng(draws);
+        Self { keys: KeyPair::generate(&mut rng), recovery: RecoveryKey::generate(&mut rng) }
+    }
+
+    pub fn fingerprint(&self) -> Fingerprint {
+        self.keys.public().fingerprint()
+    }
+
+    pub fn into_identity(self, user: Id<User>) -> Identity {
+        Identity::User { id: user, keys: self.keys }
+    }
+}
+
+impl<H: Http, C: Clock, D: Draws + Clone> Api<H, C, D> {
+    /// Creates an account with an invite and a new passkey. The identity key is made here, so that its public part is
+    /// in the signup. Show the recovery key once.
+    pub async fn signup(
+        &mut self,
+        passkeys: &impl Passkeys,
+        invite: &str,
+        handle: &str,
+        display_name: &str,
+    ) -> Result<(Identity, RecoveryKey), Error> {
+        let keys = KeyPair::generate(&mut self.rng());
+        let secret = keys.secret_bytes();
+        let app = json!(SignupApp { identity: PublicKeysDto::from(&keys.public()) });
+        let ask = Signup { invite: Some(invite), identifier: Some(handle), display_name, app, secret: Some(&secret) };
+        let (session, made) = self.client.signup(passkeys, ask, true).await?;
+        let made = made.ok_or(Error::Response)?;
+        Ok((Identity::User { id: Id::from_bytes(session.user.0), keys }, made.recovery))
+    }
+
+    /// Logs in with a passkey, which opens the identity key.
+    pub async fn login(&mut self, passkeys: &impl Passkeys) -> Result<Identity, Error> {
+        let back = self.client.login(passkeys, true).await?;
+        let secret = back
+            .secret
+            .ok_or(Error::Integrity("this passkey has no key of this account: add it again when logged in"))?;
+        Ok(identity(back.session.user, &secret))
+    }
+
+    /// Logs in with the recovery key and a new passkey. The account is on hold for a while after it.
+    pub async fn recover(
+        &mut self,
+        passkeys: &impl Passkeys,
+        handle: &str,
+        display_name: &str,
+        typed: &str,
+    ) -> Result<Identity, Error> {
+        let key = RecoveryKey::parse(typed).map_err(|_| Error::Invalid("that is not a valid recovery key"))?;
+        let back = self.client.recover(passkeys, handle, display_name, &key).await.map_err(|e| match e {
+            auth_chad_client::Error::Key => Error::Invalid("this recovery key does not belong to this account"),
+            e => e.into(),
+        })?;
+        let secret = back.secret.ok_or(Error::Response)?;
+        Ok(identity(back.session.user, &secret))
+    }
+
+    /// Uses the passkey again, for a change that needs a recent one.
+    pub async fn step_up(&mut self, passkeys: &impl Passkeys, action: &str) -> Result<(), Error> {
+        Ok(self.client.step_up(passkeys, action).await?)
+    }
+
+    pub async fn passkeys(&mut self) -> Result<Vec<Passkey>, Error> {
+        self.account_get("/passkeys").await
+    }
+
+    /// Adds a passkey with its envelope of the identity key.
+    pub async fn add_passkey(
+        &mut self,
+        passkeys: &impl Passkeys,
+        identity: &Identity,
+        handle: &str,
+        display_name: &str,
+    ) -> Result<(), Error> {
+        let secret = Owner::of(identity)?.keys.secret_bytes();
+        Ok(self.client.add_passkey(passkeys, handle, display_name, Some(&secret)).await?)
+    }
+
+    /// Removes a passkey, by the ID of the list.
+    pub async fn remove_passkey(&mut self, id: &str) -> Result<(), Error> {
+        self.account_send::<()>("DELETE", &format!("/passkeys/{}", segment(id)?), None).await.map(|_| ())
+    }
+
+    /// A new recovery key. Show it, and set it with [`Api::set_recovery_key`] once the person saved it.
+    pub fn new_recovery_key(&self) -> RecoveryKey {
+        RecoveryKey::generate(&mut self.rng())
+    }
+
+    /// Replaces the recovery key: the identity key sealed with it, and the public key that proves a recovery with it.
+    pub async fn set_recovery_key(&mut self, identity: &Identity, key: &RecoveryKey) -> Result<(), Error> {
+        let owner = Owner::of(identity)?;
+        let envelope = seal(&mut self.rng(), key.as_bytes(), owner.id, RECOVERY_KID, Method::Recovery, owner.keys)?;
+        let body = json!({ "verifier": b64(&verifier(key)?), "envelope": envelope });
+        self.account_send("PUT", "/recovery/key", Some(&body)).await.map(|_| ())
+    }
+
+    /// Whether the account has a recovery key, and a recovery that holds it.
+    pub async fn recovery_status(&mut self) -> Result<RecoveryStatus, Error> {
+        self.account_get("/recovery").await
+    }
+
+    pub async fn sessions(&mut self) -> Result<Vec<Session>, Error> {
+        self.account_get("/sessions").await
+    }
+
+    pub async fn end_session(&mut self, id: &SessionId) -> Result<(), Error> {
+        self.account_send::<()>("DELETE", &format!("/sessions/{}", b64(&id.0)), None).await.map(|_| ())
+    }
+
+    pub async fn logout(&mut self) -> Result<(), Error> {
+        Ok(self.client.logout().await?)
+    }
+
+    pub async fn me(&mut self) -> Result<MeResponse, Error> {
+        self.fetch(Call::get("/v1/me")).await
+    }
+
+    /// An invite for one account. Admins only. The token is shown once.
+    pub async fn create_invite(&mut self) -> Result<NewInvite, Error> {
+        let res = self.account_send("POST", "/invites", Some(&json!({}))).await?;
+        serde_json::from_slice(&res.body).map_err(|_| Error::Response)
+    }
+
+    pub async fn invites(&mut self) -> Result<Vec<Invite>, Error> {
+        self.account_get("/invites").await
+    }
+
+    pub async fn cancel_invite(&mut self, id: &str) -> Result<(), Error> {
+        self.account_send::<()>("DELETE", &format!("/invites/{}", segment(id)?), None).await.map(|_| ())
+    }
+
+    /// The account's own events, newest first, before the one with this ID.
+    pub async fn account_events(&mut self, before: Option<&str>) -> Result<Events, Error> {
+        let path = match before {
+            Some(id) => format!("/events?before={}", segment(id)?),
+            None => "/events".into(),
+        };
+        let events: Vec<Event> = self.account_get(&path).await?;
+        let next = events.last().filter(|_| events.len() == EVENTS_PAGE).map(|e| e.id.clone());
+        Ok(Events { events, next })
+    }
+
+    /// The challenge to sign for a new identity key, with the passkey and its PRF.
+    pub async fn replace_identity_start(&mut self) -> Result<RequestOptions, Error> {
+        self.fetch(Call::post("/v1/me/identity/start")).await
+    }
+
+    pub async fn rekey_projects(
+        &mut self,
+        identity: &Identity,
+        new: &NewIdentity,
+        pins: &mut Pins,
+    ) -> Result<Vec<ProjectRekeyDto>, Error> {
+        let old = Owner::of(identity)?;
+        let mut out = Vec::new();
+        for project_id in self.project_ids().await? {
+            let project = self.project(&project_id, pins).await?;
+            let env_keys = self.env_keys(&project, identity).await?;
+            let mut latest = Vec::new();
+            for env in plan::rekey_rotates(&project, old.id) {
+                latest.extend(self.secrets(&project, &env, &env_keys, pins).await?);
+            }
+            let opened = Opened { project: &project, env_keys: &env_keys };
+            let change = plan::rekey(&mut self.rng(), &self.clock(), old, &new.keys, opened, &latest)?;
+            out.push(ProjectRekeyDto { project_id, change });
+        }
+        Ok(out)
+    }
+
+    /// Replaces the identity key. `answer` is the passkey's answer to the challenge, with its PRF output: the new key
+    /// is sealed for that passkey and for the new recovery key.
+    pub async fn replace_identity(
+        &mut self,
+        identity: &Identity,
+        new: &NewIdentity,
+        options: &RequestOptions,
+        answer: Used,
+        projects: Vec<ProjectRekeyDto>,
+    ) -> Result<(), Error> {
+        let user = Owner::of(identity)?.id;
+        let prf = answer.prf.ok_or(Error::Invalid(NO_PRF))?;
+        let mut rng = self.rng();
+        let kid = e2ee::passkey_kid(&answer.credential.id);
+        let envelope = seal(&mut rng, &prf, user, &kid, Method::Prf, &new.keys)?;
+        let recovery = new.recovery.as_bytes();
+        let recovery_envelope = seal(&mut rng, recovery, user, RECOVERY_KID, Method::Recovery, &new.keys)?;
+        let challenge = b64(&options.challenge);
+        let proof = IdentityProof { challenge: &challenge, user_id: *user };
+        let body = ReplaceIdentityRequest {
+            ceremony: options.ceremony.clone(),
+            credential: answer.credential,
+            identity: PublicKeysDto::from(&new.keys.public()),
+            signature: new.keys.sig.sign(Purpose::IdentityProof, &proof)?.0,
+            envelope,
+            recovery_envelope,
+            recovery_verifier: verifier(&new.recovery)?,
+            projects,
+        };
+        self.submit(Call::post("/v1/me/identity"), &body).await
+    }
+}
+
+/// A path segment from the server or a person: letters, digits, `-` and `_` only.
+pub(crate) fn segment(text: &str) -> Result<&str, Error> {
+    let ok = !text.is_empty() && text.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_');
+    if ok { Ok(text) } else { Err(Error::Invalid("not a valid code, ID or handle")) }
+}

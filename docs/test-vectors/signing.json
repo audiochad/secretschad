@@ -1,0 +1,57 @@
+{
+  "jcs": [
+    {
+      "input": {
+        "a": {
+          "x": "é\n",
+          "y": -1
+        },
+        "b": [
+          1,
+          "two",
+          null,
+          true
+        ]
+      },
+      "jcs": "{\"a\":{\"x\":\"é\\n\",\"y\":-1},\"b\":[1,\"two\",null,true]}"
+    },
+    {
+      "input": {
+        "\r": 2,
+        "1": 5,
+        "€": 1,
+        "דּ": 4,
+        "😀": 3
+      },
+      "jcs": "{\"\\r\":2,\"1\":5,\"€\":1,\"😀\":3,\"דּ\":4}"
+    }
+  ],
+  "key": {
+    "enc_pub_b64": "Z13VdO13iTELPS52gfN5C0ZsdzsVIf7PNld5WDcepS8",
+    "fingerprint": "BPS2-X9FJ-1Y03-ATNB-A702-0Q8Q-P5WW-XT2B",
+    "secret_b64": "QEFCQ0RFRkdISUpLTE1OT1BRUlNUVVZXWFlaW1xdXl9gYWJjZGVmZ2hpamtsbW5vcHFyc3R1dnd4eXp7fH1-fw",
+    "sig_pub_b64": "JUO5L_EJVRFHatyDadtt3JM2ZaEZeN2hQE7hBmypVZ0"
+  },
+  "signatures": [
+    {
+      "body": {
+        "project_id": "prj_00000000000000000000000000",
+        "seq": 1,
+        "type": "genesis"
+      },
+      "purpose": "log",
+      "signature_b64": "6vs9mAZlwdfrzRq9Wy6q4oZO-xfbzQN9gMIf1pVxfc2sDSvZ5uUcBOFn1zlJ59bzN2THijVFPwUuhq9BhfjmCA",
+      "signing_input_b64": "c2VjcmV0cy92MS9zaWcvbG9nAHsicHJvamVjdF9pZCI6InByal8wMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMCIsInNlcSI6MSwidHlwZSI6ImdlbmVzaXMifQ"
+    },
+    {
+      "body": {
+        "project_id": "prj_00000000000000000000000000",
+        "seq": 1,
+        "type": "genesis"
+      },
+      "purpose": "record",
+      "signature_b64": "TGzSHY05gpc0ghUOduhpuSiOX5z_rz_eOqQABo_GigMlfA1GOkBRMcWMFvrlCGeqWtnBJMCIodjx2l2b8Z92CA",
+      "signing_input_b64": "c2VjcmV0cy92MS9zaWcvcmVjb3JkAHsicHJvamVjdF9pZCI6InByal8wMDAwMDAwMDAwMDAwMDAwMDAwMDAwMDAwMCIsInNlcSI6MSwidHlwZSI6ImdlbmVzaXMifQ"
+    }
+  ]
+}

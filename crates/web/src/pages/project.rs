@@ -1,0 +1,246 @@
+use std::collections::BTreeMap;
+use std::rc::Rc;
+
+use leptos::prelude::*;
+use secrets_client::plan::Trigger;
+use secrets_client::{Error, Machine, Secret, Workspace, machines};
+use secrets_core::id::{Device, Env, Id, Project as ProjectKind, User};
+use secrets_core::log::{EnvStatus, Environment, Role};
+use secrets_core::record::Writer;
+
+use crate::ctx::Ctx;
+use crate::login::Login;
+use crate::route::{self, Tab};
+use crate::ui::Act;
+
+mod audit;
+mod log;
+mod machines;
+mod people;
+mod secrets;
+mod settings;
+
+pub const fn role_name(role: Role) -> &'static str {
+    match role {
+        Role::Owner => "owner",
+        Role::Writer => "writer",
+        Role::Reader => "reader",
+    }
+}
+
+pub fn parse_role(text: &str) -> Role {
+    match text {
+        "owner" => Role::Owner,
+        "writer" => Role::Writer,
+        _ => Role::Reader,
+    }
+}
+
+pub struct Loaded {
+    ws: Workspace,
+    people: BTreeMap<Id<User>, String>,
+    pending: Vec<Id<Env>>,
+    machines: Vec<Machine>,
+    me: Id<User>,
+    env: Option<Id<Env>>,
+    secrets: Vec<Secret>,
+}
+
+impl Loaded {
+    fn role(&self) -> Option<Role> {
+        self.ws.project.state.member(&self.me).map(|m| m.role)
+    }
+
+    fn owner(&self) -> bool {
+        self.role() == Some(Role::Owner)
+    }
+
+    fn can_write(&self) -> bool {
+        self.role().is_some_and(Role::can_write)
+    }
+
+    fn envs(&self) -> impl Iterator<Item = &Environment> {
+        self.ws.project.state.envs().iter().filter(|e| e.status != EnvStatus::Deleted)
+    }
+
+    fn due(&self, env: &Id<Env>) -> bool {
+        self.pending.contains(env)
+            || self.ws.project.state.env(env).is_some_and(|e| e.status == EnvStatus::RotationRequired)
+    }
+
+    fn person(&self, id: &Id<User>) -> String {
+        self.people.get(id).map_or_else(|| id.to_string(), |h| format!("@{h}"))
+    }
+
+    fn people_of(&self, ids: &[Id<User>]) -> String {
+        ids.iter().map(|u| self.person(u)).collect::<Vec<_>>().join(", ")
+    }
+
+    fn machine(&self, id: &Id<Device>) -> String {
+        self.machines.iter().find(|m| m.device == *id).map_or_else(|| id.to_string(), |m| m.name.clone())
+    }
+
+    fn writer(&self, w: &Writer) -> String {
+        match w {
+            Writer::User(u) => self.person(u),
+            Writer::Device(d) => d.to_string(),
+        }
+    }
+
+    fn env_name(&self, id: &Id<Env>) -> String {
+        self.ws.project.state.env(id).map_or_else(|| id.to_string(), |e| e.name.clone())
+    }
+
+    fn secret(&self, id: &Id<secrets_core::id::Secret>) -> Option<&Secret> {
+        self.secrets.iter().find(|s| s.record.body.secret_id == *id)
+    }
+}
+
+async fn load(login: &mut Login, ctx: Ctx, id: &Id<ProjectKind>, env: Option<Id<Env>>) -> Result<Loaded, Error> {
+    let ws = login.open(id).await?;
+    let people: BTreeMap<_, _> = login.api.people(id).await?.into_iter().map(|p| (p.user_id, p.handle)).collect();
+    let pending = login.api.pending_rotations(id).await?;
+    let me = *login.user();
+    let state = &ws.project.state;
+    let owner = state.member(&me).is_some_and(|m| m.role == Role::Owner);
+    let named = if owner && !state.grants().is_empty() { login.api.machines(id).await? } else { Vec::new() };
+    let machines = machines(state, &named);
+    for r in ws.project.rekeyed.iter().filter(|r| r.user != me) {
+        let who = people.get(&r.user).map_or_else(|| r.user.to_string(), |h| format!("@{h}"));
+        ctx.notices.update(|n| {
+            n.push(format!(
+                "{who} replaced their identity key. Compare the new fingerprint with them over another channel: {}",
+                r.fpr
+            ));
+        });
+    }
+    let live = |e: &Id<Env>| state.env(e).is_some_and(|e| e.status != EnvStatus::Deleted);
+    let first = state.envs().iter().find(|e| e.status != EnvStatus::Deleted).map(|e| e.id);
+    let env = env.filter(live).or(first);
+    let secrets = match &env {
+        Some(env) => login.api.secrets(&ws.project, env, &ws.keys, &mut login.pins).await?,
+        None => Vec::new(),
+    };
+    Ok(Loaded { ws, people, pending, machines, me, env, secrets })
+}
+
+#[derive(Clone, Copy)]
+pub struct Page {
+    ctx: Ctx,
+    id: Id<ProjectKind>,
+    data: RwSignal<Option<Rc<Loaded>>, LocalStorage>,
+}
+
+impl Page {
+    fn now(self) -> Option<Rc<Loaded>> {
+        self.data.get_untracked()
+    }
+
+    fn with<T>(self, f: impl FnOnce(&Loaded) -> T) -> Option<T> {
+        self.data.with(|d| d.as_deref().map(f))
+    }
+
+    fn owner(self) -> bool {
+        self.with(Loaded::owner).unwrap_or(false)
+    }
+
+    fn can_write(self) -> bool {
+        self.with(Loaded::can_write).unwrap_or(false)
+    }
+
+    fn show(self, env: Option<Id<Env>>) {
+        let (ctx, id) = (self.ctx, self.id);
+        ctx.run(
+            async move |login: &mut Login| load(login, ctx, &id, env).await,
+            move |d| {
+                self.data.try_set(Some(Rc::new(d)));
+            },
+        );
+    }
+
+    fn change(
+        self,
+        op: impl AsyncFnOnce(&mut Login, &Loaded) -> Result<(), Error> + 'static,
+        done: impl FnOnce() + 'static,
+    ) {
+        let Some(d) = self.now() else { return };
+        let (ctx, id) = (self.ctx, self.id);
+        ctx.run(
+            async move |login: &mut Login| {
+                op(login, &d).await?;
+                load(login, ctx, &id, d.env).await
+            },
+            move |d| {
+                self.data.try_set(Some(Rc::new(d)));
+                done();
+            },
+        );
+    }
+
+    fn rotate(self, env: Id<Env>) {
+        self.change(
+            async move |login: &mut Login, d: &Loaded| {
+                login.api.rotate(&d.ws, &login.identity, Trigger::Manual(&env), &mut login.pins).await.map(|_| ())
+            },
+            || (),
+        );
+    }
+}
+
+#[component]
+pub fn Project(id: Id<ProjectKind>, tab: Tab) -> impl IntoView {
+    let ctx = expect_context::<Ctx>();
+    let page = Page { ctx, id, data: RwSignal::new_local(None) };
+    page.show(None);
+    let name = move || page.with(|d| d.ws.project.state.name().to_owned());
+    let role = move || page.with(|d| d.role().map_or("", role_name));
+    view! {
+        <section class="card wide">
+            <p class="eyebrow"><a href="#/">"Projects"</a></p>
+            <div class="head">
+                <h1 id="project-title">{name}</h1>
+                <span class="badge" id="role">{role}</span>
+            </div>
+            <nav class="tabs">
+                {Tab::ALL
+                    .into_iter()
+                    .map(|t| {
+                        view! {
+                            <a href=route::project(&id, t) aria-current=(t == tab).then_some("page") class="tab">
+                                {t.title()}
+                            </a>
+                        }
+                    })
+                    .collect_view()}
+            </nav>
+            <Show when=move || page.data.with(Option::is_none)>
+                <p class="soft">"Loading, checking signatures, decrypting…"</p>
+            </Show>
+            <Show when=move || page.data.with(Option::is_some)>
+                {match tab {
+                    Tab::Secrets => view! { <secrets::Secrets page /> }.into_any(),
+                    Tab::People => view! { <people::People page /> }.into_any(),
+                    Tab::Machines => view! { <machines::Machines page /> }.into_any(),
+                    Tab::Audit => view! { <audit::Audit page /> }.into_any(),
+                    Tab::Log => view! { <log::Log page /> }.into_any(),
+                    Tab::Settings => view! { <settings::Settings page /> }.into_any(),
+                }}
+            </Show>
+        </section>
+    }
+}
+
+#[component]
+fn Due(page: Page, env: Id<Env>) -> impl IntoView {
+    let due = move || page.with(|d| d.due(&env)).unwrap_or(false);
+    view! {
+        <Show when=due>
+            <div class="warn">
+                <p>"The keys of this environment must rotate before anyone can write to it. Someone lost access, or a key changed."</p>
+                <Show when=move || page.owner()>
+                    <p><Act class="small plain" id="rotate-due" label="Rotate the keys now" on=move || page.rotate(env) /></p>
+                </Show>
+            </div>
+        </Show>
+    }
+}
