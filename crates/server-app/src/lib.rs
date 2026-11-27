@@ -22,7 +22,9 @@ pub use entitlements::{
     Ask, CreateProjects, Entitlements, Limit, Limits, Refusal, check, first_owner, grown, is_owner, new_owners, usage,
 };
 pub use error::AppError;
-pub use identity::{CODE_MINUTES, EmailChange, LOOKUPS_PER_MINUTE, NewInvite, makes_admin};
+pub use identity::{
+    CODE_MINUTES, CODES_PER_DAY, EmailChange, LOOKUPS_PER_MINUTE, NewInvite, WRONG_CODES_PER_DAY, makes_admin,
+};
 pub use mail::{Brand, Mail, MailSettings, MemoryMail, Message, Notice, Notices};
 pub use ports::{
     AccessChange, AuditStore, AuthStore, Batch, Commit, Conflict, DeviceOwner, DeviceRecord, EnvAccess, Health,

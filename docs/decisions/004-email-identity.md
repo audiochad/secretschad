@@ -16,7 +16,8 @@
 - **One form for matching, one for display.** The server trims an address and lower-cases its domain: that is the
   display form, kept as written in the profile. The lookup key is the whole display form in lower case: lookups and
   uniqueness ignore case, also in the local part. Mail goes to the display form.
-- **Strict, simple validation:** one `@`, a local part of 1 to 64 bytes, a domain with a dot and no empty or
+- **Strict, simple validation:** ASCII only (an internationalized domain in its `xn--` form, because Unicode case
+  folding maps some characters to ASCII ones, such as the Kelvin sign to `k`), one `@`, a local part of 1 to 64 bytes, a domain with a dot and no empty or
   hyphen-edged label, at most 254 bytes, no space, control or quoting character.
 - **Proof of an address.**
   - Signup is by invite only. An admin creates an invite **for one address** (`secrets-server admin invite
@@ -24,8 +25,9 @@
     vouches for it. With `[mail]`, the server mails the link to the address; without it, the admin sends the link.
   - A person changes their own address on the account page: the server mails a six-digit code to the new address
     (needs `[mail]`). The code proves the address and logs no one in. It works once, for 10 minutes; a wrong code uses
-    it up. It is derived from the server's key and is stored nowhere. Two codes per minute per account and per
-    address.
+    it up. It is derived from the server's key and a random challenge, and kept only in the outbox entry of its mail
+    until that mail is sent, then removed. Two codes per minute per account and per address; 10 per account and 10
+    per address in 24 hours; after 5 wrong codes for an address in 24 hours, none for that address for 24 hours.
   - Without `[mail]`, only the host changes an address: `secrets-server admin set-email <current> <new>`.
 - **Lookups** are exact, by the lookup key, 30 per minute per account, with no listing and no prefix search. Members
   of a project see each other's address; others see only what they typed.
@@ -35,7 +37,9 @@
   `webpki-roots` and `ring` only: no native TLS, no sendmail, no file transport.
 - **Mail goes through the outbox of auth-chad.** A mail is an outbox entry in the commit of the change it tells about;
   the worker of the account API sends it, retries a failed send after a minute, five times at most, and removes a sent
-  entry. A send has a timeout of 30 seconds, below the lease of one minute, so a mail is not sent twice.
+  entry. A whole send ends after 40 seconds, below the lease of one minute, so a mail is not sent twice. An invite
+  link or a code is in the outbox only until its mail is sent; until then a reader of the database could use an unsent
+  invite link, as with auth-chad's recovery links.
 - **What is mailed:** the server invite (the only link), the email change code, and security notices to the account's
   address: a new device or machine approved, the recovery key used, the account disabled by the host, added to a
   project (by whom, the project's name and role). `admin mail-test` sends one test mail at once. A mail never holds a
@@ -55,7 +59,8 @@ page asks it for an address (by code, with `[mail]`); the host gives one with `a
 replaces the handle in the identifier: there is no separate handle column to remove. `admin users` shows the old
 accounts as `@handle (no email)`. Once every account has an address, the handle paths (`by_name` for a word without
 `@`, and `valid_handle`) are removed in a later release; that release refuses to start while an account still has no
-address. Invites from before addresses name no address, and a signup with one is refused.
+address. Invites from before addresses name no address; a signup with one is refused at `signup/start`, before the
+passkey step ("This invite is from before email addresses. Ask an admin for a new invite.").
 
 ## Why
 

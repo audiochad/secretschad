@@ -256,7 +256,9 @@ sequenceDiagram
 
 - The display form keeps the local part as written and lower-cases the domain; the lookup key is all lower case.
   Lookups and uniqueness use the key.
-- A state works once: a wrong code uses it up. Two codes per minute per account and per address.
+- A state works once: a wrong code uses it up. Two codes per minute per account and per address, 10 a day per account
+  and per address, and none for a day for an address after 5 wrong codes.
+- Addresses are ASCII only; an internationalized domain is given as `xn--…`.
 - Without `[mail]`, the account page says that an admin sets the address: `secrets-server admin set-email`.
 - An account from before addresses keeps its handle as identifier until it gets an address. It logs in and uses its
   projects, but nobody can add it as a member, and the account page asks it for an address.

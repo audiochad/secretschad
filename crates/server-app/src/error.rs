@@ -31,6 +31,8 @@ pub enum AppError {
     MailFailed,
     #[error("wrong code")]
     WrongCode,
+    #[error("too many codes for this address or account today: try again tomorrow")]
+    TooManyCodes,
     #[error("refused by the entitlements")]
     Refused(Refusal),
     /// The change would make this user own more projects than the entitlements allow.

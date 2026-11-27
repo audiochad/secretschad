@@ -37,3 +37,4 @@ workspace = true
 
 [dev-dependencies]
 secrets-store-tests.workspace = true
+tokio = { workspace = true, features = ["test-util"] }

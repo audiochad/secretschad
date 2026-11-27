@@ -14,7 +14,7 @@ use tokio::net::TcpListener;
 
 use crate::admin::{self, Admin};
 use crate::config::{Audit, Config, ConfigError, Database};
-use crate::smtp::{ServerMail, Smtp};
+use crate::smtp::{Bounded, SEND_TIMEOUT, ServerMail, Smtp};
 
 const AUDIT_FLUSH: std::time::Duration = std::time::Duration::from_secs(1);
 const AUDIT_PRUNE: std::time::Duration = std::time::Duration::from_secs(3600);
@@ -138,7 +138,7 @@ pub enum StartError {
     NoAccount(String),
     #[error("{0} is the last enabled admin: give another account the admin flag first")]
     LastAdmin(String),
-    #[error("not a valid email address: {0}")]
+    #[error("not a valid email address: {0} (use ASCII only, and write an internationalized domain in its xn-- form)")]
     Address(String),
     #[error("another account has the address {0}")]
     Taken(String),
@@ -192,7 +192,8 @@ fn app<S: Store + Clone + 'static>(
                 Some(String::from_utf8(read_secret_file(&m.password_file)?).map_err(|_| StartError::Mail)?)
             };
             let hello = config.issuer.split_once("://").map_or("localhost", |(_, h)| h.split(':').next().unwrap_or(h));
-            ServerMail::Smtp(Box::new(Smtp::new(m, password, hello).ok_or(StartError::Mail)?))
+            let smtp = Smtp::new(m, password, hello).ok_or(StartError::Mail)?;
+            ServerMail::Smtp(Box::new(Bounded::new(smtp, SEND_TIMEOUT)))
         }
     };
     let settings = Settings {

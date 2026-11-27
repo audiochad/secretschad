@@ -4,8 +4,9 @@
 
 use auth_chad_core::crypto::sha256;
 use auth_chad_core::encoding::{b64, b64_into, unb64, unb64_array};
-use auth_chad_core::row::Field;
-use auth_chad_core::rows::{Used, User as Account};
+use auth_chad_core::row::{Field, Row};
+use auth_chad_core::rows::{Limit, Used, User as Account};
+use auth_chad_core::store::Query;
 use auth_chad_core::{Code, Ctx, Draws, Reader, Stored, UnixTime as AuthTime, UserId, Write, shared};
 use auth_chad_signup as signup;
 use secrets_core::id::{Id, User};
@@ -26,6 +27,11 @@ use crate::ports::{AuthStore, Batch, Conflict, MailTransport, Ports, ProfileStor
 pub const CODE_MINUTES: u64 = 10;
 /// Codes that one account, or one address, gets in a minute.
 const CODES_PER_MINUTE: u32 = 2;
+/// Codes that one account, or one address, gets in a day.
+pub const CODES_PER_DAY: usize = 10;
+/// Wrong codes for one address in a day, after which it gets no code for a day.
+pub const WRONG_CODES_PER_DAY: usize = 5;
+const DAY: u64 = 24 * 60 * 60;
 /// Lookups by address that one account makes in a minute.
 pub const LOOKUPS_PER_MINUTE: u32 = 30;
 const CODE_LABEL: &[u8] = b"secrets email code";
@@ -83,6 +89,11 @@ fn same(a: &str, b: &str) -> bool {
     a.len() == b.len() && a.bytes().zip(b.bytes()).fold(0, |acc, (x, y)| acc | (x ^ y)) == 0
 }
 
+/// One counted event for `key`, for a day.
+fn day_mark(key: &str, now: AuthTime, draws: &mut impl Draws) -> Write {
+    Write::insert(Limit { hash: day_hash(key), id: draws.bytes("day"), expires: now.plus(DAY) })
+}
+
 fn used_mark(challenge: &[u8; 32], expires: u64) -> Used {
     let mut input = Vec::from(CODE_LABEL);
     input.extend_from_slice(challenge);
@@ -98,6 +109,12 @@ pub fn makes_admin(data: &str) -> bool {
 pub(crate) fn signup_address(identifier: Option<&str>, data: Option<&str>) -> Option<Address> {
     let address = email::parse(&read_invite(data?)?.email)?;
     (Some(address.key.as_str()) == identifier).then_some(address)
+}
+
+/// The counter rows of `key` in the last day are rows of auth-chad's limits table with a hash of their own and a day of
+/// expiry.
+fn day_hash(key: &str) -> [u8; 32] {
+    sha256(format!("day.{key}").as_bytes())
 }
 
 /// Is the address taken by another account than `user`?
@@ -235,6 +252,15 @@ impl<P: Ports> App<P> {
                 return Err(AppError::Auth(Code::RateLimited));
             }
         }
+        let (mine, theirs) = (format!("codes.{}", b64(user.as_bytes())), format!("codes_to.{}", address.key));
+        if self.in_last_day(&format!("wrong.{}", address.key), ctx.now).await? >= WRONG_CODES_PER_DAY {
+            return Err(AppError::TooManyCodes);
+        }
+        for key in [&mine, &theirs] {
+            if self.in_last_day(key, ctx.now).await? >= CODES_PER_DAY {
+                return Err(AppError::TooManyCodes);
+            }
+        }
         if self.by_key(&address.key).await?.is_some() {
             return Err(AppError::Conflict(Conflict::Duplicate));
         }
@@ -251,9 +277,25 @@ impl<P: Ports> App<P> {
         let writes = vec![
             mail::queue(&ctx, &mut dice, &address.display, mail),
             Write::insert(ctx.event(&mut dice, Some(user_id(&user)), "email_code")),
+            day_mark(&mine, ctx.now, &mut dice),
+            day_mark(&theirs, ctx.now, &mut dice),
         ];
         self.store.commit(Batch::auth(writes)).await?;
         Ok(token)
+    }
+
+    /// The counter rows of `key` that have not expired.
+    async fn in_last_day(&self, key: &str, now: AuthTime) -> Result<usize, AppError> {
+        let query = Query {
+            table: Limit::TABLE,
+            column: "hash",
+            value: day_hash(key).store(),
+            descending: false,
+            after: None,
+            limit: 100,
+        };
+        let rows = self.store.find::<Limit>(query).await?;
+        Ok(rows.iter().filter(|r| r.row.expires > now).count())
     }
 
     fn code_state(&self, token: &str) -> Result<CodeState, AppError> {
@@ -284,11 +326,12 @@ impl<P: Ports> App<P> {
             return Err(AppError::Auth(Code::Ceremony));
         }
         let spent = Write::insert(mark);
+        let address = email::parse(&state.address).ok_or(AppError::Auth(Code::InvalidRequest))?;
         if !same(code.trim(), &code_of(&self.keys, &state.challenge)?) {
-            self.store.commit(Batch::auth(vec![spent])).await?;
+            let wrong = day_mark(&format!("wrong.{}", address.key), self.ctx(None).now, &mut self.dice());
+            self.store.commit(Batch::auth(vec![spent, wrong])).await?;
             return Err(AppError::WrongCode);
         }
-        let address = email::parse(&state.address).ok_or(AppError::Auth(Code::InvalidRequest))?;
         let stored = self.store.get::<Account>(&[user_id(&user).store()]).await?.ok_or(AppError::NotFound)?;
         if taken_by_other(self.by_key(&address.key).await?.as_ref(), stored.row.id) {
             return Err(AppError::Conflict(Conflict::Duplicate));

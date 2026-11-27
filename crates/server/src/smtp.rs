@@ -11,8 +11,10 @@ use secrets_server_app::{MailError, MailTransport, Message};
 
 use crate::config::{Mail, Mailbox, Tls};
 
-/// Shorter than the outbox lease of a minute, so that a slow server does not get a mail twice.
-const TIMEOUT: Duration = Duration::from_secs(30);
+/// For each operation on the socket.
+const TIMEOUT: Duration = Duration::from_secs(20);
+/// For a whole send: shorter than the outbox lease of a minute, so that a slow server does not get a mail twice.
+pub const SEND_TIMEOUT: Duration = Duration::from_secs(40);
 
 pub struct Smtp {
     transport: AsyncSmtpTransport<Tokio1Executor>,
@@ -67,10 +69,28 @@ impl MailTransport for Smtp {
     }
 }
 
+/// A transport whose sends end after `limit`, finished or not.
+pub struct Bounded<T> {
+    inner: T,
+    limit: Duration,
+}
+
+impl<T: MailTransport> Bounded<T> {
+    pub const fn new(inner: T, limit: Duration) -> Self {
+        Self { inner, limit }
+    }
+}
+
+impl<T: MailTransport> MailTransport for Bounded<T> {
+    async fn send(&self, message: &Message) -> Result<(), MailError> {
+        tokio::time::timeout(self.limit, self.inner.send(message)).await.map_err(|_| MailError)?
+    }
+}
+
 /// The transport of the server: SMTP with `[mail]`, nothing without it.
 pub enum ServerMail {
     Off,
-    Smtp(Box<Smtp>),
+    Smtp(Box<Bounded<Smtp>>),
 }
 
 impl MailTransport for ServerMail {
@@ -109,6 +129,24 @@ mod tests {
             assert!(raw.contains(part), "{part}: {raw}");
         }
         assert!(build(&from, None, &Message { to: "not an address".into(), ..message }).is_none());
+    }
+
+    struct Hangs;
+
+    impl MailTransport for Hangs {
+        fn send(&self, _: &Message) -> impl Future<Output = Result<(), MailError>> + Send {
+            std::future::pending()
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_send_ends_before_the_outbox_lease() {
+        assert!(SEND_TIMEOUT < Duration::from_secs(60));
+        let message = Message { to: "a@example.com".into(), subject: "s".into(), text: "t".into(), html: "h".into() };
+        let bounded = Bounded::new(Hangs, SEND_TIMEOUT);
+        let started = tokio::time::Instant::now();
+        assert_eq!(bounded.send(&message).await, Err(MailError));
+        assert_eq!(started.elapsed(), SEND_TIMEOUT);
     }
 
     #[test]

@@ -87,7 +87,7 @@ impl World {
 #[test]
 fn names_invites_and_limits() {
     assert_eq!((LIMITS.browser_idle, LIMITS.browser_absolute, LIMITS.device_code), (3600, 43_200, 600));
-    assert!(valid_names(None, "Jane Doe"), "a signup takes its address from the invite");
+    assert!(!valid_names(None, "Jane Doe"), "an invite from before addresses");
     assert!(valid_names(Some("jane@example.com"), "Jane Doe"));
     assert!(valid_names(Some("jane"), "Jane Doe"), "an account from before addresses");
     assert!(!valid_names(Some("Jane Doe"), "Jane Doe"));

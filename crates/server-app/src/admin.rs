@@ -92,7 +92,7 @@ pub struct Activity {
 pub enum AdminError {
     #[error("no account with this address")]
     NotFound,
-    #[error("not a valid email address")]
+    #[error("not a valid email address: use ASCII only, and write an internationalized domain in its xn-- form")]
     Address,
     #[error("another account has this address")]
     Taken,

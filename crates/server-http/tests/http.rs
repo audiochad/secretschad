@@ -562,7 +562,20 @@ async fn passkey_accounts_over_http() {
     let r = json_post(&w, "/v1/auth/signup/start", &start, None, None).await;
     assert_eq!(r.status, StatusCode::FORBIDDEN, "the invite names another address");
     let start = json!({ "invite": invite, "identifier": "Jane Doe", "display_name": "Jane Doe" });
-    assert_eq!(json_post(&w, "/v1/auth/signup/start", &start, None, None).await.status, StatusCode::BAD_REQUEST);
+    assert_eq!(json_post(&w, "/v1/auth/signup/start", &start, None, None).await.status, StatusCode::FORBIDDEN);
+    let old = auth_chad_core::rows::Invite {
+        hash: auth_chad_core::token_hash("old-invite"),
+        tenant: auth_chad_core::Tenant::ROOT,
+        creator: None,
+        identifier: None,
+        data: String::new(),
+        created: auth_chad_core::UnixTime(0),
+        expires: auth_chad_core::UnixTime(u64::MAX),
+    };
+    w.app.store().commit(secrets_server_app::Batch::auth(vec![auth_chad_core::Write::insert(old)])).await.unwrap();
+    let start = json!({ "invite": "old-invite", "display_name": "Jane Doe" });
+    let r = json_post(&w, "/v1/auth/signup/start", &start, None, None).await;
+    assert_eq!(r.status, StatusCode::BAD_REQUEST, "an invite from before addresses stops before the passkey");
     let (r, identity) = signup(&w, &invite, 5, &browser).await;
     assert_eq!(r.status, StatusCode::OK, "{}", r.body);
     let session =
