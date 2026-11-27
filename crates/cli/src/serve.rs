@@ -147,6 +147,7 @@ pub enum Refusal {
     NotFound,
     Method,
     BadRequest,
+    Peer,
 }
 
 fn wants_json(accept: Option<&str>) -> bool {
@@ -197,6 +198,7 @@ pub fn refused(refusal: Refusal) -> Reply {
         Refusal::NotFound => error(404, "not_found"),
         Refusal::Method => error(405, "method_not_allowed"),
         Refusal::BadRequest => error(400, "bad_request"),
+        Refusal::Peer => error(403, "peer_not_allowed"),
     }
 }
 
@@ -298,9 +300,12 @@ pub fn group(spec: &str, groups: &str, users: &str) -> Option<Group> {
     Some(Group { gid, uids })
 }
 
-/// A directory that others can write to lets them replace the socket, unless the sticky bit is set.
-pub const fn safe_parent(mode: u32) -> bool {
-    mode & 0o002 == 0 || mode & 0o1000 != 0
+/// Only the user of the server, or root, may change the directory of the socket. A directory that others can write to
+/// is safe only with the sticky bit and owned by root, such as `/tmp`.
+pub const fn safe_parent(mode: u32, owner: u32, euid: u32) -> bool {
+    let trusted = owner == euid || owner == 0;
+    let shared = mode & 0o022 != 0;
+    trusted && (!shared || (mode & 0o1000 != 0 && owner == 0))
 }
 
 #[cfg(test)]
@@ -458,6 +463,7 @@ mod tests {
                 assert_eq!((reply.status, text(&reply)), (503, format!("{{\"error\":\"{code}\"}}\n").as_str()));
             }
         }
+        assert_eq!(text(&refused(Refusal::Peer)), "{\"error\":\"peer_not_allowed\"}\n");
         let reply = refused(Refusal::Method);
         assert_eq!((reply.status, reply.headers.as_slice()), (405, &[("allow", "GET".into())][..]));
     }
@@ -486,9 +492,15 @@ mod tests {
     }
 
     #[test]
-    fn a_parent_that_others_can_write_needs_the_sticky_bit() {
-        assert!(safe_parent(0o755) && safe_parent(0o770) && safe_parent(0o1777));
-        assert!(!safe_parent(0o777) && !safe_parent(0o733));
+    fn the_parent_belongs_to_the_server_or_root_and_only_they_write_it() {
+        for (mode, owner) in [(0o755, 1000), (0o750, 1000), (0o700, 0), (0o755, 0), (0o1777, 0)] {
+            assert!(safe_parent(mode, owner, 1000), "{mode:o} {owner}");
+        }
+        for (mode, owner) in
+            [(0o770, 1000), (0o775, 0), (0o777, 1000), (0o1777, 1000), (0o1770, 1000), (0o733, 0), (0o755, 1001)]
+        {
+            assert!(!safe_parent(mode, owner, 1000), "{mode:o} {owner}");
+        }
     }
 
     proptest! {

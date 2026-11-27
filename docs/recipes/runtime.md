@@ -113,7 +113,7 @@ secrets-chad -e shop/prod serve --socket /run/shop-secrets/secrets.sock --ttl 30
 
 | Option | Does |
 |---|---|
-| `--socket PATH` | The socket to create. Its directory must exist, and others must not be able to write to it (unless it has the sticky bit) |
+| `--socket PATH` | The socket to create. Its directory must exist and belong to the user of the sidecar or to root. Only its owner may write to it, except in a directory of root with the sticky bit, such as `/tmp` |
 | `--ttl SECONDS` | How old the values may be before a request fetches again: 5 to 3600, default 30 |
 | `--group NAME` | Members of this group may connect too: a name or a numeric ID. The socket gets mode `0660` instead of `0600` |
 | `-e PROJECT/ENV` | The environment, chosen as for other commands: `-e`, `SECRETS_ENV`, or `.secrets.toml` |
@@ -139,6 +139,7 @@ An error is JSON, such as `{"error":"not_found"}`:
 |---|---|---|
 | 400 | `bad_request` | A request body, or a query other than `format=json` |
 | 404 | `not_found` | An unknown path, or no secret with this name |
+| 403 | `peer_not_allowed` | The connecting process is neither the user of the sidecar nor in the group of `--group` |
 | 405 | `method_not_allowed` | A method other than `GET` |
 | 431 | | Request headers larger than 8 KiB |
 | 503 | `unverified` | The first fetch has not finished |
@@ -203,9 +204,11 @@ server at most once per TTL, so frequent requests cost no extra server requests.
 
 - **Who can connect.** The socket has mode `0600`, or `0660` with `--group`. On Linux and macOS, the sidecar also reads
   the user and group of each connecting process from the kernel (`SO_PEERCRED` on Linux, `getpeereid` on macOS). It
-  accepts the user that runs the sidecar, and with `--group`, a process whose group is the group or a user that the
-  user database lists as a member. It closes every other connection without an answer. The group members are read from
-  `/etc/group` and `/etc/passwd` at start.
+  accepts the user that runs the sidecar, and with `--group`, a process whose primary group is the group or a user that
+  the user database lists as a member. It answers every other connection with `403 peer_not_allowed`. The group
+  members are read from `/etc/group` and `/etc/passwd` at start. The kernel gives only the primary group of the
+  process, so a group that the process gets in another way (`newgrp`, Compose `group_add`) does not count. Make the
+  group the primary group of the program, or list its user in `/etc/group` before the sidecar starts.
 - **What the cache holds.** The decrypted names and values of one environment, in memory that is cleared when it is
   freed. Nothing is written to disk except the pins in the configuration directory, which hold no value. A request
   after the TTL fetches again before it answers.

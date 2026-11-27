@@ -1325,7 +1325,21 @@ fn the_sidecar_refuses_what_it_must_not_do() {
     std::fs::create_dir(w.dir.join("open")).unwrap();
     std::fs::set_permissions(w.dir.join("open"), std::fs::Permissions::from_mode(0o777)).unwrap();
     assert_eq!(run(&["serve", "--socket", "open/a.sock"], &[]).status.code(), Some(2));
+    std::fs::create_dir(w.dir.join("team")).unwrap();
+    std::fs::set_permissions(w.dir.join("team"), std::fs::Permissions::from_mode(0o770)).unwrap();
+    assert_eq!(run(&["serve", "--socket", "team/a.sock"], &[]).status.code(), Some(2), "a group may write it");
     assert!(!w.dir.join("a.sock").exists() && !w.dir.join("open/a.sock").exists());
+    assert!(!w.dir.join("team/a.sock").exists());
+    std::os::unix::fs::symlink("file", w.dir.join("link.sock")).unwrap();
+    std::fs::set_permissions(w.dir.join("file"), std::fs::Permissions::from_mode(0o600)).unwrap();
+    assert_eq!(run(&["serve", "--socket", "link.sock"], &[]).status.code(), Some(2));
+    assert!(std::fs::symlink_metadata(w.dir.join("link.sock")).unwrap().file_type().is_symlink());
+    assert_eq!(mode(&w.dir.join("file")), 0o600);
+    assert!(Command::new("mkfifo").arg(w.dir.join("fifo.key")).status().unwrap().success());
+    let fifo =
+        w.command("", &["serve", "--socket", "a.sock"], &[("SECRETS_DEVICE_FILE", "fifo.key")]).output().unwrap();
+    let err = String::from_utf8_lossy(&fifo.stderr);
+    assert!(fifo.status.code() == Some(2) && err.contains("not a regular file"), "{err}");
 
     let socket = w.dir.join("g.sock");
     drop(std::os::unix::net::UnixListener::bind(&socket).unwrap());
@@ -1333,6 +1347,11 @@ fn the_sidecar_refuses_what_it_must_not_do() {
     let mut child = w.command(&key, &["serve", "--socket", "g.sock", "--group", &gid], &[]).spawn().unwrap();
     ready(&socket, &mut child);
     assert_eq!(mode(&socket), 0o660, "a stale socket is replaced");
+    assert_eq!(std::fs::metadata(&socket).unwrap().gid().to_string(), gid);
+    let hidden = std::fs::read_dir(&w.dir)
+        .unwrap()
+        .filter(|e| e.as_ref().unwrap().file_name().to_string_lossy().starts_with(".g.sock"));
+    assert_eq!(hidden.count(), 0, "the scratch directory is removed");
     let second = run(&["serve", "--socket", "g.sock"], &[]);
     assert_eq!(second.status.code(), Some(2), "one server per socket");
     signal(&child, "-INT");

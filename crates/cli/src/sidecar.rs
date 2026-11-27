@@ -1,7 +1,7 @@
 //! `secrets-chad serve`: the Unix socket, the HTTP server and the thread that fetches.
 
 use std::convert::Infallible;
-use std::os::unix::fs::{FileTypeExt, MetadataExt, PermissionsExt};
+use std::os::unix::fs::{DirBuilderExt, FileTypeExt, MetadataExt, PermissionsExt};
 use std::os::unix::net::{UnixListener as StdListener, UnixStream as StdStream};
 use std::path::Path;
 use std::sync::mpsc;
@@ -74,18 +74,20 @@ pub fn group(spec: &str) -> Result<serve::Group, Failure> {
         .ok_or_else(|| Failure::new(2, format!("no group {spec}: give a group name or a numeric group ID")))
 }
 
-/// A listening socket at `path`, readable only by its owner, or by its owner and `gid`. Returns its owner's user ID.
+/// A listening socket at `path`, readable only by this user, or by this user and `gid`. Returns this user's ID.
 pub fn bind(path: &Path, gid: Option<u32>) -> Result<(StdListener, u32), Failure> {
     let parent = path.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or_else(|| Path::new("."));
+    let name = path.file_name().ok_or_else(|| Failure::new(2, format!("{} names no file", path.display())))?;
     let dir = std::fs::metadata(parent)
         .ok()
         .filter(std::fs::Metadata::is_dir)
         .ok_or_else(|| Failure::new(2, format!("{} is not a directory", parent.display())))?;
-    if !serve::safe_parent(dir.mode()) {
+    let euid = effective_uid()?;
+    if !serve::safe_parent(dir.mode(), dir.uid(), euid) {
         return Err(Failure::new(
             2,
             format!(
-                "others can write to {}: put the socket in a directory that only this user can write",
+                "{} must belong to this user or root, and only its owner may write it: put the socket in such a directory",
                 parent.display()
             ),
         ));
@@ -95,35 +97,55 @@ pub fn bind(path: &Path, gid: Option<u32>) -> Result<(StdListener, u32), Failure
             if StdStream::connect(path).is_ok() {
                 return Err(Failure::new(2, format!("another server listens on {}", path.display())));
             }
-            std::fs::remove_file(path).map_err(|_| Failure::new(1, format!("cannot remove {}", path.display())))?;
         }
         Ok(_) => return Err(Failure::new(2, format!("{} exists and is not a socket", path.display()))),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
         Err(_) => return Err(Failure::new(1, format!("cannot read {}", path.display()))),
     }
+    let scratch = Scratch::create(parent.join(format!(".{}.{}", name.to_string_lossy(), std::process::id())))?;
+    let staged = scratch.0.join("s");
     let listener =
-        StdListener::bind(path).map_err(|_| Failure::new(1, format!("cannot listen on {}", path.display())))?;
-    let owned = restrict(path, gid).and_then(|()| {
-        listener.set_nonblocking(true).map_err(|_| Failure::new(1, "cannot configure the socket"))?;
-        let meta = std::fs::symlink_metadata(path).map_err(|_| Failure::new(1, "cannot read the socket"))?;
-        Ok(meta.uid())
-    });
-    match owned {
-        Ok(uid) => Ok((listener, uid)),
-        Err(e) => {
-            remove(path);
-            Err(e)
-        }
+        StdListener::bind(&staged).map_err(|_| Failure::new(1, format!("cannot listen on {}", path.display())))?;
+    restrict(&staged, gid)?;
+    listener.set_nonblocking(true).map_err(|_| Failure::new(1, "cannot configure the socket"))?;
+    std::fs::rename(&staged, path).map_err(|_| Failure::new(1, format!("cannot listen on {}", path.display())))?;
+    Ok((listener, euid))
+}
+
+/// The effective user ID of this process, as the kernel reports it for one end of a socket pair.
+fn effective_uid() -> Result<u32, Failure> {
+    let failed = |_| Failure::new(1, "cannot read the user of this process");
+    let runtime = tokio::runtime::Builder::new_current_thread().enable_io().build().map_err(failed)?;
+    runtime.block_on(async { Ok(UnixStream::pair().map_err(failed)?.0.peer_cred().map_err(failed)?.uid()) })
+}
+
+/// A private directory next to the socket, where it is bound and given its mode before it moves into place.
+struct Scratch(std::path::PathBuf);
+
+impl Scratch {
+    fn create(dir: std::path::PathBuf) -> Result<Self, Failure> {
+        std::fs::DirBuilder::new()
+            .mode(0o700)
+            .create(&dir)
+            .map_err(|_| Failure::new(1, format!("cannot create {}", dir.display())))?;
+        Ok(Self(dir))
+    }
+}
+
+impl Drop for Scratch {
+    fn drop(&mut self) {
+        std::fs::remove_file(self.0.join("s")).ok();
+        std::fs::remove_dir(&self.0).ok();
     }
 }
 
 fn restrict(path: &Path, gid: Option<u32>) -> Result<(), Failure> {
     let mode = |m: u32| std::fs::set_permissions(path, std::fs::Permissions::from_mode(m));
-    mode(0o600).map_err(|_| Failure::new(1, format!("cannot set the mode of {}", path.display())))?;
+    mode(0o600).map_err(|_| Failure::new(1, "cannot set the mode of the socket"))?;
     if let Some(gid) = gid {
         std::os::unix::fs::chown(path, None, Some(gid))
             .map_err(|_| Failure::new(1, format!("cannot give the socket to group {gid}: is this user in it?")))?;
-        mode(0o660).map_err(|_| Failure::new(1, format!("cannot set the mode of {}", path.display())))?;
+        mode(0o660).map_err(|_| Failure::new(1, "cannot set the mode of the socket"))?;
     }
     Ok(())
 }
@@ -233,12 +255,14 @@ async fn accept<C: Monotonic>(listener: StdListener, local: Arc<Local<C>>) -> Re
 
 async fn connection<C: Monotonic>(stream: UnixStream, local: Arc<Local<C>>, _slot: OwnedSemaphorePermit) {
     let Ok(peer) = stream.peer_cred() else { return };
-    if !local.peers.allows(peer.uid(), peer.gid()) {
-        return;
-    }
+    let allowed = local.peers.allows(peer.uid(), peer.gid());
     let service = hyper::service::service_fn(|request: Request<Incoming>| {
         let local = Arc::clone(&local);
-        async move { Ok::<_, Infallible>(handle(&local, &request).await) }
+        async move {
+            let reply =
+                if allowed { handle(&local, &request).await } else { response(serve::refused(serve::Refusal::Peer)) };
+            Ok::<_, Infallible>(reply)
+        }
     });
     let conn = hyper::server::conn::http1::Builder::new()
         .timer(TokioTimer::new())

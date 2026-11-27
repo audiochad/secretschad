@@ -68,8 +68,16 @@ pub const fn device_file_mode_ok(mode: u32) -> bool {
 pub fn read_device_file(path: &Path) -> Result<Zeroizing<String>> {
     use std::io::Read as _;
     let shown = path.display();
-    let file = fs::File::open(path).map_err(|_| Failure::new(2, format!("cannot read SECRETS_DEVICE_FILE {shown}")))?;
-    let meta = file.metadata().map_err(|_| Failure::new(2, format!("cannot read SECRETS_DEVICE_FILE {shown}")))?;
+    let unreadable = || Failure::new(2, format!("cannot read SECRETS_DEVICE_FILE {shown}"));
+    let not_file = || Failure::new(2, format!("SECRETS_DEVICE_FILE {shown} is not a regular file"));
+    if !fs::metadata(path).map_err(|_| unreadable())?.is_file() {
+        return Err(not_file());
+    }
+    let file = fs::File::open(path).map_err(|_| unreadable())?;
+    let meta = file.metadata().map_err(|_| unreadable())?;
+    if !meta.is_file() {
+        return Err(not_file());
+    }
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
