@@ -26,7 +26,9 @@ fn App() -> impl IntoView {
     let ctx = Ctx::new(route::parse(&browser::hash()));
     provide_context(ctx);
     ctx.start();
+    let menu = RwSignal::new(false);
     let _ = window_event_listener(ev::hashchange, move |_| {
+        menu.set(false);
         ctx.message.set(String::new());
         ctx.route.set(route::parse(&browser::hash()));
     });
@@ -43,8 +45,18 @@ fn App() -> impl IntoView {
             <a class="brand" href="/"><span>"secretschad"<b>"."</b></span></a>
             <nav>
                 <Show when=move || inside() && !on_signup>
-                    <a href="/#/">"Projects"</a>
-                    <a href="/#/account" id="account">"@" {move || ctx.who.get().map(|w| w.handle)}</a>
+                    <button
+                        type="button"
+                        id="menu"
+                        aria-label="Menu"
+                        aria-controls="links"
+                        aria-expanded=move || menu.get().to_string()
+                        on:click=move |_| menu.update(|open| *open = !*open)
+                    ></button>
+                    <div id="links" class:open=menu on:click=move |_| menu.set(false)>
+                        <a href="/#/">"Projects"</a>
+                        <a href="/#/account" id="account">"@" {move || ctx.who.get().map(|w| w.handle)}</a>
+                    </div>
                 </Show>
                 <button id="theme" aria-label="Switch between light and dark"></button>
             </nav>
