@@ -188,10 +188,16 @@ impl Page {
 }
 
 #[component]
-pub fn Project(id: Id<ProjectKind>, tab: Tab) -> impl IntoView {
+pub fn Project(id: Id<ProjectKind>, tab: Memo<Tab>) -> impl IntoView {
     let ctx = expect_context::<Ctx>();
     let page = Page { ctx, id, data: RwSignal::new_local(None) };
     page.show(None);
+    Effect::new(move |opened: Option<()>| {
+        tab.track();
+        if opened.is_some() {
+            page.show(untrack(move || page.with(|d| d.env).flatten()));
+        }
+    });
     let name = move || page.with(|d| d.ws.project.state.name().to_owned());
     let role = move || page.with(|d| d.role().map_or("", role_name));
     view! {
@@ -206,7 +212,7 @@ pub fn Project(id: Id<ProjectKind>, tab: Tab) -> impl IntoView {
                     .into_iter()
                     .map(|t| {
                         view! {
-                            <a href=route::project(&id, t) aria-current=(t == tab).then_some("page") class="tab">
+                            <a href=route::project(&id, t) aria-current=move || (t == tab.get()).then_some("page") class="tab">
                                 {t.title()}
                             </a>
                         }
@@ -217,7 +223,7 @@ pub fn Project(id: Id<ProjectKind>, tab: Tab) -> impl IntoView {
                 <p class="soft">"Loading, checking signatures, decrypting…"</p>
             </Show>
             <Show when=move || page.data.with(Option::is_some)>
-                {match tab {
+                {move || match tab.get() {
                     Tab::Secrets => view! { <secrets::Secrets page /> }.into_any(),
                     Tab::People => view! { <people::People page /> }.into_any(),
                     Tab::Machines => view! { <machines::Machines page /> }.into_any(),

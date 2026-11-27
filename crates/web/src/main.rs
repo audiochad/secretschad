@@ -14,7 +14,7 @@ use crate::pages::device::Device;
 use crate::pages::entry::{LogIn, Poster, Recover, Signup};
 use crate::pages::project::Project;
 use crate::pages::projects::Projects;
-use crate::route::Route;
+use crate::route::Screen;
 
 fn main() {
     leptos::mount::mount_to_body(App);
@@ -39,7 +39,8 @@ fn App() -> impl IntoView {
     let on_home = !on_signup && !on_device;
     let inside = move || ctx.who.get().is_some();
     let outside = move || ctx.ready.get() && !inside();
-    let route = Memo::new(move |_| ctx.route.get());
+    let screen = Memo::new(move |_| ctx.route.get().screen());
+    let tab = Memo::new(move |_| ctx.route.get().tab());
     view! {
         <header>
             <a class="brand" href="/"><span>"secretschad"<b>"."</b></span></a>
@@ -84,10 +85,10 @@ fn App() -> impl IntoView {
                     <Device code=code.clone() />
                 </Show>
                 <Show when=move || inside() && on_home>
-                    {move || match route.get() {
-                        Route::Projects => view! { <Projects /> }.into_any(),
-                        Route::Account => view! { <Account /> }.into_any(),
-                        Route::Project(id, tab) => view! { <Project id tab /> }.into_any(),
+                    {move || match screen.get() {
+                        Screen::Projects => view! { <Projects /> }.into_any(),
+                        Screen::Account => view! { <Account /> }.into_any(),
+                        Screen::Project(id) => view! { <Project id tab /> }.into_any(),
                     }}
                 </Show>
             </div>
