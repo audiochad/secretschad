@@ -1751,7 +1751,7 @@ fields  = ["time", "method", "route", "status", "duration_ms", "actor"]
 host          = "smtp.example.com"
 port          = 465                     # default 587
 tls           = "implicit"              # "implicit" (TLS from the first byte) or "starttls" (default); never plaintext
-username      = "secrets@example.com"   # with password_file, or neither
+username_file = "/etc/secrets/smtp-username"   # with password_file, or neither; mode 0600
 password_file = "/etc/secrets/smtp-password"   # mode 0600; never the password here
 from          = "secretschad <secrets@example.com>"
 reply_to      = ""                      # optional mailbox
@@ -1883,7 +1883,8 @@ DPoP verification use public keys. The only sensitive files are the database (me
 The one exception is a PostgreSQL password. Prefer authentication without one (a Unix socket with `peer`
 authentication, or a client certificate). With password authentication, put the password in a file named by
 `database_password_file` (mode `0600`), never in the `database` URL or the environment. An SMTP password goes in the
-file named by `[mail] password_file` (mode `0600`), never in `server.toml`.
+files named by `[mail] username_file` and `password_file` (mode `0600`), never in `server.toml`. Both are
+credentials: some providers use an access key as the user name.
 
 ### 14.6 Process hardening (recommended systemd settings)
 

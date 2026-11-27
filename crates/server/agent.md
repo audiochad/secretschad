@@ -79,7 +79,7 @@ Ask before each of these steps, and let the person run the commands that need ro
 
   The link creates an account with the admin flag and that address. Do not run the command yourself, and do not read
   or copy the link.
-- Mail (`[mail]` in `server.toml`, optional): the SMTP host, port, TLS mode, username and the path of a password file.
+- Mail (`[mail]` in `server.toml`, optional): the SMTP host, port, TLS mode and the paths of a user name file and a password file.
   The person writes the password file (`chmod 600`, owned by `secrets`); never read or print it. Without `[mail]`, the
   server sends nothing. After a change, the person checks it with `admin mail-test <email>`.
 - Disabling or enabling an account (see below).

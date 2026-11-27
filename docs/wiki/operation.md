@@ -122,7 +122,7 @@ machines_per_project = 0
 host          = "smtp.example.com"
 port          = 465
 tls           = "implicit"              # or "starttls"
-username      = "secrets@example.com"
+username_file = "/etc/secrets/smtp-username"
 password_file = "/etc/secrets/smtp-password"
 from          = "secretschad <secrets@example.com>"
 ```
@@ -172,8 +172,8 @@ new device or machine approved, the recovery key used, the account disabled, add
 link.
 
 - SMTP over TLS only: `tls = "implicit"` (port 465) or `"starttls"` (port 587, the default). No plaintext.
-- The password is in the file named by `password_file` (mode `0600`, owned by the server's user), never in
-  `server.toml`.
+- The user name and the password are in the files named by `username_file` and `password_file` (mode `0600`, owned
+  by the server's user), never in `server.toml`.
 - Mails wait in the outbox of the account API and are sent within seconds of the change; a failed send is tried again
   each minute, five times. Check the settings with `admin mail-test you@example.com`.
 - The templates are in `crates/server-app/mail/`: a text part and an HTML part with the secretschad look, no images.

@@ -186,13 +186,14 @@ fn app<S: Store + Clone + 'static>(
     let mail = match &config.mail {
         None => ServerMail::Off,
         Some(m) => {
-            let password = if m.password_file.is_empty() {
+            let text = |path: &str| String::from_utf8(read_secret_file(path)?).map_err(|_| StartError::Mail);
+            let login = if m.password_file.is_empty() {
                 None
             } else {
-                Some(String::from_utf8(read_secret_file(&m.password_file)?).map_err(|_| StartError::Mail)?)
+                Some((text(&m.username_file)?, text(&m.password_file)?))
             };
             let hello = config.issuer.split_once("://").map_or("localhost", |(_, h)| h.split(':').next().unwrap_or(h));
-            let smtp = Smtp::new(m, password, hello).ok_or(StartError::Mail)?;
+            let smtp = Smtp::new(m, login, hello).ok_or(StartError::Mail)?;
             ServerMail::Smtp(Box::new(Bounded::new(smtp, SEND_TIMEOUT)))
         }
     };
