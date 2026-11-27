@@ -804,3 +804,46 @@ fn a_dry_run_checks_everything_and_changes_nothing() {
     }
     assert_eq!(w.snapshot(&jane), before, "nothing changed");
 }
+
+impl World {
+    /// A computer that logged in to this server, as `login` leaves it: the config and the device key.
+    fn logged_in(&self, device: &str) {
+        use std::os::unix::fs::PermissionsExt;
+        let id = DeviceCredential::decode(device).unwrap().device.to_string();
+        let root = self.dir.join("config-none/secrets-chad");
+        std::fs::create_dir_all(root.join("devices")).unwrap();
+        let config = format!("[hosts.\"{0}\"]\nissuer = \"{0}\"\ndevice = \"{id}\"\n", self.issuer);
+        std::fs::write(root.join("config.toml"), config).unwrap();
+        let key = root.join("devices").join(format!("{id}.key"));
+        std::fs::write(&key, device).unwrap();
+        std::fs::set_permissions(&key, std::fs::Permissions::from_mode(0o600)).unwrap();
+    }
+
+    /// Without a device in the environment and without `SECRETS_HOST`.
+    fn local(&self, args: &[&str]) -> Output {
+        self.run_with("", args, "", &[("SECRETS_HOST", "")])
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn the_default_host_is_set_on_purpose() {
+    let w = world("default-host");
+    let jane = w.device_for(1, "jane");
+    w.logged_in(&jane);
+    let text = |o: &Output| format!("{}{}", String::from_utf8_lossy(&o.stdout), String::from_utf8_lossy(&o.stderr));
+    assert_eq!(w.local(&["default-host"]).status.code(), Some(3));
+    assert_eq!(w.local(&["whoami"]).status.code(), Some(2), "no host");
+    let other = w.local(&["default-host", "https://other.example.com"]);
+    assert_eq!(other.status.code(), Some(3));
+    assert!(text(&other).contains("secrets-chad login --host https://other.example.com"), "{}", text(&other));
+    let planned = w.local(&["--dry-run", "default-host", &w.issuer]);
+    assert_eq!(String::from_utf8_lossy(&planned.stdout), format!("set default-host {}\n", w.issuer));
+    assert_eq!(w.local(&["default-host"]).status.code(), Some(3), "a dry run sets nothing");
+    assert!(w.local(&["default-host", &w.issuer]).status.success());
+    assert_eq!(String::from_utf8_lossy(&w.local(&["default-host"]).stdout), format!("{}\n", w.issuer));
+    let who = w.local(&["whoami"]);
+    assert!(who.status.success() && text(&who).contains(&w.issuer), "{}", text(&who));
+    assert!(w.local(&["logout", "--local"]).status.success());
+    assert_eq!(w.local(&["default-host"]).status.code(), Some(3), "logging out of it ends it");
+}

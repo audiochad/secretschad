@@ -22,6 +22,7 @@ pub enum Change {
     CreateEnv(String),
     RevokeDevice(String),
     RevokeMachine(String),
+    DefaultHost(String),
 }
 
 impl Change {
@@ -39,6 +40,7 @@ impl Change {
             Self::CreateEnv(path) => format!("create env {path}"),
             Self::RevokeDevice(id) => format!("revoke device {id}"),
             Self::RevokeMachine(name) => format!("revoke machine {name}"),
+            Self::DefaultHost(host) => format!("set default-host {host}"),
         }
     }
 
@@ -60,6 +62,7 @@ impl Change {
             Self::CreateEnv(t) => ("create-env", t),
             Self::RevokeDevice(t) => ("revoke-device", t),
             Self::RevokeMachine(t) => ("revoke-machine", t),
+            Self::DefaultHost(t) => ("default-host", t),
         };
         json!({ "action": action, "target": target })
     }
@@ -101,6 +104,7 @@ pub fn dry_run(command: &Command) -> DryRun {
         Command::Request { .. } => DryRun::Refuses("request waits for a person to enter values"),
         Command::Run { .. } => DryRun::Refuses("run starts a program, and secrets-chad cannot know what it changes"),
         Command::Whoami
+        | Command::DefaultHost { host: None }
         | Command::Activity { .. }
         | Command::Project(ProjectCommand::Ls)
         | Command::Env(EnvCommand::Ls)
@@ -117,6 +121,7 @@ pub fn dry_run(command: &Command) -> DryRun {
         | Command::Audit { .. }
         | Command::Verify => DryRun::Reads,
         Command::Logout { .. }
+        | Command::DefaultHost { host: Some(_) }
         | Command::Init
         | Command::Project(ProjectCommand::Create { .. })
         | Command::Env(EnvCommand::Create { .. })

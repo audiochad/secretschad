@@ -67,7 +67,12 @@ impl<F: Fn(&str) -> Option<String>> Ctx<'_, F> {
             .or(file)
             .or_else(|| Some(default).filter(|h| !h.is_empty()))
             .ok_or_else(|| {
-                Failure::new(2, format!("no host: use --host, SECRETS_HOST, host in {PROJECT_FILE}, or log in once"))
+                Failure::new(
+                    2,
+                    format!(
+                        "no host: use --host, SECRETS_HOST, host in {PROJECT_FILE}, or `secrets-chad default-host HOST`"
+                    ),
+                )
             })
     }
 
@@ -293,11 +298,17 @@ async fn login<F: Fn(&str) -> Option<String>>(ctx: &Ctx<'_, F>, name: Option<&st
     ctx.store.save_device(&device.to_string(), &credential.encode()?)?;
     let mut config = ctx.store.config()?;
     config.hosts.insert(host.clone(), HostConfig { issuer: credential.issuer.clone(), device: device.to_string() });
-    if config.default_host.is_empty() {
+    let first = config.default_host.is_empty();
+    if first {
         config.default_host.clone_from(&host);
     }
     ctx.store.save_config(&config)?;
     say(&format!("Logged in to {host} as device {device}."));
+    if first {
+        say(&format!("{host} is the default host now."));
+    } else if config.default_host != host {
+        say(&format!("The default host stays {}: `secrets-chad default-host {host}` changes it.", config.default_host));
+    }
     recovery_hint(&mut api).await;
     Ok(())
 }
@@ -1098,11 +1109,35 @@ async fn logout<F: Fn(&str) -> Option<String>>(ctx: &Ctx<'_, F>, local: bool) ->
     let host = ctx.host()?;
     let mut config = ctx.store.config()?;
     if let Some(entry) = config.hosts.remove(&host) {
+        if config.default_host == host {
+            config.default_host.clear();
+        }
         ctx.store.remove_device(&entry.device)?;
         ctx.store.save_config(&config)?;
     }
     if local && !ctx.effects.dry() {
         say("Local keys deleted. The server still trusts this device until it is revoked.");
+    }
+    Ok(())
+}
+
+fn default_host<F: Fn(&str) -> Option<String>>(ctx: &Ctx<'_, F>, host: Option<&str>) -> Result<()> {
+    let mut config = ctx.store.config()?;
+    let Some(host) = host else {
+        if config.default_host.is_empty() {
+            return Err(Failure::new(3, "no default host: `secrets-chad default-host HOST` sets one"));
+        }
+        return print(&format!("{}\n", config.default_host));
+    };
+    if !config.hosts.contains_key(host) {
+        return Err(Failure::new(
+            3,
+            format!("this computer is not logged in to {host}: run `secrets-chad login --host {host}` first"),
+        ));
+    }
+    if ctx.effects.allow([Change::DefaultHost(host.into())]) {
+        config.default_host = host.into();
+        ctx.store.save_config(&config)?;
     }
     Ok(())
 }
@@ -1129,6 +1164,7 @@ async fn execute<F: Fn(&str) -> Option<String>>(ctx: &Ctx<'_, F>) -> Result<u8> 
         Command::Login { name, no_browser } => login(ctx, name.as_deref(), *no_browser).await?,
         Command::Logout { local } => logout(ctx, *local).await?,
         Command::Whoami => whoami(ctx).await?,
+        Command::DefaultHost { host } => default_host(ctx, host.as_deref())?,
         Command::Activity { limit } => activity(ctx, *limit).await?,
         Command::Init => init(ctx).await?,
         Command::Project(ProjectCommand::Create { name }) => create_project(ctx, name).await?,
