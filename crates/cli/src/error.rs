@@ -23,7 +23,7 @@ impl From<secrets_client::Error> for Failure {
         use secrets_client::Error as E;
         let code = match &e {
             E::OAuth(_) | E::LoggedOut | E::StepUp | E::Status { status: 401, .. } => 3,
-            E::Forbidden(_) | E::Status { status: 403, .. } => 4,
+            E::Forbidden(_) | E::Status { status: 402 | 403, .. } => 4,
             E::NotFound(_) | E::Status { status: 404, .. } => 5,
             E::Integrity(_) => 6,
             E::Network | E::Response | E::Protocol | E::Status { status: 429 | 500..=599, .. } => 7,
@@ -31,12 +31,34 @@ impl From<secrets_client::Error> for Failure {
             _ => 1,
         };
         let message = match &e {
+            E::Status { code, .. } if code == "projects_admins_only" => {
+                "only admins of this server can create projects".into()
+            }
+            E::Status { code, .. } if code == "limit_reached" => {
+                "a limit of this server is reached: ask its operator".into()
+            }
+            E::Status { code, .. } if code == "payment_required" => {
+                "this server needs a payment before this change: see its web app".into()
+            }
             E::LoggedOut => "not logged in, or this device was revoked".into(),
             E::OAuth(c) if c == "invalid_grant" => "not logged in, or this device was revoked".into(),
             E::Integrity(m) => format!("INTEGRITY ERROR: {m}. Nothing was read or written."),
             other => other.to_string(),
         };
         Self { code, message }
+    }
+}
+
+/// The refusal of a change that met a limit of the server, with the limit that a change of this kind meets.
+pub fn limited(limit: &'static str) -> impl Fn(secrets_client::Error) -> Failure {
+    move |e| match &e {
+        secrets_client::Error::Status { code, .. } if code == "limit_reached" => {
+            Failure::new(4, format!("the limit {limit} of this server is reached: ask its operator"))
+        }
+        secrets_client::Error::Status { code, .. } if code == "payment_required" => {
+            Failure::new(4, format!("this server needs a payment before this change (limit {limit}): see its web app"))
+        }
+        _ => e.into(),
     }
 }
 

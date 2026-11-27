@@ -5,7 +5,7 @@ use axum::http::{HeaderValue, StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use secrets_api::ErrorBody;
 use secrets_core::id::{Id, Secret};
-use secrets_server_app::{AppError, Conflict};
+use secrets_server_app::{AppError, Conflict, Refusal};
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Failure {
@@ -35,10 +35,12 @@ struct Shape {
     code: &'static str,
     head: Option<u64>,
     secret_id: Option<Id<Secret>>,
+    limit: Option<&'static str>,
+    max: Option<u32>,
 }
 
 const fn shape(status: StatusCode, code: &'static str) -> Shape {
-    Shape { status, code, head: None, secret_id: None }
+    Shape { status, code, head: None, secret_id: None, limit: None, max: None }
 }
 
 fn describe(f: Failure) -> Shape {
@@ -63,6 +65,13 @@ fn describe(f: Failure) -> Shape {
             Shape { head: Some(head), ..shape(StatusCode::PRECONDITION_FAILED, "log_head_mismatch") }
         }
         Failure::App(AppError::Backend) => shape(StatusCode::SERVICE_UNAVAILABLE, "backend"),
+        Failure::App(AppError::Refused(Refusal::AdminsOnly)) => shape(StatusCode::FORBIDDEN, "projects_admins_only"),
+        Failure::App(AppError::Refused(Refusal::Limit { limit, max })) => {
+            Shape { limit: Some(limit.as_str()), max: Some(max), ..shape(StatusCode::FORBIDDEN, "limit_reached") }
+        }
+        Failure::App(AppError::Refused(Refusal::PaymentRequired { limit })) => {
+            Shape { limit: Some(limit.as_str()), ..shape(StatusCode::PAYMENT_REQUIRED, "payment_required") }
+        }
         Failure::App(AppError::Auth(code)) => shape(auth_chad_axum::status(code), code.as_str()),
         Failure::BadRequest => shape(StatusCode::BAD_REQUEST, "invalid_request"),
         Failure::PayloadTooLarge => shape(StatusCode::PAYLOAD_TOO_LARGE, "payload_too_large"),
@@ -94,7 +103,13 @@ impl IntoResponse for ApiError {
             return auth_chad_axum::Refused(code).into_response();
         }
         let s = describe(self.failure);
-        let body = ErrorBody { error: Cow::Borrowed(s.code), head: s.head, secret_id: s.secret_id };
+        let body = ErrorBody {
+            error: Cow::Borrowed(s.code),
+            head: s.head,
+            secret_id: s.secret_id,
+            limit: s.limit.map(Cow::Borrowed),
+            max: s.max,
+        };
         let mut res = (s.status, Json(body)).into_response();
         res.headers_mut().insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
         res

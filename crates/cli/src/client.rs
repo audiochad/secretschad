@@ -10,7 +10,7 @@ use secrets_core::value::{SecretType, TypedValue};
 use crate::adapters::{Net, OsEntropy, SystemClock};
 use crate::commands::say;
 use crate::effects::{Change, Effects};
-use crate::error::Failure;
+use crate::error::{Failure, limited};
 use crate::files::Store;
 
 type Result<T> = std::result::Result<T, Failure>;
@@ -223,7 +223,7 @@ impl<'a> Client<'a> {
         let owner = Owner::of(&self.session.identity)?;
         let req = plan::add_member(&mut self.api.rng(), &self.api.clock(), owner, open.parts(), user, keys, role)?;
         if self.effects.allow([Change::Share { handle: handle.into(), role: role_name(role) }]) {
-            self.api.append(&open.project, &req).await?;
+            self.api.append(&open.project, &req).await.map_err(limited("members_per_project"))?;
         }
         Ok(())
     }
@@ -237,7 +237,7 @@ impl<'a> Client<'a> {
         if !self.effects.allow([Change::CreateEnv(path)]) {
             return Ok(None);
         }
-        self.api.append(&open.project, &req).await?;
+        self.api.append(&open.project, &req).await.map_err(limited("envs_per_project"))?;
         Ok(Some(env))
     }
 
@@ -249,7 +249,8 @@ impl<'a> Client<'a> {
         if !self.effects.allow(changes) {
             return Ok(None);
         }
-        self.api.submit(secrets_client::api::Call::post("/v1/projects"), &new.request).await?;
+        let call = secrets_client::api::Call::post("/v1/projects");
+        self.api.submit(call, &new.request).await.map_err(limited("projects_per_account"))?;
         Ok(Some(new))
     }
 

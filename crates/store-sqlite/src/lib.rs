@@ -594,6 +594,7 @@ struct OwnedBatch {
     envelope: Option<([u8; 16], [u8; 16], Vec<u8>)>,
     drop_envelopes: Vec<[u8; 16]>,
     flags: Vec<([u8; 16], [u8; 16])>,
+    seen: Option<([u8; 16], usize)>,
 }
 
 impl OwnedBatch {
@@ -606,10 +607,18 @@ impl OwnedBatch {
             envelope: batch.device_envelope.map(|(d, u, sealed)| (blob(d), blob(u), sealed.to_vec())),
             drop_envelopes: batch.drop_device_envelopes.iter().map(blob).collect(),
             flags: batch.rotation_flags.iter().map(|(p, e)| (blob(p), blob(e))).collect(),
+            seen: batch.projects_seen.map(|(u, n)| (blob(u), n)),
         })
     }
 
     fn apply(self, tx: &Transaction<'_>, sql: &Sql) -> Result<(), StoreError> {
+        if let Some((user, seen)) = &self.seen {
+            let visible = "SELECT COUNT(*) FROM project_access WHERE kind = ?1 AND principal = ?2";
+            let projects: i64 = tx.query_row(visible, params![KIND_USER, user], |r| r.get(0)).map_err(backend)?;
+            if usize::try_from(projects).ok() != Some(*seen) {
+                return Err(StoreError::Conflict(Conflict::Projects));
+            }
+        }
         auth_chad_sqlite::apply(tx, sql, self.auth)?;
         for c in &self.projects {
             apply(tx, c)?;

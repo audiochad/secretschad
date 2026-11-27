@@ -106,7 +106,9 @@ fn same_person(sig_pub: &[u8; 32], enc_pub: &[u8; 32], shown_elsewhere: &str) ->
 |---|---|---|
 | **Instance** | One deployment of the server, with its own users | `secrets-server` |
 | **User** | A person with an account; logs in with passkeys | `Id<User>`, `usr_…` |
-| **Instance admin** | A flag on a user account that allows invites. It gives no project rights | `Profile::admin` |
+| **Instance admin** | A flag on a user account that allows invites. It gives no project rights; with `create_projects = "admins"`, only admins create projects | `Profile::admin` |
+| **Limits** | Who creates projects, and maximums for the projects an account owns and the environments, members and machines of a project. 0 is no limit | `Limits`, `[limits]` in `server.toml` |
+| **Entitlements** | The server port that decides what an account may create; `Limits` is the default | `Entitlements`, `Refusal` |
 | **Project** | A named container of environments, owned by one or more users | `Id<Project>`, `prj_…` |
 | **Environment** | A named set of secrets in a project, with its own key | `Id<Env>`, `env_…` |
 | **Secret** | A named UTF-8 value in an environment, with a type and a version history | `Id<Secret>`, `sec_…` |

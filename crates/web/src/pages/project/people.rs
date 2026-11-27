@@ -7,8 +7,9 @@ use secrets_core::keys::PublicKeys;
 use secrets_core::log::{Access, EntryBody, Role};
 
 use super::{Loaded, Page, parse_role, role_name};
+use crate::ctx::Place;
 use crate::login::Login;
-use crate::ui::{Act, Confirm, Field};
+use crate::ui::{Act, Confirm, Field, Refused};
 
 #[derive(Clone, PartialEq, Eq)]
 struct Row {
@@ -215,10 +216,12 @@ fn Share(page: Page) -> impl IntoView {
             move |f| found.set(Some(f)),
         );
     };
+    let refused = Place::new("This project has as many members as this server allows.");
     let share = move || {
         let Some(f) = found.get_untracked() else { return };
         let role = parse_role(&role.get_untracked());
-        page.change(
+        page.change_at(
+            refused,
             async move |l: &mut Login, d: &Loaded| {
                 l.api.share(&d.ws, &l.identity, &f.user, &f.keys, role).await?;
                 l.pins.set_user(&f.user, f.fpr);
@@ -264,6 +267,7 @@ fn Share(page: Page) -> impl IntoView {
                                     <Act id="share" class="lime" label="It matches. Share" on=share />
                                     <button type="button" class="plain" on:click=move |_| found.set(None)>"Cancel"</button>
                                 </div>
+                                <Refused place=refused id="share-refused" />
                             }
                         })
                 }}

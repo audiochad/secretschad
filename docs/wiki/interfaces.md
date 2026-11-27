@@ -1,11 +1,11 @@
 # Interfaces
 
 > **Summary:** the traits where the parts of secretschad meet: the server's ports, the hooks into auth-chad, the client's transport, and the CLI's adapters.\
-> **Key terms:** port, Ports, Store, ProjectStore, Random, AuditBuffer, Rules, Hooks, Http, KeyDirectory, Gh, Aws, Opener.\
+> **Key terms:** port, Ports, Store, ProjectStore, Random, AuditBuffer, Entitlements, Limits, Rules, Hooks, Http, KeyDirectory, Gh, Aws, Opener.\
 > **Related:** [Map](map.md) · [Data](data.md) · [AGENTS.md](../../AGENTS.md)
 
 Every side effect in secretschad is a trait that the caller injects, used through generic parameters. On the server, the
-use cases in `App<P: Ports>` name four ports: a store, a clock, a random source and an audit buffer. The stores and the
+use cases in `App<P: Ports>` name five ports: a store, a clock, a random source, an audit buffer and the entitlements. The stores and the
 test fakes implement them. auth-chad's account API calls back into this application through its `Hooks` trait, which
 `Rules` implements. Clients reach the server through auth-chad's `Http` trait, so the same client code runs in the CLI
 and in the browser.
@@ -22,18 +22,20 @@ flowchart LR
     S[(Store: SQLite, PostgreSQL, MemStore)]
     C[Clock + Random]
     B[AuditBuffer]
+    E[Entitlements: Limits]
     R --> A
     H --> A
     A --> S
     A --> C
     A --> B
+    A --> E
 ```
 
 ## Server ports
 
 | Trait | Methods | Implemented by |
 |---|---|---|
-| `Ports` | Names the four types: `Store`, `Clock`, `Random`, `Audit` | `secrets-server`'s wiring; `MemPorts` in tests |
+| `Ports` | Names the five types: `Store`, `Clock`, `Random`, `Audit`, `Entitlements` | `secrets-server`'s wiring; `MemPorts` in tests |
 | `Store` | `Health` + `KeyStore` + `ProjectStore` + `ProfileStore` + `AuditStore` + auth-chad's `Reader` | Blanket: any type with all six |
 | `Health` | `ping` | Both stores, `MemStore` |
 | `KeyStore` | `keys` by fingerprint, `put_keys` | Both stores, `MemStore` |
@@ -42,6 +44,7 @@ flowchart LR
 | `AuditStore` | `append_audit`, `audit` (one page), `prune_audit` | Both stores, `MemStore` |
 | `Random` | `fill(buf)` | The OS random source; `SeqRandom` in tests |
 | `AuditBuffer` | `push`, `take`, `restore`: read events wait in memory and are stored once per second | `MemoryAuditBuffer` |
+| `Entitlements` | `limits` of an account; `check` of one `Ask` (default: the limits) | `Limits`, the `[limits]` of `server.toml` |
 
 A new storage backend implements these traits and runs `secrets_store_tests::conformance!` in its tests.
 
@@ -60,7 +63,7 @@ A test assembles the ports from fakes:
 use std::sync::atomic::{AtomicU8, Ordering};
 
 use secrets_core::ports::FixedClock;
-use secrets_server_app::{MemoryAuditBuffer, Ports, Random};
+use secrets_server_app::{Limits, MemoryAuditBuffer, Ports, Random};
 use secrets_store_tests::MemStore;
 
 struct Counting(AtomicU8);
@@ -78,10 +81,55 @@ impl Ports for TestPorts {
     type Clock = FixedClock;
     type Random = Counting;
     type Audit = MemoryAuditBuffer;
+    type Entitlements = Limits;
 }
 ```
 
-`secrets_store_tests::fixtures::mem_app()` builds a whole `App` this way.
+`secrets_store_tests::fixtures::mem_app()` builds a whole `App` this way; `limited_app(limits)` sets the limits.
+
+## Entitlements
+
+`Entitlements` decides what an account may create. `App` asks it before each change that makes a counted number grow:
+a new project, a new environment, a new member, or a grant to a new machine. The `Ask` holds the account ID, its admin
+flag, the project, the `Limit`, and the counts before and after the change. It holds no secret content. The answer is
+`Ok(())` or a `Refusal`:
+
+| `Refusal` | HTTP answer |
+|---|---|
+| `AdminsOnly` | `403 {"error":"projects_admins_only"}` |
+| `Limit { limit, max }` | `403 {"error":"limit_reached","limit":"…","max":N}` |
+| `PaymentRequired { limit }` | `402 {"error":"payment_required","limit":"…"}`; `Limits` never answers it |
+
+`limits` answers the `Limits` of one account; `GET /v1/me` shows them, so a client can hide what the account may not
+do. `check` has a default body that applies those limits; an implementation overrides it to answer
+`PaymentRequired`. The count and the change are one commit: the log head guards the counts of a project, and
+`Batch::projects_seen` guards the projects of an account ([spec §14.3](../spec.md#143-limits-and-abuse-controls)).
+
+`Limits`, built from the `[limits]` section of `server.toml`, is the default implementation. An operator who charges
+for the service writes another one in their own binary, which depends on these crates. Payment code stays out of this
+repository.
+
+```rust
+use secrets_core::id::{Id, User};
+use secrets_server_app::{Ask, Entitlements, Limit, Limits, Refusal};
+
+/// Accounts on the free plan have one project; more need a payment.
+struct Plans;
+
+impl Entitlements for Plans {
+    async fn limits(&self, _: &Id<User>, _: bool) -> Limits {
+        Limits { projects_per_account: 1, ..Limits::default() }
+    }
+
+    async fn check(&self, ask: &Ask<'_>) -> Result<(), Refusal> {
+        let max = self.limits(ask.account, ask.admin).await.max(ask.limit);
+        if ask.limit == Limit::ProjectsPerAccount && max != 0 && ask.after > max {
+            return Err(Refusal::PaymentRequired { limit: ask.limit });
+        }
+        Ok(())
+    }
+}
+```
 
 ## Hooks into auth-chad
 

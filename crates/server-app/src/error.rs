@@ -1,5 +1,6 @@
 use auth_chad_core::Code;
 
+use crate::entitlements::Refusal;
 use crate::ports::{Conflict, StoreError};
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug, thiserror::Error)]
@@ -22,6 +23,8 @@ pub enum AppError {
     Auth(Code),
     #[error("storage backend failed")]
     Backend,
+    #[error("refused by the entitlements")]
+    Refused(Refusal),
 }
 
 impl From<StoreError> for AppError {

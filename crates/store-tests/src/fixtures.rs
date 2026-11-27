@@ -10,7 +10,8 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use secrets_core::testing::ManualClock;
 use secrets_server_app::{
-    App, Batch, Caller, KeyStore, MemoryAuditBuffer, Ports, Principal, Profile, ProjectStore, Random, Settings, Wrap,
+    App, Batch, Caller, KeyStore, Limits, MemoryAuditBuffer, Ports, Principal, Profile, ProjectStore, Random, Settings,
+    Wrap,
 };
 
 use auth_chad_core::proof::Claims;
@@ -87,6 +88,18 @@ pub fn chain(by: &Person, project: &Id<Project>, prev: Option<Head>, bodies: Vec
 }
 
 pub fn new_project(owner: &Person, project: &Id<Project>) -> (Vec<SignedEntry>, Vec<Wrap>) {
+    project_with(owner, project, [0; 32])
+}
+
+/// Another project of the owner: its ID comes from the nonce.
+pub fn nth_project(owner: &Person, n: u8) -> (Id<Project>, Vec<SignedEntry>, Vec<Wrap>) {
+    let nonce = [n; 32];
+    let id = secrets_core::log::project_id(&owner.id, &owner.public().fingerprint(), &nonce).unwrap();
+    let (entries, wraps) = project_with(owner, &id, nonce);
+    (id, entries, wraps)
+}
+
+fn project_with(owner: &Person, project: &Id<Project>, nonce: [u8; 32]) -> (Vec<SignedEntry>, Vec<Wrap>) {
     let entries = chain(
         owner,
         project,
@@ -96,7 +109,7 @@ pub fn new_project(owner: &Person, project: &Id<Project>) -> (Vec<SignedEntry>, 
                 project_name: "app".into(),
                 user_id: owner.id,
                 identity_fpr: owner.public().fingerprint(),
-                nonce: [0; 32],
+                nonce,
             },
             EntryBody::EnvCreate { env_id: ENV, env_name: "production".into() },
             EntryBody::Rotate {
@@ -176,6 +189,7 @@ impl Ports for MemPorts {
     type Clock = Arc<ManualClock>;
     type Random = SeqRandom;
     type Audit = MemoryAuditBuffer;
+    type Entitlements = Limits;
 }
 
 pub struct MemApp {
@@ -185,6 +199,10 @@ pub struct MemApp {
 }
 
 pub fn mem_app() -> MemApp {
+    limited_app(Limits::default())
+}
+
+pub fn limited_app(limits: Limits) -> MemApp {
     let store = MemStore::default();
     let clock = Arc::new(ManualClock::new(NOW));
     let settings = Settings {
@@ -197,7 +215,8 @@ pub fn mem_app() -> MemApp {
     };
     let random = SeqRandom::default();
     let app =
-        App::new(settings, &MASTER, store.clone(), Arc::clone(&clock), random, MemoryAuditBuffer::default()).unwrap();
+        App::new(settings, &MASTER, store.clone(), Arc::clone(&clock), random, MemoryAuditBuffer::default(), limits)
+            .unwrap();
     MemApp { app, store, clock }
 }
 
