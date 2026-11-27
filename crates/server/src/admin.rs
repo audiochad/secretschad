@@ -1,6 +1,6 @@
 use secrets_core::ports::UnixTime;
 use secrets_core::time::rfc3339;
-use secrets_server_app::{AccessPlan, Activity, UserSummary};
+use secrets_server_app::{AccessPlan, Activity, MachinePlan, UserSummary};
 use serde_json::{Value, json};
 
 pub const DEFAULT_LIMIT: u32 = 50;
@@ -10,7 +10,7 @@ pub const MAX_LIMIT: u32 = 1000;
 pub enum Admin<'a> {
     Invite { admin: bool },
     Users { json: bool },
-    Access { handle: &'a str, disable: bool, dry_run: bool },
+    Access { handle: &'a str, disable: bool, dry_run: bool, revoke_machines: bool },
     Activity { limit: u32, json: bool },
 }
 
@@ -28,13 +28,17 @@ pub fn parse<'a>(words: &[&'a str]) -> Option<Admin<'a>> {
 }
 
 fn access<'a>(disable: bool, words: &[&'a str]) -> Option<Admin<'a>> {
-    let (handle, dry_run) = match words {
-        [handle] => (*handle, false),
-        [handle, "--dry-run"] | ["--dry-run", handle] => (*handle, true),
-        _ => return None,
-    };
-    let handle = handle.strip_prefix('@').unwrap_or(handle);
-    (!handle.is_empty() && !handle.starts_with('-')).then_some(Admin::Access { handle, disable, dry_run })
+    let (mut handle, mut dry_run, mut revoke_machines) = (None, false, false);
+    for word in words {
+        match *word {
+            "--dry-run" if !dry_run => dry_run = true,
+            "--revoke-machines" if disable && !revoke_machines => revoke_machines = true,
+            w if handle.is_none() && !w.starts_with('-') => handle = Some(w.strip_prefix('@').unwrap_or(w)),
+            _ => return None,
+        }
+    }
+    let handle = handle.filter(|h| !h.is_empty())?;
+    Some(Admin::Access { handle, disable, dry_run, revoke_machines })
 }
 
 fn activity_args<'a>(mut words: &[&str]) -> Option<Admin<'a>> {
@@ -122,22 +126,47 @@ pub fn activity(rows: &[Activity], as_json: bool, ips: bool) -> String {
     }))
 }
 
+fn machine(m: &MachinePlan) -> String {
+    let projects: Vec<String> =
+        m.projects.iter().map(|p| format!("project {}: {}", p.name, p.environments.join(", "))).collect();
+    let grants = if projects.is_empty() { "no grants".into() } else { projects.join("; ") };
+    format!("revoke machine {} ({grants})", m.name)
+}
+
 pub fn plan(plan: &AccessPlan, dry_run: bool) -> String {
     let handle = &plan.handle;
     let verb = if plan.disable { "disable" } else { "enable" };
     if !plan.changed {
         return format!("@{handle} is {verb}d already: nothing to do\n");
     }
-    let change = if plan.disable {
-        format!(
-            "end every session and token of @{handle}\nrevoke {} user devices\nmark {} environments in {} projects rotation_required",
-            plan.devices, plan.environments, plan.projects
-        )
+    let mut lines = vec![format!("{verb} @{handle}")];
+    if plan.disable {
+        lines.push(format!("end every session and token of @{handle}"));
+        lines.push(format!("revoke {} user devices", plan.devices));
+        lines.push(format!("delete {} open server invites of @{handle}", plan.invites));
+        if plan.revoke_machines {
+            lines.extend(plan.machines.iter().map(machine));
+        }
+        lines.push(format!("mark {} environments in {} projects rotation_required", plan.environments, plan.projects));
+        if !plan.revoke_machines && !plan.machines.is_empty() {
+            let names: Vec<&str> = plan.machines.iter().map(|m| m.name.as_str()).collect();
+            lines.push(format!(
+                "{} machines that @{handle} approved stay active ({}): --revoke-machines revokes them",
+                names.len(),
+                names.join(", ")
+            ));
+        }
+        if plan.member_of > 0 {
+            lines.push(format!(
+                "@{handle} stays a member of {} projects: an owner should remove them as a member, so that later rotations do not seal keys to their identity",
+                plan.member_of
+            ));
+        }
     } else {
-        format!("@{handle} can log in again with a passkey; revoked devices stay revoked")
-    };
-    let end = if dry_run { "dry run: nothing changed" } else { "done" };
-    format!("{verb} @{handle}\n{change}\n{end}\n")
+        lines.push(format!("@{handle} can log in again with a passkey; revoked devices stay revoked"));
+    }
+    lines.push((if dry_run { "dry run: nothing changed" } else { "done" }).into());
+    lines.into_iter().map(|l| l + "\n").collect()
 }
 
 #[cfg(test)]
@@ -151,11 +180,15 @@ mod tests {
         assert_eq!(parse(&["users", "--json"]), Some(Admin::Users { json: true }));
         assert_eq!(
             parse(&["disable", "@alice"]),
-            Some(Admin::Access { handle: "alice", disable: true, dry_run: false })
+            Some(Admin::Access { handle: "alice", disable: true, dry_run: false, revoke_machines: false })
         );
         assert_eq!(
             parse(&["enable", "--dry-run", "alice"]),
-            Some(Admin::Access { handle: "alice", disable: false, dry_run: true })
+            Some(Admin::Access { handle: "alice", disable: false, dry_run: true, revoke_machines: false })
+        );
+        assert_eq!(
+            parse(&["disable", "--revoke-machines", "alice", "--dry-run"]),
+            Some(Admin::Access { handle: "alice", disable: true, dry_run: true, revoke_machines: true })
         );
         assert_eq!(parse(&["activity"]), Some(Admin::Activity { limit: DEFAULT_LIMIT, json: false }));
         assert_eq!(parse(&["activity", "--json", "--limit", "5"]), Some(Admin::Activity { limit: 5, json: true }));
@@ -165,6 +198,8 @@ mod tests {
             &["disable", "--dry-run"],
             &["disable", "a", "b"],
             &["disable", "@"],
+            &["enable", "alice", "--revoke-machines"],
+            &["disable", "alice", "--dry-run", "--dry-run"],
             &["activity", "--limit", "0"],
             &["activity", "--limit", "x"],
             &["activity", "--limit"],
@@ -216,6 +251,13 @@ mod tests {
 
     #[test]
     fn plans_say_what_changes() {
+        let ci = MachinePlan {
+            name: "ci".into(),
+            projects: vec![secrets_server_app::MachineProject {
+                name: "shop".into(),
+                environments: vec!["prod".into()],
+            }],
+        };
         let p = AccessPlan {
             handle: "alice".into(),
             disable: true,
@@ -223,10 +265,20 @@ mod tests {
             devices: 2,
             projects: 1,
             environments: 3,
+            invites: 1,
+            member_of: 1,
+            machines: vec![ci],
+            revoke_machines: false,
         };
         let dry = plan(&p, true);
-        assert!(dry.contains("revoke 2 user devices") && dry.contains("3 environments in 1 projects"));
+        assert!(dry.contains("revoke 2 user devices") && dry.contains("3 environments in 1 projects"), "{dry}");
+        assert!(dry.contains("delete 1 open server invites"));
+        assert!(dry.contains("1 machines that @alice approved stay active (ci): --revoke-machines revokes them"));
+        assert!(dry.contains("@alice stays a member of 1 projects: an owner should remove them as a member"));
+        assert!(!dry.contains("revoke machine"));
         assert!(dry.ends_with("dry run: nothing changed\n"));
+        let revoking = plan(&AccessPlan { revoke_machines: true, ..p.clone() }, true);
+        assert!(revoking.contains("revoke machine ci (project shop: prod)\n") && !revoking.contains("stay active"));
         assert_eq!(
             plan(&AccessPlan { changed: false, ..p.clone() }, false),
             "@alice is disabled already: nothing to do\n"

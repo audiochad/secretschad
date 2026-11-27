@@ -2,7 +2,9 @@ use std::future::Future;
 use std::sync::Arc;
 
 use secrets_core::ports::{Clock, UnixTime};
-use secrets_server_app::{AdminError, App, MemoryAuditBuffer, Ports, Random, Settings, SettingsError, Store};
+use secrets_server_app::{
+    AccessOptions, AdminError, App, MemoryAuditBuffer, Ports, Random, Settings, SettingsError, Store,
+};
 use secrets_server_http::{
     Accounts, BundleError, HttpOptions, LogField, LogFormat, LogSink, MAX_BUNDLE, RateLimits, RequestLogConfig,
     WebBundle, accounts, router_with, work,
@@ -279,8 +281,9 @@ async fn run_task<S: Store + Clone + 'static>(store: S, config: &Config, task: T
             let users = app.users().await.map_err(|_| StartError::Database)?;
             Ok(admin::users(&users, json))
         }
-        Admin::Access { handle, disable, dry_run } => {
-            let plan = app.set_access(handle, disable, !dry_run).await.map_err(|e| admin_error(handle, e))?;
+        Admin::Access { handle, disable, dry_run, revoke_machines } => {
+            let options = AccessOptions { disable, revoke_machines, apply: !dry_run };
+            let plan = app.set_access(handle, options).await.map_err(|e| admin_error(handle, e))?;
             Ok(admin::plan(&plan, dry_run))
         }
         Admin::Activity { limit, json } => {
@@ -416,20 +419,26 @@ mod tests {
         let run = |a| start(config.clone(), Task::Admin(a));
         let users = run(Admin::Users { json: false }).await.unwrap();
         assert!(users.starts_with("@alice\talice\t1970-01-01T00:00:01Z\t-\t-\tenabled\t1\t1\n@root\t"), "{users}");
-        let dry = run(Admin::Access { handle: "alice", disable: true, dry_run: true }).await.unwrap();
-        assert!(dry.contains("revoke 1 user devices\nmark 1 environments in 1 projects"), "{dry}");
+        let dry =
+            run(Admin::Access { handle: "alice", disable: true, dry_run: true, revoke_machines: false }).await.unwrap();
+        assert!(
+            dry.contains(
+                "revoke 1 user devices\ndelete 0 open server invites of @alice\nmark 1 environments in 1 projects"
+            ),
+            "{dry}"
+        );
         assert_eq!(store.rotation_required(&PROJECT).await.unwrap(), Vec::new());
-        run(Admin::Access { handle: "alice", disable: true, dry_run: false }).await.unwrap();
+        run(Admin::Access { handle: "alice", disable: true, dry_run: false, revoke_machines: false }).await.unwrap();
         assert_eq!(store.rotation_required(&PROJECT).await.unwrap(), vec![ENV]);
         let users = run(Admin::Users { json: false }).await.unwrap();
         assert!(
             users.starts_with("@alice\talice\t1970-01-01T00:00:01Z\t") && users.contains("\tdisabled\t1\t0\n"),
             "{users}"
         );
-        let last = run(Admin::Access { handle: "root", disable: true, dry_run: false }).await;
+        let last = run(Admin::Access { handle: "root", disable: true, dry_run: false, revoke_machines: false }).await;
         assert!(matches!(last, Err(StartError::LastAdmin(_))));
-        run(Admin::Access { handle: "alice", disable: false, dry_run: false }).await.unwrap();
-        let activity = run(Admin::Activity { limit: 1, json: false }).await.unwrap();
+        run(Admin::Access { handle: "alice", disable: false, dry_run: false, revoke_machines: false }).await.unwrap();
+        let activity = run(Admin::Activity { limit: 10, json: false }).await.unwrap();
         assert!(activity.contains("\t@alice\tenable\t"), "{activity}");
         std::fs::remove_dir_all(&dir).unwrap();
     }

@@ -132,7 +132,7 @@ mod tests {
         assert_eq!(command(&s(&["admin", "invite"])), admin(config::DEFAULT_PATH, Admin::Invite { admin: false }));
         assert_eq!(
             command(&s(&["--config", "/x.toml", "admin", "disable", "alice", "--dry-run"])),
-            admin("/x.toml", Admin::Access { handle: "alice", disable: true, dry_run: true })
+            admin("/x.toml", Admin::Access { handle: "alice", disable: true, dry_run: true, revoke_machines: false })
         );
         assert_eq!(
             command(&s(&["admin", "users", "--json"])),
@@ -198,7 +198,8 @@ mod tests {
             assert_eq!(task(Admin::Users { json: false }).await.unwrap(), "");
             let activity = task(Admin::Activity { limit: 10, json: false }).await.unwrap();
             assert!(activity.contains("\t-\tinvite_create"), "{activity}");
-            let missing = task(Admin::Access { handle: "nobody", disable: true, dry_run: false }).await;
+            let missing =
+                task(Admin::Access { handle: "nobody", disable: true, dry_run: false, revoke_machines: false }).await;
             assert!(matches!(missing, Err(StartError::NoAccount(_))));
             stop.send(()).unwrap();
             assert_eq!(server.await.unwrap().unwrap(), "");

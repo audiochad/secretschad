@@ -1,9 +1,9 @@
 use std::collections::BTreeMap;
 
 use auth_chad_core::row::{Field, Row};
-use auth_chad_core::rows::{Device, DeviceKind, Event, User as Account};
+use auth_chad_core::rows::{Device, DeviceKind, Event, Invite, User as Account};
 use auth_chad_core::store::{Query, Stored};
-use auth_chad_core::{Reader, Tenant, UserId, Writes};
+use auth_chad_core::{Reader, Tenant, UserId, Write, Writes};
 use secrets_core::id::{Env, Id, Project, User};
 use secrets_core::ports::UnixTime;
 
@@ -13,6 +13,8 @@ use crate::error::AppError;
 use crate::ports::{Batch, Ports, Principal, ProfileStore, ProjectStore};
 
 const PAGE: u32 = 500;
+/// Account events that the host's admin commands write: a disable revokes devices too.
+const ADMIN_ACTIONS: [&str; 3] = ["disable", "enable", "device_revoke"];
 
 /// An account as the host's admin commands show it. It names no project.
 #[derive(Clone, PartialEq, Eq, Debug)]
@@ -39,6 +41,37 @@ pub struct AccessPlan {
     pub devices: usize,
     pub projects: usize,
     pub environments: usize,
+    /// Open server invites that the user created.
+    pub invites: usize,
+    /// The projects that the user stays a member of.
+    pub member_of: usize,
+    /// The machine devices that the user approved and that are not revoked.
+    pub machines: Vec<MachinePlan>,
+    /// Whether the machines are revoked too.
+    pub revoke_machines: bool,
+}
+
+/// A machine device that a user approved, with its grants.
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub struct MachinePlan {
+    pub name: String,
+    pub projects: Vec<MachineProject>,
+}
+
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub struct MachineProject {
+    pub name: String,
+    pub environments: Vec<String>,
+}
+
+/// What `set_access` does.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct AccessOptions {
+    pub disable: bool,
+    /// Revoke the machine devices that the user approved too. Only with `disable`.
+    pub revoke_machines: bool,
+    /// False for a dry run.
+    pub apply: bool,
 }
 
 /// One account event of the instance.
@@ -58,6 +91,12 @@ pub enum AdminError {
     LastAdmin,
     #[error("{0}")]
     App(#[from] AppError),
+}
+
+impl From<crate::ports::StoreError> for AdminError {
+    fn from(e: crate::ports::StoreError) -> Self {
+        Self::App(e.into())
+    }
 }
 
 impl From<auth_chad_core::StoreError> for AdminError {
@@ -104,10 +143,27 @@ impl<P: Ports> App<P> {
         Ok(all.into_iter().filter(|d| d.row.kind == DeviceKind::User && !d.row.revoked).collect())
     }
 
+    /// The time of the newest event of the user, without the events of the host's admin commands.
     async fn last_seen(&self, user: UserId) -> Result<Option<UnixTime>, AppError> {
-        let query =
-            Query { table: Event::TABLE, column: "user", value: user.store(), descending: true, after: None, limit: 1 };
-        Ok(self.store.find::<Event>(query).await?.first().map(|e| UnixTime(e.row.time.0)))
+        let mut after = None;
+        loop {
+            let query = Query {
+                table: Event::TABLE,
+                column: "user",
+                value: user.store(),
+                descending: true,
+                after: after.take(),
+                limit: PAGE,
+            };
+            let page = self.store.find::<Event>(query).await?;
+            if let Some(e) = page.iter().find(|e| !ADMIN_ACTIONS.contains(&e.row.action.as_str())) {
+                return Ok(Some(UnixTime(e.row.time.0)));
+            }
+            if page.len() < PAGE as usize {
+                return Ok(None);
+            }
+            after = page.last().map(|e| e.row.id.store());
+        }
     }
 
     /// Every account, by handle.
@@ -173,26 +229,76 @@ impl<P: Ports> App<P> {
         Ok(None)
     }
 
+    /// The live machine devices that `user` approved, with their grants, and the environments they have grants on.
+    async fn approved_machines(
+        &self,
+        user: UserId,
+    ) -> Result<(Vec<(Stored<Device>, MachinePlan)>, Vec<(Id<Project>, Id<Env>)>), AppError> {
+        let all = self.store.find_by::<Device>("user", user.store()).await?;
+        let mut out = Vec::new();
+        let mut flags = Vec::new();
+        for device in all.into_iter().filter(|d| d.row.kind == DeviceKind::Machine && !d.row.revoked) {
+            let id = from_device(device.row.id);
+            let who = Principal::Device(id);
+            let mut projects = Vec::new();
+            for project in self.store.projects_for(&who).await? {
+                let state = self.load(&project, &who).await?.state;
+                let envs: Vec<Id<Env>> = state.grants().iter().filter(|g| g.device == id).map(|g| g.env).collect();
+                let name = |env: &Id<Env>| state.envs().iter().find(|e| e.id == *env).map(|e| e.name.clone());
+                let environments = envs.iter().filter_map(name).collect();
+                flags.extend(envs.iter().map(|env| (project, *env)));
+                projects.push(MachineProject { name: state.name().into(), environments });
+            }
+            let plan = MachinePlan { name: device.row.name.clone(), projects };
+            out.push((device, plan));
+        }
+        Ok((out, flags))
+    }
+
     /// Disables or enables an account, from the host. Disabling ends its sessions and tokens, revokes its user devices
-    /// and marks every environment of its projects `rotation_required`, in one transaction. Enabling revokes nothing
-    /// back. With `apply` false, nothing changes.
-    pub async fn set_access(&self, handle: &str, disable: bool, apply: bool) -> Result<AccessPlan, AdminError> {
-        let found = self.store.find_by::<Account>("identifier", String::from(handle).store()).await?;
+    /// and marks every environment of its projects `rotation_required`, in one transaction. With `revoke_machines`, it
+    /// also revokes the machine devices that the user approved and marks the environments of their grants. Enabling
+    /// revokes nothing back. With `apply` false, nothing changes.
+    pub async fn set_access(&self, handle: &str, options: AccessOptions) -> Result<AccessPlan, AdminError> {
+        let AccessOptions { disable, revoke_machines, apply } = options;
+        let handle = handle.to_ascii_lowercase();
+        let found = self.store.find_by::<Account>("identifier", handle.clone().store()).await?;
         let account = found.into_iter().next().map(|s| s.row).ok_or(AdminError::NotFound)?;
         let user: Id<User> = from_user(account.id);
         let changed = account.disabled != disable;
         let cuts = disable && changed;
         let devices = if cuts { self.live_user_devices(account.id).await? } else { Vec::new() };
-        let flags = if cuts { self.rotation_flags(user).await? } else { Vec::new() };
+        let mut flags = if cuts { self.rotation_flags(user).await? } else { Vec::new() };
+        let creator = Some(account.id).store();
+        let now = self.ctx(None).now;
+        let invites = if cuts {
+            let all = self.store.find_by::<Invite>("creator", creator.clone()).await?;
+            all.iter().filter(|i| i.row.expires > now).count()
+        } else {
+            0
+        };
+        let member_of = if cuts { self.store.projects_for(&Principal::User(user)).await?.len() } else { 0 };
+        let (machines, machine_flags) =
+            if cuts { self.approved_machines(account.id).await? } else { (Vec::new(), Vec::new()) };
+        let revoke_machines = revoke_machines && disable;
+        if revoke_machines {
+            flags.extend(machine_flags);
+        }
+        flags.sort_unstable();
+        flags.dedup();
         let plan = AccessPlan {
-            handle: handle.into(),
+            handle,
             disable,
             changed,
             devices: devices.len(),
             projects: distinct_projects(&flags),
             environments: flags.len(),
+            invites,
+            member_of,
+            machines: machines.iter().map(|(_, m)| m.clone()).collect(),
+            revoke_machines,
         };
-        let admin = self.store.profile(&user).await.map_err(AppError::from)?.is_some_and(|p| p.admin);
+        let admin = self.store.profile(&user).await?.is_some_and(|p| p.admin);
         let guard = if cuts && admin {
             Some(self.other_admin(account.id).await?.ok_or(AdminError::LastAdmin)?.require())
         } else {
@@ -207,14 +313,60 @@ impl<P: Ports> App<P> {
             .await
             .map_err(AppError::from)?
             .writes;
-        for device in &devices {
+        let ended = machines.iter().filter(|_| revoke_machines).map(|(d, _)| d);
+        for device in devices.iter().chain(ended) {
             let revoked = auth_chad_device::revoke(&ctx, &self.store, &mut dice, account.id, device.row.id).await;
             writes.extend(revoked.map_err(AppError::from)?.writes);
         }
         writes.extend(guard);
+        if cuts {
+            writes.push(Write::delete_where::<Invite>("creator", creator));
+        }
         let envelopes: Vec<_> = devices.iter().map(|d| from_device(d.row.id)).collect();
         let batch = Batch { rotation_flags: &flags, drop_device_envelopes: &envelopes, ..Batch::auth(writes) };
-        self.store.commit(batch).await.map_err(AppError::from)?;
+        self.store.commit(batch).await?;
+        if cuts {
+            self.cut_leftovers(user, revoke_machines, &flags).await?;
+        }
         Ok(plan)
+    }
+
+    /// The second pass of a disable: revokes the live user devices of the disabled user (and, with `revoke_machines`,
+    /// the machines that the user approved) and marks the environments that are not in `marked`.
+    pub async fn cut_leftovers(
+        &self,
+        user: Id<User>,
+        revoke_machines: bool,
+        marked: &[(Id<Project>, Id<Env>)],
+    ) -> Result<(), AppError> {
+        // An approval that commits between the reads of a disable and its commit escapes the first pass. After that
+        // commit, every approval by the user fails its check of `disabled`, so one more pass finds every such device.
+        let users = self.live_user_devices(user_id(&user)).await?;
+        let mut flags = self.rotation_flags(user).await?;
+        let machines = if revoke_machines {
+            let (machines, machine_flags) = self.approved_machines(user_id(&user)).await?;
+            flags.extend(machine_flags);
+            machines.into_iter().map(|(d, _)| d).collect()
+        } else {
+            Vec::new()
+        };
+        flags.sort_unstable();
+        flags.dedup();
+        flags.retain(|f| !marked.contains(f));
+        let devices: Vec<_> = users.iter().chain(&machines).collect();
+        if devices.is_empty() && flags.is_empty() {
+            return Ok(());
+        }
+        let ctx = self.ctx(None);
+        let mut dice = self.dice();
+        let mut writes = Vec::new();
+        for device in &devices {
+            writes.extend(
+                auth_chad_device::revoke(&ctx, &self.store, &mut dice, user_id(&user), device.row.id).await?.writes,
+            );
+        }
+        let envelopes: Vec<_> = users.iter().map(|d| from_device(d.row.id)).collect();
+        let batch = Batch { rotation_flags: &flags, drop_device_envelopes: &envelopes, ..Batch::auth(writes) };
+        Ok(self.store.commit(batch).await?)
     }
 }

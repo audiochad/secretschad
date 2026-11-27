@@ -278,24 +278,29 @@ pub async fn seed_session(store: &impl Store, person: &Person, token: &str, seed
     store.commit(Batch::auth(vec![Write::insert(session), Write::insert(row)])).await.ok();
 }
 
-/// An approved device of a user, with the identity key sealed to it.
-pub async fn seed_device(store: &impl Store, person: &Person, id: &Id<Device>, keys: &KeyPair) {
-    store.put_keys(&keys.public()).await.unwrap();
+fn device_row(person: &Person, id: &Id<Device>, keys: &KeyPair, kind: rows::DeviceKind, name: &str) -> rows::Device {
     let key = auth_chad_keys::SigningKey::ed25519(&keys.sig.seed()).public();
     let enc = secrets_core::encoding::b64_encode(&keys.public().enc.0);
-    let device = rows::Device {
+    let scope = if kind == rows::DeviceKind::User { "user" } else { "machine" };
+    rows::Device {
         id: DeviceId(*id.as_bytes()),
         tenant: Tenant::ROOT,
-        kind: rows::DeviceKind::User,
+        kind,
         user: UserId(*person.id.as_bytes()),
-        name: "laptop".into(),
+        name: name.into(),
         public_key: auth_chad_keys::canonical(&key),
         jkt: key.thumbprint(),
-        scope: "user".into(),
+        scope: scope.into(),
         data: format!(r#"{{"enc_key":"{enc}","client_info":""}}"#),
         created: auth_chad_core::UnixTime(1),
         revoked: false,
-    };
+    }
+}
+
+/// An approved device of a user, with the identity key sealed to it.
+pub async fn seed_device(store: &impl Store, person: &Person, id: &Id<Device>, keys: &KeyPair) {
+    store.put_keys(&keys.public()).await.unwrap();
+    let device = device_row(person, id, keys, rows::DeviceKind::User, "laptop");
     let sealed = secrets_core::envelope::seal_identity_to_device(
         &mut SeqRng(9),
         &keys.public().enc,
@@ -306,4 +311,16 @@ pub async fn seed_device(store: &impl Store, person: &Person, id: &Id<Device>, k
     .unwrap();
     let batch = Batch { device_envelope: Some((id, &person.id, &sealed)), ..Batch::auth(vec![Write::insert(device)]) };
     store.commit(batch).await.unwrap();
+}
+
+/// A machine device that `approver` approved, without grants.
+pub async fn seed_machine(store: &impl Store, approver: &Person, id: &Id<Device>, keys: &KeyPair, name: &str) {
+    store.put_keys(&keys.public()).await.unwrap();
+    let device = device_row(approver, id, keys, rows::DeviceKind::Machine, name);
+    store.commit(Batch::auth(vec![Write::insert(device)])).await.unwrap();
+}
+
+/// The keys of a second device.
+pub fn machine_keys() -> KeyPair {
+    KeyPair::generate(&mut SeqRng(201))
 }

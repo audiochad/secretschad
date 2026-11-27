@@ -9,7 +9,7 @@ pub mod policy;
 pub mod ports;
 
 pub use accounts::{NewIdentity, ProjectRekey, UserRecord, invite_data, valid_handle, valid_names};
-pub use admin::{AccessPlan, Activity, AdminError, UserSummary};
+pub use admin::{AccessOptions, AccessPlan, Activity, AdminError, MachinePlan, MachineProject, UserSummary};
 pub use app::{App, LIMITS, NAMESPACE, Settings, SettingsError};
 pub use audit::{AUDIT_BUFFER, AUDIT_PAGE, Actor, AuditAction, AuditBuffer, AuditEvent, AuditFull, MemoryAuditBuffer};
 pub use auth::Caller;

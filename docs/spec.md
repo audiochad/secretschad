@@ -941,7 +941,10 @@ The server enforces this: it rejects a removal entry without the matching rotati
 
 **Removals the owner cannot do at once.** Three cases have no owner client at hand:
 
-- The instance admin disables a user (`secrets-server admin disable`, [§13](#13-instance-admin)).
+- The instance admin disables a user (`secrets-server admin disable`, [§13](#13-instance-admin)). The server deletes the
+  open server invites that the user created. With `--revoke-machines`, it also revokes the machine devices that the
+  user approved and marks every environment they have a grant on. The user stays a member of their projects. An owner
+  should remove them as a member, so that later rotations do not seal keys to their identity.
 - A user revokes one of their own devices, but they are not the owner of every project the user is a member of.
 - A member leaves a project (a `member_remove` they author, with empty `rotations`).
 
@@ -1523,16 +1526,19 @@ The server has no admin listener and no admin web page. Instance admin has two t
 | Command | Does |
 |---|---|
 | `admin invite [--admin]` | Creates a server invite (valid 7 days, single use) and prints the signup link `<web origin>/signup?invite=<token>`. With `--admin`, the account it creates has the admin flag. Only this command creates such invites. |
-| `admin users [--json]` | Lists every account by handle: handle, display name, created, last seen (the newest account event), admin flag, disabled, project count, and count of user devices that are not revoked. It names no project. |
-| `admin disable HANDLE [--dry-run]` | In one transaction: marks the account disabled, ends its sessions, tokens, grants and API keys, revokes its user devices and deletes their identity envelopes, and marks every environment of every project of the user `rotation_required` ([§9.4](#94-removal-and-mandatory-rotation)). Refuses to disable the last enabled admin. An account that is disabled already is not changed. |
+| `admin users [--json]` | Lists every account by handle: handle, display name, created, last seen (the newest account event other than `disable`, `enable` and `device_revoke`, which a disable writes), admin flag, disabled, project count, and count of user devices that are not revoked. It names no project. |
+| `admin disable HANDLE [--revoke-machines] [--dry-run]` | In one transaction: marks the account disabled, ends its sessions, tokens, grants and API keys, deletes the open server invites it created, revokes its user devices and deletes their identity envelopes, and marks every environment of every project of the user `rotation_required` ([§9.4](#94-removal-and-mandatory-rotation)). With `--revoke-machines`, it also revokes every machine device that the user approved and marks the environments of their grants. A second transaction then revokes a user device or marks an environment that was added between the reads and the first commit. Refuses to disable the last enabled admin. An account that is disabled already is not changed. |
 | `admin enable HANDLE [--dry-run]` | Clears the disabled mark: the user can log in with a passkey again. Revoked devices stay revoked; the user approves new ones. |
 | `admin activity [--limit N] [--json]` | Instance-level account events (logins, invites, disables, device approvals and revocations), newest first, default 50, at most 1,000: time, handle, action, and the IP address only when `[audit] ip_days` is not `0`. No project, environment or secret appears. |
 
 - The commands are safe while the server runs: SQLite runs in WAL mode with a busy timeout, and PostgreSQL in
   transactions. A change is one transaction, or nothing.
 - `--dry-run` makes every read and check, prints the plan and changes nothing, as `setup --dry-run` does.
-- A machine device does not follow the person who approved it ([§9.4](#94-removal-and-mandatory-rotation)): disabling
-  that person leaves it. An owner ends it through its project.
+- A machine device does not follow the person who approved it ([§9.4](#94-removal-and-mandatory-rotation)): without
+  `--revoke-machines`, disabling that person leaves it, and the output names each such machine. `--dry-run` lists each
+  machine that `--revoke-machines` revokes, with its project and environments.
+- A disabled user stays a member of their projects. An owner should remove them as a member, so that later rotations do
+  not seal keys to their identity. The output says so.
 - Text output is one tab-separated line per row. `--json` prints one JSON array.
 - Exit codes: `0` success, `1` failure (configuration, database, the last enabled admin), `2` usage error, `5` no account
   with this handle.

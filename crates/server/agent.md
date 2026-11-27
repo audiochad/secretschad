@@ -97,12 +97,14 @@ sudo -u secrets /usr/local/bin/secrets-server --config /etc/secrets/server.toml 
 |---|---|
 | `admin users [--json]` | Every account: handle, display name, created, last seen, admin flag, disabled, project and device counts. No project names |
 | `admin activity [--limit N] [--json]` | Account events of the instance, newest first. IP addresses only when `[audit] ip_days` keeps them |
-| `admin disable <handle> [--dry-run]` | Ends every session and token, revokes the user devices, and marks every environment of the user's projects `rotation_required`. Refuses the last enabled admin |
+| `admin disable <handle> [--revoke-machines] [--dry-run]` | Ends every session and token, deletes the user's open server invites, revokes the user devices, and marks every environment of the user's projects `rotation_required`. `--revoke-machines` also revokes the machines that the user approved. Refuses the last enabled admin |
 | `admin enable <handle> [--dry-run]` | The account can log in again. Revoked devices stay revoked |
 | `admin invite [--admin]` | Prints a server invite link. Never run it for the person, and never read the link |
 
 Run `disable` and `enable` with `--dry-run` first and show the plan to the person. Run them without `--dry-run` only
-when the person asks. After a disable, tell the person that owners must rotate the marked environments.
+when the person asks. The dry run names the machines that the user approved: ask the person whether to add
+`--revoke-machines`. After a disable, tell the person that owners must rotate the marked environments and remove the
+user as a member of their projects.
 
 ## Verify
 
