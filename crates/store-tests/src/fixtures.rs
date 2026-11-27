@@ -279,23 +279,34 @@ pub async fn seed_session(store: &MemStore, person: &Person, token: &str, seed: 
 }
 
 /// An approved device of a user, with the identity key sealed to it.
-pub async fn seed_device(store: &MemStore, person: &Person, id: &Id<Device>, keys: &KeyPair) {
-    store.put_keys(&keys.public()).await.unwrap();
+fn device_row(person: &Person, id: &Id<Device>, keys: &KeyPair, kind: rows::DeviceKind, scope: &str) -> rows::Device {
     let key = auth_chad_keys::SigningKey::ed25519(&keys.sig.seed()).public();
     let enc = secrets_core::encoding::b64_encode(&keys.public().enc.0);
-    let device = rows::Device {
+    rows::Device {
         id: DeviceId(*id.as_bytes()),
         tenant: Tenant::ROOT,
-        kind: rows::DeviceKind::User,
+        kind,
         user: UserId(*person.id.as_bytes()),
         name: "laptop".into(),
         public_key: auth_chad_keys::canonical(&key),
         jkt: key.thumbprint(),
-        scope: "user".into(),
+        scope: scope.into(),
         data: format!(r#"{{"enc_key":"{enc}","client_info":""}}"#),
         created: auth_chad_core::UnixTime(1),
         revoked: false,
-    };
+    }
+}
+
+/// A machine device that `owner` approved. Its grants are entries of a project log.
+pub async fn seed_machine(store: &MemStore, owner: &Person, id: &Id<Device>, keys: &KeyPair) {
+    store.put_keys(&keys.public()).await.unwrap();
+    let device = device_row(owner, id, keys, rows::DeviceKind::Machine, "machine");
+    store.commit(Batch::auth(vec![Write::insert(device)])).await.unwrap();
+}
+
+pub async fn seed_device(store: &MemStore, person: &Person, id: &Id<Device>, keys: &KeyPair) {
+    store.put_keys(&keys.public()).await.unwrap();
+    let device = device_row(person, id, keys, rows::DeviceKind::User, "user");
     let sealed = secrets_core::envelope::seal_identity_to_device(
         &mut SeqRng(9),
         &keys.public().enc,
