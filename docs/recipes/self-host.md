@@ -1,7 +1,7 @@
 # Self-host
 
 > **Summary:** run your own server from the release assets: download and verify them, write the files of a deployment with `secrets-server setup`, install, create the first account, and back up.\
-> **Key terms:** release assets, `SHA256SUMS`, `secrets-server setup`, deployment, web bundle, edge Worker, container image.\
+> **Key terms:** release assets, `SHA256SUMS`, `secrets-server setup`, dry run, deployment, web bundle, edge Worker, container image, server agent guide.\
 > **Related:** [Operation](../wiki/operation.md) · [Decision 002](../decisions/002-deployments.md) · [Spec §4.3](../spec.md#43-deployments) · [Spec §14](../spec.md#14-server-operation)
 
 A deployment is one `secrets-server` process, one database and the web app. Each release has the server binary for
@@ -39,7 +39,14 @@ run time, and `setup` writes that file.
 
 ## Write the files with setup
 
-Run one of these three commands:
+Check the options first with `--dry-run`. It makes every check of setup, writes nothing, and prints one line per file,
+such as `write secrets-setup/server.toml`. It fails when the real run would fail, for example when a file exists.
+
+```sh
+./secrets-server setup --deployment edge --domain secrets.example.com --out secrets-setup --dry-run
+```
+
+Then run one of these three commands:
 
 ```sh
 ./secrets-server setup --deployment separate --domain secrets.example.com --api-domain secrets-api.example.com --out secrets-setup
@@ -222,6 +229,17 @@ export default {
     return await pass(await fetch(new Request(request, { headers, redirect: "manual" })));
   },
 };
+```
+
+## With a coding agent
+
+`secrets-server agent` prints a guide for a coding agent that sets up or runs a server for a person. The guide lists
+what the agent does alone: it downloads and verifies the release, runs `setup --dry-run` and then `setup`, and explains
+the files. It also lists the steps that the agent asks the person to do: root on the server machine, the systemd unit,
+DNS, the Cloudflare account, open ports, the first admin account, backups and any deletion of data.
+
+```sh
+./secrets-server agent
 ```
 
 ## Check the server from a client
