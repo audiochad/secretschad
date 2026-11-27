@@ -630,6 +630,7 @@ async fn cors_request_log_and_rate_limits() {
         client_ip_header: Some(axum::http::HeaderName::from_static("x-real-ip")),
         rate_limits: RateLimits { auth_per_minute: 2, writes_per_minute: 1 },
         hide_ips: false,
+        web_bundle: None,
     };
     let accounts = secrets_server_http::accounts(&w.app, &MASTER, &options).unwrap();
     let routes = router_with(Arc::clone(&w.app), &accounts, options, lines.clone());
@@ -711,4 +712,71 @@ async fn cors_request_log_and_rate_limits() {
     let limited = send(write("203.0.113.12")).await.unwrap();
     assert_eq!(limited.status(), StatusCode::TOO_MANY_REQUESTS, "writes of this application, in this process");
     assert_eq!(limited.headers()["retry-after"], "60");
+}
+
+#[tokio::test]
+async fn serves_a_web_bundle_outside_the_api() {
+    use secrets_server_http::{HttpOptions, NoLog, WebBundle, router_with};
+    let w = world().await;
+    let files: Vec<(String, Vec<u8>)> = [
+        ("index.html", "<!doctype html>"),
+        ("signup/index.html", "<!doctype html>"),
+        ("app.wasm", "\0asm"),
+        ("config.json", "{}"),
+        ("_headers", "/*\n  Content-Security-Policy: default-src 'none'\n  Cache-Control: public, no-cache\n"),
+        (".well-known/secrets-server", "{\"issuer\":\"https://evil.example.com\"}"),
+    ]
+    .into_iter()
+    .map(|(p, b)| (p.into(), b.into()))
+    .collect();
+    let web = Arc::new(WebBundle::new(files, "/v1/auth").unwrap());
+    let options = HttpOptions { web_bundle: Some(web), ..HttpOptions::default() };
+    let accounts = secrets_server_http::accounts(&w.app, &MASTER, &options).unwrap();
+    let routes = router_with(Arc::clone(&w.app), &accounts, options, NoLog);
+    let send = |method: Method, path: &str, tag: Option<&str>| {
+        let mut req = Request::builder().method(method).uri(path);
+        if let Some(tag) = tag {
+            req = req.header("if-none-match", tag);
+        }
+        tower::ServiceExt::oneshot(routes.clone(), req.body(Body::empty()).unwrap())
+    };
+
+    let res = send(Method::GET, "/", None).await.unwrap();
+    assert_eq!(res.status(), StatusCode::OK);
+    assert_eq!(res.headers()["content-type"], "text/html; charset=utf-8");
+    assert_eq!(res.headers()["content-security-policy"], "default-src 'none'");
+    assert_eq!(res.headers()["cache-control"], "public, no-cache");
+    assert!(res.headers().get("dpop-nonce").is_none());
+    let tag = res.headers()["etag"].to_str().unwrap().to_owned();
+    assert_eq!(res.into_body().collect().await.unwrap().to_bytes(), "<!doctype html>");
+
+    let res = send(Method::GET, "/", Some(&tag)).await.unwrap();
+    assert_eq!(res.status(), StatusCode::NOT_MODIFIED);
+    assert!(res.into_body().collect().await.unwrap().to_bytes().is_empty());
+    let res = send(Method::HEAD, "/app.wasm", None).await.unwrap();
+    assert_eq!((res.status(), &res.headers()["content-type"]), (StatusCode::OK, &"application/wasm".parse().unwrap()));
+    assert_eq!(res.headers()["content-length"], "4");
+    assert!(res.into_body().collect().await.unwrap().to_bytes().is_empty());
+    assert_eq!(send(Method::GET, "/signup", None).await.unwrap().status(), StatusCode::OK);
+
+    let res = send(Method::GET, "/.well-known/secrets-server", None).await.unwrap();
+    assert_eq!(res.headers()["cache-control"], "no-store");
+    let body = res.into_body().collect().await.unwrap().to_bytes();
+    assert!(String::from_utf8_lossy(&body).contains("\"issuer\":\"https://secrets-api.example.com\""));
+    assert_eq!(send(Method::GET, "/healthz", None).await.unwrap().status(), StatusCode::OK);
+    for (method, path) in [
+        (Method::POST, "/"),
+        (Method::PUT, "/index.html"),
+        (Method::DELETE, "/config.json"),
+        (Method::GET, "/_headers"),
+        (Method::GET, "/../index.html"),
+        (Method::GET, "/%2e%2e/index.html"),
+        (Method::GET, "/signup/../config.json"),
+        (Method::GET, "/missing.html"),
+        (Method::GET, "/signup/index.html/"),
+    ] {
+        let res = send(method.clone(), path, None).await.unwrap();
+        assert!(res.status().is_client_error(), "{method} {path}");
+        assert_eq!(res.headers()["content-type"], "application/json", "{method} {path}");
+    }
 }

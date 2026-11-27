@@ -14,6 +14,7 @@ publish = false
 [workspace.dependencies]
 secrets-core = { path = "crates/core" }
 secrets-api = { path = "crates/api" }
+secrets-deploy = { path = "crates/deploy" }
 secrets-client = { path = "crates/client" }
 secrets-server-app = { path = "crates/server-app" }
 secrets-store-tests = { path = "crates/store-tests" }

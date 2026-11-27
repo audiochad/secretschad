@@ -18,6 +18,7 @@ postgres = ["dep:secrets-store-postgres"]
 [dependencies]
 auth-chad-core = { workspace = true, features = ["std"] }
 secrets-core.workspace = true
+secrets-deploy.workspace = true
 secrets-server-app.workspace = true
 secrets-server-http.workspace = true
 secrets-store-sqlite = { workspace = true, optional = true }

@@ -5,6 +5,7 @@ mod error;
 mod extract;
 mod ops;
 mod routes;
+mod web;
 
 use std::sync::Arc;
 use std::time::Duration;
@@ -23,6 +24,7 @@ pub use auth::{Accounts, AppClock, AppDraws, Rules, accounts};
 pub use auth_chad_axum::work;
 pub use error::{ApiError, Failure};
 pub use ops::{HttpOptions, LogField, LogFormat, LogSink, NoLog, RateLimits, RequestLogConfig};
+pub use web::{BundleError, MAX_BUNDLE, WebBundle};
 
 pub const SMALL_BODY: usize = 128 * 1024;
 pub const BULK_BODY: usize = 1024 * 1024;
@@ -67,6 +69,7 @@ pub fn router_with<P: Ports, W: LogSink>(
     options: HttpOptions,
     sink: W,
 ) -> Router {
+    let web = options.web_bundle.clone();
     let ops = Arc::new(ops::Ops::new(Arc::clone(&app), options, sink));
     let cors = cors(&app.settings().web_origins);
     let bulk = DefaultBodyLimit::max(BULK_BODY);
@@ -99,12 +102,16 @@ pub fn router_with<P: Ports, W: LogSink>(
         .layer(axum::middleware::from_fn_with_state(Arc::clone(&app), routes::nonce_header::<P>))
         .layer(cors)
         .with_state(app);
-    Router::new()
+    let routes = Router::new()
         .merge(own)
         .merge(accounts.router())
         .merge(accounts.oauth_router())
         .layer(DefaultBodyLimit::max(SMALL_BODY))
         .layer(axum::middleware::from_fn_with_state(ops, ops::middleware::<P, W>))
         .layer(TimeoutLayer::with_status_code(StatusCode::REQUEST_TIMEOUT, REQUEST_TIMEOUT))
-        .layer(SetResponseHeaderLayer::overriding(header::CACHE_CONTROL, HeaderValue::from_static("no-store")))
+        .layer(SetResponseHeaderLayer::overriding(header::CACHE_CONTROL, HeaderValue::from_static("no-store")));
+    match web {
+        Some(web) => routes.layer(axum::middleware::from_fn_with_state(web, web::serve)),
+        None => routes,
+    }
 }

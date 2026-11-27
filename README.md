@@ -16,7 +16,7 @@ data, the flows and the interfaces, with commands and code on each page.
 |---|---|
 | To understand it | [Concepts](docs/wiki/concepts.md) |
 | To use the CLI or set up CI | [Recipes](docs/wiki/recipes.md) |
-| To run a server | [Operation](docs/wiki/operation.md) |
+| To run a server | [Self-host](docs/recipes/self-host.md): release assets and `secrets-server setup`; [Operation](docs/wiki/operation.md) |
 | The exact rules | [docs/spec.md](docs/spec.md) |
 | The reasons for a decision | [docs/decisions/](docs/decisions/README.md) |
 | To work on this repository (agents too) | [AGENTS.md](AGENTS.md) |

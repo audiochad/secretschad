@@ -24,6 +24,9 @@ pub struct Config {
     pub auth_path: String,
     #[serde(default)]
     pub client_ip_header: String,
+    /// A web bundle directory to serve for the paths outside the API (server single origin).
+    #[serde(default)]
+    pub serve_web_bundle: String,
     #[serde(default)]
     pub request_log: RequestLog,
     #[serde(default)]
@@ -133,6 +136,8 @@ pub enum ConfigError {
     RpId,
     #[error("auth_path must be like /v1/auth: lower-case letters, digits, '-', '_' and '/', and not a path of the API")]
     AuthPath,
+    #[error("serve_web_bundle must be empty or an absolute path")]
+    WebBundle,
     #[error("database must start with sqlite:// or postgres://")]
     DatabaseScheme,
     #[error("this build has no {0} support")]
@@ -148,6 +153,7 @@ const KEYS: &[&str] = &[
     "rp_id",
     "auth_path",
     "client_ip_header",
+    "serve_web_bundle",
 ];
 
 pub fn load(text: &str, env: impl Fn(&str) -> Option<String>) -> Result<Config, ConfigError> {
@@ -203,6 +209,9 @@ pub fn load(text: &str, env: impl Fn(&str) -> Option<String>) -> Result<Config, 
     }
     if config.audit.days == 0 {
         return Err(ConfigError::Audit);
+    }
+    if !config.serve_web_bundle.is_empty() && !config.serve_web_bundle.starts_with('/') {
+        return Err(ConfigError::WebBundle);
     }
     Ok(config)
 }
@@ -293,6 +302,10 @@ mod tests {
         assert_eq!(c.database_password_file, "");
         assert_eq!(c.rp_id, "secrets.example.com");
         assert_eq!(c.auth_path, "/v1/auth");
+        assert_eq!(c.serve_web_bundle, "");
+        let with = |dir: &str| load(&format!("{MINIMAL}\nserve_web_bundle = \"{dir}\""), no_env);
+        assert_eq!(with("/srv/secrets-web").unwrap().serve_web_bundle, "/srv/secrets-web");
+        assert_eq!(with("web").err(), Some(ConfigError::WebBundle));
     }
 
     #[test]

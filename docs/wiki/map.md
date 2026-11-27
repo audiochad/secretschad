@@ -64,11 +64,12 @@ flowchart TB
 | `secrets-cli` | client | The `secrets-chad` binary: commands, export and run, files, GitHub, agent mode |
 | `secrets-web` | client | The web app (Leptos, client-side rendered, wasm) |
 | `secrets-server-app` | server | Use cases (`App`), policy functions, and the ports they need (`Store`, `Random`, `AuditBuffer`). No I/O |
-| `secrets-server-http` | server | The axum routes, auth-chad's account API at `/v1/auth` with this application's hooks (`Rules`), errors, limits, the request log |
+| `secrets-server-http` | server | The axum routes, auth-chad's account API at `/v1/auth` with this application's hooks (`Rules`), errors, limits, the request log, the web bundle of `serve_web_bundle` |
 | `secrets-store-sqlite` | server | `Store` on SQLite (`rusqlite`, bundled) |
 | `secrets-store-postgres` | server | `Store` on PostgreSQL (`tokio-postgres`) |
 | `secrets-store-tests` | test | The `Store` conformance suite (`conformance!`), the in-memory `MemStore`, shared fixtures |
-| `secrets-server` | server | The composition root: configuration, backend choice, real clock and randomness, listeners, shutdown |
+| `secrets-server` | server | The composition root: configuration, backend choice, real clock and randomness, listeners, shutdown, `setup` |
+| `secrets-deploy` | server | The files of a deployment: the web bundle's per-domain files, `server.toml`, the systemd unit, the edge Worker, the Caddyfile. No I/O |
 | `secrets-test-vectors` | test | Generates and checks `docs/test-vectors/` |
 | `xtask` | tool | CI checks for changed crates, the web bundle, release packaging |
 
