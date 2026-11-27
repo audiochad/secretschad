@@ -623,8 +623,9 @@ The server implements RFC 9449 with these choices:
      keys of the identity key are in the signup's `app` field: `{"identity": {"sig_pub", "enc_pub"}}`. The server stores
      the profile (handle, display name, fingerprint, and the admin flag of a host's admin invite) in the same commit.
      Attestation format `none` is accepted.
-  4. The web app shows the recovery key once and asks the user to confirm that they saved it (by typing 4 random
-     groups of it).
+  4. The web app shows the recovery key once, as 14 numbered groups, with copy, download (`.txt`) and print. The user
+     confirms that they saved it by entering the whole key; the web app reads it with the rules of a recovery key
+     ([§5.4](#54-identity-key-protection)) and says whether it is too short or long, has a wrong character, has a typo (checksum) or is another key.
 - **Login:**
   1. The web app creates a browser DPoP key, then asks for a discoverable-credential assertion with
      `userVerification: required` and PRF evaluation (`prf.eval`) with the fixed input of

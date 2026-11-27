@@ -84,8 +84,8 @@ async function screens(page) {
   const open = await Promise.all([link, cancelled].map(async (l) => [l, (await fetch(`${API}/v1/auth/invites/${l.split("=")[1]}`)).ok]));
   assert.equal(open.filter(([, ok]) => ok).length, 1, "one link stays open");
   await bob.go(open.find(([, ok]) => ok)[0]); await bob.type("#new-handle", "bob"); await bob.type("#new-name", "Bob"); await bob.click("#signup");
-  const bobKey = await bob.text("#recovery"), want = (await bob.text("#wanted")).split(", ").map((i) => bobKey.split("-")[i - 1]);
-  await bob.type("#groups", want.join(" ")); await bob.click("#saved"); await bob.has("#done");
+  const bobKey = (await bob.has("#recovery"), await bob.js(`document.querySelector("#recovery").dataset.key`));
+  await bob.type("#confirm-key", bobKey); await bob.click("#saved"); await bob.has("#done");
   const bobPrint = await bob.identity();
   await bob.go(WEB + "/#/account"); await bob.enter(); await bob.has("#passkeys li"); await bob.idle(); assert.ok(!(await bob.js("!!document.querySelector('#invites-card')")), "only admins invite");
   console.log("invites ok");
@@ -172,8 +172,8 @@ async function screens(page) {
   await page.go(`${WEB}/${(await page.js("location.hash")).replace(/secrets$/, "machines")}`); await page.mark("#machines", "production");
   console.log("project screens ok");
 
-  await page.go(WEB + "/#/account"); await page.enter(); await page.click("#new-recovery"); recoveryKey = await page.text("#recovery");
-  await page.type("#groups", (await page.text("#wanted")).split(", ").map((i) => recoveryKey.split("-")[i - 1]).join(" ")); await page.click("#saved"); await page.has("#recovery-changed"); await page.idle();
+  await page.go(WEB + "/#/account"); await page.enter(); await page.click("#new-recovery"); recoveryKey = ((await page.has("#recovery"), await page.js(`document.querySelector("#recovery").dataset.key`)));
+  await page.type("#confirm-key", recoveryKey); await page.click("#saved"); await page.has("#recovery-changed"); await page.idle();
   const { authenticatorId: second } = await page.send("WebAuthn.addVirtualAuthenticator", { options: { ...AUTHENTICATOR, transport: "usb" } });
   await page.click("#add-passkey"); await until("two passkeys", async () => (await page.js("document.querySelectorAll('#passkeys li').length")) === 2); await page.idle();
   await page.confirm("#passkeys button"); await until("one passkey", async () => (await page.js("document.querySelectorAll('#passkeys li').length")) === 1);
@@ -214,12 +214,17 @@ try {
   const page = (globalThis.page = await newPage()), auth = page.auth;
   await page.go(invite);
   await page.type("#new-handle", "jane"); await page.type("#new-name", "Jane Doe"); await page.click("#signup");
-  const key = await page.text("#recovery");
+  const key = ((await page.has("#recovery"), await page.js(`document.querySelector("#recovery").dataset.key`)));
   assert.match(key, /^([0-9A-HJKMNP-TV-Z]{4}-){13}[0-9A-HJKMNP-TV-Z]{4}$/);
-  const groups = (await page.text("#wanted")).split(", ").map((i) => key.split("-")[i - 1]);
-  await page.type("#groups", "AAAA BBBB CCCC DDDD"); await page.click("#saved");
-  await until("rejected", async () => (await page.text("#message")).includes("do not match"));
-  await page.type("#groups", groups.join(" ").toLowerCase()); await page.click("#saved"); await page.has("#done");
+  assert.equal(await page.js(`document.querySelectorAll("#recovery li").length`), 14, "the key shows as 14 numbered groups");
+  assert.ok(decodeURIComponent(await page.js(`document.querySelector("#download-key").href`)).includes(key), "the download holds the key");
+  await page.type("#confirm-key", key.slice(0, 20)); await page.click("#saved");
+  await until("too short", async () => (await page.text("#message")).includes("too short"));
+  const typo = (key[0] === "2" ? "3" : "2") + key.slice(1);
+  await page.type("#confirm-key", typo); await page.click("#saved");
+  await until("typo", async () => (await page.text("#message")).includes("typo"));
+  const loose = key.toLowerCase().replaceAll("-", " ").replaceAll("0", "o").replaceAll("1", "l");
+  await page.type("#confirm-key", loose); await page.click("#saved"); await page.has("#done");
   let fingerprint = await page.identity();
   await page.go(WEB + "/"); await page.enter();
   assert.equal(await page.js(`document.querySelector("main").innerText.includes("You have no projects yet")`), true, "the session survives a reload");
@@ -332,9 +337,9 @@ try {
 
   const before = machine(["get", "API_KEY"]).stdout;
   await page.identity(); await page.click("#rekey");
-  const key2 = await page.text("#recovery"); const ask = (await page.text("#wanted")).split(", ").map(Number);
+  const key2 = ((await page.has("#recovery"), await page.js(`document.querySelector("#recovery").dataset.key`)));
   assert.notEqual(key2, key, "a new recovery key");
-  await page.type("#groups", ask.map((i) => key2.split("-")[i - 1]).join(" ")); await page.click("#saved"); await page.click("#tap"); await page.has("#replaced"); await page.idle();
+  await page.type("#confirm-key", key2); await page.click("#saved"); await page.click("#tap"); await page.has("#replaced"); await page.idle();
   const fingerprint2 = await until("new fingerprint", async () => { const f = await page.text("#fingerprint"); return f !== fingerprint && f; });
   await page.go(WEB + "/"); assert.equal(await page.identity(), fingerprint2, "a reload keeps the new key");
   assert.equal(cli(["get", "API_KEY"]).code, 3, "the key replacement logs out every device");
@@ -369,8 +374,8 @@ try {
   console.log("recovery ok");
 
   await page.identity(); await page.click("#rekey");
-  const held = await page.text("#recovery"); const wanted = (await page.text("#wanted")).split(", ").map(Number);
-  await page.type("#groups", wanted.map((i) => held.split("-")[i - 1]).join(" ")); await page.click("#saved");
+  const held = ((await page.has("#recovery"), await page.js(`document.querySelector("#recovery").dataset.key`)));
+  await page.type("#confirm-key", held); await page.click("#saved");
   await until("hold", async () => (await page.js("document.body.innerText")).includes("72 hours"));
   console.log("no identity replacement during the hold ok");
 

@@ -247,6 +247,57 @@ code {
   background: var(--lime);
   color: var(--ink);
 }
+.key-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(5.5rem, 1fr));
+  gap: 0.5rem;
+  margin: 1rem 0;
+  padding: 0.85rem;
+  border: 2px solid var(--edge);
+  background: var(--lime);
+  color: var(--ink);
+  list-style: none;
+  counter-reset: group;
+}
+.key-grid li {
+  counter-increment: group;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  padding: 0.35rem 0.25rem;
+  border: 2px solid var(--edge);
+  background: var(--cream);
+}
+.key-grid li::before {
+  content: counter(group);
+  font-size: 0.7rem;
+  opacity: 0.7;
+}
+.key-grid code {
+  font-size: 1.15rem;
+  letter-spacing: 0.08em;
+}
+.key-actions {
+  margin-bottom: 0.5rem;
+}
+@media print {
+  body * {
+    visibility: hidden;
+  }
+  .key-sheet,
+  .key-sheet * {
+    visibility: visible;
+  }
+  .key-sheet {
+    position: absolute;
+    inset: 0 auto auto 0;
+    width: 100%;
+  }
+  .key-actions,
+  .key-sheet .soft {
+    display: none;
+  }
+}
 .warn {
   padding: 0.85rem 1rem;
   border: 2px solid var(--edge);
