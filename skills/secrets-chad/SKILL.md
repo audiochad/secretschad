@@ -30,7 +30,9 @@ required = ["DATABASE_URL", "STRIPE_KEY", "SESSION_KEY"]
 
 | The value | Command |
 |---|---|
-| Can be random (session key, token, password) | `secrets-chad generate SESSION_KEY` |
+| Can be random (session key, token, password) | `secrets-chad generate SESSION_KEY`; `--kind signing`, `key` or `token` for other sizes |
+| Is a database URL with a new password | `secrets-chad generate DATABASE_URL --kind url --url postgres://app@db.example.com/app` |
+| Is a key pair (JWT EdDSA or ES256, WireGuard) | `secrets-chad generate JWT_KEY --kind ed25519`: the public key is in `JWT_KEY_PUBLIC` |
 | Comes from a person | `secrets-chad request DATABASE_URL STRIPE_KEY`: give the person the link, it waits |
 | Is in a `.env` file | `secrets-chad import .env` without reading it, then ask before you delete the file |
 | Comes from a command | `some-command \| secrets-chad set NAME`, and nothing else reads the output |

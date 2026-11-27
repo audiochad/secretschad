@@ -1,9 +1,11 @@
 use std::rc::Rc;
 use std::time::Duration;
 
+use auth_chad_client::browser::WebDraws;
 use leptos::attr::custom::custom_attribute;
 use leptos::{ev, prelude::*};
 use secrets_client::Version;
+use secrets_core::generate::{Encoding, KeyFormat, Kind, Options, generate};
 use secrets_core::id::{Env, Id, Secret as SecretKind};
 
 use super::{Due, Loaded, Page};
@@ -71,6 +73,7 @@ struct Panel {
     editing: RwSignal<Option<bool>>,
     name: RwSignal<String>,
     text: RwSignal<String>,
+    public: RwSignal<Option<String>>,
     history: RwSignal<Option<Rc<History>>, LocalStorage>,
 }
 
@@ -83,6 +86,7 @@ impl Panel {
             editing: RwSignal::new(None),
             name: RwSignal::new(String::new()),
             text: RwSignal::new(String::new()),
+            public: RwSignal::new(None),
             history: RwSignal::new_local(None),
         }
     }
@@ -91,6 +95,7 @@ impl Panel {
         self.editing.set(None);
         self.text.set(String::new());
         self.name.set(String::new());
+        self.public.set(None);
     }
 
     fn hide(self) {
@@ -120,11 +125,14 @@ impl Panel {
     }
 
     fn save(self) {
-        let (name, text) = (self.name.get_untracked(), self.text.get_untracked());
+        let (name, text, public) = (self.name.get_untracked(), self.text.get_untracked(), self.public.get_untracked());
         self.page.change(
             async move |l: &mut Login, d: &Loaded| {
                 let Some(env) = &d.env else { return Ok(()) };
-                let changes = [(name.trim(), Some(text.as_str()))];
+                let name = name.trim();
+                let public_name = format!("{name}_PUBLIC");
+                let mut changes = vec![(name, Some(text.as_str()))];
+                changes.extend(public.as_deref().map(|p| (public_name.as_str(), Some(p))));
                 l.api.set(&d.ws, &l.identity, env, &d.secrets, &changes).await
             },
             move || {
@@ -161,6 +169,7 @@ impl Panel {
     fn edit(self, row: &Row) {
         self.name.set(row.name.clone());
         self.text.set(self.page.now().and_then(|d| value(&d, &row.id)).unwrap_or_default());
+        self.public.set(None);
         self.editing.set(Some(false));
         self.hide();
     }
@@ -242,6 +251,7 @@ fn Editor(panel: Panel) -> impl IntoView {
             <Show when=move || editing.get() == Some(false)>
                 <h3>{move || name.get()}</h3>
             </Show>
+            <Generator panel />
             <label>
                 "Value"
                 <textarea
@@ -252,13 +262,108 @@ fn Editor(panel: Panel) -> impl IntoView {
                     {..custom_attribute("autocorrect", "off")}
                     spellcheck="false"
                     prop:value=text
-                    on:input=move |e| text.set(event_target_value(&e))
+                    on:input=move |e| {
+                        text.set(event_target_value(&e));
+                        panel.public.set(None);
+                    }
                 ></textarea>
             </label>
+            {move || {
+                panel
+                    .public
+                    .get()
+                    .map(|key| {
+                        view! {
+                            <div id="gen-public">
+                                <p class="soft">"Public key, saved as " {move || format!("{}_PUBLIC", name.get().trim())}</p>
+                                <code class="value shown">{key}</code>
+                            </div>
+                        }
+                    })
+            }}
             <div class="actions">
                 <Act id="save-secret" label="Encrypt and save" on=move || panel.save() />
                 <button type="button" class="plain" on:click=move |_| panel.close()>"Cancel"</button>
             </div>
+        </div>
+    }
+}
+
+fn kind_options(common: bool) -> impl IntoView {
+    Kind::ALL
+        .into_iter()
+        .filter(move |k| k.common() == common)
+        .map(|k| view! { <option value=k.id()>{k.label()}</option> })
+        .collect_view()
+}
+
+#[component]
+fn Generator(panel: Panel) -> impl IntoView {
+    let kind = RwSignal::new(Kind::Password);
+    let url = RwSignal::new(String::new());
+    let format = RwSignal::new(KeyFormat::Pem);
+    let encoding = RwSignal::new(None::<Encoding>);
+    let error = RwSignal::new(String::new());
+    let make = move |_| {
+        let (k, u) = (kind.get_untracked(), url.get_untracked());
+        let options = Options {
+            url: (k == Kind::Url).then_some(u.trim()),
+            format: k.formats().then(|| format.get_untracked()),
+            encoding: encoding.get_untracked().filter(|_| k.encodings()),
+            length: None,
+        };
+        match generate(k, &options, &mut secrets_client::Rng(WebDraws)) {
+            Ok(made) => {
+                error.set(String::new());
+                panel.text.set(made.value.to_string());
+                panel.public.set(made.public);
+            }
+            Err(e) => error.set(e.to_string()),
+        }
+    };
+    view! {
+        <div class="generate">
+            <label>
+                "Generate"
+                <select id="gen-kind" on:change=move |e| kind.set(Kind::parse(&event_target_value(&e)).unwrap_or(Kind::Password))>
+                    <optgroup label="Common">{kind_options(true)}</optgroup>
+                    <optgroup label="More">{kind_options(false)}</optgroup>
+                </select>
+            </label>
+            <Show when=move || kind.get() == Kind::Url>
+                <label>
+                    "Connection string without a password"
+                    <input
+                        id="gen-url"
+                        type="text"
+                        placeholder="postgres://app@db.example.com:5432/app"
+                        autocomplete="off"
+                        autocapitalize="none"
+                        spellcheck="false"
+                        prop:value=url
+                        on:input=move |e| url.set(event_target_value(&e))
+                    />
+                </label>
+            </Show>
+            <Show when=move || kind.get().formats()>
+                <label>
+                    "Format"
+                    <select id="gen-format" on:change=move |e| format.set(KeyFormat::parse(&event_target_value(&e)).unwrap_or(KeyFormat::Pem))>
+                        {KeyFormat::ALL.map(|f| view! { <option value=f.id()>{f.id().to_uppercase()}</option> }).collect_view()}
+                    </select>
+                </label>
+            </Show>
+            <Show when=move || kind.get().encodings()>
+                <label>
+                    "Encoding"
+                    <select id="gen-encoding" on:change=move |e| encoding.set(Encoding::parse(&event_target_value(&e)))>
+                        <option value="">"Default"</option>
+                        {Encoding::ALL.map(|x| view! { <option value=x.id()>{x.id()}</option> }).collect_view()}
+                    </select>
+                </label>
+            </Show>
+            <button type="button" id="generate" class="small" on:click=make>"Generate"</button>
+            <p class="warn" role="alert" hidden=move || error.get().is_empty()>{move || error.get()}</p>
         </div>
     }
 }

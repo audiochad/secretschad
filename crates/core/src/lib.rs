@@ -10,6 +10,7 @@ pub mod encoding;
 pub mod envelope;
 mod error;
 pub mod fingerprint;
+pub mod generate;
 pub mod id;
 pub mod jcs;
 pub mod keys;

@@ -365,6 +365,29 @@ impl World {
 
 #[cfg(unix)]
 #[test]
+fn generate_makes_key_pairs_and_connection_strings() {
+    let w = world("generate");
+    let jane = w.device_for(1, "jane");
+    w.ok(&jane, &["project", "create", "shop", "--env", "dev"], "");
+    w.ok(&jane, &["init", "-p", "shop", "-e", "dev"], "");
+    let text = |o: &Output| format!("{}{}", String::from_utf8_lossy(&o.stdout), String::from_utf8_lossy(&o.stderr));
+    let pair = w.agent(&jane, &["generate", "SIGNER", "--kind", "ed25519"], "");
+    assert!(pair.status.success(), "{}", text(&pair));
+    assert!(w.ok(&jane, &["get", "SIGNER_PUBLIC"], "").starts_with("-----BEGIN PUBLIC KEY-----"));
+    assert!(!text(&pair).contains("PRIVATE"));
+    let url = ["generate", "DATABASE_URL", "--kind", "url", "--url", "postgres://app@db.example.com/shop"];
+    assert!(w.agent(&jane, &url, "").status.success());
+    let made_url = w.ok(&jane, &["get", "DATABASE_URL"], "");
+    assert!(made_url.starts_with("postgres://app:") && made_url.ends_with("@db.example.com/shop"));
+    let bad = w.agent(&jane, &["generate", "X", "--kind", "key", "--length", "16"], "");
+    assert_eq!(bad.status.code(), Some(2), "{}", text(&bad));
+    assert_eq!(w.agent(&jane, &["generate", "SIGNER", "--kind", "p256"], "").status.code(), Some(2), "the pair exists");
+    assert!(w.agent(&jane, &["generate", "SIGNER", "--kind", "p256", "--overwrite"], "").status.success());
+    assert!(w.ok(&jane, &["get", "SIGNER"], "").starts_with("-----BEGIN PRIVATE KEY-----"));
+}
+
+#[cfg(unix)]
+#[test]
 fn an_agent_uses_secrets_without_seeing_them() {
     let w = world("agent");
     let jane = w.device_for(1, "jane");
@@ -378,7 +401,13 @@ fn an_agent_uses_secrets_without_seeing_them() {
     assert!(!text(&made).contains(&value));
     assert_eq!(w.agent(&jane, &["generate", "TOKEN"], "").status.code(), Some(2), "it exists");
     assert!(
-        w.agent(&jane, &["generate", "TOKEN", "--overwrite", "--kind", "hex", "--length", "64"], "").status.success()
+        w.agent(
+            &jane,
+            &["generate", "TOKEN", "--overwrite", "--kind", "token", "--encoding", "hex", "--length", "32"],
+            ""
+        )
+        .status
+        .success()
     );
     let next = w.ok(&jane, &["get", "TOKEN"], "");
     assert!(next != value && next.len() == 64 && next.bytes().all(|b| b.is_ascii_hexdigit()));
