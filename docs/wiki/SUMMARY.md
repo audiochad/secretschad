@@ -15,7 +15,7 @@
 
 - [Recipes](docs/wiki/recipes.md)
     - [Start](docs/recipes/start.md)
-    - [Sharing and rotation](docs/recipes/sharing.md)
+    - [Members and rotation](docs/recipes/sharing.md)
     - [Machines](docs/recipes/machines.md)
     - [Fetch at run time](docs/recipes/runtime.md)
     - [GitHub Actions](docs/recipes/github-actions.md)

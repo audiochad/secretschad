@@ -82,7 +82,7 @@ pub fn Projects() -> impl IntoView {
                 <p class="soft">"Loading and checking your projects…"</p>
             </Show>
             <Show when=move || projects.get().is_some_and(|p| p.is_empty())>
-                <p class="soft">"You have no projects yet. Create one, or ask an owner to share one with you."</p>
+                <p class="soft">"You have no projects yet. Create one, or ask an owner to add you as a member."</p>
             </Show>
             <div class="tiles">
                 <For each=move || projects.get().unwrap_or_default() key=|p| p.id let:p>
