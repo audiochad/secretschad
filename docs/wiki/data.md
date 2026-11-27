@@ -44,7 +44,7 @@ erDiagram
 | `profiles` | What this application knows about a user | Display name, identity fingerprint, admin flag, email address as written (`email`, null for an account from before addresses; schema version 101) |
 | `device_envelopes` | A user's identity key sealed to one user device | 112 bytes; deleted when the device is revoked |
 | `audit` | An audit event | Time, actor, device, IP address, action, project, environment, secret, number. No names or values |
-| `auth_*` | Accounts, passkeys, sessions, tokens, devices, invites, events, the outbox of mails | auth-chad's tables. `auth_users.identifier` is the lookup key of the account's address (an old handle until the account has one); `auth_invites.identifier` the invited address; see auth-chad's [data page](https://authchad.rfelix13.com/docs/wiki/data.html) |
+| `auth_*` | Accounts, passkeys, sessions, tokens, devices, invites, events, the outbox of mails | auth-chad's tables. `auth_users.identifier` is the lookup key of the account's address (an old handle until the account has one); `auth_invites.identifier` the invited address; see auth-chad's [data page](https://github.com/audiochad/auth-chad/blob/main/docs/wiki/data.md) |
 
 The SQLite schema is in `crates/store-sqlite/src/schema.sql`. PostgreSQL has the same tables in the `secrets` schema.
 A database of schema version 100 gets the `profiles.email` column at the first start of version 101; its rows stay.

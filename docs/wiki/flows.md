@@ -279,4 +279,4 @@ None of these lets the server read a secret.
 - Authentication, DPoP and device approval: [spec §7](../spec.md#7-identity-and-authentication).
 - Members, removal, rotation and account reset: [spec §9](../spec.md#9-key-lifecycle).
 - Every route and code: [spec §10](../spec.md#10-http-api).
-- auth-chad's account flows: auth-chad's [flows page](https://authchad.rfelix13.com/docs/wiki/flows.html).
+- auth-chad's account flows: auth-chad's [flows page](https://github.com/audiochad/auth-chad/blob/main/docs/wiki/flows.md).

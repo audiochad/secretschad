@@ -160,7 +160,7 @@ impl Entitlements for Plans {
 | `commit_approve` | A user device: the sealed identity key. A machine: the signed `device_grant` entries and wraps. With the "new device" notice. One transaction |
 | `commit_revoke`, `commit_undo` | Deletes envelopes and marks the user's environments `rotation_required` |
 
-The full contract of each hook is on auth-chad's [interfaces page](https://authchad.rfelix13.com/docs/wiki/interfaces.html#hooks).
+The full contract of each hook is on auth-chad's [interfaces page](https://github.com/audiochad/auth-chad/blob/main/docs/wiki/interfaces.md#hooks).
 
 ## Other server traits
 
@@ -210,4 +210,4 @@ private, so a command cannot send a change past it. With `--dry-run`, `Effects` 
 
 - The ports and the `Batch` type: `crates/server-app/src/ports.rs`.
 - The hooks: `crates/server-http/src/auth.rs`.
-- The client API: `crates/client/src/lib.rs`, and auth-chad's [client recipe](https://authchad.rfelix13.com/docs/recipes/client.html).
+- The client API: `crates/client/src/lib.rs`, and auth-chad's [client recipe](https://github.com/audiochad/auth-chad/blob/main/docs/recipes/client.md).

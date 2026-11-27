@@ -68,7 +68,7 @@ secrets-chad run -- ./server
 - **Status:** before a first release. The server, the CLI and the web app work and are tested. No external security
   review has happened yet.
 - **Accounts:** passkeys, sessions, devices and recovery come from
-  [auth-chad](https://authchad.rfelix13.com/docs/wiki/index.html), mounted at `/v1/auth`.
+  [auth-chad](https://github.com/audiochad/auth-chad/blob/main/docs/wiki/index.md), mounted at `/v1/auth`.
 - **Exact rules:** the [spec](../spec.md) is the contract. Where this wiki and the spec differ, the spec is correct.
 - **Decisions and their reasons:** [decisions](../decisions/README.md).
 - MIT license.
