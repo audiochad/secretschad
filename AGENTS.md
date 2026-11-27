@@ -41,6 +41,8 @@ change. The spec is the contract; change it in the same PR as any behavior chang
   bundle; tests drive the router in memory with real DPoP proofs.
 - `crates/server`: `secrets-server`, the composition root: config (file + `SECRETS_SERVER_*`), backend choice, real
   clock and randomness, listener, graceful shutdown. Cargo features `sqlite` and `postgres` (both on by default).
+- `crates/deploy`: `secrets-deploy`, the files of a deployment (`secrets-server setup`, `cargo xtask web`), as pure
+  functions. The edge Worker is `assets/worker.js`; a test keeps the self-host recipe equal to it.
 - `crates/cli`: the `secrets-chad` CLI, on top of `secrets-client`. Its tests run the real binary against a local server.
 - `crates/web`: the web app (Leptos CSR).
 - `crates/test-vectors`: generates and checks `docs/test-vectors/`.

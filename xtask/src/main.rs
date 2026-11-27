@@ -68,7 +68,11 @@ fn web(args: &[String]) -> Result<(), String> {
     let site = if args.is_empty() {
         None
     } else {
-        let auth_path = if args.iter().any(|a| a == "--auth-path") { option(args, "--auth-path")? } else { "/v1/auth" };
+        let auth_path = if args.iter().any(|a| a == "--auth-path") {
+            option(args, "--auth-path")?
+        } else {
+            secrets_deploy::AUTH_PATH
+        };
         Some((option(args, "--issuer")?, option(args, "--web")?, auth_path))
     };
     cargo(&["build", "-p", "secrets-web", "--profile", "release-wasm", "--target", WASM_TARGET])?;
@@ -98,36 +102,10 @@ fn web(args: &[String]) -> Result<(), String> {
         (String::from("recover/index.html"), index),
     ];
     if let Some((issuer, web, auth_path)) = site {
-        files.extend(site_files(issuer, web, auth_path));
+        let site = secrets_deploy::Site { issuer, web, auth_path };
+        files.extend(secrets_deploy::web_files(&site).map(|(name, text)| (String::from(name), text)));
     }
     write_all(dist, &files)
-}
-
-fn site_files(issuer: &str, web: &str, auth_path: &str) -> Vec<(String, String)> {
-    let version = env!("CARGO_PKG_VERSION");
-    let json = |v: serde_json::Value| v.to_string() + "\n";
-    let config =
-        json(serde_json::json!({ "api_base": format!("{issuer}/v1"), "auth_path": auth_path, "issuer": issuer }));
-    let discovery = json(serde_json::json!({
-        "issuer": issuer,
-        "api_base": format!("{issuer}/v1"),
-        "auth_path": auth_path,
-        "web_app": web,
-        "device_authorization_endpoint": format!("{issuer}/oauth/device_authorization"),
-        "token_endpoint": format!("{issuer}/oauth/token"),
-        "verification_uri": format!("{web}/device"),
-        "protocol_versions": ["1"],
-        "dpop_signing_alg_values_supported": ["EdDSA"],
-        "server_version": version,
-    }));
-    let headers = format!(
-        "/*\n  Content-Security-Policy: default-src 'none'; script-src 'self' 'wasm-unsafe-eval'; style-src 'self'; font-src 'self'; img-src 'self' data:; connect-src 'self' {issuer}; manifest-src 'self'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'\n  Strict-Transport-Security: max-age=63072000\n  X-Content-Type-Options: nosniff\n  Referrer-Policy: no-referrer\n  Cross-Origin-Opener-Policy: same-origin\n  Permissions-Policy: publickey-credentials-create=(self), publickey-credentials-get=(self), camera=(), microphone=(), geolocation=()\n  Cache-Control: public, no-cache, no-transform\n/.well-known/secrets-server\n  Content-Type: application/json\n"
-    );
-    vec![
-        (String::from("config.json"), config),
-        (String::from("_headers"), headers),
-        (String::from(".well-known/secrets-server"), discovery),
-    ]
 }
 
 fn write_all(dist: &Path, files: &[(String, String)]) -> Result<(), String> {
