@@ -4,8 +4,8 @@ use auth_chad_client::Signup;
 pub use auth_chad_client::{Created, Passkeys, Prf, Used};
 use auth_chad_core::encoding::{b64, unb64_array};
 use auth_chad_core::{SessionId, UserId};
-pub use auth_chad_e2ee::RecoveryKey;
 use auth_chad_e2ee::{self as e2ee, Context, Envelope, Method, RECOVERY_KID};
+pub use auth_chad_e2ee::{RecoveryError, RecoveryKey};
 pub use auth_chad_passkey::RequestOptions;
 use secrets_api::auth::{Event, Invite, NewInvite, Passkey, RecoveryStatus, Session};
 use secrets_api::{MeResponse, ProjectRekeyDto, PublicKeysDto, ReplaceIdentityRequest, SignupApp};
@@ -20,6 +20,31 @@ use crate::error::NO_PRF;
 use crate::plan::{self, Opened, Owner};
 use crate::ports::{Clock, Draws, Http, Rng};
 use crate::{Error, Identity, Pins};
+
+/// Why a typed recovery key does not confirm the one shown.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Unconfirmed {
+    /// Not 56 characters, without spaces and dashes.
+    Length,
+    /// A character that a recovery key never has.
+    Character,
+    /// A typo: the checksum does not match.
+    Typo,
+    /// A valid recovery key, but another one.
+    Other,
+}
+
+/// Checks a typed recovery key against the one shown, with the rules of a recovery: case, spaces and dashes do not
+/// matter, `O` reads as `0`, `I` and `L` as `1`.
+pub fn confirm_recovery_key(shown: &RecoveryKey, typed: &str) -> Result<(), Unconfirmed> {
+    match RecoveryKey::parse(typed) {
+        Ok(key) if key.as_bytes() == shown.as_bytes() => Ok(()),
+        Ok(_) => Err(Unconfirmed::Other),
+        Err(RecoveryError::Length) => Err(Unconfirmed::Length),
+        Err(RecoveryError::Encoding) => Err(Unconfirmed::Character),
+        Err(RecoveryError::Checksum) => Err(Unconfirmed::Typo),
+    }
+}
 
 /// Account events per page.
 const EVENTS_PAGE: usize = 100;
@@ -284,4 +309,35 @@ impl<H: Http, C: Clock, D: Draws + Clone> Api<H, C, D> {
 pub(crate) fn segment(text: &str) -> Result<&str, Error> {
     let ok = !text.is_empty() && text.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_');
     if ok { Ok(text) } else { Err(Error::Invalid("not a valid code, ID or handle")) }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn key(byte: u8) -> RecoveryKey {
+        RecoveryKey::from_bytes([byte; 32])
+    }
+
+    #[test]
+    fn a_recovery_key_confirms_with_the_rules_of_a_recovery() {
+        let shown = key(7);
+        let text = shown.display().as_str().to_owned();
+        assert_eq!(confirm_recovery_key(&shown, &text), Ok(()));
+        let loose = text.replace('-', " ").to_lowercase().replace('0', "o").replace('1', "l");
+        assert_eq!(confirm_recovery_key(&shown, &loose), Ok(()));
+        assert_eq!(confirm_recovery_key(&shown, &text.replace('-', "")), Ok(()));
+    }
+
+    #[test]
+    fn a_wrong_recovery_key_says_what_is_wrong() {
+        let shown = key(7);
+        let text = shown.display().as_str().to_owned();
+        assert_eq!(confirm_recovery_key(&shown, &text[..text.len() - 5]), Err(Unconfirmed::Length));
+        assert_eq!(confirm_recovery_key(&shown, &text.replacen(&text[..1], "U", 1)), Err(Unconfirmed::Character));
+        let first = text.as_bytes()[0];
+        let typo = if first == b'2' { "3" } else { "2" };
+        assert_eq!(confirm_recovery_key(&shown, &format!("{typo}{}", &text[1..])), Err(Unconfirmed::Typo));
+        assert_eq!(confirm_recovery_key(&shown, key(8).display().as_str()), Err(Unconfirmed::Other));
+    }
 }

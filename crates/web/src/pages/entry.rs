@@ -1,23 +1,11 @@
-use auth_chad_client::browser::WebDraws;
 use leptos::attr::custom::custom_attribute;
 use leptos::prelude::*;
-use secrets_client::Draws as _;
+use secrets_client::accounts::{RecoveryKey, Unconfirmed, confirm_recovery_key};
 
+use crate::browser;
 use crate::ctx::Ctx;
 use crate::login;
 use crate::ui::{Act, Field};
-
-fn pick_groups() -> [usize; 4] {
-    let mut left: Vec<usize> = (1..=14).collect();
-    let mut out = [0; 4];
-    for slot in &mut out {
-        let mut b = [0; 8];
-        WebDraws.fill("group", &mut b);
-        *slot = left.remove(usize::try_from(u64::from_le_bytes(b) % left.len() as u64).unwrap_or(0));
-    }
-    out.sort_unstable();
-    out
-}
 
 #[component]
 pub fn Poster() -> impl IntoView {
@@ -87,7 +75,7 @@ pub fn Signup(invite: String) -> impl IntoView {
         </Show>
         <section class="card wide" hidden=move || recovery.get().is_none()>
             <p class="eyebrow">"Recovery key"</p>
-            <h2>"Write this down."</h2>
+            <h2>"Save your recovery key."</h2>
             <SaveKey recovery saved />
         </section>
         <Show when=move || confirmed.get()>
@@ -99,39 +87,82 @@ pub fn Signup(invite: String) -> impl IntoView {
     }
 }
 
+const KEY_FILE: &str = "secrets-recovery-key.txt";
+
+fn unconfirmed(why: Unconfirmed) -> &'static str {
+    match why {
+        Unconfirmed::Length => "That key is too short or too long. A recovery key has 14 groups of 4 characters.",
+        Unconfirmed::Character => {
+            "That key has a character that a recovery key never has. Check it against your saved copy."
+        }
+        Unconfirmed::Typo => "That key has a typo. Check each group against your saved copy.",
+        Unconfirmed::Other => "That is a recovery key, but a different one. Use the key shown above.",
+    }
+}
+
+fn key_file(key: &str, handle: Option<String>) -> String {
+    let origin = browser::location().map_or_default(|(origin, _, _)| origin);
+    let account = handle.map_or_default(|h| format!("Account: {h}\n"));
+    let text = format!("secrets recovery key\n{account}Web app: {origin}\n\n{key}\n");
+    format!("data:text/plain;charset=utf-8,{}", String::from(js_sys::encode_uri_component(&text)))
+}
+
 #[component]
 pub fn SaveKey<F: Fn() + Copy + Send + Sync + 'static>(recovery: RwSignal<Option<String>>, saved: F) -> impl IntoView {
     let ctx = expect_context::<Ctx>();
     let typed = RwSignal::new(String::new());
-    let wanted = pick_groups();
+    let copied = RwSignal::new(false);
+    let shown = move || recovery.get().unwrap_or_default();
     let confirm = move || {
-        let key = recovery.get_untracked().unwrap_or_default();
-        let groups: Vec<&str> = key.split('-').collect();
-        let want: Vec<&str> = wanted.iter().filter_map(|i| groups.get(i - 1).copied()).collect();
-        let text = typed.get_untracked().to_uppercase();
-        let got: Vec<&str> = text.split([' ', '-']).filter(|s| !s.is_empty()).collect();
-        if got == want {
-            typed.set(String::new());
-            saved();
-        } else {
-            ctx.message.set("Those groups do not match.".into());
+        let Ok(key) = RecoveryKey::parse(&recovery.get_untracked().unwrap_or_default()) else { return };
+        match confirm_recovery_key(&key, &typed.get_untracked()) {
+            Ok(()) => {
+                typed.set(String::new());
+                copied.set(false);
+                saved();
+            }
+            Err(why) => ctx.message.set(unconfirmed(why).into()),
         }
     };
+    let copy = move |_| {
+        let text = recovery.get_untracked().unwrap_or_default();
+        leptos::task::spawn_local(async move { copied.set(browser::copy(&text).await) });
+    };
+    let print = move |_| {
+        if let Some(w) = web_sys::window() {
+            w.print().ok();
+        }
+    };
+    let file = move || key_file(&shown(), ctx.who.get().map(|w| w.handle));
     view! {
         <Show when=move || recovery.get().is_some()>
-            <p>"Save this recovery key now. It is shown only once, and it is the only way back if you lose your passkeys."</p>
-            <code id="recovery" class="key">{move || recovery.get()}</code>
+            <div class="key-sheet">
+                <p>"Save this recovery key now. It is shown only once, and it is the only way back if you lose your passkeys."</p>
+                <ol id="recovery" class="key-grid" data-key=shown>
+                    {move || shown().split('-').map(|group| view! { <li><code>{group.to_owned()}</code></li> }).collect_view()}
+                </ol>
+                <div class="actions key-actions">
+                    <button type="button" id="copy-key" on:click=copy>
+                        {move || if copied.get() { "Copied" } else { "Copy" }}
+                    </button>
+                    <a class="button" id="download-key" download=KEY_FILE href=file>"Download .txt"</a>
+                    <button type="button" id="print-key" on:click=print>"Print"</button>
+                </div>
+                <p class="soft">"A password manager or a printed copy in a safe place works best."</p>
+            </div>
             <label>
-                <span>"Type groups " <span id="wanted">{wanted.map(|i| i.to_string()).join(", ")}</span></span>
+                <span>"Paste or type your recovery key. Case, spaces and dashes do not matter."</span>
                 <input
-                    id="groups"
+                    id="confirm-key"
                     autocomplete="off"
+                    autocapitalize="characters"
                     {..custom_attribute("autocorrect", "off")}
                     spellcheck="false"
+                    prop:value=typed
                     on:input=move |e| typed.set(event_target_value(&e))
                 />
             </label>
-            <Act id="saved" label="I saved it" on=confirm />
+            <Act id="saved" label="Check and continue" on=confirm />
         </Show>
     }
 }
