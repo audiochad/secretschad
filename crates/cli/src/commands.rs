@@ -126,8 +126,13 @@ impl<F: Fn(&str) -> Option<String>> Ctx<'_, F> {
     }
 
     fn credential(&self) -> Result<DeviceCredential> {
-        if let Some(text) = self.var("SECRETS_DEVICE") {
-            return Ok(DeviceCredential::decode(&Zeroizing::new(text))?);
+        match (self.var("SECRETS_DEVICE"), self.var("SECRETS_DEVICE_FILE")) {
+            (Some(_), Some(_)) => {
+                return Err(Failure::new(2, "SECRETS_DEVICE and SECRETS_DEVICE_FILE are both set: keep one"));
+            }
+            (Some(text), None) => return Ok(DeviceCredential::decode(&Zeroizing::new(text))?),
+            (None, Some(path)) => return Ok(DeviceCredential::decode(&files::read_device_file(Path::new(&path))?)?),
+            (None, None) => {}
         }
         let host = self.host()?;
         let missing = || Failure::new(3, format!("not logged in to {host}: run `secrets-chad login --host {host}`"));
@@ -787,7 +792,7 @@ async fn audit(c: &mut Client<'_>, open: &Open, limit: usize) -> Result<()> {
 fn exec(command: &[String], pairs: &[(String, &str)], no_override: bool, mask: bool) -> Result<u8> {
     let (program, rest) = command.split_first().ok_or_else(|| Failure::new(2, "no command"))?;
     let mut cmd = std::process::Command::new(program);
-    cmd.args(rest).env_remove("SECRETS_DEVICE");
+    cmd.args(rest).env_remove("SECRETS_DEVICE").env_remove("SECRETS_DEVICE_FILE");
     for (k, v) in pairs {
         if !no_override || std::env::var_os(k).is_none() {
             cmd.env(k, v);

@@ -1253,10 +1253,14 @@ impl World {
 #[cfg(unix)]
 #[test]
 fn the_sidecar_serves_one_environment() {
+    use std::os::unix::fs::PermissionsExt;
     let w = world("serve");
     let (jane, _, key) = w.sidecar_world();
     let socket = w.dir.join("s.sock");
-    let mut child = w.command(&key, &["serve", "--socket", "s.sock", "--ttl", "5"], &[]).spawn().unwrap();
+    std::fs::write(w.dir.join("machine.key"), &key).unwrap();
+    std::fs::set_permissions(w.dir.join("machine.key"), std::fs::Permissions::from_mode(0o600)).unwrap();
+    let file = [("SECRETS_DEVICE_FILE", "machine.key")];
+    let mut child = w.command("", &["serve", "--socket", "s.sock", "--ttl", "5"], &file).spawn().unwrap();
     let started = ready(&socket, &mut child);
     assert_eq!(mode(&socket), 0o600);
 
@@ -1372,4 +1376,36 @@ fn a_machine_without_access_stops_the_sidecar() {
         w.ok(&jane, &["machine", "revoke", &machine, "--yes"], "");
     });
     assert_eq!((reply.status, reply.json(), code), (503, serde_json::json!({ "error": "no_access" }), Some(5)));
+}
+
+#[cfg(unix)]
+#[test]
+fn a_device_file_holds_the_credential() {
+    use std::os::unix::fs::PermissionsExt;
+    let w = world("device-file");
+    let jane = w.device_for(1, "jane");
+    w.ok(&jane, &["project", "create", "shop/production"], "");
+    w.ok(&jane, &["init", "-e", "shop/production"], "");
+    w.ok(&jane, &["set", "A"], "value-1");
+    let path = w.dir.join("jane.key");
+    std::fs::write(&path, format!("{jane}\n")).unwrap();
+    let file = path.to_str().unwrap();
+    let with_file = |mode: u32, device: &str, args: &[&str]| {
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(mode)).unwrap();
+        w.run_with(device, args, "", &[("SECRETS_DEVICE_FILE", file)])
+    };
+    for mode in [0o600, 0o400, 0o640] {
+        assert_eq!(with_file(mode, "", &["get", "A"]).stdout, b"value-1", "{mode:o}");
+    }
+    for mode in [0o644, 0o620, 0o606] {
+        let out = with_file(mode, "", &["get", "A"]);
+        let err = String::from_utf8_lossy(&out.stderr);
+        assert!(out.status.code() == Some(2) && err.contains("chmod 600"), "{mode:o}: {err}");
+    }
+    let both = with_file(0o600, &jane, &["get", "A"]);
+    assert_eq!(both.status.code(), Some(2));
+    assert!(String::from_utf8_lossy(&both.stderr).contains("both set"));
+    let script = "printf '%s|%s' \"${SECRETS_DEVICE_FILE-unset}\" \"${SECRETS_DEVICE-unset}\"";
+    assert_eq!(with_file(0o600, "", &["run", "--", "sh", "-c", script]).stdout, b"unset|unset");
+    assert_eq!(w.run_with("", &["get", "A"], "", &[("SECRETS_DEVICE_FILE", "missing.key")]).status.code(), Some(2));
 }

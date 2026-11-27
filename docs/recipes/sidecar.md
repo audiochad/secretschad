@@ -45,9 +45,10 @@ Wants=network-online.target
 User=secrets-sidecar
 Group=shop-secrets
 LoadCredential=machine-key:/etc/secrets-sidecar/machine.key
+Environment=SECRETS_DEVICE_FILE=%d/machine-key
 Environment=SECRETS_ENV=shop/prod
 Environment=XDG_CONFIG_HOME=/var/lib/secrets-sidecar
-ExecStart=/bin/sh -c 'export SECRETS_DEVICE="$$(cat %d/machine-key)" && exec /usr/local/bin/secrets-chad serve --socket /run/secrets-sidecar/secrets.sock --group shop-secrets'
+ExecStart=/usr/local/bin/secrets-chad serve --socket /run/secrets-sidecar/secrets.sock --group shop-secrets
 Restart=on-failure
 RestartPreventExitStatus=2 3 4 5 9
 StateDirectory=secrets-sidecar
@@ -83,7 +84,8 @@ WantedBy=multi-user.target
 ```
 
 - `LoadCredential=` copies the key, which only root can read, to a directory that only this service can read (`%d`).
-  The shell line puts it into `SECRETS_DEVICE`; the key is in no file that the program can read.
+  `SECRETS_DEVICE_FILE` points the CLI at that copy. The key is in no file that the program can read, and no shell
+  runs.
 - `RuntimeDirectory=` makes `/run/secrets-sidecar` with mode `0750` for the group, and removes it when the service
   stops. The socket in it has mode `0660` and the group `shop-secrets`.
 - `StateDirectory=` keeps the pins in `/var/lib/secrets-sidecar`, so that a restart still detects a rollback of the
@@ -105,7 +107,8 @@ sudo -u shop curl --unix-socket /run/secrets-sidecar/secrets.sock http://localho
 The sidecar runs in its own container. The two containers share one volume, which holds only the socket. The machine
 key is a Docker secret of the sidecar container. The program's container has no key.
 
-`sidecar.Dockerfile` downloads the release CLI and checks it against `SHA256SUMS`:
+`sidecar.Dockerfile` downloads the release CLI, checks it against `SHA256SUMS`, and puts it in an empty image with no
+shell. `SECRETS_DEVICE_FILE` points at the Docker secret:
 
 ```dockerfile
 # syntax=docker/dockerfile:1
@@ -119,16 +122,19 @@ RUN test -n "$VERSION" \
  && base="https://github.com/audiochad/secrets/releases/download/v$VERSION" \
  && wget -q "$base/$asset" "$base/SHA256SUMS" \
  && grep " $asset\$" SHA256SUMS | sha256sum -c - \
- && tar -xzf "$asset" secrets-chad
+ && tar -xzf "$asset" secrets-chad \
+ && mkdir -m 0700 state \
+ && mkdir -m 0750 socket
 
-FROM alpine:3.22
-COPY --from=fetch /fetch/secrets-chad /usr/local/bin/secrets-chad
-RUN install -d -o 10001 -g 10001 -m 0700 /var/lib/secrets-sidecar \
- && install -d -o 10001 -g 10001 -m 0750 /run/secrets-sidecar
+FROM scratch
+COPY --from=fetch /fetch/secrets-chad /secrets-chad
+COPY --from=fetch --chown=10001:10001 /fetch/state /var/lib/secrets-sidecar
+COPY --from=fetch --chown=10001:10001 /fetch/socket /run/secrets-sidecar
 USER 10001:10001
 ENV XDG_CONFIG_HOME=/var/lib/secrets-sidecar
+ENV SECRETS_DEVICE_FILE=/run/secrets/machine_key
 VOLUME /var/lib/secrets-sidecar /run/secrets-sidecar
-ENTRYPOINT ["/bin/sh", "-c", "export SECRETS_DEVICE=\"$(cat /run/secrets/machine_key)\" && exec secrets-chad serve --socket /run/secrets-sidecar/secrets.sock --group 10001"]
+ENTRYPOINT ["/secrets-chad", "serve", "--socket", "/run/secrets-sidecar/secrets.sock", "--group", "10001"]
 ```
 
 `compose.yaml`:
@@ -172,7 +178,7 @@ volumes:
 ```
 
 ```sh
-sudo chown 10001 machine.key && sudo chmod 0400 machine.key   # the user of the sidecar container reads it
+sudo chown 10001 machine.key && sudo chmod 0400 machine.key   # only the user of the sidecar container reads it
 docker compose up -d --build
 ```
 
@@ -180,8 +186,8 @@ docker compose up -d --build
   `secrets-state`.
 - The program runs with the group 10001, the group of the socket (`--group 10001`). Change the image and the user of
   `app` to those of your program; it reads `SECRETS_SOCKET` to find the socket.
-- Compose mounts a file secret with the owner and mode of the file on the host, so the file must be readable by user
-  10001.
+- Compose mounts a file secret with the owner and mode of the file on the host, so the file must belong to user
+  10001. The CLI refuses a key file that others can read, or that its group can write.
 - Start the sidecar first: the socket volume takes its owner and mode from the sidecar image when it is created.
 - No image is published. Build your own, with the `VERSION` of a release.
 

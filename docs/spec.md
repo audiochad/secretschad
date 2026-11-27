@@ -1329,6 +1329,14 @@ SECRETS_DEVICE="$DEPLOY_DEVICE" secrets-chad export --host secrets.example.com \
 | `secrets-chad machine grant ID --env E [--access …]` (**planned**) | Owner: add a grant to an existing machine device. |
 
 When `SECRETS_DEVICE` is set, the CLI uses that credential and ignores the device files.
+`SECRETS_DEVICE_FILE` names a file that holds the credential instead, for systemd `LoadCredential=` and container
+secrets; every command that reads `SECRETS_DEVICE` reads it. The CLI reads the file into memory that is cleared.
+
+- Both variables set: exit `2`.
+- On Unix, a file that others can read or write, or that its group can write (`mode & 0o027 != 0`), is refused with
+  exit `2` and the hint `chmod 600`. `0600`, `0400`, `0640` and `0440` are accepted.
+- A file that cannot be read: exit `2`.
+- `run`, and every program that the CLI starts (`gh`, `aws`, the browser), gets neither variable.
 
 `machine create --github` uses the GitHub CLI `gh` (installed and logged in by the person):
 
@@ -1459,7 +1467,8 @@ written through the same boundary.
 
 `secrets-chad serve --socket PATH [-e PROJECT/ENV] [--ttl SECONDS] [--group GROUP]` is a sidecar: a foreground process
 that gives the values of one environment to programs on the same host, over HTTP/1.1 on a Unix domain socket. It
-authenticates like `run`: with `SECRETS_DEVICE` or the stored device of the host, normally a machine key. The
+authenticates like `run`: with `SECRETS_DEVICE`, `SECRETS_DEVICE_FILE` or the stored device of the host, normally a
+machine key. The
 environment is chosen as for other commands ([§11.2](#112-project-file)).
 
 **Platforms.** Unix only. On a system without Unix domain sockets, `serve` exits `2`. It never listens on TCP.

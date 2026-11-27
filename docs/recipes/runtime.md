@@ -25,14 +25,15 @@ Each machine gets a machine key with read access to one environment. A person ap
 secrets-chad machine create web1 -e shop/prod --out web1.key     # on a computer with a login
 ```
 
-Copy `web1.key` to the machine with mode `0600`. Give its content to the CLI in `SECRETS_DEVICE`, from a file that only
+Copy `web1.key` to the machine with mode `0600`. Point `SECRETS_DEVICE_FILE` at it, or give its content in
+`SECRETS_DEVICE`, from a file that only
 the service user can read. Never put the key in the repository. [Machines](machines.md) has the details and shows how
 to revoke a key.
 
 ## Start the program with run
 
 ```sh
-SECRETS_DEVICE="$(cat /etc/shop/web1.key)" secrets-chad -e shop/prod run -- ./server
+SECRETS_DEVICE_FILE=/etc/shop/web1.key secrets-chad -e shop/prod run -- ./server
 ```
 
 `run` fetches and verifies the environment, sets one environment variable per secret, and replaces itself with the
@@ -42,7 +43,7 @@ names. In a systemd unit, put the same command in `ExecStart=`.
 ## Read one value with get
 
 ```sh
-export SECRETS_DEVICE="$(cat /etc/shop/web1.key)"
+export SECRETS_DEVICE_FILE=/etc/shop/web1.key
 secrets-chad -e shop/prod get DATABASE_URL                # the value, with no newline when stdout is a pipe
 secrets-chad -e shop/prod get SERVICE_CONFIG --json       # {"name":"SERVICE_CONFIG","type":"json","value":{…}}
 ```
@@ -106,7 +107,7 @@ error. Update every CLI that reads the environment before you store one.
 environment the same way as `get`, and answers HTTP requests on a Unix socket. It has no TCP listener.
 
 ```sh
-export SECRETS_DEVICE="$(cat /etc/shop/web1.key)"
+export SECRETS_DEVICE_FILE=/etc/shop/web1.key
 secrets-chad -e shop/prod serve --socket /run/shop-secrets/secrets.sock --ttl 30 --group shop
 ```
 
