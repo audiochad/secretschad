@@ -1132,10 +1132,13 @@ The CLI resolves the server in this order (first match wins):
 1. `--host <host>` flag.
 2. `SECRETS_HOST` environment variable.
 3. `host` in the nearest `.secrets.toml` (searched from the current directory up to the filesystem root).
-4. The default host in the user config (`$XDG_CONFIG_HOME/secrets-chad/config.toml`), set by the first `login`.
+4. The default host in the user config (`$XDG_CONFIG_HOME/secrets-chad/config.toml`). The first `login` sets it when
+   none is set; `secrets-chad default-host HOST` sets it to a host that the CLI is logged in to. A `logout` from the
+   default host clears it.
 
-There is no built-in default host. With no host, the CLI fails with a message that names the four options. The CLI
-can hold logins to several hosts at once.
+There is no built-in default host. With no host, every command that needs one exits `3` and names three choices: the
+hosted service (`secrets-chad login --host secretschad.com`), a team's server (`secrets-chad login --host <host>`), or
+an own server (`secrets-server setup` and the self-host recipe). The CLI can hold logins to several hosts at once.
 
 ### 11.2 Project file
 
@@ -1158,7 +1161,8 @@ project. The environment variables `SECRETS_PROJECT` and
 
 | Command | Does |
 |---|---|
-| `secrets-chad login [--host H] [--name N] [--no-browser]` | Device grant with `scope=user` ([§7.4](#74-cli-and-machines-device-authorization-grant-rfc-8628)). Stores the device key in a `0600` file (in the keyring: **planned**). |
+| `secrets-chad login [--host H] [--name N] [--no-browser]` | Device grant with `scope=user` ([§7.4](#74-cli-and-machines-device-authorization-grant-rfc-8628)). Stores the device key in a `0600` file (in the keyring: **planned**). Without a host, it asks a person at a terminal, with `secretschad.com` as the answer for Enter; when stdin is not a TTY, or for a coding agent, it exits `2`. |
+| `secrets-chad default-host [HOST]` | Prints the default host (exit `3` if none), or sets it. A host that the CLI is not logged in to is refused with exit `3` and the `login` command. |
 | `secrets-chad logout [--host H]` | Revokes this user device (with the rotation it requires, see [§9.4](#94-removal-and-mandatory-rotation)) and deletes local keys. `--local` deletes local keys only. |
 | `secrets-chad whoami` | Host, user, device, fingerprints. |
 | `secrets-chad fingerprint [@handle]` (**planned**) | Show own or another user's identity fingerprint, and whether it is pinned. |
@@ -1174,8 +1178,28 @@ project. The environment variables `SECRETS_PROJECT` and
 | `secrets-chad rm NAME` | Delete (tombstone). |
 | `secrets-chad history NAME` (**planned**) | Versions, writers, times. `--show` decrypts. |
 | `secrets-chad import FILE [--format env\|json] [--overwrite]` | Write all keys from a file in one atomic request. Without `--overwrite`, existing names are skipped and listed. |
+| `secrets-chad import --from aws:SOURCE [--rename OLD=NEW]… [--overwrite] [--region R] [--profile P]` | Write the secrets of AWS Secrets Manager in one atomic request. See [Import from AWS](#import-from-aws-secrets-manager). |
 | `secrets-chad export ...` | See [§11.5](#115-export). |
 | `secrets-chad run [--] CMD ARGS...` | See [§11.6](#116-run). |
+
+#### Import from AWS Secrets Manager
+
+The CLI runs the `aws` CLI as a child process (no AWS SDK), with `--output=json`, and `--region` and `--profile` when
+given. The person installs and logs in the `aws` CLI.
+
+- `aws:NAME` reads one secret with `secretsmanager get-secret-value`. `aws:PREFIX*` (for example `aws:shop/prod/*`)
+  lists the secrets whose names start with `PREFIX` with `secretsmanager list-secrets` and a `name` filter, page by
+  page, and reads each.
+- A `SecretString` that is a JSON object gives one secret per key, from `aws:NAME.KEY`. Any other `SecretString` gives
+  one secret, named after the part of the AWS name after the last `/`.
+- A name becomes valid: upper case, every character outside `[A-Z0-9_]` becomes `_`, and a leading digit gets a `_`
+  before it. `--rename OLD=NEW` renames a name that the import makes. Two values with one name are refused.
+- A `SecretBinary`, and a JSON value that is not a string, are refused by source name before anything is written.
+- The CLI prints one line per value, `aws:NAME[.KEY] -> NAME vN`, with `skipped` or `unchanged` when it writes
+  nothing; with `--json`, one object per value. It never prints a value. Values from the child process stay in memory
+  that is cleared on drop.
+- An error of the `aws` CLI is shown with its standard error, which holds no value. `ResourceNotFoundException` gives
+  exit `5`, a denied access `4`, missing or expired credentials `3`, a missing `aws` CLI `2`.
 
 ### 11.5 Export
 
@@ -1295,9 +1319,9 @@ bias by rejection sampling.
 
 ### 11.9 Output and exit codes
 
-- Human output by default; `--json` gives machine-readable output for `ls`, `check`, `project ls` and `env ls` (other commands:
-  **planned**).
-- Exit codes: `0` success, `1` generic error, `2` usage error, `3` not logged in or device revoked, `4` permission
+- Human output by default; `--json` gives machine-readable output for `ls`, `check`, `project ls`, `env ls`,
+  `import --from` and `--dry-run` plans (other commands: **planned**).
+- Exit codes: `0` success, `1` generic error, `2` usage error, `3` no host, not logged in or device revoked, `4` permission
   denied, `5` not found, `6` integrity error (verification failed, possible rollback or fork), `7` network or server
   error, `8` rotation required (writes refused).
 - Every command is non-interactive when stdin is not a TTY or `--yes` is given; it fails instead of prompting.
@@ -1328,6 +1352,35 @@ An agent that wants to can defeat this: it can run a program that transforms a v
 boundary is access: give an agent's machine a device with read access to one environment.
 
 `skills/secrets-chad/SKILL.md` is the guide for agents.
+
+### 11.12 Dry run
+
+`--dry-run` is a global option. A command that changes the server or a local file makes all its reads and checks
+(login, permissions, names, conflicts, options), then prints a plan and changes nothing. It sends no change to the
+server, writes no file and asks no question. Each line of the plan is one change:
+
+| Line | Change |
+|---|---|
+| `create NAME`, `replace NAME vN -> vN+1`, `delete NAME` | A secret |
+| `create project NAME`, `create env PROJECT/ENV` | A project or an environment |
+| `rotate PROJECT/ENV` | A key rotation |
+| `share @handle ROLE`, `unshare @handle` | A member |
+| `revoke machine NAME PROJECT/ENV`, `revoke device ID` | A machine grant or a user device |
+| `write PATH`, `remove PATH` | A local file (`init`, `export --out`, `logout`) |
+| `set default-host HOST` | The default host |
+
+With `--json`, the plan is `{"dry_run": true, "changes": [{"action": …, "target": …}, …]}`. A plan never holds a value.
+The exit code is `0` when the real command would pass every check that the CLI can make; the server can still refuse
+it, for example after a concurrent change.
+
+- Commands that only read (`ls`, `get`, `check`, `export` to stdout, `whoami`, `activity`, `audit`, `verify`, `doctor`,
+  `docs`, `agent`, `approve`, the `ls` subcommands) run as usual.
+- `login`, `machine create`, `request` and `run` refuse `--dry-run` with exit `2`: the first two register a device on
+  the server, `request` waits for a person, and `run` starts a program whose effects the CLI cannot know.
+- `import --from aws:` reads AWS, and prints the mapping before the plan.
+
+Every change goes through one boundary in the CLI: the session type keeps the API client private, and local files are
+written through the same boundary.
 
 ---
 

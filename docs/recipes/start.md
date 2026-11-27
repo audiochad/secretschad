@@ -5,6 +5,22 @@
 You need a server and an account on it; an instance admin sends you an invite link. Install `secrets-chad` from the
 releases, or with the GitHub Action in CI.
 
+## Choose a host
+
+The host is the server that keeps your secrets. There are three choices:
+
+| Choice | Command |
+|---|---|
+| The hosted service | `secrets-chad login --host secretschad.com` |
+| The server of your team | `secrets-chad login --host <host>` |
+| Your own server | `secrets-server setup`, see [self-host](self-host.md) |
+
+`secrets-chad login` without `--host` asks for one at a terminal; Enter takes `secretschad.com`. The first login sets
+the default host. `secrets-chad default-host` prints it, and `secrets-chad default-host HOST` changes it to another host
+that you are logged in to. `--host`, `SECRETS_HOST` and `host` in `.secrets.toml` come before the default.
+
+## Set up a project
+
 ```sh
 secrets-chad login --host secrets.example.com    # approve this device in the browser, then type the fingerprint
 secrets-chad whoami
@@ -19,7 +35,7 @@ Add the names your program needs to `.secrets.toml`, so `check` can find missing
 required = ["DATABASE_URL", "SESSION_KEY"]
 ```
 
-Fill and use them:
+## Fill and use secrets
 
 ```sh
 secrets-chad generate SESSION_KEY                # a random password, never shown
@@ -38,5 +54,16 @@ secrets-chad export --format env --out .env --merge
 secret.
 
 `set NAME=VALUE` is refused: a value in a command line ends up in shell history and in `ps`.
+
+## See changes before you make them
+
+`--dry-run` makes every check of a command, prints one line per change, and changes nothing:
+
+```sh
+secrets-chad --dry-run import .env               # create DATABASE_URL, replace SESSION_KEY v3 -> v4, ...
+secrets-chad --dry-run --json rotate             # the plan as JSON
+```
+
+Secrets in AWS Secrets Manager move with `secrets-chad import --from aws:NAME` ([migrate](migrate.md)).
 
 Spec: [§11 CLI](../spec.md#11-cli).
