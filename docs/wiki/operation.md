@@ -1,13 +1,14 @@
 # Operation
 
-> **Summary:** how to deploy and run a secrets server: the three origins, configuration, storage and backups, limits, logging, hardening, and the capacity of one process.\
+> **Summary:** how to deploy and run a secretschad server: the three origins, configuration, storage and backups, limits, logging, hardening, and the capacity of one process.\
 > **Key terms:** web origin, API origin, admin origin, discovery, server.toml, SQLite, PostgreSQL, backup, request log, one process per database.\
 > **Related:** [Self-host recipe](../recipes/self-host.md) · [Data](data.md) · [Spec §14](../spec.md#14-server-operation)
 
-A secrets deployment is one `secrets-server` process, one database (SQLite or PostgreSQL), and a static web app. The
+A secretschad deployment is one `secrets-server` process, one database (SQLite or PostgreSQL), and a static web app. The
 server holds no secret key material, so a deployment needs no key management service; the database holds only
-ciphertext and metadata. The web app should come from a host other than the API server, because whoever controls the
-web app's files can steal keys from the people who use it. One process serves one database: secrets scales up on one
+ciphertext and metadata. Two deployments are supported: the web app on its own host (the default), or the web app and
+the API on one origin. The default exists because whoever controls the web app's files can steal keys from the people
+who use it. One process serves one database: secretschad scales up on one
 machine and does not run several server processes against one database.
 
 ```mermaid
@@ -46,16 +47,32 @@ A client given a host fetches `https://HOST/.well-known/secrets-server`. Both th
 same document. Prefer a single-level API name such as `secrets-api.example.com`: many CDN certificates cover one
 subdomain level only.
 
+## Two deployments
+
+| | Separate web host (default) | Single origin |
+|---|---|---|
+| Host names | `secrets.example.com` (web app), `secrets-api.example.com` (API) | `secrets.example.com` |
+| Web app | A static host or CDN | A reverse proxy on the server machine serves the bundle |
+| API paths | All paths of the API origin | `/v1/`, `/oauth/`, `/.well-known/secrets-server` |
+| `issuer` | `https://secrets-api.example.com` | `https://secrets.example.com` |
+| `web_origins`, `rp_id` | `["https://secrets.example.com"]`, `secrets.example.com` | The same |
+| Root on the server machine | Cannot change the web app | Can change the web app |
+
+Use the default when other people log in to the server. The single origin suits a server for yourself or a small team
+that trusts the operator. In it, the server machine also controls the web app's origin, so a compromised server can
+serve a page there and read what the web app stored in the browser. The steps for both are in the
+[self-host recipe](../recipes/self-host.md); the reasons are in [decision 002](../decisions/002-two-deployments.md).
+
 ## Configuration
 
 `/etc/secrets/server.toml`; every key can be overridden with `SECRETS_SERVER_<KEY>`.
 
 ```toml
 public_listen = "127.0.0.1:8470"
-admin_listen  = "127.0.0.1:8471"
 database      = "sqlite:///var/lib/secrets/secrets.db"   # or "postgres:///secrets?host=/run/postgresql"
-issuer        = "https://secrets-api.example.com"
+issuer        = "https://secrets-api.example.com"   # single origin: "https://secrets.example.com"
 web_origins   = ["https://secrets.example.com"]
+rp_id         = "secrets.example.com"               # default: the host of the first web origin
 auth_path     = "/v1/auth"
 client_ip_header = "X-Real-IP"          # one address set by the proxy; omit to use the socket address
 
@@ -119,5 +136,5 @@ Run the server under systemd as its own user with a strict sandbox: `NoNewPrivil
 ## Where the details are
 
 - Configuration, storage, limits and logging: [spec §14](../spec.md#14-server-operation).
-- Hostnames and the recommended deployment: [spec §4.2–4.3](../spec.md#42-hostnames-and-discovery).
+- Hostnames and the two deployments: [spec §4.2](../spec.md#42-hostnames-and-discovery) and [§4.3](../spec.md#43-deployments).
 - The web app's headers and CSP: [spec §12.2](../spec.md#122-security-requirements).

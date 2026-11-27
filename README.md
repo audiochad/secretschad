@@ -1,4 +1,4 @@
-# secrets
+# secretschad
 
 > **Programs get their secrets from a server that cannot read them.**
 
@@ -9,7 +9,7 @@ with passkeys; servers, CI jobs and coding agents use device keys with access to
 **Status: before a first release.** The server, the CLI (`secrets-chad`) and the web app work and are tested. No
 external security review has happened yet.
 
-**Start here: [the wiki](docs/wiki/index.md).** It covers what secrets is for and not for, the concepts, the crates, the
+**Start here: [the wiki](docs/wiki/index.md).** It covers what secretschad is for and not for, the concepts, the crates, the
 data, the flows and the interfaces, with commands and code on each page.
 
 | You want | Go to |

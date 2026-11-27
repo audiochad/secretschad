@@ -26,7 +26,7 @@ REPO = "https://github.com/audiochad/secrets/blob/main"
 MERMAID_CLI = "@mermaid-js/mermaid-cli@12.2.0"
 STAGED = ["docs"]
 SKIPPED = ["test-vectors"]
-TITLE = "secrets"
+TITLE = "secretschad"
 SNIPPETS = ROOT / "crates" / "server-app" / "src" / "lib.rs"
 
 THEME = "docs/wiki/theme"

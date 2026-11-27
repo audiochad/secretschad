@@ -1,10 +1,10 @@
-# secrets
+# secretschad
 
-> **Summary:** what secrets is, what it is for, what it is not for, and where to start.\
+> **Summary:** what secretschad is, what it is for, what it is not for, and where to start.\
 > **Key terms:** end-to-end encryption, project, environment, machine device, project log, secrets-chad.\
 > **Related:** [Concepts](concepts.md) · [Map](map.md) · [Recipes](recipes.md)
 
-secrets is a self-hosted secrets manager for projects and the people and machines that run them. Clients (the
+secretschad is a self-hosted secrets manager for projects and the people and machines that run them. Clients (the
 `secrets-chad` CLI and the web app) encrypt and decrypt every secret name and value; the server stores ciphertext,
 checks signatures and enforces the rules. Access to a project is defined by a hash-chained log that project owners sign,
 so the server cannot add a reader on its own. People sign in with passkeys, and servers, CI jobs and coding agents use
@@ -20,7 +20,7 @@ flowchart LR
 
 ## What it is for
 
-| You want | secrets gives |
+| You want | secretschad gives |
 |---|---|
 | Programs that get environment variables at start | `secrets-chad run -- CMD` sets them for one process; no file on disk |
 | A `.env` or JSON file for a deploy | `secrets-chad export --out FILE`, with an atomic write and an optional merge into an existing file |
@@ -41,7 +41,7 @@ flowchart LR
 | Different roles for one person in each environment | A member has one role in the whole project. Machines get grants per environment |
 | High availability or federation | One server process per database; an account belongs to one server |
 
-A feature that needs the server to read a secret does not belong in secrets.
+A feature that needs the server to read a secret does not belong in secretschad.
 
 ## Where to start
 
@@ -50,7 +50,7 @@ A feature that needs the server to read a secret does not belong in secrets.
 | New to the project | [Concepts](concepts.md): the model and the vocabulary |
 | Using the CLI or setting up CI | [Recipes](recipes.md), starting with [start](../recipes/start.md) |
 | Running a server | [Operation](operation.md) and the [self-host recipe](../recipes/self-host.md) |
-| Changing secrets | [Map](map.md), [Data](data.md), [Flows](flows.md), [Interfaces](interfaces.md), then the [spec](../spec.md) |
+| Changing secretschad | [Map](map.md), [Data](data.md), [Flows](flows.md), [Interfaces](interfaces.md), then the [spec](../spec.md) |
 | A coding agent that uses secrets | The [agent skill](../../skills/secrets-chad/SKILL.md), or `secrets-chad agent` |
 | A coding agent that changes this repository | [INDEX.md](INDEX.md), then [AGENTS.md](../../AGENTS.md) |
 | Reviewing the security | [Spec §3, threat model](../spec.md#3-threat-model) and [Flows](flows.md) |

@@ -1,6 +1,6 @@
 # Summary
 
-[secrets](docs/wiki/index.md)
+[secretschad](docs/wiki/index.md)
 
 # Understand
 
@@ -26,6 +26,6 @@
 - [Specification](docs/spec.md)
 - [Decisions](docs/decisions/README.md)
     - [Accounts on auth-chad](docs/decisions/001-accounts-on-auth-chad.md)
-    - [The web app on its own host](docs/decisions/002-separate-web-host.md)
+    - [Two deployments](docs/decisions/002-two-deployments.md)
     - [One process per database](docs/decisions/003-one-process.md)
 - [Index for agents](docs/wiki/INDEX.md)

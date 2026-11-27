@@ -1,8 +1,8 @@
-# secrets: specification
+# secretschad: specification
 
 - **Status:** draft 1, 2026-11-23. The implementation is in progress.
 - **Audience:** implementers of this repo, reviewers, and anyone who wants to write a compatible client or server.
-- **Names:** the project is `secrets` and the CLI is `secrets-chad`. The protocol uses `secrets` in the server binary
+- **Names:** the product is secretschad (repository `audiochad/secrets`) and the CLI is `secrets-chad`. The protocol uses `secrets` in the server binary
   (`secrets-server`), environment variables (`SECRETS_*`), the project file (`.secrets.toml`), the well-known path
   (`/.well-known/secrets-server`) and the domain-separation strings (`secrets/v1/...`).
 
@@ -176,8 +176,8 @@ A deployment has three origins:
 | **API origin** | The public listener | `https://secrets-api.example.com` |
 | **Admin origin** | The admin listener, on a private network | `https://secrets-admin.internal.example.com` |
 
-The web origin and the API origin MAY be the same (the server can serve the web bundle itself, see
-[§14.1](#141-configuration)). The admin origin MUST be different from both.
+The web origin and the API origin MAY be the same: see the single-origin deployment in [§4.3](#43-deployments). The
+admin origin MUST be different from both.
 
 **Discovery.** A client given a host `H` fetches `https://H/.well-known/secrets-server`. The document is JSON:
 
@@ -202,14 +202,33 @@ The web origin and the API origin MAY be the same (the server can serve the web 
 - A client stores the `issuer` with its login. Every token and every key is scoped to an issuer.
 - `auth_path` is where the account API is, below the issuer; a document without it means `/v1/auth`.
 
-### 4.3 Recommended deployment
+### 4.3 Deployments
+
+Two deployments are supported. The **separate web host** is the default and the recommended one. The **single origin**
+is simpler to run and gives up one protection: whoever controls the machine that serves the web app can change the code
+that handles keys ([§3](#3-threat-model), compromised web app hosting).
+
+| | Separate web host (default) | Single origin |
+|---|---|---|
+| Web app | A static host or CDN at the web origin | The same host name as the API, served next to it |
+| API | The API origin, through a reverse proxy or tunnel | Paths `/v1/`, `/oauth/` and `/.well-known/secrets-server` of the same origin |
+| `issuer` | `https://secrets-api.example.com` | `https://secrets.example.com` |
+| `web_origins` | `["https://secrets.example.com"]` | `["https://secrets.example.com"]` |
+| `rp_id` | `secrets.example.com` | `secrets.example.com` |
+| Root on the server machine | Cannot change the web app | Can change the web app, and can serve pages on the web app's origin |
+
+In the single-origin deployment, a reverse proxy serves the web bundle and passes the API paths to the public listener.
+The bundle is built with the same URL for both (`cargo xtask web --issuer https://secrets.example.com --web
+https://secrets.example.com`). The server serving the bundle itself (`serve_web_bundle`) is **planned**.
+
+The rest of this section applies to both:
 
 - `secrets-server` runs under systemd as its own user on a small VM. The public listener binds `127.0.0.1`; a reverse
   proxy or an outbound tunnel publishes it at the API origin.
 - The admin listener binds `127.0.0.1` on another port, and is published only on a private network (a VPN or an
   overlay network with HTTPS).
-- The web app is a release bundle from this repo, served by a static host or CDN at the web origin, with the
-  deployment's `config.json` and discovery document added ([§12.3](#123-runtime-configuration)).
+- The web app is a release bundle from this repo, with the deployment's `config.json` and discovery document added
+  ([§12.3](#123-runtime-configuration)). In the default deployment a static host or CDN serves it at the web origin.
 - Storage is the embedded SQLite backend, and a SQLite replication tool (for example Litestream) copies the database
   to object storage. A deployment that already runs PostgreSQL can use it instead, with its own backups
   ([§14.2](#142-storage)).
@@ -1350,11 +1369,11 @@ issuer        = "https://secrets-api.example.com"   # public URL of the API; use
 web_origins   = ["https://secrets.example.com"]     # CORS and WebAuthn origins
 rp_id         = "secrets.example.com"   # default: host of the first web origin; must cover every web origin
 auth_path     = "/v1/auth"              # where the account API is; not a path of the other routes
-admin_origin  = "https://secrets-admin.internal.example.com"
+admin_origin  = "https://secrets-admin.internal.example.com"   # planned, with admin_listen and admin_rp_id
 admin_rp_id   = "secrets-admin.internal.example.com"
 
 client_ip_header = "X-Real-IP"          # one address, set by the proxy (not a list); omit to use the socket address
-serve_web_bundle = ""                   # path to a web bundle to serve from the public listener (self-hosting option)
+serve_web_bundle = ""                   # planned: a web bundle to serve from the public listener (single origin, §4.3)
 
 [rate_limits]                           # see §14.3
 auth_per_minute   = 20
