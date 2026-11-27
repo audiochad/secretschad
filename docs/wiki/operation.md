@@ -123,12 +123,15 @@ creates and cancels server invites in the web app, under Account.
 |---|---|
 | `secrets-server [--config PATH] admin invite [--admin]` | Prints a server invite link: one account, valid 7 days. `--admin` gives the account the admin flag |
 | `secrets-server [--config PATH] admin users [--json]` | Lists every account: handle, display name, created, last seen, admin flag, disabled, project count, device count. It names no project |
-| `secrets-server [--config PATH] admin disable HANDLE [--dry-run]` | Ends every session and token, revokes the user devices, and marks every environment of the user's projects `rotation_required`, in one transaction. Refuses the last enabled admin |
+| `secrets-server [--config PATH] admin disable HANDLE [--revoke-machines] [--dry-run]` | Ends every session and token, deletes the user's open server invites, revokes the user devices, and marks every environment of the user's projects `rotation_required`, in one transaction. `--revoke-machines` also revokes the machine devices that the user approved. Refuses the last enabled admin |
 | `secrets-server [--config PATH] admin enable HANDLE [--dry-run]` | Lets the account log in again. Revoked devices stay revoked |
 | `secrets-server [--config PATH] admin activity [--limit N] [--json]` | Account events of the instance (logins, invites, disables), newest first. IP addresses only when `[audit] ip_days` keeps them |
 
 `--dry-run` prints the plan and changes nothing. Exit codes: `0` success, `1` failure, `2` usage error, `5` no account
-with this handle. A machine device stays when its approver is disabled: an owner ends it through its project.
+with this handle. Without `--revoke-machines`, a machine device stays when its approver is disabled. The output counts
+and names these machines. With `--revoke-machines`, the plan lists each machine with its projects and environments, and
+the server marks those environments `rotation_required`. A disabled user stays a member of their projects. An owner
+should remove them as a member, so that later rotations do not seal keys to their identity.
 
 ## Storage and backups
 
