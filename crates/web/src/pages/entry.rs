@@ -1,5 +1,6 @@
 use leptos::attr::custom::custom_attribute;
 use leptos::prelude::*;
+use secrets_client::Error;
 use secrets_client::accounts::{RecoveryKey, Unconfirmed, confirm_recovery_key};
 
 use crate::browser;
@@ -44,14 +45,26 @@ pub fn LogIn(on_device: bool) -> impl IntoView {
 #[component]
 pub fn Signup(invite: String) -> impl IntoView {
     let ctx = expect_context::<Ctx>();
-    let (handle, name) = (RwSignal::new(String::new()), RwSignal::new(String::new()));
+    let name = RwSignal::new(String::new());
     let recovery = RwSignal::new(None::<String>);
     let confirmed = RwSignal::new(false);
     let invite = StoredValue::new(invite);
     let submit = move || {
         ctx.task(async move {
-            let (login, key) =
-                login::sign_up(ctx, &invite.get_value(), &handle.get_untracked(), &name.get_untracked()).await?;
+            let typed = name.get_untracked();
+            let name_ok =
+                !typed.trim().is_empty() && typed.chars().count() <= 64 && !typed.chars().any(char::is_control);
+            if !name_ok {
+                return Err(Error::Invalid("Choose a display name of at most 64 characters."));
+            }
+            let (login, key) = match login::sign_up(ctx, &invite.get_value(), &typed).await {
+                Err(Error::Status { code, .. }) if code == "invalid_request" => {
+                    return Err(Error::Invalid(
+                        "This invite is from before email addresses. Ask an admin for a new invite.",
+                    ));
+                }
+                other => other?,
+            };
             recovery.set(Some(key));
             ctx.enter(login).await;
             Ok(())
@@ -67,8 +80,7 @@ pub fn Signup(invite: String) -> impl IntoView {
             <section class="card">
                 <p class="eyebrow">"Invitation"</p>
                 <h1>"Join in."</h1>
-                <p class="soft">"Choose a handle, then create a passkey."</p>
-                <Field label="Handle" id="new-handle" value=handle />
+                <p class="soft">"Your account uses the email address that the invite was made for. Choose the name that others see, then create a passkey."</p>
                 <Field label="Display name" id="new-name" value=name />
                 <Act id="signup" label="Create a passkey" on=submit />
             </section>
@@ -100,9 +112,9 @@ fn unconfirmed(why: Unconfirmed) -> &'static str {
     }
 }
 
-fn key_file(key: &str, handle: Option<String>) -> String {
+fn key_file(key: &str, email: Option<String>) -> String {
     let origin = browser::location().map_or_default(|(origin, _, _)| origin);
-    let account = handle.map_or_default(|h| format!("Account: {h}\n"));
+    let account = email.map_or_default(|e| format!("Account: {e}\n"));
     let text = format!("secrets recovery key\n{account}Web app: {origin}\n\n{key}\n");
     format!("data:text/plain;charset=utf-8,{}", String::from(js_sys::encode_uri_component(&text)))
 }
@@ -133,7 +145,7 @@ pub fn SaveKey<F: Fn() + Copy + Send + Sync + 'static>(recovery: RwSignal<Option
             w.print().ok();
         }
     };
-    let file = move || key_file(&shown(), ctx.who.get().map(|w| w.handle));
+    let file = move || key_file(&shown(), ctx.who.get().and_then(|w| w.email));
     view! {
         <Show when=move || recovery.get().is_some()>
             <div class="key-sheet">
@@ -170,10 +182,10 @@ pub fn SaveKey<F: Fn() + Copy + Send + Sync + 'static>(recovery: RwSignal<Option
 #[component]
 pub fn Recover() -> impl IntoView {
     let ctx = expect_context::<Ctx>();
-    let (handle, key) = (RwSignal::new(String::new()), RwSignal::new(String::new()));
+    let (email, key) = (RwSignal::new(String::new()), RwSignal::new(String::new()));
     let submit = move || {
         ctx.task(async move {
-            let login = login::recover(ctx, &handle.get_untracked(), &key.get_untracked()).await?;
+            let login = login::recover(ctx, &email.get_untracked(), &key.get_untracked()).await?;
             key.set(String::new());
             ctx.enter(login).await;
             Ok(())
@@ -185,7 +197,7 @@ pub fn Recover() -> impl IntoView {
                 <p class="eyebrow">"Recovery"</p>
                 <h1>"Get back in."</h1>
                 <p class="soft">"The recovery key opens your account and creates a new passkey."</p>
-                <Field label="Handle" id="recover-handle" value=handle />
+                <Field label="Email address" id="recover-email" value=email hint="you@example.com" />
                 <Field label="Recovery key" id="recover-key" value=key />
                 <Act id="recover" label="Recover" on=submit />
                 <p class="foot"><a href="/">"Back to login"</a></p>

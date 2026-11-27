@@ -176,7 +176,7 @@ impl<F: Fn(&str) -> Option<String>> Ctx<'_, F> {
 
 impl<F: Fn(&str) -> Option<String>> Ctx<'_, F> {
     /// A person chooses the machines that lose access with this member.
-    fn choose_machines(&self, open: &Open, all: &[Machine], user: &Id<User>, handle: &str) -> Result<Vec<Id<Device>>> {
+    fn choose_machines(&self, open: &Open, all: &[Machine], user: &Id<User>, email: &str) -> Result<Vec<Id<Device>>> {
         let theirs = machines::approved(all, user);
         if self.cli.yes || self.effects.dry() || self.agent() || !std::io::stdin().is_terminal() {
             if theirs.is_empty() {
@@ -186,7 +186,7 @@ impl<F: Fn(&str) -> Option<String>> Ctx<'_, F> {
             return Err(Failure::new(
                 2,
                 format!(
-                    "{handle} approved machines that keep working: {list}. Use --revoke MACHINE, or --keep-machines"
+                    "{email} approved machines that keep working: {list}. Use --revoke MACHINE, or --keep-machines"
                 ),
             ));
         }
@@ -197,10 +197,10 @@ impl<F: Fn(&str) -> Option<String>> Ctx<'_, F> {
         let state = &open.project.state;
         for (n, m) in (1..).zip(all) {
             let envs: Vec<&str> = m.grants.iter().filter_map(|(e, _)| state.env(e)).map(|e| e.name.as_str()).collect();
-            let note = if m.approved_by(user) { format!(", approved by {handle}") } else { String::new() };
+            let note = if m.approved_by(user) { format!(", approved by {email}") } else { String::new() };
             say(&format!("  {n}. {} ({}{note}) {}", m.name, envs.join(", "), m.fpr));
         }
-        let usual = if theirs.is_empty() { "none" } else { &format!("those that {handle} approved") };
+        let usual = if theirs.is_empty() { "none" } else { &format!("those that {email} approved") };
         loop {
             write!(std::io::stderr(), "Revoke which? Numbers, all or none [{usual}]: ").ok();
             let mut line = String::new();
@@ -687,29 +687,30 @@ async fn request<F: Fn(&str) -> Option<String>>(
     Err(Failure::new(1, "nobody entered the values in time: run this again"))
 }
 
-async fn share<F: Fn(&str) -> Option<String>>(ctx: &Ctx<'_, F>, handle: &str, role: RoleArg) -> Result<()> {
+async fn share<F: Fn(&str) -> Option<String>>(ctx: &Ctx<'_, F>, email: &str, role: RoleArg) -> Result<()> {
     if ctx.agent() {
         return Err(Failure::new(
             2,
             "a person must compare the fingerprint: ask them to add the member in the web app",
         ));
     }
-    let handle = handle.trim_start_matches('@');
+    let email = email.trim();
     let mut c = ctx.connect().await?;
     let open = c.open(&ctx.project_name()?).await?;
-    let (user, keys) = c.user(handle).await.map_err(|e| crate::error::no_account(handle, e))?;
+    let (user, keys) = c.user(email).await.map_err(|e| crate::error::no_account(email, e))?;
     let fpr = keys.fingerprint();
+    let name = format!("{} ({email})", clean(&user.user.display_name));
     if c.pins.user(&user.user.user_id).is_some_and(|p| p != fpr) {
-        say(&format!("WARNING: the identity key of @{handle} CHANGED since you last saw it."));
+        say(&format!("WARNING: the identity key of {name} CHANGED since you last saw it."));
     }
-    say(&format!("@{handle} fingerprint: {fpr}"));
-    ctx.confirm(&format!("Compare it with them over another channel. Add @{handle} as a member?"))?;
+    say(&format!("{name} fingerprint: {fpr}"));
+    ctx.confirm(&format!("Compare it with them over another channel. Add {email} as a member?"))?;
     let role = match role {
         RoleArg::Owner => Role::Owner,
         RoleArg::Writer => Role::Writer,
         RoleArg::Reader => Role::Reader,
     };
-    c.share(&open, handle, &user.user.user_id, &keys, role).await?;
+    c.share(&open, email, &user.user.user_id, &keys, role).await?;
     c.pins.set_user(&user.user.user_id, fpr);
     c.save()
 }
@@ -1134,16 +1135,16 @@ async fn owner_command<F: Fn(&str) -> Option<String>>(ctx: &Ctx<'_, F>) -> Resul
     let mut c = ctx.connect().await?;
     let open = c.open(&ctx.project_name()?).await?;
     match &ctx.cli.command {
-        Command::Unshare { handle, revoke, keep_machines } => {
-            let handle = handle.trim_start_matches('@');
-            let (user, _) = c.user(handle).await?;
+        Command::Unshare { email, revoke, keep_machines } => {
+            let email = email.trim();
+            let (user, _) = c.user(email).await.map_err(|e| crate::error::no_account(email, e))?;
             let state = &open.project.state;
             let named = if state.grants().is_empty() { Vec::new() } else { c.machines(state.project()).await? };
             let all = secrets_client::machines(state, &named);
             let ended = if *keep_machines {
                 Vec::new()
             } else if revoke.is_empty() {
-                ctx.choose_machines(&open, &all, &user.user.user_id, handle)?
+                ctx.choose_machines(&open, &all, &user.user.user_id, email)?
             } else {
                 machines::find(revoke, &all)
                     .map_err(|m| Failure::new(5, format!("no machine {m}, or several have this name: use the ID")))?
@@ -1153,10 +1154,10 @@ async fn owner_command<F: Fn(&str) -> Option<String>>(ctx: &Ctx<'_, F>) -> Resul
                 1 => ", revoke 1 machine".into(),
                 n => format!(", revoke {n} machines"),
             };
-            ctx.confirm(&format!("Remove @{handle}{too} and rotate every environment?"))?;
+            ctx.confirm(&format!("Remove {email}{too} and rotate every environment?"))?;
             let revoked =
                 all.iter().filter(|m| ended.contains(&m.device)).map(|m| Change::RevokeMachine(clean(&m.name)));
-            let cause = core::iter::once(Change::Unshare(handle.into())).chain(revoked).collect();
+            let cause = core::iter::once(Change::Unshare(email.into())).chain(revoked).collect();
             c.rotate(&open, Trigger::RemoveMember(&user.user.user_id, &ended), cause).await
         }
         Command::Rotate { all } => {
@@ -1275,9 +1276,17 @@ async fn whoami<F: Fn(&str) -> Option<String>>(ctx: &Ctx<'_, F>) -> Result<()> {
     if matches!(c.session.identity, Identity::User { .. }) {
         c.recovery_hint().await;
     }
-    let who = match &c.session.identity {
-        Identity::User { id, .. } => format!("user {id}"),
-        Identity::Machine { .. } => "machine device".into(),
+    let user = match &c.session.identity {
+        Identity::User { id, .. } => Some(*id),
+        Identity::Machine { .. } => None,
+    };
+    let who = match user {
+        Some(id) => {
+            let email = c.me().await?.user.email;
+            let email = email.map_or_else(|| "none: add one on the account page".into(), |e| clean(&e));
+            format!("user {id}\nemail {email}")
+        }
+        None => "machine device".into(),
     };
     let fpr = c.session.identity.keys().public().fingerprint();
     print(&format!(
@@ -1398,7 +1407,7 @@ async fn execute<F: Fn(&str) -> Option<String>>(ctx: &Ctx<'_, F>) -> Result<u8> 
                 }
             }
         }
-        Command::Share { handle, role } => share(ctx, handle, *role).await?,
+        Command::Share { email, role } => share(ctx, email, *role).await?,
         Command::Approve { user_code } => approve(ctx, user_code).await?,
         Command::Agent | Command::Docs { .. } => print(&crate::docs::reference(&cli.command)?)?,
         Command::Generate { name, kind, options, overwrite } => {

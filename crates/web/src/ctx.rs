@@ -13,8 +13,21 @@ use crate::route::Route;
 
 #[derive(Clone, PartialEq, Eq)]
 pub struct Who {
-    pub handle: String,
+    /// `None` for an account from before addresses: the account page asks for one.
+    pub email: Option<String>,
+    pub name: String,
     pub fingerprint: String,
+}
+
+impl Who {
+    pub fn of(login: &Login) -> Self {
+        Self { email: login.email.clone(), name: login.name.clone(), fingerprint: login.fingerprint() }
+    }
+
+    /// The address, or the display name while there is none.
+    pub fn label(&self) -> String {
+        self.email.clone().unwrap_or_else(|| self.name.clone())
+    }
 }
 
 type Shared = Rc<Mutex<Option<Login>>>;
@@ -70,6 +83,16 @@ fn explain(e: &Error) -> String {
         Error::Status { code, .. } if code == "projects_admins_only" => {
             "Only admins of this server can create projects.".into()
         }
+        Error::Status { code, .. } if code == "too_many_codes" => {
+            "Too many codes for this address or account today. Try again tomorrow.".into()
+        }
+        Error::Status { code, .. } if code == "wrong_code" => {
+            "That code is wrong, and it is used up. Send a new code.".into()
+        }
+        Error::Status { code, .. } if code == "mail_off" => "This server sends no mail. Ask an admin.".into(),
+        Error::Status { code, .. } if code == "invalid_request" => {
+            "That is not valid. An email address is ASCII only; write an internationalized domain in its xn-- form.".into()
+        }
         Error::Status { code, .. } if code == "limit_reached" => "This server allows no more of these.".into(),
         Error::Status { code, .. } if code == "payment_required" => {
             "This server needs a payment before this change.".into()
@@ -109,7 +132,7 @@ impl Ctx {
     }
 
     pub async fn enter(self, mut login: Login) {
-        let who = Who { handle: login.handle.clone(), fingerprint: login.fingerprint() };
+        let who = Who::of(&login);
         login.keep().await;
         if let Ok(status) = login.api.recovery_status().await {
             if !status.has_key {
@@ -216,7 +239,10 @@ impl Ctx {
 
     pub fn refresh_who(self) {
         self.run(
-            async |login: &mut Login| Ok(Who { handle: login.handle.clone(), fingerprint: login.fingerprint() }),
+            async |login: &mut Login| {
+                login.reload_me().await?;
+                Ok(Who::of(login))
+            },
             move |who| self.who.set(Some(who)),
         );
     }

@@ -39,14 +39,16 @@ sequenceDiagram
 
 ## Signup
 
-An instance admin creates a server invite; the server keeps only its hash and shows the link once. The new user creates every
-key in their own browser.
+An instance admin creates a server invite for one email address; the server keeps only its hash, shows the link once,
+and mails it to the address when it sends mail. The account gets that address. The new user creates every key in their
+own browser.
 
 ```mermaid
 sequenceDiagram
     participant B as Browser
     participant S as Server
-    B->>S: signup/start (invite token, handle, display name)
+    B->>S: signup/start (invite token, display name)
+    Note over S: the identifier is the invite's address
     S-->>B: challenge (5 minutes)
     Note over B,S: browser creates passkey, identity key, recovery key
     B->>S: signup/finish: public keys, recovery verifier, two envelopes
@@ -57,7 +59,7 @@ sequenceDiagram
 | Item | Readable | Sealed | Local |
 |---|---|---|---|
 | Invite token | As a hash | | |
-| Handle, display name, public keys | Yes | | |
+| Email address, display name, public keys | Yes | | |
 | Identity private key | | In two envelopes | In the browser |
 | PRF output of the passkey, recovery key | | | Yes |
 
@@ -143,17 +145,18 @@ the server cannot invent a log for an ID that a client got from a trusted source
 
 ## Add a member
 
-The person needs an account on the server first. An owner adds the account by handle.
+The person needs an account on the server first. An owner adds the account by its exact email address.
 
 ```mermaid
 sequenceDiagram
     participant A as Owner A
     participant S as Server
     participant B as User B
-    A->>S: GET /v1/users/{handle}
-    S-->>A: B's public keys and fingerprint
+    A->>S: GET /v1/users/{email}
+    S-->>A: B's public keys, display name, address and fingerprint
     Note over A,B: A and B compare the fingerprint by another channel
     A->>S: signed member_add (B, fingerprint, role) + every current key wrapped to B
+    S-->>B: with mail: "you were added to the project" notice
     B->>S: on the next visit: log, wraps, records
     Note over S,B: B verifies the log and every record
 ```
@@ -223,13 +226,44 @@ provider). Encryption cannot take back what B already read.
 
 When all passkeys are lost and the recovery key is not:
 
-1. The browser asks by handle. The server returns a challenge and the recovery envelope; for an unknown handle it
-   returns a decoy of the same shape.
+1. The browser asks by email address. The server returns a challenge and the recovery envelope; for an unknown
+   address it returns a decoy of the same shape.
 2. The browser opens the envelope with the recovery key, signs the challenge with the recovery key's signer, and
    registers a new passkey with its own envelope.
 3. The account is on hold for 72 hours: an older passkey can undo the recovery, and the identity key cannot be replaced.
 
-Recovery by email or by an owner is refused, because it cannot restore the identity key.
+Recovery by email or by an owner is refused, because it cannot restore the identity key. With mail, the account's
+address gets a "recovery key used" notice.
+
+## Email addresses
+
+An address identifies an account and is where the server sends notices. It never logs anyone in and never recovers an
+account ([decision 004](../decisions/004-email-identity.md)).
+
+```mermaid
+sequenceDiagram
+    participant B as Browser
+    participant S as Server
+    participant O as Outbox worker
+    participant M as New mailbox
+    B->>S: POST /v1/me/email/start (new address)
+    S->>S: one commit: outbox entry with the code, event email_code
+    S-->>B: state (MAC, 10 minutes)
+    O->>M: mail with the six-digit code
+    B->>S: POST /v1/me/email (state, code)
+    S->>S: one commit: state used, identifier = lookup key, profile address, event email_change
+```
+
+- The display form keeps the local part as written and lower-cases the domain; the lookup key is all lower case.
+  Lookups and uniqueness use the key.
+- A state works once: a wrong code uses it up. Two codes per minute per account and per address, 10 a day per account
+  and per address, and none for a day for an address after 5 wrong codes.
+- Addresses are ASCII only; an internationalized domain is given as `xn--…`.
+- Without `[mail]`, the account page says that an admin sets the address: `secrets-server admin set-email`.
+- An account from before addresses keeps its handle as identifier until it gets an address. It logs in and uses its
+  projects, but nobody can add it as a member, and the account page asks it for an address.
+- Notices go through the outbox of the account API in the commit of the change: a new device or machine approved, the
+  recovery key used, the account disabled, added to a project.
 
 ## Known gaps
 

@@ -2,6 +2,7 @@ mod admin;
 mod agent;
 mod config;
 mod setup;
+mod smtp;
 mod wiring;
 
 use std::io::Write;
@@ -11,9 +12,11 @@ use crate::admin::Admin;
 use crate::wiring::StartError;
 
 const USAGE: &str = "usage: secrets-server [--config PATH] | agent | --version
-       secrets-server [--config PATH] admin invite [--admin]
+       secrets-server [--config PATH] admin invite EMAIL [--admin]
        secrets-server [--config PATH] admin users [--json]
-       secrets-server [--config PATH] admin disable|enable HANDLE [--dry-run]
+       secrets-server [--config PATH] admin disable|enable EMAIL [--dry-run] [--revoke-machines]
+       secrets-server [--config PATH] admin set-email EMAIL|HANDLE NEW_EMAIL
+       secrets-server [--config PATH] admin mail-test EMAIL
        secrets-server [--config PATH] admin activity [--limit N] [--json]
        secrets-server setup --deployment separate|edge|server --domain NAME [--api-domain NAME] --out DIR [--database URL] [--listen ADDR] [--dry-run]";
 
@@ -129,10 +132,13 @@ mod tests {
         assert_eq!(command(&s(&["--version"])), Ok(Command::Version));
         assert_eq!(command(&s(&["agent"])), Ok(Command::Agent));
         assert_eq!(command(&s(&["--config", "/x.toml"])), Ok(Command::Serve("/x.toml")));
-        assert_eq!(command(&s(&["admin", "invite"])), admin(config::DEFAULT_PATH, Admin::Invite { admin: false }));
+        assert_eq!(
+            command(&s(&["admin", "invite", "jane@example.com"])),
+            admin(config::DEFAULT_PATH, Admin::Invite { email: "jane@example.com", admin: false })
+        );
         assert_eq!(
             command(&s(&["--config", "/x.toml", "admin", "disable", "alice", "--dry-run"])),
-            admin("/x.toml", Admin::Access { handle: "alice", disable: true, dry_run: true, revoke_machines: false })
+            admin("/x.toml", Admin::Access { who: "alice", disable: true, dry_run: true, revoke_machines: false })
         );
         assert_eq!(
             command(&s(&["admin", "users", "--json"])),
@@ -140,6 +146,7 @@ mod tests {
         );
         for bad in [
             &["agent", "--json"][..],
+            &["admin", "invite"],
             &["admin", "invite", "--root"],
             &["admin", "invite", "--admin", "--admin"],
             &["admin"],
@@ -193,13 +200,14 @@ mod tests {
                 assert!(out.to_ascii_lowercase().contains("cache-control: no-store"));
             }
             let task = |a| wiring::start(invite_config.clone(), wiring::Task::Admin(a));
-            let link = task(Admin::Invite { admin: true }).await.unwrap();
-            assert!(link.starts_with("http://localhost:3000/signup?invite="));
+            let link = task(Admin::Invite { email: "root@example.com", admin: true }).await.unwrap();
+            assert!(link.starts_with("http://localhost:3000/signup?invite="), "{link}");
+            assert!(link.contains("\nfor root@example.com: send it over a channel you trust"), "{link}");
             assert_eq!(task(Admin::Users { json: false }).await.unwrap(), "");
             let activity = task(Admin::Activity { limit: 10, json: false }).await.unwrap();
             assert!(activity.contains("\t-\tinvite_create"), "{activity}");
             let missing =
-                task(Admin::Access { handle: "nobody", disable: true, dry_run: false, revoke_machines: false }).await;
+                task(Admin::Access { who: "nobody", disable: true, dry_run: false, revoke_machines: false }).await;
             assert!(matches!(missing, Err(StartError::NoAccount(_))));
             stop.send(()).unwrap();
             assert_eq!(server.await.unwrap().unwrap(), "");

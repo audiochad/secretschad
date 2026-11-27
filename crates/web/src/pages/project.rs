@@ -69,7 +69,7 @@ impl Loaded {
     }
 
     fn person(&self, id: &Id<User>) -> String {
-        self.people.get(id).map_or_else(|| id.to_string(), |h| format!("@{h}"))
+        self.people.get(id).cloned().unwrap_or_else(|| id.to_string())
     }
 
     fn people_of(&self, ids: &[Id<User>]) -> String {
@@ -98,7 +98,11 @@ impl Loaded {
 
 async fn load(login: &mut Login, ctx: Ctx, id: &Id<ProjectKind>, env: Option<Id<Env>>) -> Result<Loaded, Error> {
     let ws = login.open(id).await?;
-    let people: BTreeMap<_, _> = login.api.people(id).await?.into_iter().map(|p| (p.user_id, p.handle)).collect();
+    let label = |p: secrets_api::UserDto| match p.email {
+        Some(email) => (p.user_id, format!("{} ({email})", p.display_name)),
+        None => (p.user_id, p.display_name),
+    };
+    let people: BTreeMap<_, _> = login.api.people(id).await?.into_iter().map(label).collect();
     let pending = login.api.pending_rotations(id).await?;
     let me = *login.user();
     let state = &ws.project.state;
@@ -106,7 +110,7 @@ async fn load(login: &mut Login, ctx: Ctx, id: &Id<ProjectKind>, env: Option<Id<
     let named = if owner && !state.grants().is_empty() { login.api.machines(id).await? } else { Vec::new() };
     let machines = machines(state, &named);
     for r in ws.project.rekeyed.iter().filter(|r| r.user != me) {
-        let who = people.get(&r.user).map_or_else(|| r.user.to_string(), |h| format!("@{h}"));
+        let who = people.get(&r.user).cloned().unwrap_or_else(|| r.user.to_string());
         ctx.notices.update(|n| {
             n.push(format!(
                 "{who} replaced their identity key. Compare the new fingerprint with them over another channel: {}",

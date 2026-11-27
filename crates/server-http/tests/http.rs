@@ -515,7 +515,7 @@ fn envelope(n: u8) -> Value {
 
 async fn signup(w: &World, invite: &str, seed: u8, browser: &SigningKey) -> (Reply, Person) {
     let b64 = secrets_core::encoding::b64_encode;
-    let start = json!({ "invite": invite, "identifier": "jane", "display_name": "Jane Doe" });
+    let start = json!({ "invite": invite, "display_name": "Jane Doe" });
     let r = json_post(w, "/v1/auth/signup/start", &start, None, None).await;
     assert_eq!(r.status, StatusCode::OK, "{}", r.body);
     assert_eq!(r.body["rp_id"], "secrets.example.com");
@@ -537,6 +537,11 @@ async fn signup(w: &World, invite: &str, seed: u8, browser: &SigningKey) -> (Rep
     (json_post(w, "/v1/auth/signup/finish", &finish, Some(browser), None).await, identity)
 }
 
+/// The token of an invite link.
+fn token(made: &secrets_server_app::NewInvite) -> String {
+    made.link.rsplit('=').next().unwrap().to_owned()
+}
+
 fn soft(seed: u8) -> auth_chad_testing::SoftAuthenticator {
     auth_chad_testing::SoftAuthenticator::new(seed, "secrets.example.com", "https://secrets.example.com").unwrap()
 }
@@ -549,26 +554,39 @@ fn recovery_verifier(key: &[u8; 32]) -> String {
 #[tokio::test]
 async fn passkey_accounts_over_http() {
     let w = world().await;
-    let invite = w.app.host_invite(true).await.unwrap();
+    let invite = token(&w.app.host_invite("jane@example.com", true).await.unwrap());
     let r = w.send(Request::get(format!("/v1/auth/invites/{invite}")).body(Body::empty()).unwrap()).await;
     assert_eq!(r.status, StatusCode::NO_CONTENT);
     let browser = SigningKey::from_seed(&[70; 32]);
-    let start = json!({ "invite": invite, "display_name": "Jane Doe" });
+    let start = json!({ "invite": invite, "identifier": "bob@example.com", "display_name": "Jane Doe" });
     let r = json_post(&w, "/v1/auth/signup/start", &start, None, None).await;
-    assert_eq!(r.status, StatusCode::BAD_REQUEST, "a handle is needed");
+    assert_eq!(r.status, StatusCode::FORBIDDEN, "the invite names another address");
     let start = json!({ "invite": invite, "identifier": "Jane Doe", "display_name": "Jane Doe" });
-    assert_eq!(json_post(&w, "/v1/auth/signup/start", &start, None, None).await.status, StatusCode::BAD_REQUEST);
+    assert_eq!(json_post(&w, "/v1/auth/signup/start", &start, None, None).await.status, StatusCode::FORBIDDEN);
+    let old = auth_chad_core::rows::Invite {
+        hash: auth_chad_core::token_hash("old-invite"),
+        tenant: auth_chad_core::Tenant::ROOT,
+        creator: None,
+        identifier: None,
+        data: String::new(),
+        created: auth_chad_core::UnixTime(0),
+        expires: auth_chad_core::UnixTime(u64::MAX),
+    };
+    w.app.store().commit(secrets_server_app::Batch::auth(vec![auth_chad_core::Write::insert(old)])).await.unwrap();
+    let start = json!({ "invite": "old-invite", "display_name": "Jane Doe" });
+    let r = json_post(&w, "/v1/auth/signup/start", &start, None, None).await;
+    assert_eq!(r.status, StatusCode::BAD_REQUEST, "an invite from before addresses stops before the passkey");
     let (r, identity) = signup(&w, &invite, 5, &browser).await;
     assert_eq!(r.status, StatusCode::OK, "{}", r.body);
     let session =
         Client { token: r.body["access_token"].as_str().unwrap().to_owned(), key: SigningKey::from_seed(&[70; 32]) };
     let r = w.call(&session, Method::GET, "/v1/me", None, None).await;
     assert_eq!(
-        (r.status, r.body["display_name"].as_str(), r.body["handle"].as_str()),
-        (StatusCode::OK, Some("Jane Doe"), Some("jane"))
+        (r.status, r.body["display_name"].as_str(), r.body["email"].as_str()),
+        (StatusCode::OK, Some("Jane Doe"), Some("jane@example.com"))
     );
-    assert_eq!(r.body["admin"], true, "the host's invite");
-    let r = w.call(&session, Method::GET, "/v1/users/jane", None, None).await;
+    assert_eq!((&r.body["admin"], &r.body["mail"]), (&json!(true), &json!(true)), "the host's invite");
+    let r = w.call(&session, Method::GET, "/v1/users/JANE%40example.com", None, None).await;
     assert_eq!(r.body["fingerprint"], identity.public().fingerprint().display().as_str());
     let r = w.call(&session, Method::GET, "/v1/auth/recovery", None, None).await;
     assert_eq!(r.body["has_key"], true);
@@ -577,13 +595,22 @@ async fn passkey_accounts_over_http() {
 
     let r = w.call(&session, Method::POST, "/v1/auth/invites", Some(json!({ "data": "admin" })), None).await;
     assert_eq!(r.status, StatusCode::FORBIDDEN, "only the host makes admins");
-    let r = w.call(&w.as_owner, Method::POST, "/v1/auth/invites", Some(json!({})), None).await;
-    assert_eq!(r.status, StatusCode::FORBIDDEN, "only admins invite");
     let r = w.call(&session, Method::POST, "/v1/auth/invites", Some(json!({})), None).await;
-    assert_eq!(r.status, StatusCode::OK);
-    let token = r.body["token"].as_str().unwrap().to_owned();
+    assert_eq!(r.status, StatusCode::FORBIDDEN, "invites come from /v1/invites");
+    let ask = || Some(json!({ "email": "Bob@Example.com" }));
+    let r = w.call(&w.as_owner, Method::POST, "/v1/invites", ask(), None).await;
+    assert_eq!(r.status, StatusCode::FORBIDDEN, "only admins invite");
+    let r = w.call(&session, Method::POST, "/v1/invites", Some(json!({ "email": "bob" })), None).await;
+    assert_eq!((r.status, &r.body["error"]), (StatusCode::BAD_REQUEST, &json!("invalid_request")));
+    let r = w.call(&session, Method::POST, "/v1/invites", ask(), None).await;
+    assert_eq!(
+        (r.status, &r.body["email"], &r.body["mailed"]),
+        (StatusCode::OK, &json!("Bob@example.com"), &json!(true))
+    );
+    let token = r.body["link"].as_str().unwrap().rsplit('=').next().unwrap().to_owned();
     let r = w.call(&session, Method::GET, "/v1/auth/invites", None, None).await;
-    assert_eq!((r.status, &r.body[0]["data"]), (StatusCode::OK, &json!("")));
+    assert_eq!((r.status, &r.body[0]["identifier"]), (StatusCode::OK, &json!("bob@example.com")));
+    assert!(!secrets_server_app::makes_admin(r.body[0]["data"].as_str().unwrap()));
     assert!(!r.body.to_string().contains(&token), "the list does not show the link");
     let path = format!("/v1/auth/invites/{}", r.body[0]["id"].as_str().unwrap());
     assert_eq!(w.call(&w.as_owner, Method::DELETE, &path, None, None).await.status, StatusCode::FORBIDDEN);
@@ -591,7 +618,7 @@ async fn passkey_accounts_over_http() {
     let open = || Request::get(format!("/v1/auth/invites/{token}")).body(Body::empty()).unwrap();
     assert_eq!(w.send(open()).await.status, StatusCode::NOT_FOUND);
 
-    let user = w.app.user_by_handle("jane").await.unwrap().0;
+    let user = w.app.find_account("jane@example.com").await.unwrap();
     let r = json_post(&w, "/v1/auth/login/start", &json!({}), None, None).await;
     let challenge = secrets_core::encoding::b64_decode(r.body["challenge"].as_str().unwrap()).unwrap();
     let got = soft(5).get(&challenge, 1);
@@ -600,7 +627,7 @@ async fn passkey_accounts_over_http() {
         "ceremony": r.body["ceremony"],
         "credential": {
             "id": b64(&soft(5).credential_id),
-            "user_handle": b64(user.id.as_bytes()),
+            "user_handle": b64(&user.0),
             "client_data_json": b64(&got.client_data_json),
             "authenticator_data": b64(&got.authenticator_data),
             "signature": b64(&got.signature),
@@ -623,15 +650,15 @@ async fn passkey_accounts_over_http() {
 #[tokio::test]
 async fn recovery_with_the_recovery_key() {
     let w = world().await;
-    let invite = w.app.host_invite(false).await.unwrap();
+    let invite = token(&w.app.host_invite("jane@example.com", false).await.unwrap());
     let browser = SigningKey::from_seed(&[71; 32]);
     let (r, _) = signup(&w, &invite, 6, &browser).await;
     assert_eq!(r.status, StatusCode::OK);
     let start = |name: &str| json!({ "identifier": name, "display_name": "Jane" });
-    let r = json_post(&w, "/v1/auth/recovery/key/start", &start("jane"), None, None).await;
+    let r = json_post(&w, "/v1/auth/recovery/key/start", &start("Jane@example.com"), None, None).await;
     assert_eq!((r.status, &r.body["envelope"]), (StatusCode::OK, &envelope(2)), "the recovery envelope");
-    let nobody = json_post(&w, "/v1/auth/recovery/key/start", &start("nobody"), None, None).await;
-    let again = json_post(&w, "/v1/auth/recovery/key/start", &start("nobody"), None, None).await;
+    let nobody = json_post(&w, "/v1/auth/recovery/key/start", &start("nobody@example.com"), None, None).await;
+    let again = json_post(&w, "/v1/auth/recovery/key/start", &start("nobody@example.com"), None, None).await;
     assert_eq!(nobody.status, StatusCode::OK);
     assert_eq!(nobody.body["envelope"], again.body["envelope"], "a decoy, the same each time");
     assert_ne!(nobody.body["envelope"], envelope(2));

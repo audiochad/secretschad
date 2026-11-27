@@ -253,6 +253,10 @@ impl ProjectStore for MemStore {
             profile.fpr = *fpr;
             next.envelopes.retain(|_, (owner, _)| owner != user);
         }
+        if let Some((user, email)) = batch.new_email {
+            let profile = next.profiles.get_mut(user).ok_or(StoreError::Conflict(Conflict::State))?;
+            profile.email = Some(email.into());
+        }
         if let Some((device, user, sealed)) = batch.device_envelope {
             next.envelopes.insert(*device, (*user, *sealed));
         }

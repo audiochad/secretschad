@@ -64,7 +64,8 @@ CREATE TABLE profiles (
     owner BYTEA PRIMARY KEY,
     display_name TEXT NOT NULL,
     fpr BYTEA NOT NULL,
-    admin BOOLEAN NOT NULL
+    admin BOOLEAN NOT NULL,
+    email TEXT
 );
 
 CREATE TABLE device_envelopes (

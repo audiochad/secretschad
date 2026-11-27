@@ -64,7 +64,8 @@ CREATE TABLE profiles (
     owner BLOB PRIMARY KEY,
     display_name TEXT NOT NULL,
     fpr BLOB NOT NULL,
-    admin INTEGER NOT NULL
+    admin INTEGER NOT NULL,
+    email TEXT
 ) STRICT, WITHOUT ROWID;
 
 CREATE TABLE device_envelopes (

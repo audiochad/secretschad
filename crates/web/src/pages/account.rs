@@ -4,11 +4,11 @@ use secrets_api::DeviceDto;
 use secrets_api::auth::{Event, Invite, Passkey, RecoveryStatus, Session};
 use secrets_client::accounts::NewIdentity;
 
-use crate::browser::{local_time, location};
+use crate::browser::local_time;
 use crate::ctx::Ctx;
 use crate::login::Login;
 use crate::pages::entry::SaveKey;
-use crate::ui::{Act, Confirm, Copyable};
+use crate::ui::{Act, Confirm, Copyable, Field};
 
 #[component]
 pub fn Account() -> impl IntoView {
@@ -18,16 +18,19 @@ pub fn Account() -> impl IntoView {
             <div class="head">
                 <div>
                     <p class="eyebrow">"Account"</p>
-                    <h1>"@" <span id="handle">{move || ctx.who.get().map(|w| w.handle)}</span></h1>
+                    <h1 id="name">{move || ctx.who.get().map(|w| w.name)}</h1>
                 </div>
                 <Act id="logout" class="plain" label="Log out" on=move || ctx.log_out() />
             </div>
             <dl class="facts">
+                <dt>"Email address"</dt>
+                <dd id="email">{move || ctx.who.get().and_then(|w| w.email).unwrap_or_else(|| "none yet".into())}</dd>
                 <dt>"Identity fingerprint"</dt>
                 <dd><code id="fingerprint">{move || ctx.who.get().map(|w| w.fingerprint)}</code></dd>
             </dl>
             <p class="soft">"Members of your projects compare this fingerprint with you over another channel."</p>
         </section>
+        <EmailCard />
         <Passkeys />
         <RecoveryCard />
         <Sessions />
@@ -35,6 +38,77 @@ pub fn Account() -> impl IntoView {
         <Invites />
         <Activity />
         <ReplaceKey />
+    }
+}
+
+#[component]
+fn EmailCard() -> impl IntoView {
+    let ctx = expect_context::<Ctx>();
+    let mail = RwSignal::new(false);
+    let (email, code) = (RwSignal::new(String::new()), RwSignal::new(String::new()));
+    let state = RwSignal::new(None::<(String, u64)>);
+    ctx.run(
+        async |l: &mut Login| Ok(l.api.me().await?.mail),
+        move |on| {
+            mail.try_set(on);
+        },
+    );
+    let missing = move || ctx.who.get().is_some_and(|w| w.email.is_none());
+    let send = move || {
+        ctx.run(
+            async move |l: &mut Login| l.api.email_start(&email.get_untracked()).await,
+            move |started| {
+                code.set(String::new());
+                state.set(Some((started.state, started.minutes)));
+            },
+        );
+    };
+    let confirm = move || {
+        let Some((s, _)) = state.get_untracked() else { return };
+        ctx.run(
+            async move |l: &mut Login| l.api.email_finish(&s, &code.get_untracked()).await,
+            move |()| {
+                state.set(None);
+                email.set(String::new());
+                code.set(String::new());
+                ctx.refresh_who();
+            },
+        );
+    };
+    let wrong = move || {
+        state.set(None);
+        code.set(String::new());
+    };
+    view! {
+        <section class="card wide" id="email-card">
+            <p class="eyebrow">"Email address"</p>
+            <h2>{move || if missing() { "Add your email address." } else { "Change your email address." }}</h2>
+            <Show when=missing>
+                <p class="soft" id="email-missing">"Your account has no email address yet. Owners add people to projects by their exact address, so others cannot add you until you have one."</p>
+            </Show>
+            <p class="soft">"Your address is how owners add you to projects, and where this server sends security notices. It never logs you in and never recovers your account. Members of your projects see it."</p>
+            <Show
+                when=move || mail.get()
+                fallback=|| view! {
+                    <p class="soft" id="email-admin">"This server sends no mail, so it cannot check a new address. Ask an admin of this server to set it: "<code>"secrets-server admin set-email"</code>"."</p>
+                }
+            >
+                <Show
+                    when=move || state.get().is_some()
+                    fallback=move || view! {
+                        <Field label="New email address" id="new-email" value=email hint="you@example.com" />
+                        <Act id="send-code" label="Send a code" on=send />
+                    }
+                >
+                    <p class="soft">"We sent a code to " {move || email.get()} ". It works once, for " {move || state.get().map(|(_, m)| m)} " minutes. A wrong code needs a new one."</p>
+                    <Field label="Code" id="email-code" value=code hint="123456" />
+                    <div class="actions">
+                        <Act id="confirm-email" label="Use this address" on=confirm />
+                        <button type="button" class="plain" on:click=move |_| wrong()>"Send a new code"</button>
+                    </div>
+                </Show>
+            </Show>
+        </section>
     }
 }
 
@@ -284,7 +358,8 @@ fn Invites() -> impl IntoView {
     let ctx = expect_context::<Ctx>();
     let admin = RwSignal::new(false);
     let list = RwSignal::new(Vec::<Invite>::new());
-    let link = RwSignal::new(None::<String>);
+    let link = RwSignal::new(None::<(String, bool)>);
+    let email = RwSignal::new(String::new());
     let load = move || {
         ctx.run(
             async |l: &mut Login| {
@@ -300,10 +375,10 @@ fn Invites() -> impl IntoView {
     load();
     let create = move || {
         ctx.run(
-            async |l: &mut Login| l.api.create_invite().await,
+            async move |l: &mut Login| l.api.create_invite(&email.get_untracked()).await,
             move |invite| {
-                let origin = location().map_or_default(|(origin, _, _)| origin);
-                link.set(Some(format!("{origin}/signup?invite={}", invite.token)));
+                email.set(String::new());
+                link.set(Some((invite.link, invite.mailed)));
                 load();
             },
         );
@@ -317,18 +392,20 @@ fn Invites() -> impl IntoView {
             <section class="card wide" id="invites-card">
                 <p class="eyebrow">"Server invites"</p>
                 <h2>"Invite people to this server"</h2>
-                <p class="soft">"An invite link creates one account on this server. It works once, for 7 days, and gives no access to your projects. Send it to one person, over a channel you trust."</p>
-                <Act id="invite" label="Create an invite link" on=create />
-                {move || link.get().map(|text| view! {
+                <p class="soft">"An invite creates one account, with the email address that you enter: you vouch for it. It works once, for 7 days, and gives no access to your projects. If this server sends mail, it mails the link to that address."</p>
+                <Field label="Email address" id="invite-email" value=email hint="jane@example.com" />
+                <Act id="invite" label="Create an invite" on=create />
+                {move || link.get().map(|(text, mailed)| view! {
                     <p id="invite-link"><Copyable text /></p>
-                    <p class="soft">"This page shows the link once."</p>
+                    <p class="soft" id="invite-sent">
+                        {if mailed { "The server mailed this link. This page shows it once." } else { "This server sends no mail: send the link to that person, over a channel you trust. This page shows it once." }}
+                    </p>
                 })}
                 <ul class="rows" id="invites">
                     <For each=move || list.get() key=|i| i.id.clone() let:i>
                         <li>
-                            <span>"Open until " {local_time(i.expires.0)}</span>
-                            <code>{i.id.chars().take(12).collect::<String>()}</code>
-                            {(i.data == "admin").then(|| view! { <span class="badge">"admin"</span> })}
+                            <span>{i.identifier.clone().unwrap_or_default()} " · open until " {local_time(i.expires.0)}</span>
+                            {invite_is_admin(&i.data).then(|| view! { <span class="badge">"admin"</span> })}
                             {
                                 let id = i.id;
                                 view! { <Confirm class="small plain" label="Cancel invite" sure="Really cancel?" on=move || cancel(id.clone()) /> }
@@ -339,6 +416,14 @@ fn Invites() -> impl IntoView {
             </section>
         </Show>
     }
+}
+
+/// Does this server invite give the admin flag? Only the host makes such an invite.
+fn invite_is_admin(data: &str) -> bool {
+    serde_json::from_str::<serde_json::Value>(data)
+        .ok()
+        .and_then(|v| v.get("admin").and_then(serde_json::Value::as_bool))
+        .unwrap_or(false)
 }
 
 fn describe(e: &Event) -> String {
@@ -359,6 +444,9 @@ fn describe(e: &Event) -> String {
         "device_revoke" => "Device revoked",
         "invite_create" => "Invite created",
         "invite_cancel" => "Invite cancelled",
+        "email_code" => "Code sent to a new email address",
+        "email_change" => "Email address changed",
+        "email_set" => "Email address set by an admin",
         other => other,
     };
     text.into()

@@ -1,0 +1,8 @@
+Your account on {{host}} was disabled
+---
+Your account was disabled
+---
+An admin of {{host}} disabled your {{product}} account. You cannot log in, and your sessions and devices ended. Your projects stay as they are.
+---
+---
+Ask the admin of {{host}}.

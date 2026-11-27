@@ -198,7 +198,7 @@ fn next_steps(o: &Options<'_>, out: &str, api: &str) -> String {
         Deployment::Separate | Deployment::Edge => String::new(),
     };
     format!(
-        "Wrote {out}. Next:\n\n1. Add the generic web bundle of the release:\n  tar -xzf secrets-web.tar.gz -C {out}/web\n\n2. Install and start the server:\n  {user}\n  sudo install -m 0755 secrets-server {BINARY_PATH}\n{bundle}  sudo install -d -m 0755 /etc/secrets\n  sudo install -m 0644 {out}/server.toml {CONFIG_PATH}\n  sudo install -m 0644 {out}/secrets-server.service /etc/systemd/system/secrets-server.service\n  sudo systemctl daemon-reload\n  sudo systemctl enable --now secrets-server\n\n3. {front}\n4. Create the first account, then open the printed link:\n  sudo -u secrets {BINARY_PATH} --config {CONFIG_PATH} admin invite --admin\n"
+        "Wrote {out}. Next:\n\n1. Add the generic web bundle of the release:\n  tar -xzf secrets-web.tar.gz -C {out}/web\n\n2. Install and start the server:\n  {user}\n  sudo install -m 0755 secrets-server {BINARY_PATH}\n{bundle}  sudo install -d -m 0755 /etc/secrets\n  sudo install -m 0644 {out}/server.toml {CONFIG_PATH}\n  sudo install -m 0644 {out}/secrets-server.service /etc/systemd/system/secrets-server.service\n  sudo systemctl daemon-reload\n  sudo systemctl enable --now secrets-server\n\n3. {front}\n4. Create the first account with your email address, then open the printed link:\n  sudo -u secrets {BINARY_PATH} --config {CONFIG_PATH} admin invite you@example.com --admin\n"
     )
 }
 
@@ -356,7 +356,7 @@ mod tests {
         let next = setup(&options(Deployment::Edge, None), OUT).unwrap().next;
         assert!(next.contains("tar -xzf secrets-web.tar.gz -C /tmp/out/web"));
         assert!(next.contains("cd /tmp/out/worker && npx wrangler deploy"));
-        assert!(next.contains("admin invite --admin"));
+        assert!(next.contains("admin invite you@example.com --admin"));
         let next = setup(&options(Deployment::Server, None), OUT).unwrap().next;
         assert!(next.contains("/tmp/out/Caddyfile"));
         let next = setup(&options(Deployment::Separate, Some("secrets-api.example.com")), OUT).unwrap().next;

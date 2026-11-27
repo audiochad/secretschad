@@ -41,12 +41,13 @@ erDiagram
 
 | Table | One row is | Notes |
 |---|---|---|
-| `profiles` | What this application knows about a user | Display name, identity fingerprint, admin flag |
+| `profiles` | What this application knows about a user | Display name, identity fingerprint, admin flag, email address as written (`email`, null for an account from before addresses; schema version 101) |
 | `device_envelopes` | A user's identity key sealed to one user device | 112 bytes; deleted when the device is revoked |
 | `audit` | An audit event | Time, actor, device, IP address, action, project, environment, secret, number. No names or values |
-| `auth_*` | Accounts, passkeys, sessions, tokens, devices, invites, events | auth-chad's tables; see auth-chad's [data page](https://github.com/audiochad/auth-chad/blob/main/docs/wiki/data.md) |
+| `auth_*` | Accounts, passkeys, sessions, tokens, devices, invites, events, the outbox of mails | auth-chad's tables. `auth_users.identifier` is the lookup key of the account's address (an old handle until the account has one); `auth_invites.identifier` the invited address; see auth-chad's [data page](https://github.com/audiochad/auth-chad/blob/main/docs/wiki/data.md) |
 
 The SQLite schema is in `crates/store-sqlite/src/schema.sql`. PostgreSQL has the same tables in the `secrets` schema.
+A database of schema version 100 gets the `profiles.email` column at the first start of version 101; its rows stay.
 
 ## Signed objects
 
@@ -97,7 +98,7 @@ client that opens the value learns it. A `string` record has the same form as ev
 | `Caller` | auth-chad's `Authenticated` proof and the client address | `secrets-server-http`, per request |
 | `Actor` | The principal, its device and its address, for the audit log | `App`, from a `Caller` |
 | `Commit` | One project's change: entries, wraps, records, access changes, rotations, audit rows | A use case in `App` |
-| `Batch` | One transaction: project commits, auth-chad writes, a profile, device envelopes, rotation marks | A use case, or an auth-chad hook |
+| `Batch` | One transaction: project commits, auth-chad writes (outbox mails among them), a profile, a new address, device envelopes, rotation marks | A use case, or an auth-chad hook |
 | `Wrap` | An environment key sealed to one principal | Clients; checked by `policy` |
 | `Profile` | Display name, fingerprint, admin flag | Signup |
 | `AuditEvent` | One audit row | `App` |

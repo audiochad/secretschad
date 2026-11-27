@@ -1,6 +1,6 @@
 use secrets_core::ports::UnixTime;
 use secrets_core::time::rfc3339;
-use secrets_server_app::{AccessPlan, Activity, MachinePlan, UserSummary};
+use secrets_server_app::{AccessPlan, Activity, EmailChange, MachinePlan, NewInvite, UserSummary};
 use serde_json::{Value, json};
 
 pub const DEFAULT_LIMIT: u32 = 50;
@@ -8,17 +8,46 @@ pub const MAX_LIMIT: u32 = 1000;
 
 #[derive(Debug, PartialEq, Eq)]
 pub enum Admin<'a> {
-    Invite { admin: bool },
-    Users { json: bool },
-    Access { handle: &'a str, disable: bool, dry_run: bool, revoke_machines: bool },
-    Activity { limit: u32, json: bool },
+    Invite {
+        email: &'a str,
+        admin: bool,
+    },
+    Users {
+        json: bool,
+    },
+    /// `who` is the address of the account, or its old handle while it has none.
+    Access {
+        who: &'a str,
+        disable: bool,
+        dry_run: bool,
+        revoke_machines: bool,
+    },
+    Activity {
+        limit: u32,
+        json: bool,
+    },
+    SetEmail {
+        who: &'a str,
+        email: &'a str,
+    },
+    MailTest {
+        email: &'a str,
+    },
+}
+
+fn word(w: &str) -> bool {
+    !w.is_empty() && !w.starts_with('-')
 }
 
 /// The words after `admin`.
 pub fn parse<'a>(words: &[&'a str]) -> Option<Admin<'a>> {
     match words {
-        ["invite"] => Some(Admin::Invite { admin: false }),
-        ["invite", "--admin"] => Some(Admin::Invite { admin: true }),
+        ["invite", email] if word(email) => Some(Admin::Invite { email, admin: false }),
+        ["invite", email, "--admin"] | ["invite", "--admin", email] if word(email) => {
+            Some(Admin::Invite { email, admin: true })
+        }
+        ["set-email", who, email] if word(who) && word(email) => Some(Admin::SetEmail { who, email }),
+        ["mail-test", email] if word(email) => Some(Admin::MailTest { email }),
         ["users"] => Some(Admin::Users { json: false }),
         ["users", "--json"] => Some(Admin::Users { json: true }),
         [verb @ ("disable" | "enable"), rest @ ..] => access(*verb == "disable", rest),
@@ -28,17 +57,17 @@ pub fn parse<'a>(words: &[&'a str]) -> Option<Admin<'a>> {
 }
 
 fn access<'a>(disable: bool, words: &[&'a str]) -> Option<Admin<'a>> {
-    let (mut handle, mut dry_run, mut revoke_machines) = (None, false, false);
+    let (mut who, mut dry_run, mut revoke_machines) = (None, false, false);
     for word in words {
         match *word {
             "--dry-run" if !dry_run => dry_run = true,
             "--revoke-machines" if disable && !revoke_machines => revoke_machines = true,
-            w if handle.is_none() && !w.starts_with('-') => handle = Some(w.strip_prefix('@').unwrap_or(w)),
+            w if who.is_none() && !w.starts_with('-') => who = Some(w.strip_prefix('@').unwrap_or(w)),
             _ => return None,
         }
     }
-    let handle = handle.filter(|h| !h.is_empty())?;
-    Some(Admin::Access { handle, disable, dry_run, revoke_machines })
+    let who = who.filter(|h| !h.is_empty())?;
+    Some(Admin::Access { who, disable, dry_run, revoke_machines })
 }
 
 fn activity_args<'a>(mut words: &[&str]) -> Option<Admin<'a>> {
@@ -78,6 +107,7 @@ pub fn users(users: &[UserSummary], as_json: bool) -> String {
             .iter()
             .map(|u| {
                 json!({
+                    "email": u.email,
                     "handle": u.handle,
                     "display_name": u.display_name,
                     "created": time(u.created),
@@ -93,8 +123,8 @@ pub fn users(users: &[UserSummary], as_json: bool) -> String {
     }
     lines(users.iter().map(|u| {
         format!(
-            "@{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}",
-            u.handle,
+            "{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}",
+            name(u),
             u.display_name,
             time(u.created),
             u.last_seen.map_or_else(|| "-".into(), time),
@@ -106,18 +136,43 @@ pub fn users(users: &[UserSummary], as_json: bool) -> String {
     }))
 }
 
+/// The address of an account, or `@handle (no email)` for an account from before addresses.
+fn name(u: &UserSummary) -> String {
+    match (&u.email, &u.handle) {
+        (Some(email), _) => email.clone(),
+        (None, Some(handle)) => format!("@{handle} (no email)"),
+        (None, None) => "-".into(),
+    }
+}
+
+pub fn invite(made: &NewInvite) -> String {
+    let sent = if made.mailed {
+        format!("mailed to {}", made.address)
+    } else {
+        format!("for {}: send it over a channel you trust ([mail] is off)", made.address)
+    };
+    format!("{}\n{sent}, works once until {}\n", made.link, time(made.expires))
+}
+
+pub fn email_change(change: &EmailChange) -> String {
+    match &change.before {
+        Some(before) => format!("{before} is now {}\n", change.after),
+        None => format!("the account now has the address {}\n", change.after),
+    }
+}
+
 pub fn activity(rows: &[Activity], as_json: bool, ips: bool) -> String {
     let ip = |a: &Activity| a.ip.clone().filter(|_| ips);
     if as_json {
         let rows: Vec<Value> = rows
             .iter()
-            .map(|a| json!({ "time": time(a.time), "handle": a.handle, "action": a.action, "ip": ip(a) }))
+            .map(|a| json!({ "time": time(a.time), "who": a.who, "action": a.action, "ip": ip(a) }))
             .collect();
         return json_lines(&Value::Array(rows));
     }
     lines(rows.iter().map(|a| {
-        let handle = a.handle.as_ref().map_or_else(|| "-".into(), |h| format!("@{h}"));
-        let mut row = format!("{}\t{handle}\t{}", time(a.time), a.action);
+        let who = a.who.as_deref().unwrap_or("-");
+        let mut row = format!("{}\t{who}\t{}", time(a.time), a.action);
         if ips {
             row.push('\t');
             row.push_str(ip(a).as_deref().unwrap_or("-"));
@@ -134,16 +189,16 @@ fn machine(m: &MachinePlan) -> String {
 }
 
 pub fn plan(plan: &AccessPlan, dry_run: bool) -> String {
-    let handle = &plan.handle;
+    let who = &plan.name;
     let verb = if plan.disable { "disable" } else { "enable" };
     if !plan.changed {
-        return format!("@{handle} is {verb}d already: nothing to do\n");
+        return format!("{who} is {verb}d already: nothing to do\n");
     }
-    let mut lines = vec![format!("{verb} @{handle}")];
+    let mut lines = vec![format!("{verb} {who}")];
     if plan.disable {
-        lines.push(format!("end every session and token of @{handle}"));
+        lines.push(format!("end every session and token of {who}"));
         lines.push(format!("revoke {} user devices", plan.devices));
-        lines.push(format!("delete {} open server invites of @{handle}", plan.invites));
+        lines.push(format!("delete {} open server invites of {who}", plan.invites));
         if plan.revoke_machines {
             lines.extend(plan.machines.iter().map(machine));
         }
@@ -151,19 +206,19 @@ pub fn plan(plan: &AccessPlan, dry_run: bool) -> String {
         if !plan.revoke_machines && !plan.machines.is_empty() {
             let names: Vec<&str> = plan.machines.iter().map(|m| m.name.as_str()).collect();
             lines.push(format!(
-                "{} machines that @{handle} approved stay active ({}): --revoke-machines revokes them",
+                "{} machines that {who} approved stay active ({}): --revoke-machines revokes them",
                 names.len(),
                 names.join(", ")
             ));
         }
         if plan.member_of > 0 {
             lines.push(format!(
-                "@{handle} stays a member of {} projects: an owner should remove them as a member, so that later rotations do not seal keys to their identity",
+                "{who} stays a member of {} projects: an owner should remove them as a member, so that later rotations do not seal keys to their identity",
                 plan.member_of
             ));
         }
     } else {
-        lines.push(format!("@{handle} can log in again with a passkey; revoked devices stay revoked"));
+        lines.push(format!("{who} can log in again with a passkey; revoked devices stay revoked"));
     }
     lines.push((if dry_run { "dry run: nothing changed" } else { "done" }).into());
     lines.into_iter().map(|l| l + "\n").collect()
@@ -176,24 +231,35 @@ mod tests {
 
     #[test]
     fn parses_the_admin_commands() {
-        assert_eq!(parse(&["invite", "--admin"]), Some(Admin::Invite { admin: true }));
+        let jane = "jane@example.com";
+        assert_eq!(parse(&["invite", jane, "--admin"]), Some(Admin::Invite { email: jane, admin: true }));
+        assert_eq!(parse(&["invite", "--admin", jane]), Some(Admin::Invite { email: jane, admin: true }));
+        assert_eq!(parse(&["invite", jane]), Some(Admin::Invite { email: jane, admin: false }));
+        assert_eq!(parse(&["set-email", "alice", jane]), Some(Admin::SetEmail { who: "alice", email: jane }));
+        assert_eq!(parse(&["mail-test", jane]), Some(Admin::MailTest { email: jane }));
         assert_eq!(parse(&["users", "--json"]), Some(Admin::Users { json: true }));
         assert_eq!(
             parse(&["disable", "@alice"]),
-            Some(Admin::Access { handle: "alice", disable: true, dry_run: false, revoke_machines: false })
+            Some(Admin::Access { who: "alice", disable: true, dry_run: false, revoke_machines: false })
         );
         assert_eq!(
             parse(&["enable", "--dry-run", "alice"]),
-            Some(Admin::Access { handle: "alice", disable: false, dry_run: true, revoke_machines: false })
+            Some(Admin::Access { who: "alice", disable: false, dry_run: true, revoke_machines: false })
         );
         assert_eq!(
             parse(&["disable", "--revoke-machines", "alice", "--dry-run"]),
-            Some(Admin::Access { handle: "alice", disable: true, dry_run: true, revoke_machines: true })
+            Some(Admin::Access { who: "alice", disable: true, dry_run: true, revoke_machines: true })
         );
         assert_eq!(parse(&["activity"]), Some(Admin::Activity { limit: DEFAULT_LIMIT, json: false }));
         assert_eq!(parse(&["activity", "--json", "--limit", "5"]), Some(Admin::Activity { limit: 5, json: true }));
         for bad in [
             &["users", "--all"][..],
+            &["invite"],
+            &["invite", "--admin"],
+            &["invite", "a@example.com", "--admin", "--admin"],
+            &["set-email", "alice"],
+            &["mail-test"],
+            &["mail-test", "--x"],
             &["disable"],
             &["disable", "--dry-run"],
             &["disable", "a", "b"],
@@ -212,7 +278,8 @@ mod tests {
 
     fn summary() -> UserSummary {
         UserSummary {
-            handle: "alice".into(),
+            email: Some("alice@example.com".into()),
+            handle: None,
             display_name: "Alice".into(),
             created: UnixTime(0),
             last_seen: None,
@@ -225,7 +292,12 @@ mod tests {
 
     #[test]
     fn formats_users() {
-        assert_eq!(users(&[summary()], false), "@alice\tAlice\t1970-01-01T00:00:00Z\t-\tadmin\tenabled\t2\t1\n");
+        assert_eq!(
+            users(&[summary()], false),
+            "alice@example.com\tAlice\t1970-01-01T00:00:00Z\t-\tadmin\tenabled\t2\t1\n"
+        );
+        let old = UserSummary { email: None, handle: Some("bob".into()), ..summary() };
+        assert!(users(&[old], false).starts_with("@bob (no email)\tAlice\t"));
         let parsed: Value = serde_json::from_str(&users(&[summary()], true)).unwrap();
         assert_eq!(parsed[0]["last_seen"], Value::Null);
         assert_eq!(parsed[0]["projects"], 2);
@@ -235,17 +307,17 @@ mod tests {
     fn activity_shows_addresses_only_when_kept() {
         let row = Activity {
             time: UnixTime(60),
-            handle: Some("alice".into()),
+            who: Some("alice@example.com".into()),
             action: "login".into(),
             ip: Some("192.0.2.1".into()),
         };
         assert_eq!(
             activity(std::slice::from_ref(&row), false, true),
-            "1970-01-01T00:01:00Z\t@alice\tlogin\t192.0.2.1\n"
+            "1970-01-01T00:01:00Z\talice@example.com\tlogin\t192.0.2.1\n"
         );
         assert!(!activity(std::slice::from_ref(&row), false, false).contains("192.0.2.1"));
         assert!(!activity(std::slice::from_ref(&row), true, false).contains("192.0.2.1"));
-        let host = Activity { handle: None, ip: None, action: "invite_create".into(), ..row };
+        let host = Activity { who: None, ip: None, action: "invite_create".into(), ..row };
         assert_eq!(activity(&[host], false, true), "1970-01-01T00:01:00Z\t-\tinvite_create\t-\n");
     }
 
@@ -259,7 +331,7 @@ mod tests {
             }],
         };
         let p = AccessPlan {
-            handle: "alice".into(),
+            name: "alice@example.com".into(),
             disable: true,
             changed: true,
             devices: 2,
@@ -273,16 +345,39 @@ mod tests {
         let dry = plan(&p, true);
         assert!(dry.contains("revoke 2 user devices") && dry.contains("3 environments in 1 projects"), "{dry}");
         assert!(dry.contains("delete 1 open server invites"));
-        assert!(dry.contains("1 machines that @alice approved stay active (ci): --revoke-machines revokes them"));
-        assert!(dry.contains("@alice stays a member of 1 projects: an owner should remove them as a member"));
+        assert!(
+            dry.contains("1 machines that alice@example.com approved stay active (ci): --revoke-machines revokes them")
+        );
+        assert!(
+            dry.contains("alice@example.com stays a member of 1 projects: an owner should remove them as a member")
+        );
         assert!(!dry.contains("revoke machine"));
         assert!(dry.ends_with("dry run: nothing changed\n"));
         let revoking = plan(&AccessPlan { revoke_machines: true, ..p.clone() }, true);
         assert!(revoking.contains("revoke machine ci (project shop: prod)\n") && !revoking.contains("stay active"));
         assert_eq!(
             plan(&AccessPlan { changed: false, ..p.clone() }, false),
-            "@alice is disabled already: nothing to do\n"
+            "alice@example.com is disabled already: nothing to do\n"
         );
         assert!(plan(&AccessPlan { disable: false, ..p }, false).contains("revoked devices stay revoked"));
+    }
+
+    #[test]
+    fn formats_invites_and_changes() {
+        let made = NewInvite {
+            address: "jane@example.com".into(),
+            link: "https://secrets.example.com/signup?invite=t".into(),
+            expires: UnixTime(0),
+            mailed: false,
+        };
+        assert_eq!(
+            invite(&made),
+            "https://secrets.example.com/signup?invite=t\nfor jane@example.com: send it over a channel you trust ([mail] is off), works once until 1970-01-01T00:00:00Z\n"
+        );
+        assert!(invite(&NewInvite { mailed: true, ..made }).contains("\nmailed to jane@example.com, works once"));
+        let change = EmailChange { before: None, after: "jane@example.com".into() };
+        assert_eq!(email_change(&change), "the account now has the address jane@example.com\n");
+        let again = EmailChange { before: Some("jane@example.com".into()), after: "j@example.com".into() };
+        assert_eq!(email_change(&again), "jane@example.com is now j@example.com\n");
     }
 }
