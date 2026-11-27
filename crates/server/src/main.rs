@@ -7,7 +7,7 @@ use std::process::ExitCode;
 
 use crate::wiring::StartError;
 
-const USAGE: &str = "usage: secrets-server [--config PATH] [admin invite [--admin]] | --version\n       secrets-server setup --deployment separate|edge|server --domain NAME [--api-domain NAME] --out DIR [--database URL] [--listen ADDR]";
+const USAGE: &str = "usage: secrets-server [--config PATH] [admin invite [--admin]] | --version\n       secrets-server setup --deployment separate|edge|server --domain NAME [--api-domain NAME] --out DIR [--database URL] [--listen ADDR] [--dry-run]";
 
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
@@ -58,9 +58,7 @@ fn run(args: &[String]) -> Result<(), String> {
         Command::Serve(path) => (path, None),
         Command::Invite { path, admin } => (path, Some(admin)),
         Command::Setup(args) => {
-            let plan = secrets_deploy::setup(&args.options, args.out).map_err(|e| e.to_string())?;
-            setup::write(&setup::StdDisk, std::path::Path::new(args.out), &plan.files)?;
-            write!(std::io::stdout(), "{}", plan.next).ok();
+            write!(std::io::stdout(), "{}", setup::run(&setup::StdDisk, &args)?).ok();
             return Ok(());
         }
     };
