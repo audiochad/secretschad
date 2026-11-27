@@ -5,8 +5,10 @@ use std::time::Duration;
 
 use secrets_api::{AuditEventDto, EnvRefDto};
 use secrets_client::plan::Trigger;
+use secrets_client::ports::Rng;
 use secrets_client::{Api, DeviceCredential, DeviceParams, Identity, Machine, Pins, Poll, Secret, Session, Workspace};
 use secrets_core::fingerprint::Fingerprint;
+use secrets_core::generate::{Kind, Options};
 use secrets_core::id::{Device, Env, Id, Project as ProjectKind, User};
 use secrets_core::log::{Access, EnvStatus, Role};
 use secrets_core::ports::UnixTime;
@@ -17,7 +19,7 @@ use zeroize::Zeroizing;
 use crate::adapters::{Net, OsEntropy, SystemBrowser, SystemClock, SystemGh};
 use crate::agent;
 use crate::args::{
-    AccessArg, Cli, Command, DeviceCommand, EnvCommand, Kind, MachineCommand, ProjectCommand, RoleArg, Select,
+    AccessArg, Cli, Command, DeviceCommand, EnvCommand, MachineCommand, ProjectCommand, RoleArg, Select,
 };
 use crate::doctor;
 use crate::dotenv;
@@ -576,44 +578,37 @@ async fn approve<F: Fn(&str) -> Option<String>>(ctx: &Ctx<'_, F>, code: &str) ->
     print(&format!("{web}/device?user_code={code}\n"))
 }
 
-fn random_value(kind: Kind, length: u16) -> Result<Zeroizing<String>> {
-    let alphabet: &[u8] = match kind {
-        Kind::Alnum => b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789",
-        Kind::Hex => b"0123456789abcdef",
-        Kind::Base64url => b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_",
-    };
-    let limit = 256 - 256 % alphabet.len();
-    let mut out = Zeroizing::new(String::with_capacity(length.into()));
-    while out.len() < usize::from(length) {
-        let mut bytes = Zeroizing::new([0u8; 64]);
-        getrandom::fill(bytes.as_mut()).map_err(|_| Failure::new(1, "no randomness"))?;
-        for b in bytes.iter().map(|b| usize::from(*b)).filter(|b| *b < limit) {
-            if out.len() < usize::from(length) {
-                out.extend(alphabet.get(b % alphabet.len()).map(|c| char::from(*c)));
-            }
-        }
-    }
-    Ok(out)
-}
-
 async fn generate<F: Fn(&str) -> Option<String>>(
     ctx: &Ctx<'_, F>,
     name: &str,
     kind: Kind,
-    length: u16,
+    options: &Options<'_>,
     overwrite: bool,
 ) -> Result<()> {
     validate_name(name).map_err(|_| Failure::new(2, "not a valid name"))?;
+    let public_name = kind.pair().then(|| format!("{name}_PUBLIC"));
+    if let Some(p) = &public_name {
+        validate_name(p).map_err(|_| Failure::new(2, format!("{p} is not a valid name")))?;
+    }
+    let made = secrets_core::generate::generate(kind, options, &mut Rng(OsEntropy))
+        .map_err(|e| Failure::new(2, e.to_string()))?;
     let mut c = ctx.connect().await?;
     let open = c.open(&ctx.project_name()?).await?;
     let env = find_env(&open, &ctx.env_name()?)?;
     let list = c.secrets(&open, &env).await?;
-    if !overwrite && list.iter().any(|s| s.name.as_str() == name && s.value.is_some()) {
-        return Err(Failure::new(2, format!("{name} exists: use --overwrite to replace it")));
+    let names = core::iter::once(name).chain(public_name.as_deref());
+    if !overwrite
+        && let Some(taken) = names.clone().find(|n| list.iter().any(|s| s.name.as_str() == *n && s.value.is_some()))
+    {
+        return Err(Failure::new(2, format!("{taken} exists: use --overwrite to replace it")));
     }
-    let value = random_value(kind, length)?;
-    c.write(&open, &env, &list, &[(name, Some(&value))]).await?;
-    say(&format!("Stored a random {name}."));
+    let values = core::iter::once(Some(made.value.as_str())).chain(made.public.as_deref().map(Some));
+    let changes: Vec<(&str, Option<&str>)> = names.zip(values).collect();
+    c.write(&open, &env, &list, &changes).await?;
+    match &public_name {
+        Some(p) => say(&format!("Stored a new {} in {name}, and its public key in {p}.", kind.label())),
+        None => say(&format!("Stored a new {} in {name}.", kind.label())),
+    }
     Ok(())
 }
 
@@ -1192,8 +1187,8 @@ pub async fn run<F: Fn(&str) -> Option<String>>(cli: Cli, env: &F) -> Result<u8>
         Command::Share { handle, role } => share(&ctx, handle, *role).await?,
         Command::Approve { user_code } => approve(&ctx, user_code).await?,
         Command::Agent | Command::Docs { .. } => print(&crate::docs::reference(&cli.command)?)?,
-        Command::Generate { name, length, kind, overwrite } => {
-            generate(&ctx, name, *kind, *length, *overwrite).await?;
+        Command::Generate { name, kind, options, overwrite } => {
+            generate(&ctx, name, kind.0, &options.get(), *overwrite).await?;
         }
         Command::Request { names, no_wait, timeout } => request(&ctx, names, *no_wait, *timeout).await?,
         Command::Check { names } => return check(&ctx, names).await,
