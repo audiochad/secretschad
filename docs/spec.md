@@ -1336,6 +1336,8 @@ secrets; every command that reads `SECRETS_DEVICE` reads it. The CLI reads the f
 - On Unix, a file that others can read or write, or that its group can write (`mode & 0o027 != 0`), is refused with
   exit `2` and the hint `chmod 600`. `0600`, `0400`, `0640` and `0440` are accepted.
 - A file that cannot be read: exit `2`.
+- A path that is not a regular file, such as a FIFO or a directory: exit `2`. The CLI checks the path before it opens
+  it, and the open file again.
 - `run`, and every program that the CLI starts (`gh`, `aws`, the browser), gets neither variable.
 
 `machine create --github` uses the GitHub CLI `gh` (installed and logged in by the person):
@@ -1478,19 +1480,26 @@ environment is chosen as for other commands ([§11.2](#112-project-file)).
 
 **Socket.**
 
-- The parent directory of `PATH` must exist. If others can write to it and it has no sticky bit, `serve` exits `2`.
+- The parent directory of `PATH` must exist and belong to the effective user of `serve` or to root. Its group and
+  others must not be able to write to it, unless root owns it and it has the sticky bit (such as `/tmp`). Otherwise
+  `serve` exits `2`.
 - If `PATH` exists and is a socket that accepts a connection, `serve` exits `2`. A socket that refuses connections is
-  left from an earlier run: `serve` removes it. Any other file at `PATH` is never removed: `serve` exits `2`.
+  left from an earlier run: `serve` replaces it. Any other file at `PATH`, a symbolic link too, is never changed:
+  `serve` exits `2`.
+- `serve` creates a directory with mode `0700` in the parent directory, binds the socket in it, sets its mode and
+  group there, and renames it to `PATH`. It never changes the mode or group through `PATH`. The directory is removed
+  on every path out of this step.
 - The socket gets mode `0600`. With `--group GROUP` (a name, or a numeric ID), its group becomes `GROUP` and its mode
   `0660`. The process must be allowed to give the socket to the group.
 - On exit, `serve` removes the socket.
 
 **Peers.** For each connection, `serve` reads the user and group of the connecting process from the kernel, with
-`SO_PEERCRED` on Linux and `getpeereid` on macOS (through tokio, without `unsafe` code). It accepts the user that owns
-the socket (the user of `serve`), and with `--group`: a process whose group is `GROUP`, or a user that the user database
-lists in `GROUP`, by `/etc/group` (supplementary members) and `/etc/passwd` (primary group), read once at start. Any
-other connection is closed without an answer. The socket mode is a second check: between `bind` and `chmod`, the
-socket has the mode of the process umask, and the peer check covers that interval.
+`SO_PEERCRED` on Linux and `getpeereid` on macOS (through tokio, without `unsafe` code). It accepts the effective user of
+`serve`, read from the kernel at start, and with `--group`: a process whose primary group is `GROUP`, or a user that the
+user database lists in `GROUP`, by `/etc/group` (supplementary members) and `/etc/passwd` (primary group), read once at
+start. The kernel reports only the primary group of the peer. A supplementary group that the user database does not
+list at start does not count. Any other connection gets `403 peer_not_allowed` and no value. The socket mode is a
+second check.
 
 **HTTP.**
 
@@ -1502,7 +1511,7 @@ socket has the mode of the process umask, and the peer check covers that interva
 | `GET /healthz` | `200`, `ok` while values may be served |
 
 - Every answer has `Cache-Control: no-store`. An answer for one name has `X-Secret-Version` and `X-Secret-Type`.
-- Errors are `{"error": code}`: `404 not_found` for an unknown path or name (a `NAME` that is not a valid name is
+- Errors are `{"error": code}`: `403 peer_not_allowed` for a peer that the peer check refuses, `404 not_found` for an unknown path or name (a `NAME` that is not a valid name is
   unknown), `405 method_not_allowed` with `Allow: GET` for another method on a known path, `400 bad_request` for a
   request body (`Content-Length` other than `0`, or `Transfer-Encoding`) or a query other than `format=json`.
 - Limits: request headers at most 8 KiB (larger: `431`), headers within 5 seconds, 20 seconds per connection, one
@@ -1520,8 +1529,9 @@ socket has the mode of the process umask, and the peer check covers that interva
 - Integrity error (class `6`): the values are dropped; `503 integrity` until a fetch verifies.
 - Revocation (class `3`): `503 revoked`, then `serve` removes the socket and exits `3`. A device without access to the
   environment (class `4` or `5`, for example after `machine revoke`) gives `503 no_access` and exits with that code.
-  Any other failure gives `503 stopped` and exits with its code. Requests that wait for the fetch get the `503`; the
-  process waits at most 2 seconds for open connections.
+  Any other failure gives `503 stopped` and exits with its code, for example `8` (rotation required) or `1`. Requests
+  that wait for the fetch get the `503`; the process waits at most 2 seconds for open connections. Classes `6` and `7`
+  never stop `serve`.
 
 **Signals.** `SIGTERM` and `SIGINT` stop accepting connections, wait at most 2 seconds for open ones, remove the socket
 and exit `0`.
