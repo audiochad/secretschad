@@ -1,3 +1,4 @@
+use std::fmt::Write as _;
 use std::io;
 use std::path::Path;
 
@@ -7,14 +8,24 @@ use secrets_deploy::{DEFAULT_DATABASE, DEFAULT_LISTEN, Deployment, Options};
 pub struct Args<'a> {
     pub options: Options<'a>,
     pub out: &'a str,
+    pub dry_run: bool,
 }
 
 pub fn args<'a>(flags: &[&'a str]) -> Result<Args<'a>, String> {
     let mut found: [Option<&str>; 6] = [None; 6];
     let names = ["--deployment", "--domain", "--api-domain", "--out", "--database", "--listen"];
-    for pair in flags.chunks(2) {
-        let [name, value] = pair else { return Err(format!("missing value for {}", pair.concat())) };
+    let mut dry_run = false;
+    let mut rest = flags.iter();
+    while let Some(name) = rest.next() {
+        if *name == "--dry-run" {
+            if dry_run {
+                return Err("--dry-run given twice".into());
+            }
+            dry_run = true;
+            continue;
+        }
         let at = names.iter().position(|n| n == name).ok_or_else(|| format!("unknown option {name}"))?;
+        let value = rest.next().filter(|v| !v.starts_with("--")).ok_or_else(|| format!("missing value for {name}"))?;
         let slot = found.get_mut(at).ok_or("unknown option")?;
         if slot.replace(value).is_some() {
             return Err(format!("{name} given twice"));
@@ -31,6 +42,7 @@ pub fn args<'a>(flags: &[&'a str]) -> Result<Args<'a>, String> {
             listen: listen.unwrap_or(DEFAULT_LISTEN),
         },
         out: out.ok_or("missing --out")?.trim_end_matches('/'),
+        dry_run,
     })
 }
 
@@ -58,11 +70,38 @@ impl Disk for StdDisk {
     }
 }
 
+/// Generates the files and writes them, or with `--dry-run` lists them. Returns what to print.
+pub fn run(disk: &impl Disk, args: &Args<'_>) -> Result<String, String> {
+    let plan = secrets_deploy::setup(&args.options, args.out).map_err(|e| e.to_string())?;
+    let out = Path::new(args.out);
+    if args.dry_run {
+        return dry_run(disk, out, &plan.files);
+    }
+    write(disk, out, &plan.files)?;
+    Ok(plan.next)
+}
+
+/// Fails when one of the files exists.
+fn check(disk: &impl Disk, out: &Path, files: &[(&str, String)]) -> Result<(), String> {
+    match files.iter().find(|(name, _)| disk.exists(&out.join(name))) {
+        Some((name, _)) => Err(format!("{} exists; setup never overwrites a file", out.join(name).display())),
+        None => Ok(()),
+    }
+}
+
+/// What `write` would do, one `write PATH` line per file, after the same checks.
+fn dry_run(disk: &impl Disk, out: &Path, files: &[(&str, String)]) -> Result<String, String> {
+    check(disk, out, files)?;
+    let mut lines = String::new();
+    for (name, _) in files {
+        writeln!(lines, "write {}", out.join(name).display()).map_err(|_| "cannot format")?;
+    }
+    Ok(lines)
+}
+
 /// Writes every file, or none when one of them exists.
 pub fn write(disk: &impl Disk, out: &Path, files: &[(&str, String)]) -> Result<(), String> {
-    if let Some((name, _)) = files.iter().find(|(name, _)| disk.exists(&out.join(name))) {
-        return Err(format!("{} exists; setup never overwrites a file", out.join(name).display()));
-    }
+    check(disk, out, files)?;
     for (name, text) in files {
         let path = out.join(name);
         if let Some(dir) = path.parent() {
@@ -107,6 +146,7 @@ mod tests {
     fn parses_options() {
         let a = args(&["--deployment", "edge", "--domain", "secrets.example.com", "--out", "/tmp/s/"]).unwrap();
         assert_eq!(a.out, "/tmp/s");
+        assert!(!a.dry_run);
         assert_eq!(a.options.deployment, Deployment::Edge);
         assert_eq!(
             (a.options.database, a.options.listen, a.options.api_domain),
@@ -131,6 +171,10 @@ mod tests {
             (a.options.api_domain, a.options.listen, a.options.database),
             (Some("a.example.com"), "127.0.0.1:9000", "postgres:///s")
         );
+        let a = args(&["--dry-run", "--deployment", "edge", "--domain", "d.example.com", "--out", "o"]).unwrap();
+        assert!(a.dry_run);
+        let a = args(&["--deployment", "edge", "--domain", "d.example.com", "--out", "o", "--dry-run"]).unwrap();
+        assert!(a.dry_run && a.out == "o");
         for bad in [
             &["--deployment", "edge", "--domain", "d.example.com"][..],
             &["--deployment", "cloud", "--domain", "d.example.com", "--out", "o"],
@@ -138,6 +182,9 @@ mod tests {
             &["--deployment", "edge", "--domain", "d.example.com", "--out", "o", "--out", "p"],
             &["--deployment", "edge", "--domain", "d.example.com", "--out", "o", "--force", "x"],
             &["--domain", "d.example.com", "--out", "o"],
+            &["--deployment", "edge", "--domain", "d.example.com", "--out", "o", "--dry-run", "--dry-run"],
+            &["--deployment", "edge", "--domain", "--dry-run", "--out", "o"],
+            &["--deployment", "edge", "--domain", "d.example.com", "--out", "o", "--dry-run", "x"],
         ] {
             assert!(args(bad).is_err(), "{bad:?}");
         }
@@ -153,6 +200,35 @@ mod tests {
         assert!(write(&disk, Path::new("/out"), &more).unwrap_err().contains("/out/a exists"));
         assert!(!disk.exists(Path::new("/out/c")));
         assert_eq!(disk.0.borrow().get(Path::new("/out/a")).map(String::as_str), Some("1"));
+    }
+
+    #[test]
+    fn dry_run_lists_the_files_and_writes_nothing() {
+        let disk = FakeDisk::default();
+        let files = [("a", String::from("1")), ("web/b", String::from("2"))];
+        assert_eq!(dry_run(&disk, Path::new("/out"), &files).unwrap(), "write /out/a\nwrite /out/web/b\n");
+        assert!(disk.0.borrow().is_empty());
+        write(&disk, Path::new("/out"), &files[..1]).unwrap();
+        assert!(dry_run(&disk, Path::new("/out"), &files).unwrap_err().contains("/out/a exists"));
+        assert_eq!(disk.0.borrow().len(), 1);
+    }
+
+    #[test]
+    fn dry_run_fails_as_the_real_run() {
+        let disk = FakeDisk::default();
+        let flags = ["--deployment", "edge", "--domain", "secrets.example.com", "--out", "/out", "--dry-run"];
+        let dry = args(&flags).unwrap();
+        let listed = run(&disk, &dry).unwrap();
+        assert!(listed.starts_with("write /out/server.toml\nwrite /out/secrets-server.service\n"));
+        assert!(listed.ends_with("write /out/worker/wrangler.jsonc\n"));
+        assert!(disk.0.borrow().is_empty());
+        let bad = args(&["--deployment", "edge", "--domain", "localhost", "--out", "/out", "--dry-run"]).unwrap();
+        assert!(run(&disk, &bad).unwrap_err().starts_with("--domain must be"));
+        let real = Args { dry_run: false, ..dry };
+        assert!(run(&disk, &real).unwrap().starts_with("Wrote /out. Next:"));
+        assert_eq!(disk.0.borrow().len(), listed.lines().count());
+        assert!(run(&disk, &dry).unwrap_err().contains("/out/server.toml exists"));
+        assert!(run(&disk, &real).unwrap_err().contains("/out/server.toml exists"));
     }
 
     #[test]
