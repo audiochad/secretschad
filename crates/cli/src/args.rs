@@ -100,6 +100,8 @@ pub enum Command {
     },
     /// Show who is logged in
     Whoami,
+    /// Print the default host, or set it to a host that this computer is logged in to
+    DefaultHost { host: Option<String> },
     /// Show logins, device and passkey changes of your account
     Activity {
         #[arg(long, default_value_t = 50)]
