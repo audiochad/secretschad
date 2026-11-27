@@ -122,14 +122,14 @@ fn identity(p: &Person) -> Identity {
 }
 
 fn world() -> World {
-    world_with(false)
+    world_with(false, 10_000)
 }
 
-fn world_with(hide_ips: bool) -> World {
+fn world_with(hide_ips: bool, auth_per_minute: u32) -> World {
     let m = mem_app();
     let app = Arc::new(m.app);
     let options = HttpOptions {
-        rate_limits: RateLimits { auth_per_minute: 10_000, writes_per_minute: 10_000 },
+        rate_limits: RateLimits { auth_per_minute, writes_per_minute: 10_000 },
         client_ip_header: Some(axum::http::HeaderName::from_static("x-real-ip")),
         hide_ips,
         ..HttpOptions::default()
@@ -329,6 +329,18 @@ fn leaving_blocks_writes_until_rotation() {
         a.rotate(&id, Trigger::Manual(&env)).await.unwrap();
         a.set(&id, &env, &[("A", Some("2"))]).await.unwrap();
         assert_eq!(a.pairs(&id, &env).await.unwrap(), vec![pair("A", "2")]);
+    });
+}
+
+#[test]
+fn a_rate_limit_while_polling_means_wait() {
+    run(async {
+        let w = world_with(false, 2);
+        let (mut api, pending) = w.device("user").await;
+        for _ in 0..6 {
+            w.clock.advance(pending.authorization.interval.max(1));
+            assert!(matches!(api.poll_login(&pending).await, Ok(Poll::Wait { .. })));
+        }
     });
 }
 
@@ -1333,7 +1345,7 @@ fn reads_stop_when_they_cannot_be_recorded() {
 fn the_account_log_shows_logins_devices_and_the_key_replacement() {
     run(async {
         for hidden in [false, true] {
-            let w = world_with(hidden);
+            let w = world_with(hidden, 10_000);
             *w.wire.ip.borrow_mut() = Some("203.0.113.7");
             let mut jane = Account::new(&w, 70, "jane").await;
             let mut bob = Account::new(&w, 80, "bob").await;
@@ -1391,7 +1403,7 @@ fn the_account_log_shows_logins_devices_and_the_key_replacement() {
 fn audit_rows_carry_the_address_unless_it_is_hidden() {
     run(async {
         for hidden in [false, true] {
-            let w = world_with(hidden);
+            let w = world_with(hidden, 10_000);
             let mut a = w.user(&Person::new(1)).await;
             let (id, env) = a.new_project().await;
             *w.wire.ip.borrow_mut() = Some("203.0.113.7");
