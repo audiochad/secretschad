@@ -1,4 +1,5 @@
 mod config;
+mod setup;
 mod wiring;
 
 use std::io::Write;
@@ -6,7 +7,7 @@ use std::process::ExitCode;
 
 use crate::wiring::StartError;
 
-const USAGE: &str = "usage: secrets-server [--config PATH] [admin invite [--admin]] | --version";
+const USAGE: &str = "usage: secrets-server [--config PATH] [admin invite [--admin]] | --version\n       secrets-server setup --deployment separate|edge|server --domain NAME [--api-domain NAME] --out DIR [--database URL] [--listen ADDR]";
 
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
@@ -24,6 +25,7 @@ enum Command<'a> {
     Version,
     Serve(&'a str),
     Invite { path: &'a str, admin: bool },
+    Setup(setup::Args<'a>),
 }
 
 fn command(args: &[String]) -> Result<Command<'_>, String> {
@@ -34,6 +36,7 @@ fn command(args: &[String]) -> Result<Command<'_>, String> {
         ["--config", path] => Ok(Command::Serve(path)),
         ["admin", "invite", flags @ ..] => invite(config::DEFAULT_PATH, flags),
         ["--config", path, "admin", "invite", flags @ ..] => invite(path, flags),
+        ["setup", flags @ ..] => setup::args(flags).map(Command::Setup).map_err(|e| format!("{e}\n{USAGE}")),
         _ => Err(USAGE.into()),
     }
 }
@@ -54,6 +57,12 @@ fn run(args: &[String]) -> Result<(), String> {
         }
         Command::Serve(path) => (path, None),
         Command::Invite { path, admin } => (path, Some(admin)),
+        Command::Setup(args) => {
+            let plan = secrets_deploy::setup(&args.options, args.out).map_err(|e| e.to_string())?;
+            setup::write(&setup::StdDisk, std::path::Path::new(args.out), &plan.files)?;
+            write!(std::io::stdout(), "{}", plan.next).ok();
+            return Ok(());
+        }
     };
     let text = std::fs::read_to_string(path).map_err(|_| StartError::Read(path.into()).to_string())?;
     let config = config::load(&text, |k| std::env::var(k).ok()).map_err(|e| e.to_string())?;

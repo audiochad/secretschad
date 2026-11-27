@@ -2575,6 +2575,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "secrets-deploy"
+version = "0.1.0-alpha.2"
+dependencies = [
+ "secrets-api",
+ "serde_json",
+ "thiserror 2.0.21",
+]
+
+[[package]]
 name = "secrets-server"
 version = "0.1.0-alpha.2"
 dependencies = [
@@ -2582,6 +2591,7 @@ dependencies = [
  "axum",
  "getrandom 0.4.3",
  "secrets-core",
+ "secrets-deploy",
  "secrets-server-app",
  "secrets-server-http",
  "secrets-store-postgres",
@@ -3845,6 +3855,7 @@ dependencies = [
 name = "xtask"
 version = "0.1.0-alpha.2"
 dependencies = [
+ "secrets-deploy",
  "serde_json",
 ]
 

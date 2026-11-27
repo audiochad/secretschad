@@ -41,6 +41,8 @@ change. The spec is the contract; change it in the same PR as any behavior chang
   bundle; tests drive the router in memory with real DPoP proofs.
 - `crates/server`: `secrets-server`, the composition root: config (file + `SECRETS_SERVER_*`), backend choice, real
   clock and randomness, listener, graceful shutdown. Cargo features `sqlite` and `postgres` (both on by default).
+- `crates/deploy`: `secrets-deploy`, the files of a deployment (`secrets-server setup`, `cargo xtask web`), as pure
+  functions. The edge Worker and the Dockerfile are in `assets/`; tests keep the self-host recipe equal to them.
 - `crates/cli`: the `secrets-chad` CLI, on top of `secrets-client`. Its tests run the real binary against a local server.
 - `crates/web`: the web app (Leptos CSR).
 - `crates/test-vectors`: generates and checks `docs/test-vectors/`.
@@ -66,7 +68,7 @@ transport and database details; keep adapters free of rules.
 
 ## Web bundle
 
-`cargo xtask web --issuer URL --web URL [--auth-path PATH]` writes `target/web` (needs `wasm-bindgen-cli` with the version in `Cargo.lock`).
+`cargo xtask web [--issuer URL --web URL [--auth-path PATH]]` writes `target/web` (without the options: the generic bundle of a release) (needs `wasm-bindgen-cli` with the version in `Cargo.lock`).
 `node crates/web/e2e/run.mjs` tests it in headless Chromium with a virtual passkey, the real server and the real CLI. It is
 not in CI yet.
 

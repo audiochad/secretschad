@@ -221,9 +221,9 @@ protection ([§3](#3-threat-model), compromised web app hosting).
 
 The API paths are `/v1/`, `/oauth/`, `/.well-known/secrets-server`, `/.well-known/openid-configuration`,
 `/.well-known/oauth-authorization-server` and `/.well-known/oauth-protected-resource`. In both single-origin
-deployments, the bundle is built with the same URL for both (`cargo xtask web --issuer https://secrets.example.com
---web https://secrets.example.com`). The server serving the bundle itself (`serve_web_bundle`) is **planned**, for the
-server single origin only.
+deployments, the issuer and the web origin are the same URL. In the server single origin, the server serves the web
+bundle itself on the public listener (`serve_web_bundle`, [§14.1](#141-configuration)), and the reverse proxy passes
+every path to it.
 
 **Edge proxy rules.** In the edge single origin, the server shares an origin with the web app. A response from the
 server is the only thing it can put on that origin. The edge proxy MUST apply these rules, so that a compromised server
@@ -1371,10 +1371,9 @@ The bundle is generic. At startup it loads `/config.json` from its own origin:
 { "api_base": "https://secrets-api.example.com/v1", "auth_path": "/v1/auth", "issuer": "https://secrets-api.example.com" }
 ```
 
-`cargo xtask web --issuer URL --web URL [--auth-path PATH]` writes it.
-
-A deployment adds `config.json`, `/.well-known/secrets-server`, and the CSP `connect-src` value to the bundle before it
-uploads it. Each release publishes the bundle as a `.tar.gz` with its SHA-256, so a deployment can prove which code it
+A deployment adds `config.json`, `/.well-known/secrets-server`, and `_headers` with the CSP `connect-src` value to the
+generic bundle before it publishes it. `secrets-server setup` ([§14.7](#147-setup)) and `cargo xtask web --issuer URL
+--web URL [--auth-path PATH]` write these files with the same code. Each release publishes the bundle as a `.tar.gz` with its SHA-256, so a deployment can prove which code it
 serves.
 
 ---
@@ -1437,7 +1436,7 @@ admin_origin  = "https://secrets-admin.internal.example.com"   # planned, with a
 admin_rp_id   = "secrets-admin.internal.example.com"
 
 client_ip_header = "X-Real-IP"          # one address, set by the proxy (not a list); omit to use the socket address
-serve_web_bundle = ""                   # planned: a web bundle to serve from the public listener (server single origin, §4.3)
+serve_web_bundle = ""                   # a web bundle directory to serve from the public listener (server single origin, §4.3)
 
 [rate_limits]                           # see §14.3
 auth_per_minute   = 20
@@ -1452,6 +1451,13 @@ enabled = false
 format  = "json"                        # "json" or "logfmt"
 fields  = ["time", "method", "route", "status", "duration_ms", "actor"]
 ```
+
+With `serve_web_bundle` set, the server reads the directory into memory at startup and answers `GET` and `HEAD` for
+its files on every path outside the API, with the headers of the bundle's `_headers` file (patterns `/*`, `/dir/*` or
+an exact path). `/dir` and `/dir/` serve `dir/index.html`. It never lists a directory and never serves a path with a
+segment that starts with `.` or `_`, an encoded character, or `..`. It refuses to start when the directory has no
+`index.html` or `_headers`, a link, a file of an unknown type, a file on an API path, or more than 64 MiB. Other
+methods and unknown paths reach the API, which answers `404`.
 
 The server refuses to start if `admin_listen` binds a non-loopback, non-private address, unless
 `allow_public_admin = true`.
@@ -1559,7 +1565,25 @@ authentication, or a client certificate). With password authentication, put the 
 `ProtectHome=yes`, `PrivateTmp=yes`, `PrivateDevices=yes`, `ProtectKernelTunables=yes`, `ProtectKernelModules=yes`,
 `ProtectControlGroups=yes`, `RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX`, `IPAddressAllow=localhost`,
 `IPAddressDeny=any`, `MemoryDenyWriteExecute=yes`, `LockPersonality=yes`, `SystemCallFilter=@system-service`,
-`LimitCORE=0`, `MemoryMax=256M`. A sample unit ships in `deploy/`.
+`LimitCORE=0`, `MemoryMax=256M`. `secrets-server setup` writes a unit with these settings ([§14.7](#147-setup)).
+
+### 14.7 Setup
+
+`secrets-server setup --deployment separate|edge|server --domain NAME [--api-domain NAME] --out DIR [--database URL]
+[--listen ADDR]` writes the files of a deployment ([§4.3](#43-deployments)) into `DIR` and prints the next commands:
+
+| File | Contents |
+|---|---|
+| `server.toml` | `issuer` (`https://<api-domain>` for `separate`, `https://<domain>` otherwise), `web_origins = ["https://<domain>"]`, `rp_id = "<domain>"`, `client_ip_header` (`CF-Connecting-IP` for `edge`, `X-Real-IP` otherwise), `serve_web_bundle = "/srv/secrets-web"` for `server` |
+| `secrets-server.service` | A systemd unit with the settings of [§14.6](#146-process-hardening-recommended-systemd-settings); `ReadWritePaths` is the SQLite database's directory |
+| `web/config.json`, `web/_headers`, `web/.well-known/secrets-server` | The per-domain files of [§12.3](#123-runtime-configuration) |
+| `worker/worker.js`, `worker/wrangler.jsonc` | `edge` only: a Worker that applies the edge proxy rules, on the route `<domain>/*` with `run_worker_first` for `/v1/*`, `/oauth/*` and `/.well-known/*`, and no `workers.dev` or preview origin |
+| `Caddyfile` | `server` only: a site for `<domain>` that sets `X-Real-IP` and passes every path to the server |
+
+`--api-domain` is required for `separate`, refused otherwise, and differs from `--domain`. Both are lower-case DNS
+names with at least two labels. `--database` is `sqlite://` with an absolute path or `postgres://` without a password
+(default `sqlite:///var/lib/secrets/secrets.db`). `--listen` is a loopback address (default `127.0.0.1:8470`). Setup
+refuses to run when any of the files exists, and writes nothing then.
 
 ---
 
@@ -1577,6 +1601,7 @@ crates/
   store-sqlite/            # Store adapter: SQLite
   store-postgres/          # Store adapter: PostgreSQL
   server-http/             # HTTP adapter: routes, extractors, DPoP and auth middleware, error mapping
+  deploy/                  # secrets-deploy: the files of a deployment (setup, web bundle), no I/O
   server/                  # secrets-server: composition root (config, wiring, listeners, binary)
   cli/                     # secrets (CLI)
   web/                     # Leptos web app (wasm32)
@@ -1584,7 +1609,6 @@ crates/
 docs/
   spec.md                  # this document
   test-vectors/            # JSON test vectors for every format in §5 and §6
-deploy/                    # sample systemd unit, sample config, sample Litestream config
 xtask/                     # build helpers (web bundle, release packaging)
 ```
 
@@ -1611,8 +1635,9 @@ test vector check, and an end-to-end test (server + CLI + headless browser for t
 ### 15.4 Releases
 
 - Tagged `vX.Y.Z` (SemVer). Server and CLI share a version.
-- Release artifacts: CLI and server binaries for `x86_64`/`aarch64` Linux (musl, static), `x86_64`/`aarch64` macOS,
-  `x86_64` Windows (CLI only); the web bundle `.tar.gz`; `SHA256SUMS`; signatures with GitHub artifact attestations
+- Release artifacts: CLI binaries for `x86_64`/`aarch64` Linux (musl, static) and macOS (`x86_64` Windows planned);
+  server binaries for `x86_64`/`aarch64` Linux (musl, static); one generic web bundle `secrets-web.tar.gz` without
+  per-domain files; `SHA256SUMS`; signatures with GitHub artifact attestations
   (SLSA provenance).
 - An install script and a Homebrew tap for the CLI.
 - The protocol version (`1`) changes only for breaking protocol changes. A server supports the current and previous

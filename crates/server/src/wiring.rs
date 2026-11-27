@@ -4,7 +4,8 @@ use std::sync::Arc;
 use secrets_core::ports::{Clock, UnixTime};
 use secrets_server_app::{App, MemoryAuditBuffer, Ports, Random, Settings, SettingsError, Store};
 use secrets_server_http::{
-    Accounts, HttpOptions, LogField, LogFormat, LogSink, RateLimits, RequestLogConfig, accounts, router_with, work,
+    Accounts, BundleError, HttpOptions, LogField, LogFormat, LogSink, MAX_BUNDLE, RateLimits, RequestLogConfig,
+    WebBundle, accounts, router_with, work,
 };
 use tokio::net::TcpListener;
 
@@ -50,7 +51,49 @@ fn http_options(config: &Config) -> HttpOptions {
             writes_per_minute: config.rate_limits.writes_per_minute,
         },
         hide_ips: config.audit.ip_days == 0,
+        web_bundle: None,
     }
+}
+
+/// Every regular file below `root`, with `/` between segments. Refuses links and a bundle above the size limit.
+fn read_bundle(root: &std::path::Path) -> Result<Vec<(String, Vec<u8>)>, StartError> {
+    let bad = |path: &std::path::Path| StartError::Read(path.display().to_string());
+    let mut files = Vec::new();
+    let mut total = 0usize;
+    let mut dirs = vec![root.to_path_buf()];
+    while let Some(dir) = dirs.pop() {
+        for entry in std::fs::read_dir(&dir).map_err(|_| bad(&dir))? {
+            let path = entry.map_err(|_| bad(&dir))?.path();
+            let kind = path.symlink_metadata().map_err(|_| bad(&path))?.file_type();
+            if kind.is_dir() {
+                dirs.push(path);
+                continue;
+            }
+            if !kind.is_file() {
+                return Err(StartError::WebBundle(format!("{} is not a regular file", path.display())));
+            }
+            let name = path.strip_prefix(root).ok().and_then(|p| {
+                p.components().map(|c| c.as_os_str().to_str()).collect::<Option<Vec<_>>>().map(|v| v.join("/"))
+            });
+            let name = name.ok_or_else(|| bad(&path))?;
+            let body = std::fs::read(&path).map_err(|_| bad(&path))?;
+            total += body.len();
+            if total > MAX_BUNDLE {
+                return Err(StartError::WebBundle(BundleError::Size.to_string()));
+            }
+            files.push((name, body));
+        }
+    }
+    Ok(files)
+}
+
+fn web_bundle(config: &Config) -> Result<Option<Arc<WebBundle>>, StartError> {
+    if config.serve_web_bundle.is_empty() {
+        return Ok(None);
+    }
+    let files = read_bundle(std::path::Path::new(&config.serve_web_bundle))?;
+    let bundle = WebBundle::new(files, &config.auth_path).map_err(|e| StartError::WebBundle(e.to_string()))?;
+    Ok(Some(Arc::new(bundle)))
 }
 
 #[derive(Clone, Copy, Debug, Default)]
@@ -77,6 +120,8 @@ pub enum StartError {
     #[cfg(feature = "postgres")]
     #[error("{0} must not be readable by group or others (chmod 600)")]
     Permissions(String),
+    #[error("{0}")]
+    WebBundle(String),
     #[error("cannot listen on the public address")]
     Listen,
     #[error("cannot open the database")]
@@ -157,7 +202,7 @@ async fn serve<S: Store + Clone + 'static>(
 ) -> Result<(), StartError> {
     let master = master()?;
     let app = app(store, config, &master)?;
-    let options = http_options(config);
+    let options = HttpOptions { web_bundle: web_bundle(config)?, ..http_options(config) };
     let accounts = accounts(&app, &master, &options).map_err(|_| StartError::Accounts)?;
     let (stop, stopped) = tokio::sync::oneshot::channel();
     let work = tokio::spawn(housekeeping(Arc::clone(&app), Arc::clone(&accounts), config.audit, stopped));
@@ -307,6 +352,29 @@ mod tests {
             store.audit(&project, None, 10).await.unwrap().into_iter().map(|(_, e)| e).collect();
         assert_eq!(rows, vec![event(now, None), last_week, AuditEvent { ip: None, ..last_month }]);
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn reads_a_bundle_directory() {
+        let dir = std::env::temp_dir().join(format!("secrets-bundle-{}", std::process::id()));
+        std::fs::create_dir_all(dir.join("signup")).unwrap();
+        for (name, text) in [("index.html", "i"), ("signup/index.html", "s"), ("_headers", "/*\n  X-A: 1\n")] {
+            std::fs::write(dir.join(name), text).unwrap();
+        }
+        let config =
+            crate::config::load(&format!("{TEXT}\nserve_web_bundle = \"{}\"", dir.display()), |_| None).unwrap();
+        let mut files = read_bundle(&dir).unwrap();
+        files.sort();
+        let names: Vec<&str> = files.iter().map(|(n, _)| n.as_str()).collect();
+        assert_eq!(names, ["_headers", "index.html", "signup/index.html"]);
+        assert!(web_bundle(&config).unwrap().is_some());
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink("/etc/hostname", dir.join("link.txt")).unwrap();
+            assert!(matches!(read_bundle(&dir), Err(StartError::WebBundle(_))));
+        }
+        std::fs::remove_dir_all(&dir).unwrap();
+        assert!(matches!(web_bundle(&config), Err(StartError::Read(_))));
     }
 
     #[test]

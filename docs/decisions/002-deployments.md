@@ -15,7 +15,7 @@
 - **Supported, hardened: edge single origin.** An edge proxy serves the web app from its own storage and passes the
   API paths to the server, on one host name. It filters every server response by the edge proxy rules of spec §4.3.
 - **Supported: server single origin.** One reverse proxy on the server machine serves the web app and passes the API
-  paths to the server, on one host name. The server serving the bundle itself (`serve_web_bundle`) is planned.
+  paths to the server, on one host name. The server serves the bundle itself (`serve_web_bundle`).
 - All three deployments are documented in the self-host recipe and the operation page.
 - The bundle has no inline scripts and no third-party code, and every release publishes it with its SHA-256.
 
