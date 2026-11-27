@@ -242,13 +242,13 @@ pub enum Command {
         #[arg(long, value_name = "GROUP")]
         group: Option<String>,
     },
-    /// Add a member
+    /// Add a member to the project
     Share {
         handle: String,
         #[arg(long)]
         role: RoleArg,
     },
-    /// Remove a member and rotate keys
+    /// Remove a member from the project and rotate keys
     Unshare {
         handle: String,
         /// Revoke these machines too: a name or an ID

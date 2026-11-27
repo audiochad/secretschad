@@ -92,7 +92,7 @@ impl Ports for TestPorts {
 |---|---|
 | `commit_signup` | Reads the identity public keys from the signup's `app` field and stores the profile with auth-chad's writes |
 | `valid_names` | Handle `^[a-z0-9_-]{3,32}$` and a display name |
-| `invite_data`, `may_invite` | Only users with the admin flag invite; an invite from the API never makes an admin |
+| `invite_data`, `may_invite` | Only users with the admin flag create server invites; an invite from the API never makes an admin |
 | `may_request_device`, `device_kind` | Checks the scope grammar and the device keys; the scope decides user or machine |
 | `may_approve` | A machine request for a project is visible only to its owners |
 | `commit_approve` | A user device: the sealed identity key. A machine: the signed `device_grant` entries and wraps. One transaction |

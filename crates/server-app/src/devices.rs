@@ -224,12 +224,18 @@ impl<P: Ports> App<P> {
         self.commit_revoked(user, &users, writes).await
     }
 
-    async fn commit_revoked(&self, user: Id<User>, envelopes: &[Id<Device>], writes: Writes) -> Result<(), AppError> {
+    /// Every environment of every project of the user, by project.
+    pub(crate) async fn rotation_flags(&self, user: Id<User>) -> Result<Vec<(Id<Project>, Id<Env>)>, AppError> {
         let mut flags = Vec::new();
         for project in self.store.projects_for(&Principal::User(user)).await? {
             let loaded = self.load(&project, &Principal::User(user)).await?;
             flags.extend(crate::policy::wrap_slots(&loaded.state).map(|(env, _)| (project, env)));
         }
+        Ok(flags)
+    }
+
+    async fn commit_revoked(&self, user: Id<User>, envelopes: &[Id<Device>], writes: Writes) -> Result<(), AppError> {
+        let flags = self.rotation_flags(user).await?;
         let batch = Batch { rotation_flags: &flags, drop_device_envelopes: envelopes, ..Batch::auth(writes) };
         Ok(self.store.commit(batch).await?)
     }

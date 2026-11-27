@@ -12,6 +12,19 @@ impl Failure {
     }
 }
 
+/// A handle with no account, when an owner adds a member.
+pub fn no_account(handle: &str, failure: Failure) -> Failure {
+    if failure.code != 5 {
+        return failure;
+    }
+    Failure::new(
+        5,
+        format!(
+            "No account @{handle} on this server. They need an account first. An admin can create an invite link in the web app under Account → Invite people to this server."
+        ),
+    )
+}
+
 impl fmt::Display for Failure {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str(&self.message)
