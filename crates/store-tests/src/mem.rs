@@ -231,9 +231,9 @@ impl ProjectStore for MemStore {
 
     async fn commit(&self, batch: Batch<'_>) -> Result<(), StoreError> {
         let mut g = self.inner.lock().map_err(|_| StoreError::Backend)?;
-        if let Some((user, seen)) = batch.projects_seen {
+        for (user, seen) in batch.projects_seen {
             let projects = g.access.iter().filter(|(_, p)| *p == Principal::User(*user)).count();
-            if projects != seen {
+            if projects != *seen {
                 return Err(StoreError::Conflict(Conflict::Projects));
             }
         }

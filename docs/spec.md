@@ -1028,7 +1028,7 @@ key and control of the server can replace the key first, as they can sign any ot
   | 401 | `unauthenticated`, `invalid_dpop_proof`, `use_dpop_nonce`, `step_up_required` | With a `WWW-Authenticate: DPoP …` challenge |
   | 402 | `payment_required` | An operator's entitlements want a payment first (`limit` field); the default never answers it ([§14.8](#148-entitlements)) |
   | 403 | `forbidden` | Authenticated, but the role or grant does not allow it |
-  | 403 | `limit_reached` | The change would go over a limit of the server (`limit` and `max` fields), for example `{"error":"limit_reached","limit":"projects_per_account","max":3}` |
+  | 403 | `limit_reached` | The change would go over a limit of the server (`limit` and `max` fields), for example `{"error":"limit_reached","limit":"projects_per_account","max":3}`. A `user_id` field names another account that would own too many projects ([§14.3](#143-limits-and-abuse-controls)) |
   | 403 | `projects_admins_only` | `create_projects = "admins"` and the caller is not an admin |
   | 404 | `not_found` | Also returned for projects the caller cannot see, so existence does not leak |
   | 409 | `log_changed` | The log changed during the request; retry |
@@ -1771,10 +1771,17 @@ A release binary includes both. The server refuses to start if the URL scheme na
   - A maximum counts the state after the change. The server refuses a change that makes a count grow past its maximum
     with `403 limit_reached` and the `limit` and `max` fields. A change that does not make a count grow passes, so a
     lower maximum never blocks renames, removals or rotations.
+  - `projects_per_account` counts the projects that an account owns. A user who becomes an owner of an existing project
+    (`member_add` or `member_role` with the role `owner`) owns one project more, so that change is counted for that
+    user. Over the maximum: `403 limit_reached` with `user_id`; clients say "@handle already owns the maximum number of
+    projects". `create_projects` concerns new projects only.
+  - The count is exact: it replays the log of each project that the account sees. A project whose log does not replay
+    blocks project creation, and new ownership, for that account with `400 integrity_error`.
   - The count and the change are one commit. Changes to one project are serialized by the log head, so two concurrent
-    changes cannot both pass a project maximum. A new project carries the number of projects that the account saw
-    when it was counted; the store locks the account (SQLite: the single writer; PostgreSQL: its profile row,
-    `SELECT … FOR UPDATE`, at `READ COMMITTED`) and refuses the commit if the number changed. The server then counts
+    changes cannot both pass a project maximum. A new project, or a change that makes a user an owner, carries the
+    number of projects that each counted account saw when it was counted; the store locks the account (SQLite: the single writer; PostgreSQL: its profile row,
+    `SELECT … FOR UPDATE`, at `READ COMMITTED`; a missing profile row refuses the commit) and refuses the commit if
+    the number changed. The server then counts
     again, up to three times.
   - The CLI cannot know these limits in a dry run ([§11.12](#1112-dry-run)): a dry run passes, and the real run can be
     refused.
@@ -1852,8 +1859,14 @@ failure, with one line on stderr.
 ### 14.8 Entitlements
 
 The server asks an `Entitlements` implementation before each change that makes a count of §14.3 grow: a new project,
-environment, member or machine grant. It passes the account ID, the admin flag, the limit, and the counts before and
-after the change. The server needs no secret content for this. The default implementation is the `[limits]` section.
+environment, member, machine grant, or owner. It passes an account ID and its admin flag, the limit, and the counts
+before and after the change. The account is:
+
+- for `projects_per_account`: the account that owns one project more, the creator of a new project or a user who
+  becomes an owner of an existing one;
+- for `envs_per_project`, `members_per_project` and `machines_per_project`: the project's first current owner (of the
+  current owners, the one who became an owner first in the log), whoever makes the change.
+ The server needs no secret content for this. The default implementation is the `[limits]` section.
 An operator who charges for the service can build a server binary with another implementation, for example one that
 answers `402 payment_required`. Payment providers are out of scope for this repository. The interface is in
 `docs/wiki/interfaces.md`.

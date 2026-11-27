@@ -501,13 +501,16 @@ impl ProjectStore for PostgresStore {
     async fn commit(&self, batch: Batch<'_>) -> Result<(), StoreError> {
         let mut client = self.client().await?;
         let tx = client.transaction().await.map_err(backend)?;
-        if let Some((user, seen)) = batch.projects_seen {
+        for (user, seen) in batch.projects_seen {
             let user = user.as_bytes().as_slice();
-            tx.execute("SELECT 1 FROM profiles WHERE owner = $1 FOR UPDATE", &[&user]).await.map_err(backend)?;
+            let lock = "SELECT 1 FROM profiles WHERE owner = $1 FOR UPDATE";
+            if tx.query_opt(lock, &[&user]).await.map_err(backend)?.is_none() {
+                return Err(StoreError::Conflict(Conflict::State));
+            }
             let visible = "SELECT COUNT(*) FROM project_access WHERE kind = $1 AND principal = $2";
             let row = tx.query_one(visible, &[&KIND_USER, &user]).await.map_err(backend)?;
             let projects: i64 = row.try_get(0).map_err(backend)?;
-            if usize::try_from(projects).ok() != Some(seen) {
+            if usize::try_from(projects).ok() != Some(*seen) {
                 return Err(StoreError::Conflict(Conflict::Projects));
             }
         }
@@ -721,6 +724,21 @@ mod tests {
     }
 
     secrets_store_tests::conformance!(store().await, block_on);
+
+    #[test]
+    fn a_counted_user_needs_a_profile_row() {
+        use secrets_server_app::{Batch, Commit, Conflict, ProjectStore, StoreError};
+        use secrets_store_tests::fixtures::{PROJECT, Person, new_project};
+        block_on(async {
+            let store = store().await;
+            let owner = Person::new(1);
+            let (entries, wraps) = new_project(&owner, &PROJECT);
+            let commit = Commit { entries: &entries, wraps: &wraps, ..Commit::new(&PROJECT, 0) };
+            let batch = Batch { projects: &[commit], projects_seen: &[(owner.id, 0)], ..Batch::default() };
+            assert_eq!(store.commit(batch).await, Err(StoreError::Conflict(Conflict::State)));
+            assert_eq!(store.log_entries(&PROJECT).await.unwrap(), vec![]);
+        });
+    }
 
     #[test]
     fn remote_hosts_require_tls_unless_disabled() {

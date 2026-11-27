@@ -253,6 +253,15 @@ fn limits_of_the_server_are_explained() {
     let dry = w.ok(&jane, &["--dry-run", "env", "create", "staging", "-p", "shop"], "");
     assert_eq!(dry, "create env shop/staging\n", "a dry run does not know the limits");
 
+    let w = world_with("owners", Limits { projects_per_account: 1, ..Limits::default() });
+    let (jane, bob) = (w.device_for(1, "jane"), w.device_for(2, "bob"));
+    w.ok(&jane, &["project", "create", "shop/production"], "");
+    w.ok(&bob, &["project", "create", "blog/dev"], "");
+    let out = w.run(&jane, &["share", "@bob", "--role", "owner", "-p", "shop", "--yes"], "");
+    let err = String::from_utf8(out.stderr).unwrap();
+    assert!(out.status.code() == Some(4) && err.contains("@bob already owns the maximum number of projects"), "{err}");
+    w.ok(&jane, &["share", "@bob", "--role", "writer", "-p", "shop", "--yes"], "");
+
     let w = world_with("admins", Limits { create_projects: CreateProjects::Admins, ..Limits::default() });
     let bob = w.device_for(2, "bob");
     let out = w.run(&bob, &["project", "create", "shop/production"], "");

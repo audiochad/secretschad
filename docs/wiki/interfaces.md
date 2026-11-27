@@ -90,20 +90,27 @@ impl Ports for TestPorts {
 ## Entitlements
 
 `Entitlements` decides what an account may create. `App` asks it before each change that makes a counted number grow:
-a new project, a new environment, a new member, or a grant to a new machine. The `Ask` holds the account ID, its admin
-flag, the project, the `Limit`, and the counts before and after the change. It holds no secret content. The answer is
-`Ok(())` or a `Refusal`:
+a new project, a new environment, a new member, a grant to a new machine, or a new owner. The `Ask` holds an account
+ID, its admin flag, the project, the `Limit`, the counts before and after the change, and `creates` (the change
+creates the project). It holds no secret content. `Ask.account` is:
+
+| `Limit` | `Ask.account` |
+|---|---|
+| `ProjectsPerAccount` | The account that owns one project more: the creator of a new project (`creates`), or a user who becomes an owner of an existing one |
+| `EnvsPerProject`, `MembersPerProject`, `MachinesPerProject` | The project's first current owner (`first_owner`): of the current owners, the one who became an owner first in the log |
+
+The answer is `Ok(())` or a `Refusal`:
 
 | `Refusal` | HTTP answer |
 |---|---|
 | `AdminsOnly` | `403 {"error":"projects_admins_only"}` |
-| `Limit { limit, max }` | `403 {"error":"limit_reached","limit":"…","max":N}` |
+| `Limit { limit, max }` | `403 {"error":"limit_reached","limit":"…","max":N}`, with `"user_id"` when a new owner other than the caller is over `projects_per_account` |
 | `PaymentRequired { limit }` | `402 {"error":"payment_required","limit":"…"}`; `Limits` never answers it |
 
 `limits` answers the `Limits` of one account; `GET /v1/me` shows them, so a client can hide what the account may not
 do. `check` has a default body that applies those limits; an implementation overrides it to answer
 `PaymentRequired`. The count and the change are one commit: the log head guards the counts of a project, and
-`Batch::projects_seen` guards the projects of an account ([spec §14.3](../spec.md#143-limits-and-abuse-controls)).
+`Batch::projects_seen` guards the projects of each counted account ([spec §14.3](../spec.md#143-limits-and-abuse-controls)).
 
 `Limits`, built from the `[limits]` section of `server.toml`, is the default implementation. An operator who charges
 for the service writes another one in their own binary, which depends on these crates. Payment code stays out of this

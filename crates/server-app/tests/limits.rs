@@ -1,8 +1,10 @@
 #![allow(clippy::unwrap_used, clippy::indexing_slicing)]
 
 use secrets_core::id::{Device, Env, Id, Project};
-use secrets_core::log::{Access, EntryBody, Role, RotateReason, SignedEntry};
-use secrets_server_app::{AppError, CreateProjects, KeyStore, Limit, Limits, Principal, ProjectStore, Refusal, Wrap};
+use secrets_core::log::{Access, EntryBody, Role, RotateReason, SignedEntry, replay};
+use secrets_server_app::{
+    AppError, CreateProjects, KeyStore, Limit, Limits, Principal, ProjectStore, Refusal, Wrap, first_owner, new_owners,
+};
 use secrets_store_tests::block_on;
 use secrets_store_tests::fixtures::{
     DEVICE, ENV, MemApp, PROJECT, Person, chain, commitment, device_keys, limited_app, nth_project, seed_user, wrap,
@@ -179,4 +181,56 @@ fn two_changes_at_the_limit_one_commits() {
     w.append(seq, &first, &first_wraps).unwrap();
     assert_eq!(w.append(seq, &second, &second_wraps), Err(AppError::Precondition(seq + 2)));
     assert_eq!(w.create_env(DEV), refused(Limit::EnvsPerProject, 2));
+}
+
+fn bob_over(w: &World) -> Result<(), AppError> {
+    Err(AppError::RefusedFor(w.bob.id, Refusal::Limit { limit: Limit::ProjectsPerAccount, max: 1 }))
+}
+
+#[test]
+fn a_new_owner_at_the_limit_is_refused() {
+    let w = world(Limits { projects_per_account: 1, ..Limits::default() });
+    w.create(&w.owner, 0).unwrap();
+    w.create(&w.bob, 0).unwrap();
+    assert_eq!(w.add_bob(Role::Owner, &[ENV]), bob_over(&w));
+    w.add_bob(Role::Writer, &[ENV]).unwrap();
+    let promote = || w.change(vec![EntryBody::MemberRole { user_id: w.bob.id, role: Role::Owner }], &[]);
+    assert_eq!(promote(), bob_over(&w));
+    assert_eq!(block_on(w.m.app.log(&w.owner.principal(), &PROJECT, 0)).unwrap().len(), 4, "nothing committed");
+}
+
+#[test]
+fn a_new_owner_below_the_limit_is_allowed() {
+    let w = world(Limits { projects_per_account: 1, ..Limits::default() });
+    w.create(&w.owner, 0).unwrap();
+    w.add_bob(Role::Writer, &[ENV]).unwrap();
+    w.change(vec![EntryBody::MemberRole { user_id: w.bob.id, role: Role::Owner }], &[]).unwrap();
+    assert_eq!(w.create(&w.bob, 0).map(|_| ()), refused(Limit::ProjectsPerAccount, 1), "bob owns one now");
+}
+
+#[test]
+fn the_first_current_owner_counts_for_a_project() {
+    let (jane, bob, carol) = (Person::new(1), Person::new(2), Person::new(3));
+    let (_, mut log, _) = nth_project(&jane, 0);
+    let add = |p: &Person, role| EntryBody::MemberAdd { user_id: p.id, identity_fpr: p.public().fingerprint(), role };
+    let more = vec![
+        add(&bob, Role::Writer),
+        add(&carol, Role::Owner),
+        EntryBody::MemberRole { user_id: bob.id, role: Role::Owner },
+    ];
+    log.extend(chain(&jane, &PROJECT, Some(log.last().unwrap().head().unwrap()), more));
+    let keys = [jane.public(), bob.public(), carol.public()];
+    let state = replay(&log, &keys[..]).unwrap();
+    assert_eq!(first_owner(&log, &state), Some(jane.id));
+    let leave = chain(
+        &jane,
+        &PROJECT,
+        Some(log.last().unwrap().head().unwrap()),
+        vec![EntryBody::MemberRole { user_id: jane.id, role: Role::Writer }],
+    );
+    let mut after = state.clone();
+    after.extend(&leave, &keys[..]).unwrap();
+    log.extend(leave);
+    assert_eq!(first_owner(&log, &after), Some(carol.id), "carol became an owner before bob");
+    assert_eq!(new_owners(&state, &after), vec![]);
 }

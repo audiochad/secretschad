@@ -364,7 +364,7 @@ pub async fn concurrent_commits_one_wins<S: Store>(store: S) {
 }
 
 async fn counted<S: Store>(store: &S, c: Commit<'_>, user: &Id<User>, seen: usize) -> Result<(), StoreError> {
-    store.commit(Batch { projects: &[c], projects_seen: Some((user, seen)), ..Batch::default() }).await
+    store.commit(Batch { projects: &[c], projects_seen: &[(*user, seen)], ..Batch::default() }).await
 }
 
 /// Two new projects that counted the same projects of the user: one commits.

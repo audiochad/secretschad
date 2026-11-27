@@ -197,9 +197,9 @@ pub struct Batch<'a> {
     pub device_envelope: Option<(&'a Id<Device>, &'a Id<User>, &'a Sealed<64>)>,
     pub drop_device_envelopes: &'a [Id<Device>],
     pub rotation_flags: &'a [(Id<Project>, Id<Env>)],
-    /// How many projects the user sees before the batch. The store checks it under a lock of the user, so two batches
-    /// that both counted the same projects cannot both commit.
-    pub projects_seen: Option<(&'a Id<User>, usize)>,
+    /// For each user, sorted by ID, how many projects the user sees before the batch. The store checks each under a
+    /// lock of the user, so two batches that both counted the same projects cannot both commit.
+    pub projects_seen: &'a [(Id<User>, usize)],
 }
 
 impl Batch<'_> {

@@ -1,7 +1,7 @@
 use core::future::Future;
 
 use secrets_core::id::{Id, Project, User};
-use secrets_core::log::{EnvStatus, ProjectState};
+use secrets_core::log::{EntryBody, EnvStatus, ProjectState, Role, SignedEntry};
 
 /// A number that the server counts and an operator can limit.
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Debug)]
@@ -59,8 +59,12 @@ impl Limits {
     }
 }
 
-/// A change that makes a counted number grow: `before` is the count now, `after` the count with the change. For
-/// [`Limit::ProjectsPerAccount`], `project` is the new project.
+/// A change that makes a counted number grow: `before` is the count now, `after` the count with the change.
+///
+/// For [`Limit::ProjectsPerAccount`], `account` is the account that owns one more project: the creator of a new
+/// project (`creates`), or a user who becomes an owner of an existing one. For the limits of a project, `account` is
+/// the project's first current owner (of the current owners, the one who became an owner first in the log). `admin`
+/// is the admin flag of `account`.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct Ask<'a> {
     pub account: &'a Id<User>,
@@ -69,6 +73,8 @@ pub struct Ask<'a> {
     pub limit: Limit,
     pub before: u32,
     pub after: u32,
+    /// The change creates the project.
+    pub creates: bool,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -87,7 +93,7 @@ pub enum Refusal {
 
 /// The answer of the default limits.
 pub fn check(limits: &Limits, ask: &Ask<'_>) -> Result<(), Refusal> {
-    if ask.limit == Limit::ProjectsPerAccount && !limits.may_create_projects(ask.admin) {
+    if ask.creates && !limits.may_create_projects(ask.admin) {
         return Err(Refusal::AdminsOnly);
     }
     let max = limits.max(ask.limit);
@@ -109,6 +115,33 @@ impl Entitlements for Limits {
     fn limits(&self, _: &Id<User>, _: bool) -> impl Future<Output = Limits> + Send {
         core::future::ready(*self)
     }
+}
+
+/// Of the current owners in `state`, the one who became an owner first in the log.
+pub fn first_owner<'a>(log: impl IntoIterator<Item = &'a SignedEntry>, state: &ProjectState) -> Option<Id<User>> {
+    let mut since: Vec<Id<User>> = Vec::new();
+    for e in log {
+        let made = match &e.entry.body {
+            EntryBody::Genesis { user_id, .. }
+            | EntryBody::MemberAdd { user_id, role: Role::Owner, .. }
+            | EntryBody::MemberRole { user_id, role: Role::Owner } => Some(*user_id),
+            _ => None,
+        };
+        if let Some(user) = made {
+            since.retain(|u| *u != user);
+            since.push(user);
+        }
+    }
+    since.into_iter().find(|u| is_owner(state, u))
+}
+
+pub fn is_owner(state: &ProjectState, user: &Id<User>) -> bool {
+    state.member(user).is_some_and(|m| m.role == Role::Owner)
+}
+
+/// The users who are owners in `after` and were not in `before`.
+pub fn new_owners(before: &ProjectState, after: &ProjectState) -> Vec<Id<User>> {
+    after.members().iter().map(|m| m.user).filter(|u| is_owner(after, u) && !is_owner(before, u)).collect()
 }
 
 fn count(n: usize) -> u32 {
@@ -142,7 +175,8 @@ mod tests {
     const PROJECT: Id<Project> = Id::from_bytes([2; 16]);
 
     fn ask(limit: Limit, admin: bool, after: u32) -> Ask<'static> {
-        Ask { account: &ACCOUNT, admin, project: &PROJECT, limit, before: after.saturating_sub(1), after }
+        let creates = limit == Limit::ProjectsPerAccount;
+        Ask { account: &ACCOUNT, admin, project: &PROJECT, limit, before: after.saturating_sub(1), after, creates }
     }
 
     #[test]
@@ -181,6 +215,8 @@ mod tests {
         assert_eq!(check(&limits, &ask(Limit::ProjectsPerAccount, false, 1)), Err(Refusal::AdminsOnly));
         assert_eq!(check(&limits, &ask(Limit::ProjectsPerAccount, true, 1)), Ok(()));
         assert_eq!(check(&limits, &ask(Limit::EnvsPerProject, false, 9)), Ok(()));
+        let new_owner = Ask { creates: false, ..ask(Limit::ProjectsPerAccount, false, 1) };
+        assert_eq!(check(&limits, &new_owner), Ok(()), "a new owner creates nothing");
         assert!(!limits.may_create_projects(false) && limits.may_create_projects(true));
     }
 
