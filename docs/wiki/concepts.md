@@ -1,6 +1,6 @@
 # Concepts
 
-> **Summary:** the model behind secrets in seven ideas, what the server can and cannot see, and the vocabulary of the code and the spec.\
+> **Summary:** the model behind secretschad in seven ideas, what the server can and cannot see, and the vocabulary of the code and the spec.\
 > **Key terms:** project, environment, member, machine device, project log, environment key, epoch, wrap, record, fingerprint, rotation.\
 > **Related:** [Data](data.md) · [Flows](flows.md) · [Spec §2](../spec.md#2-concepts-and-terms)
 
