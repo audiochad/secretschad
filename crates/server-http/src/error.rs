@@ -16,6 +16,8 @@ pub enum Failure {
     UnsupportedMediaType,
     PreconditionRequired,
     RateLimited,
+    /// `client_ip_header` is set and the request lacks it.
+    NoClientIp,
 }
 
 impl From<AppError> for Failure {
@@ -82,6 +84,10 @@ fn describe(f: Failure) -> Shape {
         Failure::App(AppError::MailFailed) => shape(StatusCode::BAD_GATEWAY, "mail_failed"),
         Failure::App(AppError::WrongCode) => shape(StatusCode::BAD_REQUEST, "wrong_code"),
         Failure::App(AppError::TooManyCodes) => shape(StatusCode::TOO_MANY_REQUESTS, "too_many_codes"),
+        Failure::App(AppError::DomainRefused) => shape(StatusCode::FORBIDDEN, "domain_refused"),
+        Failure::App(AppError::Unconfirmed) => shape(StatusCode::BAD_REQUEST, "unconfirmed"),
+        Failure::App(AppError::SoleOwner) => shape(StatusCode::CONFLICT, "sole_owner"),
+        Failure::App(AppError::LastAdmin) => shape(StatusCode::CONFLICT, "last_admin"),
         Failure::App(AppError::Refused(r)) => refusal(r),
         Failure::App(AppError::RefusedFor(user, r)) => Shape { user_id: Some(user), ..refusal(r) },
         Failure::App(AppError::Auth(code)) => shape(auth_chad_axum::status(code), code.as_str()),
@@ -89,6 +95,7 @@ fn describe(f: Failure) -> Shape {
         Failure::PayloadTooLarge => shape(StatusCode::PAYLOAD_TOO_LARGE, "payload_too_large"),
         Failure::UnsupportedMediaType => shape(StatusCode::UNSUPPORTED_MEDIA_TYPE, "unsupported_media_type"),
         Failure::RateLimited => shape(StatusCode::TOO_MANY_REQUESTS, "rate_limited"),
+        Failure::NoClientIp => shape(StatusCode::BAD_REQUEST, "client_ip_missing"),
         Failure::PreconditionRequired => shape(StatusCode::PRECONDITION_REQUIRED, "precondition_required"),
     }
 }

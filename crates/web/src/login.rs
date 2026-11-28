@@ -220,6 +220,34 @@ impl Login {
         }
     }
 
+    /// Deletes the account, with a fresh passkey check.
+    pub async fn delete_account(&mut self, ctx: Ctx, confirm: &str) -> Result<(), Error> {
+        match self.api.delete_account(&self.identity, confirm, &mut self.pins).await {
+            Err(Error::StepUp) => {
+                self.step_up(ctx, "delete account").await?;
+                self.api.delete_account(&self.identity, confirm, &mut self.pins).await
+            }
+            other => other,
+        }
+    }
+
+    /// Deletes a project, with a fresh passkey check.
+    pub async fn delete_project(&mut self, ctx: Ctx, project: &Id<Project>, confirm: &str) -> Result<(), Error> {
+        match self.api.delete_project(project, confirm).await {
+            Err(Error::StepUp) => {
+                self.step_up(ctx, "delete project").await?;
+                self.api.delete_project(project, confirm).await
+            }
+            other => other,
+        }
+    }
+
+    /// The account's data as JSON, as `secrets-chad account export` writes it.
+    pub async fn export(&mut self) -> Result<String, Error> {
+        let export = self.api.account_export(&self.identity, &mut self.pins).await?;
+        serde_json::to_string_pretty(&export).map_err(|_| Error::Response)
+    }
+
     /// Takes a fresh copy of the account's address and name.
     pub async fn reload_me(&mut self) -> Result<(), Error> {
         let me = self.api.me().await?.user;
@@ -297,6 +325,26 @@ pub async fn sign_up(ctx: Ctx, invite: &str, name: &str) -> Result<(Login, Strin
     let (identity, recovery) = api.signup(&Keys(ctx), invite, name).await?;
     let recovery = recovery.display().as_str().to_owned();
     Ok((Login::new(api, mount, identity).await?, recovery))
+}
+
+/// Whether anyone may sign up on this page's server.
+pub async fn signup_open() -> bool {
+    match config().await {
+        Ok(c) => secrets_client::signup::signup_info(&Fetch, &c.issuer).await.is_ok_and(|i| i.open),
+        Err(_) => false,
+    }
+}
+
+/// Asks the server to mail a signup code to the address.
+pub async fn signup_code(email: &str) -> Result<secrets_api::EmailStartResponse, Error> {
+    let c = config().await?;
+    secrets_client::signup::signup_code(&Fetch, &c.issuer, email).await
+}
+
+/// The mailed code gives the token of an invite for the address.
+pub async fn signup_invite(state: &str, code: &str) -> Result<String, Error> {
+    let c = config().await?;
+    Ok(secrets_client::signup::signup_invite(&Fetch, &c.issuer, state, code).await?.invite)
 }
 
 pub async fn recover(ctx: Ctx, email: &str, key: &str) -> Result<Login, Error> {

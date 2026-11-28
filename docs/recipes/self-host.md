@@ -177,6 +177,24 @@ sudo systemctl enable --now secrets-mail
 The server then only queues mails. If `secrets-mail` stops, mails wait: `admin mail-status` shows the count of waiting
 mails and the age of the oldest. The count goes back to 0 within a minute when the worker runs.
 
+## Enable open signup (optional)
+
+By default, only an invite creates an account. To let anyone sign up with an email address, set up mail first, then
+add this to `/etc/secrets/server.toml` and restart the server:
+
+```toml
+[signup]
+mode            = "open"
+per_ip_per_hour = 5                     # signup codes per client address and hour
+per_hour        = 100                   # signup codes for the whole server per hour
+per_domain_per_hour = 20                # signup codes for one domain per hour
+allowed_domains = ["example.com"]       # optional: only these domains; leave it out for any domain
+```
+
+The server mails a code to each new address and refuses to start with `mode = "open"` and no `[mail]`. The login page
+then links to `/signup`. `blocked_domains = ["example.org"]` refuses the addresses of a domain. There is no bot check:
+watch `admin activity` after you turn it on.
+
 ## Manage accounts
 
 Run the admin commands on the host, as the server's user, with the server's configuration. They are safe while the

@@ -5,11 +5,12 @@ use axum::Json;
 use axum::extract::{Path, State};
 use axum::http::StatusCode;
 use secrets_api::{
-    EmailFinishRequest, EmailStartRequest, EmailStartResponse, InviteRequest, InviteResponse, LimitsDto, MeResponse,
-    PeopleResponse, PublicKeysDto, ReplaceIdentityRequest, UserDto, UserKeysResponse,
+    DeleteAccountRequest, DeletePlanResponse, EmailFinishRequest, EmailStartRequest, EmailStartResponse, InviteRequest,
+    InviteResponse, LimitsDto, MeResponse, PeopleResponse, ProjectNameDto, PublicKeysDto, ReplaceIdentityRequest,
+    UserDto, UserKeysResponse,
 };
 use secrets_core::keys::PublicKeys;
-use secrets_server_app::{App, AppError, CODE_MINUTES, NewIdentity, Ports, ProjectRekey, UserRecord};
+use secrets_server_app::{App, AppError, CODE_MINUTES, NewIdentity, Ports, ProjectLeave, ProjectRekey, UserRecord};
 
 use crate::Fail;
 use crate::error::ApiError;
@@ -44,7 +45,26 @@ pub async fn me<P: Ports>(State(s): St<P>, Authed(caller): Authed) -> Result<Jso
         machines_per_project: l.machines_per_project,
     };
     let mail = s.settings().mail.is_some();
-    Ok(Json(MeResponse { user: user(me), admin, mail, limits }))
+    let created = me.created;
+    Ok(Json(MeResponse { user: user(me), admin, mail, limits, created }))
+}
+
+pub async fn delete_plan<P: Ports>(State(s): St<P>, Authed(caller): Authed) -> Result<Json<DeletePlanResponse>> {
+    let plan = s.delete_plan(&caller).await.map_err(|e| s.fail(e))?;
+    let sole_owner =
+        plan.sole_owner.into_iter().map(|(project_id, name)| ProjectNameDto { project_id, name }).collect();
+    Ok(Json(DeletePlanResponse { sole_owner, projects: plan.projects }))
+}
+
+pub async fn delete_account<P: Ports>(
+    State(s): St<P>,
+    Authed(caller): Authed,
+    Body(req): Body<DeleteAccountRequest>,
+) -> Result<StatusCode> {
+    let leaves: Vec<ProjectLeave> =
+        req.projects.into_iter().map(|p| ProjectLeave { project: p.project_id, entries: p.change.entries }).collect();
+    s.delete_account(&caller, &req.confirm, &leaves).await.map_err(|e| s.fail(e))?;
+    Ok(StatusCode::NO_CONTENT)
 }
 
 pub async fn replace_identity_start<P: Ports>(State(s): St<P>, Authed(caller): Authed) -> Result<Json<RequestOptions>> {

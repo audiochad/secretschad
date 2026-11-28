@@ -5,6 +5,7 @@ mod error;
 mod extract;
 mod ops;
 mod routes;
+mod signup;
 mod web;
 
 use std::sync::Arc;
@@ -103,7 +104,12 @@ pub fn router_with<P: Ports, W: LogSink>(
         .route("/v1/invites", post(accounts::invite::<P>))
         .route("/v1/me/email/start", post(accounts::email_start::<P>))
         .route("/v1/me/email", post(accounts::email_finish::<P>))
+        .route("/v1/me/delete", get(accounts::delete_plan::<P>).post(accounts::delete_account::<P>).layer(bulk))
+        .route("/v1/signup", get(signup::info::<P>))
+        .route("/v1/signup/code/start", post(signup::start::<P>))
+        .route("/v1/signup/code", post(signup::finish::<P>))
         .route("/v1/projects", get(routes::projects::<P>).post(routes::create_project::<P>).layer(bulk))
+        .route("/v1/projects/{p}", axum::routing::delete(routes::delete_project::<P>))
         .route("/v1/projects/{p}/log", get(routes::log::<P>).post(routes::append_log::<P>).layer(bulk))
         .route("/v1/projects/{p}/keys", get(routes::project_keys::<P>))
         .route("/v1/projects/{p}/people", get(accounts::project_people::<P>))

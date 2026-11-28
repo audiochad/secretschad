@@ -1,7 +1,7 @@
 # Flows
 
-> **Summary:** what each flow sends, who can read each item, and what the server checks: requests, signup, login, devices, machines in CI, projects, members, secrets, removal, revocation and recovery.\
-> **Key terms:** DPoP, envelope, device grant, user code, wrap, record, rotation, rotation required, recovery hold, integrity error.\
+> **Summary:** what each flow sends, who can read each item, and what the server checks: requests, signup, open signup, login, devices, machines in CI, projects, members, secrets, removal, revocation, recovery, account deletion and export.\
+> **Key terms:** DPoP, envelope, device grant, user code, wrap, record, rotation, rotation required, recovery hold, integrity error, signup code, leave.\
 > **Related:** [Data](data.md) · [Concepts](concepts.md) · [Spec §7](../spec.md#7-identity-and-authentication) · [Spec §9](../spec.md#9-key-lifecycle)
 
 Every request carries an access token and a DPoP proof made with the client's private key, and auth-chad checks both
@@ -62,6 +62,31 @@ sequenceDiagram
 | Email address, display name, public keys | Yes | | |
 | Identity private key | | In two envelopes | In the browser |
 | PRF output of the passkey, recovery key | | | Yes |
+
+### Open signup
+
+With `[signup] mode = "open"` and `[mail]`, a person without an invite proves an address with a mailed code. The code
+gives an invite for that address, valid 30 minutes, and the signup above continues with it. The code logs no one in.
+
+```mermaid
+sequenceDiagram
+    participant B as Browser
+    participant S as Server
+    participant M as Mailbox
+    B->>S: POST /v1/signup/code/start (address)
+    S->>S: limits per client address, per server and per address; domain lists
+    S->>M: signup code, or "an account exists" without a code
+    S-->>B: state (MAC, 10 minutes): the same for both mails
+    B->>S: POST /v1/signup/code (state, code)
+    S->>S: one commit: state used, invite for the address (30 minutes)
+    S-->>B: invite token
+    B->>S: signup/start (invite token, display name)
+```
+
+- The answer to `signup/code/start` is the same for an address with an account. That address gets a mail that says so
+  and holds no code; every code for its state is wrong.
+- A state works once, and a wrong code uses it up. The limits per address are those of an address change.
+- The invite of an open signup never gives the admin flag, and the admin's invite list leaves it out.
 
 ## Login in the browser
 
@@ -264,6 +289,31 @@ sequenceDiagram
   projects, but nobody can add it as a member, and the account page asks it for an address.
 - Notices go through the outbox of the account API in the commit of the change: a new device or machine approved, the
   recovery key used, the account disabled, added to a project.
+
+## Delete an account
+
+A person deletes their own account on the account page. The browser reads `GET /v1/me/delete`: the projects that the
+account leaves, and the projects where it is the only owner. Those block the deletion until another member is an owner.
+
+1. The person types their address. The browser signs a `member_remove` of itself for every project (a leave, without
+   rotations) and sends them with the address to `POST /v1/me/delete`.
+2. The server needs a passkey used in the last 15 minutes; otherwise the browser runs a step-up and sends again.
+3. In one transaction, the server appends each leave, which marks every live environment of the project for rotation,
+   and deletes the account, its sessions, tokens, user devices, passkeys, recovery key, envelopes, events, open invites
+   and profile. One `account_delete` event stays, with no address or IP address. The address is free again.
+
+`secrets-chad account delete` makes the same checks and sends the person to the account page: a device has no passkey.
+The last enabled admin cannot delete their account.
+
+## Delete a project
+
+An owner types the project's name in its settings and confirms with a passkey used in the last 15 minutes. `DELETE
+/v1/projects/{p}` carries the name; the server deletes the log (with its machine grants), wraps, records, access rows,
+rotation marks, audit rows and the pending device requests for the project, in one transaction that checks the log head
+it read. Members and machines stop seeing the project. `secrets-chad project delete NAME` checks and sends the owner to
+the settings page.
+`secrets-chad account export --out FILE` and **Download my data** write the account's data as JSON, without keys or
+secret values.
 
 ## Known gaps
 

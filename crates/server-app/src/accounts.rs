@@ -32,6 +32,8 @@ pub struct UserRecord {
     pub id: Id<User>,
     pub profile: Profile,
     pub disabled: bool,
+    /// When the account was created, in Unix seconds.
+    pub created: u64,
 }
 
 #[derive(Clone, PartialEq, Eq, Debug)]
@@ -86,7 +88,7 @@ impl<P: Ports> App<P> {
     pub(crate) async fn record(&self, account: Account) -> Result<UserRecord, AppError> {
         let id = from_user(account.id);
         let profile = self.store.profile(&id).await?.ok_or(AppError::Backend)?;
-        Ok(UserRecord { id, profile, disabled: account.disabled })
+        Ok(UserRecord { id, profile, disabled: account.disabled, created: account.created.0 })
     }
 
     async fn account(&self, id: &Id<User>) -> Result<Option<Account>, AppError> {

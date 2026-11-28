@@ -22,6 +22,10 @@ pub fn Poster() -> impl IntoView {
 #[component]
 pub fn LogIn(on_device: bool) -> impl IntoView {
     let ctx = expect_context::<Ctx>();
+    let open = RwSignal::new(false);
+    leptos::task::spawn_local(async move {
+        open.try_set(login::signup_open().await);
+    });
     let log_in = move || {
         ctx.task(async move {
             let login = login::sign_in(ctx).await?;
@@ -38,8 +42,26 @@ pub fn LogIn(on_device: bool) -> impl IntoView {
             </p>
             <Act id="login" label="Log in with a passkey" on=log_in />
             <p class="foot"><a href="/recover/">"Lost your passkey?"</a></p>
+            <Show when=move || open.get()>
+                <p class="foot"><a href="/signup" id="signup-link">"No account yet? Create one."</a></p>
+            </Show>
         </section>
     }
+}
+
+/// What a refusal of an open signup means for the person.
+fn signup_refusal(e: Error) -> Error {
+    let Error::Status { code, .. } = &e else { return e };
+    Error::Invalid(match code.as_str() {
+        "wrong_code" => "That code is wrong. Ask for a new code.",
+        "ceremony" => "That code is used up or too old. Ask for a new code.",
+        "too_many_codes" => "Too many codes for this address today. Try again tomorrow.",
+        "rate_limited" => "Too many signups right now. Try again later.",
+        "domain_refused" => "This server does not take signups from the domain of this address.",
+        "signup_closed" => "This server creates accounts by invite only. Ask an admin for an invite.",
+        "invalid_request" => "This is not a valid email address. Use ASCII only.",
+        _ => return e,
+    })
 }
 
 #[component]
@@ -48,7 +70,8 @@ pub fn Signup(invite: String) -> impl IntoView {
     let name = RwSignal::new(String::new());
     let recovery = RwSignal::new(None::<String>);
     let confirmed = RwSignal::new(false);
-    let invite = StoredValue::new(invite);
+    let opened = invite.is_empty();
+    let invite = RwSignal::new(invite);
     let submit = move || {
         ctx.task(async move {
             let typed = name.get_untracked();
@@ -57,7 +80,7 @@ pub fn Signup(invite: String) -> impl IntoView {
             if !name_ok {
                 return Err(Error::Invalid("Choose a display name of at most 64 characters."));
             }
-            let (login, key) = match login::sign_up(ctx, &invite.get_value(), &typed).await {
+            let (login, key) = match login::sign_up(ctx, &invite.get_untracked(), &typed).await {
                 Err(Error::Status { code, .. }) if code == "invalid_request" => {
                     return Err(Error::Invalid(
                         "This invite is from before email addresses. Ask an admin for a new invite.",
@@ -76,11 +99,13 @@ pub fn Signup(invite: String) -> impl IntoView {
         ctx.message.set(String::new());
     };
     view! {
-        <Show when=move || ctx.who.get().is_none()>
+        {opened.then(|| view! { <ProveAddress invite /> })}
+        <Show when=move || ctx.who.get().is_none() && !invite.get().is_empty()>
             <section class="card">
-                <p class="eyebrow">"Invitation"</p>
+                <p class="eyebrow">{if opened { "Sign up" } else { "Invitation" }}</p>
                 <h1>"Join in."</h1>
-                <p class="soft">"Your account uses the email address that the invite was made for. Choose the name that others see, then create a passkey."</p>
+                <p class="soft">"Your account uses the email address that the invite was made for, or that your code proved. Choose the name that others see, then create a passkey."</p>
+                <p class="soft">"After the passkey, you get a recovery key. It is the only way back into your account if you lose your passkeys."</p>
                 <Field label="Display name" id="new-name" value=name />
                 <Act id="signup" label="Create a passkey" on=submit />
             </section>
@@ -94,6 +119,66 @@ pub fn Signup(invite: String) -> impl IntoView {
             <section class="card wide">
                 <h2 id="done">"Your account is ready."</h2>
                 <p><a class="button" href="/">"Open my projects"</a></p>
+            </section>
+        </Show>
+    }
+}
+
+/// Open signup: the person proves an address with a mailed code, and gets the invite for it.
+#[component]
+fn ProveAddress(invite: RwSignal<String>) -> impl IntoView {
+    let ctx = expect_context::<Ctx>();
+    let open = RwSignal::new(None::<bool>);
+    let (email, code) = (RwSignal::new(String::new()), RwSignal::new(String::new()));
+    let state = RwSignal::new(None::<(String, u64)>);
+    leptos::task::spawn_local(async move {
+        open.try_set(Some(login::signup_open().await));
+    });
+    let send = move || {
+        ctx.task(async move {
+            let started = login::signup_code(&email.get_untracked()).await.map_err(signup_refusal)?;
+            code.set(String::new());
+            state.set(Some((started.state, started.minutes)));
+            Ok(())
+        });
+    };
+    let check = move || {
+        let Some((s, _)) = state.get_untracked() else { return };
+        ctx.task(async move {
+            let found = login::signup_invite(&s, &code.get_untracked()).await;
+            state.set(None);
+            invite.set(found.map_err(signup_refusal)?);
+            Ok(())
+        });
+    };
+    let asking = move || ctx.who.get().is_none() && invite.get().is_empty();
+    view! {
+        <Show when=move || asking() && open.get() == Some(false)>
+            <section class="card" id="signup-closed">
+                <p class="eyebrow">"Sign up"</p>
+                <h1>"By invite only."</h1>
+                <p class="soft">"This server creates accounts by invite only. Ask an admin of this server for an invite to your email address."</p>
+            </section>
+        </Show>
+        <Show when=move || asking() && open.get() == Some(true)>
+            <section class="card" id="signup-open">
+                <p class="eyebrow">"Sign up"</p>
+                <h1>"Create an account."</h1>
+                <Show
+                    when=move || state.get().is_some()
+                    fallback=move || view! {
+                        <p class="soft">"Enter your email address. The server mails a code to it, to prove that it is yours. The address never logs you in."</p>
+                        <Field label="Email address" id="signup-email" value=email hint="you@example.com" />
+                        <Act id="signup-send" label="Send a code" on=send />
+                    }
+                >
+                    <p class="soft">"If this address can sign up, we sent a code to " {move || email.get()} ". It works once, for " {move || state.get().map(|(_, m)| m)} " minutes. If the address has an account already, the mail says so instead."</p>
+                    <Field label="Code" id="signup-code" value=code hint="123456" />
+                    <div class="actions">
+                        <Act id="signup-check" label="Confirm the address" on=check />
+                        <button type="button" class="plain" on:click=move |_| state.set(None)>"Send a new code"</button>
+                    </div>
+                </Show>
             </section>
         </Show>
     }

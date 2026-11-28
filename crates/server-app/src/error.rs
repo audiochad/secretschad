@@ -33,6 +33,14 @@ pub enum AppError {
     WrongCode,
     #[error("too many codes for this address or account today: try again tomorrow")]
     TooManyCodes,
+    #[error("this address's domain cannot sign up on this server")]
+    DomainRefused,
+    #[error("the typed address is not the account's")]
+    Unconfirmed,
+    #[error("the account is the only owner of a project")]
+    SoleOwner,
+    #[error("this is the last enabled admin")]
+    LastAdmin,
     #[error("refused by the entitlements")]
     Refused(Refusal),
     /// The change would make this user own more projects than the entitlements allow.

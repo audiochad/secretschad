@@ -217,6 +217,7 @@ fn app<S: Store + Clone + 'static>(
         server_version: env!("CARGO_PKG_VERSION"),
         mail: config.mail.as_ref().map(|m| MailSettings { notices: m.notices() }),
         brand: config.brand.brand()?,
+        signup: config.signup.settings(),
     };
     let audit = MemoryAuditBuffer::default();
     let limits = config.limits.limits();
@@ -753,6 +754,7 @@ mod mail_tests {
             server_version: "0.0.0",
             mail: Some(MailSettings { notices: secrets_server_app::Notices::ALL }),
             brand: secrets_server_app::Brand::SECRETSCHAD,
+            signup: secrets_server_app::SignupSettings::default(),
         };
         let (random, audit, limits) = (SeqRandom::default(), MemoryAuditBuffer::default(), Limits::default());
         let app =

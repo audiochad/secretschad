@@ -212,6 +212,20 @@ pub fn limited_app(limits: Limits) -> MemApp {
 }
 
 pub fn mem_app_with(limits: Limits, mail_settings: Option<MailSettings>) -> MemApp {
+    mem_app_signup(limits, mail_settings, secrets_server_app::SignupSettings::default())
+}
+
+/// An application with open signup, these signup settings, and mail.
+pub fn open_app(signup: secrets_server_app::SignupSettings) -> MemApp {
+    let signup = secrets_server_app::SignupSettings { mode: secrets_server_app::SignupMode::Open, ..signup };
+    mem_app_signup(Limits::default(), Some(MailSettings { notices: Notices::ALL }), signup)
+}
+
+pub fn mem_app_signup(
+    limits: Limits,
+    mail_settings: Option<MailSettings>,
+    signup: secrets_server_app::SignupSettings,
+) -> MemApp {
     let store = MemStore::default();
     let clock = Arc::new(ManualClock::new(NOW));
     let settings = Settings {
@@ -223,6 +237,7 @@ pub fn mem_app_with(limits: Limits, mail_settings: Option<MailSettings>) -> MemA
         server_version: "0.0.0",
         mail: mail_settings,
         brand: secrets_server_app::Brand::SECRETSCHAD,
+        signup,
     };
     let random = SeqRandom::default();
     let mail = Arc::new(MemoryMail::default());

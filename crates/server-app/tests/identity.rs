@@ -124,11 +124,15 @@ fn codes_expire_are_rate_limited_and_need_mail() {
     block_on(w.m.app.email_start(&me, "a2@example.com")).unwrap();
     block_on(w.m.app.email_start(&me, "a3@example.com")).unwrap();
     assert_eq!(block_on(w.m.app.email_start(&me, "a4@example.com")), Err(AppError::Auth(Code::RateLimited)));
+    let admin = caller(w.admin.principal());
+    let taken = block_on(w.m.app.email_start(&admin, "Alice@example.com")).unwrap();
+    assert!(!taken.is_empty(), "an address of another account gets the same answer");
     assert_eq!(
-        block_on(w.m.app.email_start(&caller(w.admin.principal()), "alice@example.com")),
-        Err(AppError::Conflict(Conflict::Duplicate)),
-        "an address of another account"
+        queued(&w.m.store).last().cloned(),
+        Some(("Alice@example.com".into(), Mail::AddressTaken { address: "Alice@example.com".into() })),
+        "and its owner gets a notice without a code"
     );
+    assert_eq!(block_on(w.m.app.email_finish(&admin, &taken, "123456")), Err(AppError::WrongCode), "no code is right");
     assert_eq!(block_on(w.m.app.email_start(&me, "nope")), Err(AppError::Auth(Code::InvalidRequest)));
     let off = world_with(mem_app_with(Limits::default(), None));
     assert_eq!(
@@ -167,6 +171,25 @@ fn an_old_account_is_found_by_its_handle_for_a_recovery() {
     assert_eq!(block_on(w.m.app.find_account("carol")), Some(UserId(*carol.id.as_bytes())));
     assert_eq!(block_on(w.m.app.find_account("alice")), None, "an account with an address only by it");
     assert_eq!(block_on(w.m.app.find_account("Alice@example.com")), Some(UserId(*w.alice.id.as_bytes())));
+}
+
+#[test]
+fn lookups_have_a_daily_cap_per_account() {
+    let w = world();
+    let me = caller(w.admin.principal());
+    let cap = secrets_server_app::SignupSettings::default().lookups_per_day;
+    for n in 0..cap {
+        if n % 25 == 24 {
+            w.m.clock.advance(60);
+        }
+        block_on(w.m.app.user_by_email(&me, &format!("nobody{n}@example.com"))).err();
+    }
+    w.m.clock.advance(60);
+    let over = block_on(w.m.app.user_by_email(&me, "alice@example.com")).err();
+    assert_eq!(over, Some(AppError::Auth(Code::RateLimited)), "misses count too");
+    assert!(block_on(w.m.app.user_by_email(&caller(w.alice.principal()), "root@example.com")).is_ok(), "per account");
+    w.m.clock.advance(24 * 60 * 60);
+    assert!(block_on(w.m.app.user_by_email(&me, "alice@example.com")).is_ok());
 }
 
 #[test]
