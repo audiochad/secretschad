@@ -20,7 +20,7 @@ The key words MUST, MUST NOT, SHOULD, SHOULD NOT and MAY are used as described i
 6. [The project log](#6-the-project-log)
 7. [Identity and authentication](#7-identity-and-authentication) (email addresses: [§7.7](#77-email-addresses), account deletion and export: [§7.8](#78-account-deletion-and-export))
 8. [Authorization](#8-authorization)
-9. [Key lifecycle: members, approval, removal, rotation](#9-key-lifecycle)
+9. [Key lifecycle: members, approval, removal, rotation, project deletion](#9-key-lifecycle)
 10. [HTTP API](#10-http-api)
 11. [CLI](#11-cli)
 12. [Web app](#12-web-app)
@@ -871,9 +871,10 @@ recovery is the recovery key.
   as with any server invite, and creates a passkey. The code proves the address only and logs no one in. Codes follow
   the rules of a change by code below: an HMAC under the ceremony key, single use, 10 minutes, a wrong code uses up the
   state (`400 wrong_code`), and a used, expired or forged state is `400 ceremony`. The limits per address are shared
-  with address changes: 2 codes per minute (`429 rate_limited`), 10 per 24 hours, and none for 24 hours after 5 wrong
-  codes (`429 too_many_codes`). Each start also counts against `[signup] per_ip_per_hour` and `per_hour`
-  ([§14.3](#143-limits-and-abuse-controls)). An address whose domain `[signup]` refuses is `403 domain_refused`. In
+  with address changes (see **Code limits** below). Each start also counts against `[signup] per_ip_per_hour`,
+  `per_hour` and `per_domain_per_hour` ([§14.3](#143-limits-and-abuse-controls)). When `client_ip_header` is set and a
+  start lacks it, the server answers `400 client_ip_missing`: the proxy does not set the header, and counting such
+  requests in one bucket would let one client use up the limit of everyone. An address whose domain `[signup]` refuses is `403 domain_refused`. In
   invite mode, both routes answer `403 signup_closed`.
 - **No enumeration at signup:** for an address that has an account, `signup/code/start` gives the same answer and
   counts the same limits. The mail to that address says that an account exists and how to log in, and holds no code.
@@ -883,15 +884,27 @@ recovery is the recovery key.
   the address. The code is an HMAC of a random challenge under the server's ceremony key. It is kept only in the
   outbox entry of its mail until that mail is sent, and then removed; the server keeps no other copy. The
   `state` is MAC-protected, names the account and the address, and expires after 10 minutes. A state works once: a
-  wrong code (`400 wrong_code`) uses it up, and a used, expired or forged state is `400 ceremony`. At most 2 codes per
-  minute per account and per address (`429 rate_limited`), and at most 10 per account and 10 per address in any 24 hours.
-  After 5 wrong codes for one address in 24 hours, that address gets no code for 24 hours. Both limits answer
-  `429 too_many_codes`. An address of another account is `409 duplicate`. The code proves the address and logs no one
-  in.
+  wrong code (`400 wrong_code`) uses it up, and a used, expired or forged state is `400 ceremony`. The limits are
+  those of **Code limits** below, and at most 2 codes per minute and 10 in any 24 hours per account. For an address of
+  another account, the answer and the counted limits are the same as for a free address. That address gets a notice
+  that another account tried to use it, without a code, and every code for that state is `400 wrong_code`. The code
+  proves the address and logs no one in.
+- **Code limits** (signup and address change together): for one address, at most 2 codes per minute (`429
+  rate_limited`); at most 10 in any 24 hours from one client bucket, and 30 from all clients (`429 too_many_codes`).
+  After 5 wrong codes for one address from one client bucket in 24 hours, that bucket gets no code for that address for
+  24 hours (`429 too_many_codes`). A client bucket is an IPv4 address, or the /64 prefix of an IPv6 address. For these
+  counts only, a `+tag` in the local part counts as the address (`jane+1@example.com` counts as `jane@example.com`); the
+  account keeps the address as written. The trade-off: a client that controls many buckets can still use up the 30
+  codes of an address for a day, which delays a signup or an address change for that address; it cannot log in, read
+  anything, or learn whether the address has an account.
 - **Change by the host:** `secrets-server admin set-email <address-or-handle> <new-address>` ([§13.1](#131-admin-cli)),
   for a server without mail and for accounts from before addresses.
-- **Lookups:** `GET /v1/users/{email}` matches the lookup key exactly: no prefix, no listing. At most 30 per minute per
-  account. Members of a project see each other's address (`GET /v1/projects/{p}/people`); a person who is not a member
+- **Lookups:** `GET /v1/users/{email}` matches the lookup key exactly: no prefix, no listing. At most 30 per minute and
+  `[signup] lookups_per_day` (default 50, in both signup modes) per 24 hours per account; misses count too (`429
+  rate_limited`). This is the remaining exposure: an exact lookup when adding a member must say whether the address has
+  an account, so an account can test that many addresses a day. With open signup, anyone can get an account, and
+  `per_ip_per_hour` limits how many accounts one client makes. Every other route answers the same for an address with
+  or without an account. Members of a project see each other's address (`GET /v1/projects/{p}/people`); a person who is not a member
   sees only the account that they asked for by its exact address.
 - **Accounts from before addresses** keep their old handle as identifier until they get an address. They log in and
   use their projects, and a recovery finds them by the handle, but nobody can add them as a member. The web app asks
@@ -907,8 +920,9 @@ names. `POST /v1/me/delete` `{confirm, projects}` deletes the account. The serve
 - a person's session whose passkey was used in the last 15 minutes, else `401 step_up_required` (the client runs a
   step-up and repeats the request). A device has no passkey, so it can never delete an account;
 - `confirm`, the account's address as the person typed it (case and spaces do not matter), else `400 unconfirmed`;
-- no project where the account is the only owner, else `409 sole_owner`. The person makes another member an owner of
-  each such project first;
+- no project where the account is the only owner, else `409 sole_owner`. The person deletes each such project
+  ([§9.7](#97-delete-a-project)) or makes another member an owner of it first;
+- that the account is not the last enabled admin, else `409 last_admin` (the rule of `admin disable`);
 - one change per project of the account, exactly: a `member_remove` of the caller, signed by the caller, without
   `rotations` or `devices` (a leave, [§9.4](#94-removal-and-mandatory-rotation)). A project missing or added is `409
   projects_changed`; another entry is `400 integrity_error`.
@@ -1097,6 +1111,25 @@ key and control of the server can replace the key first, as they can sign any ot
    then `member_add` with the new fingerprint). If the user is the only owner of a project, that project is lost. The UI
    says so before the reset starts.
 
+### 9.7 Delete a project
+
+An owner deletes a project in the web app (the project's **Settings**, **Delete the project**). `DELETE
+/v1/projects/{p}` `{confirm}` needs a person's session whose passkey was used in the last 15 minutes (else `401
+step_up_required`), an owner of the project (else `403 forbidden`; a non-member gets `404`), and `confirm`, the
+project's name exactly (else `400 unconfirmed`). In one transaction the server deletes the project's log (with the
+grants of machines in it), EK wraps, records, access rows, rotation marks and audit rows, and the pending device
+requests that name the project. It writes one account event `project_delete` for the owner, with the project ID and no
+name. The deletion carries the log head that it read: an entry appended in between makes the commit fail with `409
+log_changed`, and the owner tries again.
+
+Other members and machines lose access at once: the project is no longer in their list, and its routes answer `404`.
+Values that members exported or copied, and the verified log heads in their clients, stay theirs. Machine devices stay,
+with no grant in the project.
+
+`secrets-chad project delete NAME` checks that the caller owns the project, asks a person at a terminal to type the
+name (exit `2` without one), and prints the project's settings page, where the person confirms with a passkey. A
+coding agent is refused with exit `9`.
+
 ---
 
 ## 10. HTTP API
@@ -1204,6 +1237,7 @@ Projects:
 |---|---|
 | `GET /v1/projects` | Projects the caller can see |
 | `POST /v1/projects` | Create (genesis + first environment + EK wrap) |
+| `DELETE /v1/projects/{p}` | `{confirm}`: delete the project (owners, fresh passkey, [§9.7](#97-delete-a-project)) |
 | `GET /v1/projects/{p}/log?after_seq=` | Project log |
 | `POST /v1/projects/{p}/log` | Append entries, with the EK wraps and re-encrypted records they need, in one transaction (member add/remove/role, env create/rename/delete, device grant/ungrant, rotate) |
 | `GET /v1/projects/{p}/keys` | Every public key set the log pins (members, past members, devices), to verify the log |
@@ -1472,6 +1506,7 @@ first three fails. A missing `gh` is a note, because only `--github` needs it.
 | Command | Does |
 |---|---|
 | `secrets-chad project create NAME[/ENV]` / `ls` / `rename` (**planned**) | Projects. |
+| `secrets-chad project delete NAME` | Checks ownership and the typed name, then prints the project's settings page, where the owner confirms with a passkey ([§9.7](#97-delete-a-project)). Refused for a coding agent (exit `9`). |
 | `secrets-chad env create NAME` / `ls` / `rename`, `rm` (**planned**) | Environments. |
 | `secrets-chad share EMAIL --role owner\|writer\|reader` | Add a member to the project by the exact email address of their account ([§9.2](#92-add-a-member)). An address with no account exits with `5` and says to check the address, and that a person without an account needs an invite for it, which an admin creates in the web app. |
 | `secrets-chad unshare EMAIL [--revoke MACHINE[,M2] \| --keep-machines]` | Remove a member from the project, with rotation. At a terminal, it shows the machines and asks which to revoke too. Otherwise it refuses if the member approved machines and neither option is given. |
@@ -1543,7 +1578,7 @@ at a third party. The CLI detects an agent by `SECRETS_AGENT` (`1` or `0`), or b
   base64 forms, from 6 characters on, also across write boundaries. `--mask` does the same for a person. The exit code is
   the command's.
 - `share` (add a member) is refused: a person compares the fingerprint.
-- `account delete` is refused with exit code 9: only a person deletes their account.
+- `account delete` and `project delete` are refused with exit code 9: only a person deletes an account or a project.
 
 An agent that wants to can defeat this: it can run a program that transforms a value. It prevents accidents. The
 boundary is access: give an agent's machine a device with read access to one environment.
@@ -1672,7 +1707,8 @@ rendering, no third-party scripts, fonts or analytics.
    edit with a type picker: a text field for `string`, an item editor for `list`, a text field validated on save for
    `json`; history), members (**Add member** by exact email address, change role, remove; an address with no account shows "No account
    with the address … on this server" in place, and admins get a link to the server invites), machine devices (grants, revoke), audit log, pending
-   rotations, project log viewer with fingerprints. Without `limits.create_projects` from `GET /v1/me`, the projects
+   rotations, project log viewer with fingerprints, and for owners **Delete the project** in Settings (typed name,
+   passkey; [§9.7](#97-delete-a-project)). Without `limits.create_projects` from `GET /v1/me`, the projects
    screen has no "New project" action. A refusal of a limit shows next to the action that met it.
 4. **Device approval** at `/device` ([§7.4](#74-cli-and-machines-device-authorization-grant-rfc-8628)).
 5. **Account**: passkeys (the one of this session marked), recovery key (status, a missing key, a hold after a recovery,
@@ -1873,6 +1909,8 @@ fields  = ["time", "method", "route", "status", "duration_ms", "actor"]
 mode            = "invite"              # or "open": a mailed code proves the address; needs [mail]
 per_ip_per_hour = 5                     # signup codes per client address and hour
 per_hour        = 100                   # signup codes for the whole server per hour
+per_domain_per_hour = 20                # signup codes for the addresses of one domain per hour
+lookups_per_day = 50                    # lookups by address per account per day, in both modes
 blocked_domains = []                    # lower-case domains that cannot sign up
 allowed_domains = []                    # if not empty: only these domains sign up
 
@@ -1961,9 +1999,11 @@ A release binary includes both. The server refuses to start if the URL scheme na
   every server process. The lookup of user codes has the same limit per user. Over the limit: `429 rate_limited`.
 - `rate_limits.writes_per_minute` (default 600): changes through this application's own routes, per address (token
   bucket, in memory). Over the limit: `429 rate_limited` with `Retry-After`.
-- `[signup]` (open signup, [§7.7](#77-email-addresses)): `per_ip_per_hour` (default 5) signup codes per client address
-  and hour, and `per_hour` (default 100) for the whole server, counted in the database (rows of the account API's
-  limits table that expire after an hour). Each is 1 to 10,000; over a limit: `429 rate_limited`. The client address is
+- `[signup]` (open signup, [§7.7](#77-email-addresses)): `per_ip_per_hour` (default 5) signup codes per client bucket
+  (an IPv4 address or an IPv6 /64) and hour, `per_hour` (default 100) for the whole server, and `per_domain_per_hour`
+  (default 20) for the addresses of one domain, counted in the database (rows of the account API's limits table that
+  expire after an hour). `lookups_per_day` (default 50) limits the lookups by address of one account in 24 hours, in
+  both modes. Each is 1 to 10,000; over a limit: `429 rate_limited`. The client address is
   counted also when `[audit] ip_days = 0`, as a hash in that table for one hour. `blocked_domains` and
   `allowed_domains` hold lower-case domains (at most 1,000 each, each once, none in both); the domain of an address must
   match exactly. A bot check before the code is sent (a proof of work or a challenge service) is future work.
@@ -2130,6 +2170,7 @@ above 0 for more than a minute means that no worker sends or that the SMTP serve
 |---|---|---|---|
 | Server invite | The invited address | `admin invite`, `POST /v1/invites` | No |
 | Email code | The new address | `POST /v1/me/email/start` | No |
+| Address taken | The address | `POST /v1/me/email/start`, for an address of another account: someone tried to use it, no code | No |
 | Signup code | The address | `POST /v1/signup/code/start`, for an address without an account | No |
 | Account exists | The address | `POST /v1/signup/code/start`, for an address with an account: how to log in, no code | No |
 | New device approved | The account | A user device or a machine is approved | `device` |

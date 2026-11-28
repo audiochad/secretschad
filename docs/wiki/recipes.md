@@ -40,6 +40,7 @@ Each recipe shows the commands for one task. Find the task in the table, copy th
 | Own devices | `secrets-chad device ls`, `device revoke ID` |
 | Download the data of your account (no secret values) | `secrets-chad account export --out FILE` |
 | Delete your account (you confirm with your passkey in the browser) | `secrets-chad account delete` |
+| Delete a project you own (you confirm in its settings) | `secrets-chad project delete NAME` |
 | Read the docs offline | `secrets-chad docs`, `secrets-chad docs <page>`, `secrets-chad docs --open` |
 
 ## Exit codes
@@ -54,4 +55,4 @@ Each recipe shows the commands for one task. Find the task in the table, copy th
 | 6 | Integrity error: a signature or a check failed, and the server may be lying. Stop |
 | 7 | Network or server error |
 | 8 | An owner must rotate keys first |
-| 9 | Refused for a coding agent, because it would show a secret or it is for a person only (`account delete`) |
+| 9 | Refused for a coding agent, because it would show a secret or it is for a person only (`account delete`, `project delete`) |

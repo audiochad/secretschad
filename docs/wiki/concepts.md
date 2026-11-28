@@ -117,6 +117,8 @@ fn same_person(sig_pub: &[u8; 32], enc_pub: &[u8; 32], shown_elsewhere: &str) ->
 | **Open signup** | Signup without an invite: a mailed signup code proves an address and gives a 30-minute invite for it. Needs `[mail]` | `App::signup_start`, `App::signup_finish` |
 | **Signup code** | Six digits mailed to an address that asks to sign up. An address with an account gets an "account exists" mail instead, with the same answer | `Mail::SignupCode`, `Mail::AccountExists` |
 | **Account deletion** | A person deletes their account after a fresh passkey check and the typed address. It leaves every project and frees the address; the only owner of a project is refused | `App::delete_account`, `POST /v1/me/delete` |
+| **Project deletion** | An owner deletes a project after a fresh passkey check and the typed name. Its log, wraps, records and audit rows go; members and machines lose access | `App::delete_project`, `DELETE /v1/projects/{p}` |
+| **Client bucket** | What abuse limits count per client: an IPv4 address or an IPv6 /64 | `ip_bucket` |
 | **Account export** | The account's data as JSON: profile, devices, passkeys, projects and roles, events. No keys and no secret values | `AccountExport`, `secrets-chad account export` |
 | **Notice** | A mail to an account about a security event: device approved, recovery key used, account disabled, added to a project | `Notice`, `Mail` |
 | **Outbox** | auth-chad's table of work after a commit; it holds the queued mails until they are sent | `Outbox`, `mail::queue` |

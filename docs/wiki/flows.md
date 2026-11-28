@@ -303,6 +303,15 @@ account leaves, and the projects where it is the only owner. Those block the del
    and profile. One `account_delete` event stays, with no address or IP address. The address is free again.
 
 `secrets-chad account delete` makes the same checks and sends the person to the account page: a device has no passkey.
+The last enabled admin cannot delete their account.
+
+## Delete a project
+
+An owner types the project's name in its settings and confirms with a passkey used in the last 15 minutes. `DELETE
+/v1/projects/{p}` carries the name; the server deletes the log (with its machine grants), wraps, records, access rows,
+rotation marks, audit rows and the pending device requests for the project, in one transaction that checks the log head
+it read. Members and machines stop seeing the project. `secrets-chad project delete NAME` checks and sends the owner to
+the settings page.
 `secrets-chad account export --out FILE` and **Download my data** write the account's data as JSON, without keys or
 secret values.
 

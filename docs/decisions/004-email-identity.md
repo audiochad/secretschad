@@ -24,12 +24,16 @@
     alice@example.com [--admin]`, or the web invite card). The account from that invite gets that address: the admin
     vouches for it. With `[mail]`, the server mails the link to the address; without it, the admin sends the link.
   - A person changes their own address on the account page: the server mails a six-digit code to the new address
-    (needs `[mail]`). The code proves the address and logs no one in. It works once, for 10 minutes; a wrong code uses
+    (needs `[mail]`). The code proves the address and logs no one in. An address of another account gets the same
+    answer, and its owner gets a notice that someone tried to use it, without a code. It works once, for 10 minutes; a wrong code uses
     it up. It is derived from the server's key and a random challenge, and kept only in the outbox entry of its mail
     until that mail is sent, then removed. Two codes per minute per account and per address; 10 per account and 10
     per address in 24 hours; after 5 wrong codes for an address in 24 hours, none for that address for 24 hours.
   - Without `[mail]`, only the host changes an address: `secrets-server admin set-email <current> <new>`.
-- **Lookups** are exact, by the lookup key, 30 per minute per account, with no listing and no prefix search. Members
+- **Lookups** are exact, by the lookup key, 30 per minute and 50 per day per account (`[signup] lookups_per_day`), with
+  no listing and no prefix search. This is the one place that says whether an address has an account: adding a member
+  needs it. An account can test that many addresses a day; with open signup, accounts are cheap, so the signup limits
+  per client bound how many accounts one client makes. Every other route answers the same either way. Members
   of a project see each other's address; others see only what they typed.
 - **`[mail]`** in `server.toml` is optional; without it, nothing is ever sent. SMTP with TLS only (implicit TLS or
   STARTTLS; plaintext is refused), a password file instead of an inline password, a `from` mailbox, an optional
@@ -96,14 +100,20 @@ Open signup is built, without the bot check. `[signup] mode = "open"` in `server
 - An address that has an account gets the same answer, and a mail that says an account exists and how to log in. That
   mail has no code, so every code for it is wrong. The answer tells nobody whether an address has an account.
 - Invites keep working in open mode.
-- Rate limits: `[signup] per_ip_per_hour` (default 5) and `per_hour` (default 100), counted in the limits table of the
-  account API, besides the code limits per address.
+- Rate limits: `[signup] per_ip_per_hour` (default 5, an IPv6 client counted by its /64), `per_hour` (default 100) and
+  `per_domain_per_hour` (default 20), counted in the limits table of the account API, besides the code limits per
+  address. A `+tag` counts as the address for these limits. With `client_ip_header` set, a start without the header is
+  refused (`400 client_ip_missing`).
+- Targeted blocking: wrong codes and the daily count of an address are per address and client bucket (10 codes, 5 wrong
+  codes), with a hard cap of 30 codes a day for the address. A client with many buckets can still use up those 30 and
+  delay a signup or an address change by a day. It learns nothing and opens nothing.
 - Reserved domains: `[signup] blocked_domains` refuses addresses of these domains, and `allowed_domains`, if set, takes
   only addresses of its domains (for a company's own server). The lists hold exact lower-case domains. There is no
   built-in list of reserved local parts.
 - Self-service deletion: on the account page, after a fresh passkey check and the typed address. The deletion signs a
   leave of every project and is refused while the account is the only owner of a project; the refusal names those
-  projects. It frees the address. `secrets-chad account delete` checks the same and sends the person to the account
+  projects; the person deletes them (owners delete a project in its settings) or adds another owner. The last enabled
+  admin cannot delete their account. It frees the address. `secrets-chad account delete` checks the same and sends the person to the account
   page, because a device has no passkey. Agents are refused.
 - Export: `secrets-chad account export --out FILE` and **Download my data** write one JSON document with the profile,
   devices, passkeys, projects and roles, and the account's events. It holds no key and no secret value.

@@ -140,7 +140,8 @@ and never into the repository or your context.
 - `secrets-chad account export --out FILE` writes the data of the person's account as JSON: profile, devices,
   passkeys, projects with roles, and account events. It holds no secret value and no key, but it holds personal data:
   do not read the file into your context, and do not copy it anywhere.
-- Never run `secrets-chad account delete`. Only the person deletes their account. In your shell it exits 9.
+- Never run `secrets-chad account delete` or `secrets-chad project delete`. Only a person deletes an account or a
+  project. In your shell they exit 9.
 
 ## When something fails
 
@@ -156,9 +157,9 @@ and never into the repository or your context.
 | 6 | Integrity error | **Stop.** Tell the person: the server may be lying |
 | 7 | Network or server | Try again later |
 | 8 | An owner must rotate keys first | Ask an owner: `secrets-chad rotate` |
-| 9 | It would show a secret to an agent, or it is for a person only (`account delete`) | Use `run`, or ask the person |
+| 9 | It would show a secret to an agent, or it is for a person only (`account delete`, `project delete`) | Use `run`, or ask the person |
 
-A person must do these: `login`, approving devices, comparing fingerprints when adding a member, `get`, `account delete`.
+A person must do these: `login`, approving devices, comparing fingerprints when adding a member, `get`, `account delete`, `project delete`.
 
 ## More
 

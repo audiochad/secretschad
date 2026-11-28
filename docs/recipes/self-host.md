@@ -187,6 +187,7 @@ add this to `/etc/secrets/server.toml` and restart the server:
 mode            = "open"
 per_ip_per_hour = 5                     # signup codes per client address and hour
 per_hour        = 100                   # signup codes for the whole server per hour
+per_domain_per_hour = 20                # signup codes for one domain per hour
 allowed_domains = ["example.com"]       # optional: only these domains; leave it out for any domain
 ```
 

@@ -123,6 +123,8 @@ machines_per_project = 0
 mode            = "invite"              # or "open"; "open" needs [mail]
 per_ip_per_hour = 5
 per_hour        = 100
+per_domain_per_hour = 20
+lookups_per_day = 50
 blocked_domains = []
 allowed_domains = []
 
@@ -179,14 +181,19 @@ By default, only a server invite creates an account. `[signup] mode = "open"` le
 with a mailed code. The code gives an invite for that address, valid 30 minutes, and logs no one in. Invites keep
 working. The server refuses to start with `mode = "open"` and no `[mail]`.
 
-- `per_ip_per_hour` (default 5) and `per_hour` (default 100) limit the signup codes per client address and for the
-  whole server; each is 1 to 10,000. The limits per address of an address change apply too.
+- `per_ip_per_hour` (default 5; an IPv6 client counts by its /64), `per_hour` (default 100) and `per_domain_per_hour`
+  (default 20) limit the signup codes per client, for the whole server and per domain; each is 1 to 10,000. The code
+  limits per address apply too, with a `+tag` counted as the address.
+- `lookups_per_day` (default 50, also in invite mode) limits how many addresses one account looks up a day when it
+  adds members. That lookup is the one place that says whether an address has an account.
+- With `client_ip_header` set, the proxy must set it: a signup start without it gets `400 client_ip_missing`.
 - `blocked_domains` refuses addresses of these domains. `allowed_domains`, if not empty, takes only addresses of its
   domains, for a company's own server. Both hold exact lower-case domains, each once, and no domain is in both.
 - An address that has an account gets the same answer and an "account exists" mail without a code, so the answer
   tells nobody which addresses have accounts.
 - People delete their own accounts on the account page, and export their data there or with `secrets-chad account
-  export`. A deletion frees the address. It is refused while the account is the only owner of a project.
+  export`. A deletion frees the address. It is refused while the account is the only owner of a project, and for the
+  last enabled admin. Owners delete a project in its settings.
 - There is no bot check yet. Watch `admin activity` and the mail volume after you turn open signup on.
 
 ## Mail
