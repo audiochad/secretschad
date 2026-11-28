@@ -404,6 +404,34 @@ pub fn queued(store: &MemStore) -> Vec<(String, secrets_server_app::Mail)> {
     .collect();
     rows.sort_by_key(|r| r.id);
     rows.iter()
-        .filter_map(|r| secrets_server_app::mail::unqueue(&r.kind, &r.data).map(|(_, m)| (r.to.clone(), m)))
+        .filter_map(|r| secrets_server_app::mail::read(&r.kind, &r.to, &r.data).map(|m| (r.to.clone(), m)))
         .collect()
+}
+
+std::thread_local! {
+    static TICKS: std::cell::Cell<u16> = const { std::cell::Cell::new(0) };
+}
+
+/// Runs `f` with the context that authchad's routes give their flows: the application's time, config and keys. Each
+/// context of a test has a later millisecond, so that its rows sort in order.
+pub fn in_ctx<T>(m: &MemApp, ip: Option<&str>, f: impl FnOnce(&auth_chad_core::Ctx<'_>) -> T) -> T {
+    let millis = TICKS.with(|t| {
+        let next = (t.get() + 1) % 1000;
+        t.set(next);
+        next
+    });
+    let config = m.app.auth_config();
+    let keys = auth_chad_core::Keys::new(&MASTER, &config.namespace).unwrap();
+    let now = auth_chad_core::UnixTime(secrets_core::ports::Clock::now(&*m.clock).0);
+    let tenant = auth_chad_core::Tenant::ROOT;
+    f(&auth_chad_core::Ctx { now, millis, tenant, config, keys: &keys, ip, device: None })
+}
+
+/// The application's random source, for authchad's flows in tests.
+pub struct Dice<'a>(pub &'a App<MemPorts>);
+
+impl auth_chad_core::Draws for Dice<'_> {
+    fn fill(&mut self, _: &'static str, out: &mut [u8]) {
+        self.0.random_fill(out);
+    }
 }

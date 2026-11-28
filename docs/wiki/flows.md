@@ -67,23 +67,25 @@ sequenceDiagram
 
 With `[signup] mode = "open"` and `[mail]`, a person without an invite proves an address with a mailed code. The code
 gives an invite for that address, valid 30 minutes, and the signup above continues with it. The code logs no one in.
+authchad's routes run the flow (`Auth::with_open_signup`); the server gives them its limits and domain lists, and the
+data of the invite through the hook `open_invite_data`.
 
 ```mermaid
 sequenceDiagram
     participant B as Browser
     participant S as Server
     participant M as Mailbox
-    B->>S: POST /v1/signup/code/start (address)
+    B->>S: POST {auth}/signup/code/start (address)
     S->>S: limits per client address, per server and per address, and the domain lists
     S->>M: signup code, or "an account exists" without a code
     S-->>B: state (MAC, 10 minutes): the same for both mails
-    B->>S: POST /v1/signup/code (state, code)
+    B->>S: POST {auth}/signup/code (state, code)
     S->>S: one commit: state used, invite for the address (30 minutes)
     S-->>B: invite token
     B->>S: signup/start (invite token, display name)
 ```
 
-- The answer to `signup/code/start` is the same for an address with an account. That address gets a mail that says so
+- The answer to `{auth}/signup/code/start` is the same for an address with an account. That address gets a mail that says so
   and holds no code; every code for its state is wrong.
 - A state works once, and a wrong code uses it up. The limits per address are those of an address change.
 - The invite of an open signup never gives the admin flag, and the admin's invite list leaves it out.
@@ -271,12 +273,12 @@ sequenceDiagram
     participant S as Server
     participant O as Outbox worker
     participant M as New mailbox
-    B->>S: POST /v1/me/email/start (new address)
+    B->>S: POST {auth}/me/identifier/start (new address)
     S->>S: one commit: outbox entry with the code, event email_code
     S-->>B: state (MAC, 10 minutes)
     O->>M: mail with the six-digit code
-    B->>S: POST /v1/me/email (state, code)
-    S->>S: one commit: state used, identifier = lookup key, profile address, event email_change
+    B->>S: POST {auth}/me/identifier (state, code)
+    S->>S: hook commit_identifier, one commit: state used, identifier = lookup key, profile address, event email_change
 ```
 
 - The display form keeps the local part as written and lower-cases the domain; the lookup key is all lower case.
@@ -284,7 +286,10 @@ sequenceDiagram
 - A state works once: a wrong code uses it up. Two codes per minute per account and per address, 10 a day per account
   and per address, and none for a day for an address after 5 wrong codes.
 - Addresses are ASCII only; an internationalized domain is given as `xn--…`.
-- Without `[mail]`, the account page says that an admin sets the address: `secrets-server admin set-email`.
+- authchad's routes run the change (`Auth::with_email_identity`). The hook `commit_identifier` adds the display form to
+  the profile in the same commit.
+- Without `[mail]`, the routes answer `404`, and the account page says that an admin sets the address: `secrets-server
+  admin set-email`.
 - An account from before addresses keeps its handle as identifier until it gets an address. It logs in and uses its
   projects, but nobody can add it as a member, and the account page asks it for an address.
 - Notices go through the outbox of the account API in the commit of the change: a new device or machine approved, the
@@ -296,9 +301,12 @@ A person deletes their own account on the account page. The browser reads `GET /
 account leaves, and the projects where it is the only owner. Those block the deletion until another member is an owner.
 
 1. The person types their address. The browser signs a `member_remove` of itself for every project (a leave, without
-   rotations) and sends them with the address to `POST /v1/me/delete`.
-2. The server needs a passkey used in the last 15 minutes; otherwise the browser runs a step-up and sends again.
-3. In one transaction, the server appends each leave, which marks every live environment of the project for rotation,
+   rotations) and sends the address and, in the `app` field, the leaves to authchad's `POST {auth}/me/delete`.
+2. authchad needs a passkey used in the last 15 minutes (otherwise the browser runs a step-up and sends again) and the
+   typed address. It decides its own writes and calls the hook `commit_delete`.
+3. The hook refuses an account without an address, the only owner of a project (`409 sole_owner`), the last enabled
+   admin (`409 last_admin`), and leaves that are not exactly one per project.
+4. In one transaction, the server appends each leave, which marks every live environment of the project for rotation,
    and deletes the account, its sessions, tokens, user devices, passkeys, recovery key, envelopes, events, open invites
    and profile. One `account_delete` event stays, with no address or IP address. The address is free again.
 
@@ -313,7 +321,8 @@ rotation marks, audit rows and the pending device requests for the project, in o
 it read. Members and machines stop seeing the project. `secrets-chad project delete NAME` checks and sends the owner to
 the settings page.
 `secrets-chad account export --out FILE` and **Download my data** write the account's data as JSON, without keys or
-secret values.
+secret values. They read authchad's `GET {auth}/me/export` (devices, passkeys, events, and the profile from the hook
+`export_data`) and add the projects from the verified logs.
 
 ## Known gaps
 

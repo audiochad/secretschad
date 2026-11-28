@@ -164,7 +164,11 @@ impl Entitlements for Freeze {
 | `invite_data`, `may_invite` | `invite_data` refuses every invite of the account API: invites come from `POST /v1/invites` and the host. `may_invite` lets users with the admin flag list and cancel them |
 | `find_account` | A recovery names the account by its address in any case, or by its old handle while it has none |
 | `commit_recovery` | Adds the "recovery key used" notice to the commit of a recovery |
-| `send` | Sends a queued mail of this application (`Mail::App`): renders the template and calls the `MailTransport` |
+| `commit_identifier` | A new address from a mailed code (`me/identifier`): writes the display form to the profile with authchad's writes |
+| `open_invite_data` | The data of the invite of an open signup: the address as written, the open flag, never the admin flag |
+| `commit_delete` | An account deletion (`me/delete`): reads the signed leaves from the request's `app` field (`{projects}`), refuses an account without an address, the only owner of a project, the last enabled admin and leaves that are not one per project, then appends the leaves (which mark the environments for rotation) and deletes the profile and device envelopes with authchad's writes |
+| `export_data` | The `app` part of an account export (`me/export`): `{email, display_name}` from the profile |
+| `send` | Sends a queued mail: of this application (`Mail::App`), or a code mail of authchad's email flows (`Mail::Code`, `Mail::Known`, `Mail::Changed`). Renders this application's template and calls the `MailTransport` |
 | `may_request_device`, `device_kind` | Checks the scope grammar and the device keys; the scope decides user or machine |
 | `may_approve` | A machine request for a project is visible only to its owners |
 | `commit_approve` | A user device: the sealed identity key. A machine: the signed `device_grant` entries and wraps. With the "new device" notice. One transaction |

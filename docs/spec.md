@@ -865,24 +865,26 @@ recovery is the recovery key.
 - **Signup modes:** `[signup] mode` in `server.toml` ([§14.1](#141-configuration)) is `"invite"` (the default) or
   `"open"`. Invites work in both modes. `"open"` needs `[mail]`: the server refuses to start without it. `GET
   /v1/signup` answers `{open}`.
-- **Open signup:** `POST /v1/signup/code/start` `{email}` (no session) mails a six-digit code to the address and returns
-  `{state, minutes}`. `POST /v1/signup/code` `{state, code}` returns `{invite, minutes}`: the token of a server invite
-  for that address, without the admin flag, valid 30 minutes. The person then signs up with it at `{auth}/signup/start`,
+- **Open signup:** authchad's routes run it, only in the `"open"` mode. `POST {auth}/signup/code/start` `{address}` (no
+  session) mails a six-digit code to the address and returns `{state, minutes}`. `POST {auth}/signup/code` `{state,
+  code}` returns `{invite, minutes}`: the token of a server invite for that address, without the admin flag, valid 30
+  minutes. The person then signs up with it at `{auth}/signup/start`,
   as with any server invite, and creates a passkey. The code proves the address only and logs no one in. Codes follow
   the rules of a change by code below: an HMAC under the ceremony key, single use, 10 minutes, a wrong code uses up the
   state (`400 wrong_code`), and a used, expired or forged state is `400 ceremony`. The limits per address are shared
   with address changes (see **Code limits** below). Each start also counts against `[signup] per_ip_per_hour`,
   `per_hour` and `per_domain_per_hour` ([§14.3](#143-limits-and-abuse-controls)). When `client_ip_header` is set and a
-  start lacks it, the server answers `400 client_ip_missing`: the proxy does not set the header, and counting such
-  requests in one bucket would let one client use up the limit of everyone. An address whose domain `[signup]` refuses is `403 domain_refused`. In
-  invite mode, both routes answer `403 signup_closed`.
-- **No enumeration at signup:** for an address that has an account, `signup/code/start` gives the same answer and
+  start lacks it, the server answers `400 client_ip_missing`, as on every route without a session ([§14.1](#141-configuration)).
+  An address whose domain `[signup]` refuses is `403 domain_refused`. In invite mode, both routes answer `403
+  signup_closed`.
+- **No enumeration at signup:** for an address that has an account, `{auth}/signup/code/start` gives the same answer and
   counts the same limits. The mail to that address says that an account exists and how to log in, and holds no code.
   Every code for such a state is `400 wrong_code`.
-- **Change by code:** `POST /v1/me/email/start` `{email}` (a person's session with a passkey use in the last 15
-  minutes, else `401 step_up_required`; needs `[mail]`, else `409 mail_off`)
-  mails a six-digit code to the new address and returns `{state, minutes}`. `POST /v1/me/email` `{state, code}` sets
-  the address, and the old address gets a notice without a link. The code is an HMAC of the account, the new address and
+- **Change by code:** authchad's routes run it, only with `[mail]` (without it, both routes answer `404 not_found`).
+  `POST {auth}/me/identifier/start` `{address}` (a person's session with a passkey use in the last 15 minutes, else
+  `401 step_up_required`) mails a six-digit code to the new address and returns `{state, minutes}`. `POST
+  {auth}/me/identifier` `{state, code}` sets the address and returns `{identifier}`, the lookup key. The server's hook
+  writes the display form to the profile in the same transaction. The old address gets a notice without a link. The code is an HMAC of the account, the new address and
 a random challenge under the server's ceremony key. It is kept only in the
   outbox entry of its mail until that mail is sent, and then removed; the server keeps no other copy. The
   `state` is MAC-protected, names the account and the address, and expires after 10 minutes. A state works once: a
@@ -917,17 +919,22 @@ a random challenge under the server's ceremony key. It is kept only in the
 
 **Deletion.** A person deletes their own account in the web app (Account, **Delete account**). `GET /v1/me/delete`
 answers `{sole_owner, projects}`: every project of the account, and the projects where it is the only owner, with their
-names. `POST /v1/me/delete` `{confirm, projects}` deletes the account. The server requires:
+names. `POST {auth}/me/delete` `{confirm, app: {projects}}` deletes the account: authchad checks the session and
+`confirm`, and the server's hook (`commit_delete`) checks the rest and adds its writes. `app.projects` holds the signed
+leaves, because authchad signs nothing for this application. The server requires:
 
 - a person's session whose passkey was used in the last 15 minutes, else `401 step_up_required` (the client runs a
   step-up and repeats the request). A device has no passkey, so it can never delete an account;
-- `confirm`, the account's address as the person typed it (case and spaces do not matter), else `400 unconfirmed`;
+- `confirm`, the account's address as the person typed it (case and spaces do not matter), else `400 unconfirmed`. An
+  account from before addresses types its handle; the clients remove a leading `@`. An account without an identifier
+  is refused with `400 unconfirmed`;
 - no project where the account is the only owner, else `409 sole_owner`. The person deletes each such project
   ([§9.7](#97-delete-a-project)) or makes another member an owner of it first;
 - that the account is not the last enabled admin, else `409 last_admin` (the rule of `admin disable`);
 - one change per project of the account, exactly: a `member_remove` of the caller, signed by the caller, without
   `rotations` or `devices` (a leave, [§9.4](#94-removal-and-mandatory-rotation)). A project missing or added is `409
-  projects_changed`; another entry is `400 integrity_error`.
+  projects_changed`; another entry is `400 integrity_error`. A body without `app.projects` is `400 invalid_request`.
+  The body can be as large as the bulk limit of this application's routes (1 MiB).
 
 In one transaction the server appends each leave, which marks every live environment of the project `rotation_required`
 in its log, and deletes the account row, its sessions, tokens, user devices and their identity envelopes, passkeys,
@@ -942,11 +949,14 @@ ID in its signed entries.
 asks a person at a terminal to type the address (exit `2` without one), and prints the account page of the web app,
 where the person confirms with a passkey. A coding agent is refused with exit `9`.
 
-**Export.** `secrets-chad account export --out FILE` (mode `0600`) and the web app's **Download my data** write the same
-JSON document, `format` `secretschad-account-export/1`: `profile` (`email`, `display_name`, `created`), `devices` (the
-user devices: `name`, `created`, `revoked`), `passkeys` (`created`, `last_used`, `syncs`), `projects` (`project_id`,
-`name` and `role`, read from the verified log of each project), `events` (the account's own events, as `GET
-{auth}/events` gives them, at most 10,000) and `exported`. It holds no key, no fingerprint, no secret name and no secret
+**Export.** `GET {auth}/me/export` (a person's session from a first-party client) answers what authchad knows about the
+account: `identifier`, `created`, `devices` (`name`, `machine`, `created`, `revoked`: the user devices and the machines
+that the account approved), `passkeys` (`created`, `last_used`, `syncs`) and `events` (`time`, `action`, `target`,
+`ip`, newest first, at most 10,000). The server's hook (`export_data`) adds `app`: `{email, display_name}` from the
+profile. `secrets-chad account export --out FILE` (mode `0600`) and the web app's **Download my data** read it, add
+the projects from the verified logs, and write the same JSON document, `format` `secretschad-account-export/2`:
+`profile` (`email`, `display_name`, `created`), `devices`, `passkeys`, `projects` (`project_id`, `name` and `role`, read
+from the verified log of each project), `events` and `exported`. It holds no key, no fingerprint, no secret name and no secret
 value: `export` writes the values of an environment ([§11.5](#115-export)).
 
 ---
@@ -1155,6 +1165,8 @@ coding agent is refused with exit `9`.
   | 400 | `integrity_error` | A signature, log rule or record check failed |
   | 400 | `wraps_mismatch` | Key wraps missing for a recipient, or given for someone who is not one |
   | 400 | `records_mismatch` | A rotation did not re-encrypt exactly the latest record of every secret |
+  | 400 | `unconfirmed` | The typed address or project name does not match ([§7.8](#78-account-deletion-and-export), [§9.7](#97-delete-a-project)) |
+  | 400 | `client_ip_missing` | `client_ip_header` is set and a request without a session lacks it ([§14.1](#141-configuration)) |
   | 401 | `unauthenticated`, `invalid_dpop_proof`, `use_dpop_nonce`, `step_up_required` | With a `WWW-Authenticate: DPoP …` challenge |
   | 403 | `forbidden` | Authenticated, but the role or grant does not allow it |
   | 402, 403, 429 | the operator's code | A refusal of an operator's own entitlements (`Denied`): `{"error": code}` with an optional `message` (plain text) and `limit`. The default never answers it ([§14.8](#148-entitlements)) |
@@ -1164,7 +1176,9 @@ coding agent is refused with exit `9`.
   | 409 | `log_changed` | The log changed during the request; retry |
   | 409 | `version_conflict` | `version` is not latest + 1 |
   | 409 | `rotation_required` | An owner must rotate the environment before it can be written |
-  | 409 | `projects_changed` | The request does not cover exactly the user's projects ([§9.6](#96-account-reset)) |
+  | 409 | `projects_changed` | The request does not cover exactly the user's projects ([§9.6](#96-account-reset), [§7.8](#78-account-deletion-and-export)) |
+  | 409 | `sole_owner` | An account deletion while the account is the only owner of a project ([§7.8](#78-account-deletion-and-export)) |
+  | 409 | `last_admin` | An account deletion of the last enabled admin ([§7.8](#78-account-deletion-and-export)) |
   | 409 | `conflict` | The state changed during the request, for example a device request that was decided |
   | 409 | `name_exists` | A secret with this `name_hmac` exists (`secret_id` field) |
   | 412 | `log_head_mismatch` | `If-Match` does not match the log head (`head` field) |
@@ -1174,8 +1188,8 @@ coding agent is refused with exit `9`.
   | 503 | `backend` | Storage is unavailable |
 
   The account API has more codes, with the statuses of authchad (for example `403 on_hold`, `409 last_passkey`,
-  `400 passkey_refused`). A refusal of a machine approval through the account API has the code only: authchad
-  gives its hooks no other fields.
+  `400 passkey_refused`). A refusal through a hook of the account API (a machine approval, an address change, an
+  account deletion) has the code only: authchad gives its hooks no other fields.
 
 - Every response carries a fresh `DPoP-Nonce`. A request without a valid nonce gets `use_dpop_nonce`, and the client
   retries once.
@@ -1216,6 +1230,10 @@ this application adds:
 | `GET {auth}/recovery`, `PUT {auth}/recovery/key`, `POST {auth}/recovery/key/start`, `/finish`, `POST {auth}/recovery/undo` | Recovery status, a new recovery key, recovery with it, undo ([§7.3](#73-people-passkeys-webauthn)) |
 | `GET {auth}/invites`, `GET/DELETE {auth}/invites/{id}` | Server invites, for users with the admin flag: each with its address (`identifier`). `GET` with a token checks it. `POST {auth}/invites` is refused (`403`): invites come from `POST /v1/invites` |
 | `GET {auth}/events?before=` | Own account activity ([§10.3](#103-audit-log)) |
+| `POST {auth}/me/identifier/start`, `POST {auth}/me/identifier` | A new email address, proved by a mailed code ([§7.7](#77-email-addresses)); a person's session with a recent passkey use only. Only with `[mail]` |
+| `POST {auth}/signup/code/start`, `POST {auth}/signup/code` | Open signup: a mailed code proves an address and gives an invite for it ([§7.7](#77-email-addresses)). No session. Only in the `"open"` mode |
+| `POST {auth}/me/delete` | `{confirm, app: {projects}}`: delete the account, with a signed leave of every project ([§7.8](#78-account-deletion-and-export)) |
+| `GET {auth}/me/export` | The account's data, with the profile in `app` ([§7.8](#78-account-deletion-and-export)) |
 | `GET {auth}/device/{user_code}`, `POST …/approve`, `POST …/deny` | Device approval ([§7.4](#74-cli-and-machines-device-authorization-grant-rfc-8628)) |
 | `GET {auth}/devices?kind=user`, `DELETE {auth}/devices/{id}` | Own devices; revoking a user device triggers [§9.4](#94-removal-and-mandatory-rotation) |
 
@@ -1224,10 +1242,8 @@ This application's account routes:
 | Method and path | Purpose |
 |---|---|
 | `GET /v1/me` | Profile (user ID, email address or `null`, display name), admin flag, `mail` (whether the server sends mail), and `limits`: `create_projects` (may this account create projects) and the four maximums of [§14.3](#143-limits-and-abuse-controls) (0: no limit) |
-| `POST /v1/me/email/start`, `POST /v1/me/email` | A new email address, proved by a mailed code ([§7.7](#77-email-addresses)); a person's session with a recent passkey use only |
 | `GET /v1/signup` | `{open}`: whether open signup is on. No session |
-| `POST /v1/signup/code/start`, `POST /v1/signup/code` | Open signup: a mailed code proves an address and gives an invite for it ([§7.7](#77-email-addresses)). No session |
-| `GET /v1/me/delete`, `POST /v1/me/delete` | The projects that a deletion leaves and those that block it; delete the account ([§7.8](#78-account-deletion-and-export)) |
+| `GET /v1/me/delete` | The projects that a deletion leaves and those that block it ([§7.8](#78-account-deletion-and-export)) |
 | `POST /v1/invites` | `{email}`: a server invite for one address, for users with the admin flag; never an admin invite. Answers `{email, link, expires, mailed}`; with `[mail]`, the server mails the link. An address that has an account is `409 duplicate` |
 | `GET /v1/me/keys` | For a device: its envelope (user device) or nothing (machine device) |
 | `POST /v1/me/identity/start`, `POST /v1/me/identity` | Replace the identity key ([§9.6](#96-account-reset)); browser session and passkey only |
@@ -1942,6 +1958,16 @@ notices       = ["device", "recovery", "disabled", "member"]   # default: all
 recovery key; the web app and the CLI still make one at signup, so the flow for people stays the same. A login whose
 passkey use is older than `max_proof_age_seconds` must use the passkey again (`step_up_required`).
 
+`client_ip_header` names the header in which the proxy in front of the server puts the client address: `X-Real-IP`
+for Caddy or nginx, `CF-Connecting-IP` behind Cloudflare (a Tunnel, or the edge Worker, which passes the request
+headers on). The header must hold exactly one address; a list is never trusted. The server must be reachable only
+through that proxy, and the proxy must replace a value that the client sent. The server reads it for its own routes
+(the write limit, the audit log and the request log), and authchad reads it for the account API
+(`Auth::with_client_ip_header`): its rate limits, signup code limits and events. A request without a session that lacks
+the header is refused with `400 client_ip_missing`, because counting such requests in one bucket would let one client
+use up the limit of everyone. A request with a session that lacks it is served, with no address. Without
+`client_ip_header`, the server uses the address of the connection.
+
 With `serve_web_bundle` set, the server reads the directory into memory at startup and answers `GET` and `HEAD` for
 its files on every path outside the API, with the headers of the bundle's `_headers` file (patterns `/*`, `/dir/*` or
 an exact path). `/dir` and `/dir/` serve `dir/index.html`. It never lists a directory and never serves a path with a
@@ -2149,7 +2175,9 @@ that does not offer TLS. Each socket operation has a timeout of 20 seconds, and 
 start, a `[mail]` that is not valid stops the server (exit `1`).
 
 **Delivery.** A mail is an entry in the outbox of the account API, written in the commit of the change it tells about
-(kind `secrets.<mail>`, the recipient, and JSON data with the time). A mail worker sends waiting entries every 5
+(kind `secrets.<mail>`, the recipient, and JSON data with the time). The code mails of authchad's routes (address
+change and open signup) have authchad's kinds (`email_code`, `email_known`, `email_changed`); the server renders them
+with its own templates when it sends them. A mail worker sends waiting entries every 5
 seconds; a failed send waits a minute, at most five attempts. The invite link and the code are kept
 only in the outbox entry until it is sent, and then removed (also after the last failed attempt). Until then, a reader
 of the database could use an unsent invite link, as with the recovery links of the account API. A send holds a lease of
@@ -2181,11 +2209,11 @@ above 0 for more than a minute means that no worker sends or that the SMTP serve
 | Mail | To | When | Can be turned off |
 |---|---|---|---|
 | Server invite | The invited address | `admin invite`, `POST /v1/invites` | No |
-| Email code | The new address | `POST /v1/me/email/start` | No |
-| Address taken | The address | `POST /v1/me/email/start`, for an address of another account: someone tried to use it, no code | No |
-| Address changed | The old address | `POST /v1/me/email`: the account now has another address, shortened (`a…@example.org`); no link | No |
-| Signup code | The address | `POST /v1/signup/code/start`, for an address without an account | No |
-| Account exists | The address | `POST /v1/signup/code/start`, for an address with an account: how to log in, no code | No |
+| Email code | The new address | `POST {auth}/me/identifier/start` | No |
+| Address taken | The address | `POST {auth}/me/identifier/start`, for an address of another account: someone tried to use it, no code | No |
+| Address changed | The old address | `POST {auth}/me/identifier`: the account now has another address, shortened (`a…@example.org`); no link | No |
+| Signup code | The address | `POST {auth}/signup/code/start`, for an address without an account | No |
+| Account exists | The address | `POST {auth}/signup/code/start`, for an address with an account: how to log in, no code | No |
 | New device approved | The account | A user device or a machine is approved | `device` |
 | Recovery key used | The account | A recovery with the recovery key | `recovery` |
 | Account disabled | The account | `admin disable` | `disabled` |

@@ -7,10 +7,12 @@ use auth_chad_core::{SessionId, UserId};
 use auth_chad_e2ee::{self as e2ee, Context, Envelope, Method, RECOVERY_KID};
 pub use auth_chad_e2ee::{RecoveryError, RecoveryKey};
 pub use auth_chad_passkey::RequestOptions;
-use secrets_api::auth::{Event, Invite, Passkey, RecoveryStatus, Session};
+use secrets_api::auth::{Event, Export, Invite, Passkey, RecoveryStatus, Session};
+pub use secrets_api::auth::{ExportDevice, ExportEvent, ExportPasskey};
 use secrets_api::{
-    DeleteAccountRequest, DeletePlanResponse, EmailFinishRequest, EmailStartRequest, EmailStartResponse, InviteRequest,
-    InviteResponse, MeResponse, ProjectRekeyDto, PublicKeysDto, ReplaceIdentityRequest, SignupApp,
+    DeleteAccountApp, DeleteAccountRequest, DeletePlanResponse, EmailFinishRequest, EmailStartRequest,
+    EmailStartResponse, InviteRequest, InviteResponse, MeResponse, ProjectRekeyDto, PublicKeysDto,
+    ReplaceIdentityRequest, SignupApp,
 };
 use secrets_core::fingerprint::Fingerprint;
 use secrets_core::id::{Id, User};
@@ -92,9 +94,6 @@ struct IdentityProof<'a> {
     user_id: Id<User>,
 }
 
-/// The most account events that an export holds.
-const EXPORT_EVENTS: usize = 10_000;
-
 /// What `secrets-chad account export` and the web app's "Download my data" write. It holds no key, no secret name and
 /// no secret value.
 #[derive(Clone, PartialEq, Eq, Debug, Serialize)]
@@ -104,11 +103,12 @@ pub struct AccountExport {
     /// Unix seconds.
     pub exported: u64,
     pub profile: ExportProfile,
+    /// The user devices, and the machines that the account approved.
     pub devices: Vec<ExportDevice>,
     pub passkeys: Vec<ExportPasskey>,
     pub projects: Vec<ExportProject>,
-    /// The account's own events, newest first.
-    pub events: Vec<Event>,
+    /// The account's own events, newest first, at most 10,000.
+    pub events: Vec<ExportEvent>,
 }
 
 #[derive(Clone, PartialEq, Eq, Debug, Serialize)]
@@ -119,28 +119,13 @@ pub struct ExportProfile {
 }
 
 #[derive(Clone, PartialEq, Eq, Debug, Serialize)]
-pub struct ExportDevice {
-    pub name: String,
-    pub created: u64,
-    pub revoked: bool,
-}
-
-#[derive(Clone, PartialEq, Eq, Debug, Serialize)]
-pub struct ExportPasskey {
-    pub created: u64,
-    pub last_used: Option<u64>,
-    /// The passkey syncs between devices of its provider.
-    pub syncs: bool,
-}
-
-#[derive(Clone, PartialEq, Eq, Debug, Serialize)]
 pub struct ExportProject {
     pub project_id: String,
     pub name: String,
     pub role: &'static str,
 }
 
-pub const EXPORT_FORMAT: &str = "secretschad-account-export/1";
+pub const EXPORT_FORMAT: &str = "secretschad-account-export/2";
 pub const EXPORT_NOTE: &str = "This file has no keys and no secret names or values. Export the values of an environment with secrets-chad export.";
 
 const fn role_name(role: Role) -> &'static str {
@@ -291,15 +276,17 @@ impl<H: Http, C: Clock, D: Draws + Clone> Api<H, C, D> {
         self.answer(Call::post("/v1/invites"), &InviteRequest { email: email.trim().into() }).await
     }
 
-    /// Mails a code to a new email address of the account. Needs a server with mail.
+    /// Mails a code to a new email address of the account, through the account API (`me/identifier/start`). Needs a
+    /// server with mail.
     pub async fn email_start(&mut self, email: &str) -> Result<EmailStartResponse, Error> {
-        self.answer(Call::post("/v1/me/email/start"), &EmailStartRequest { email: email.trim().into() }).await
+        let path = self.account("/me/identifier/start").await?;
+        self.answer(Call::post(&path), &EmailStartRequest { address: email.trim().into() }).await
     }
 
-    /// Gives the account the new address, with the code from the mail. A wrong code needs a new one.
+    /// Gives the account the new address, with the code from the mail (`me/identifier`). A wrong code needs a new one.
     pub async fn email_finish(&mut self, state: &str, code: &str) -> Result<(), Error> {
-        self.submit(Call::post("/v1/me/email"), &EmailFinishRequest { state: state.into(), code: code.trim().into() })
-            .await
+        let path = self.account("/me/identifier").await?;
+        self.submit(Call::post(&path), &EmailFinishRequest { state: state.into(), code: code.trim().into() }).await
     }
 
     pub async fn invites(&mut self) -> Result<Vec<Invite>, Error> {
@@ -326,8 +313,9 @@ impl<H: Http, C: Clock, D: Draws + Clone> Api<H, C, D> {
         self.fetch(Call::get("/v1/me/delete")).await
     }
 
-    /// Deletes the account. It signs a leave of every project, so the other members see it in the log. The server
-    /// needs a passkey used in the last 15 minutes ([`Error::StepUp`] otherwise) and `confirm`, the account's address.
+    /// Deletes the account through the account API (`me/delete`). It signs a leave of every project, so the other
+    /// members see it in the log. The server needs a passkey used in the last 15 minutes ([`Error::StepUp`] otherwise)
+    /// and `confirm`, the account's address. An account from before addresses types its handle, with or without `@`.
     pub async fn delete_account(&mut self, identity: &Identity, confirm: &str, pins: &mut Pins) -> Result<(), Error> {
         let me = Owner::of(identity)?;
         let found = self.delete_plan().await?;
@@ -341,8 +329,10 @@ impl<H: Http, C: Clock, D: Draws + Clone> Api<H, C, D> {
             let change = plan::change(&self.clock(), me, &project, body)?;
             projects.push(ProjectRekeyDto { project_id, change });
         }
-        let body = DeleteAccountRequest { confirm: confirm.trim().into(), projects };
-        self.submit(Call::post("/v1/me/delete"), &body).await
+        let confirm = confirm.trim().trim_start_matches('@').into();
+        let body = DeleteAccountRequest { confirm, app: DeleteAccountApp { projects } };
+        let path = self.account("/me/delete").await?;
+        self.submit(Call::post(&path), &body).await
     }
 
     /// Deletes a project. Owners only; the server needs a passkey used in the last 15 minutes ([`Error::StepUp`]
@@ -356,13 +346,12 @@ impl<H: Http, C: Clock, D: Draws + Clone> Api<H, C, D> {
         self.submit(Call::delete(&format!("/v1/projects/{project}")), &body).await
     }
 
-    /// The account's data, without keys and secret values: profile, devices, passkeys, the projects with their names
-    /// and roles from the verified logs, and the account's own events.
+    /// The account's data, without keys and secret values: what the account API exports (`me/export`: profile,
+    /// devices, passkeys and the account's own events), and the projects with their names and roles from the verified
+    /// logs.
     pub async fn account_export(&mut self, identity: &Identity, pins: &mut Pins) -> Result<AccountExport, Error> {
-        let me = self.me().await?;
+        let account: Export = self.account_get("/me/export").await?;
         let user = Owner::of(identity)?.id;
-        let devices = self.my_devices().await?;
-        let passkeys = self.passkeys().await?;
         let mut projects = Vec::new();
         for project_id in self.project_ids().await? {
             let project = self.project(&project_id, pins).await?;
@@ -370,32 +359,19 @@ impl<H: Http, C: Clock, D: Draws + Clone> Api<H, C, D> {
             let name = project.state.name().to_owned();
             projects.push(ExportProject { project_id: project_id.encode().as_str().to_owned(), name, role });
         }
-        let mut events = Vec::new();
-        let mut before: Option<String> = None;
-        loop {
-            let page = self.account_events(before.as_deref()).await?;
-            events.extend(page.events);
-            match page.next {
-                Some(next) if events.len() < EXPORT_EVENTS => before = Some(next),
-                _ => break,
-            }
-        }
-        events.truncate(EXPORT_EVENTS);
         Ok(AccountExport {
             format: EXPORT_FORMAT,
             note: EXPORT_NOTE,
             exported: secrets_core::ports::Clock::now(&self.clock()).0,
-            profile: ExportProfile { email: me.user.email, display_name: me.user.display_name, created: me.created },
-            devices: devices
-                .into_iter()
-                .map(|d| ExportDevice { name: d.device_name, created: d.created, revoked: d.revoked })
-                .collect(),
-            passkeys: passkeys
-                .into_iter()
-                .map(|p| ExportPasskey { created: p.created.0, last_used: p.last_used.map(|t| t.0), syncs: p.syncs })
-                .collect(),
+            profile: ExportProfile {
+                email: account.app.email,
+                display_name: account.app.display_name,
+                created: account.created.0,
+            },
+            devices: account.devices,
+            passkeys: account.passkeys,
             projects,
-            events,
+            events: account.events,
         })
     }
 

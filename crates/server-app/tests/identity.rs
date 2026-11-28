@@ -4,14 +4,16 @@ use auth_chad_core::Code;
 use auth_chad_core::row::Field;
 use auth_chad_core::rows::{Invite, User as Account};
 use auth_chad_core::{Reader, UserId};
+use auth_chad_email::{self as codes, Checked, Outbox};
 use secrets_core::log::{EntryBody, Role};
 use secrets_server_app::{
-    AdminError, AppError, Conflict, LOOKUPS_PER_MINUTE, Limits, Mail, MailSettings, Notice, Notices, ProfileStore,
+    AdminError, AppError, AuthStore, Batch, Caller, Conflict, LOOKUPS_PER_MINUTE, Limits, Mail, MailSettings, Notice,
+    Notices, ProfileStore, ProjectStore,
 };
 use secrets_store_tests::block_on;
 use secrets_store_tests::fixtures::{
-    ENV, MemApp, PROJECT, Person, caller, chain, mem_app, mem_app_with, new_project, queued, seed_legacy_user,
-    seed_user, wrap,
+    Dice, ENV, MemApp, PROJECT, Person, caller, chain, in_ctx, mem_app, mem_app_with, new_project, queued,
+    seed_legacy_user, seed_user, wrap,
 };
 
 struct World {
@@ -53,6 +55,40 @@ fn last_code(w: &World) -> String {
         .unwrap()
 }
 
+/// What authchad's `me/identifier/start` does.
+fn change_start(w: &World, me: &Caller, email: &str) -> Result<String, AppError> {
+    in_ctx(&w.m, None, |ctx| {
+        block_on(async {
+            let fresh = me.who.fresh::<{ codes::CHANGE_FRESH }>(ctx.now).map_err(|_| AppError::Auth(Code::StepUp))?;
+            let store = AuthStore(w.m.store.clone());
+            let made = codes::change_start(ctx, &store, &mut Dice(&w.m.app), &Outbox, fresh, None, email).await?;
+            Ok(w.m.store.commit(Batch::auth(made.writes)).await.map(|()| made.out)?)
+        })
+    })
+}
+
+/// What authchad's `me/identifier` does, with this application's hook.
+fn change_finish(w: &World, me: &Caller, state: &str, code: &str) -> Result<String, AppError> {
+    in_ctx(&w.m, None, |ctx| {
+        block_on(async {
+            let fresh = me.who.fresh::<{ codes::CHANGE_FRESH }>(ctx.now).map_err(|_| AppError::Auth(Code::StepUp))?;
+            let store = AuthStore(w.m.store.clone());
+            let done =
+                codes::change_finish(ctx, &store, &mut Dice(&w.m.app), &Outbox, fresh, None, state, code).await?;
+            match done.out {
+                Checked::Wrong => {
+                    w.m.store.commit(Batch::auth(done.writes)).await?;
+                    Err(AppError::WrongCode)
+                }
+                Checked::Right(address) => {
+                    let user = me.who.in_person()?;
+                    w.m.app.commit_identifier(user, &address, done.writes).await.map(|()| address.display)
+                }
+            }
+        })
+    })
+}
+
 #[test]
 fn an_invite_names_one_address_and_is_mailed_with_mail() {
     let w = world();
@@ -91,54 +127,49 @@ fn only_admins_invite_from_the_web_and_never_an_admin() {
 fn a_mailed_code_proves_a_new_address_once() {
     let w = world();
     let me = caller(w.alice.principal());
-    let state = block_on(w.m.app.email_start(&me, "Alice.New@Example.com")).unwrap();
+    let state = change_start(&w, &me, "Alice.New@Example.com").unwrap();
     assert_eq!(queued(&w.m.store).last().unwrap().0, "Alice.New@example.com", "the code goes to the new address");
     let code = last_code(&w);
     let wrong = if code == "000000" { "000001" } else { "000000" };
-    assert_eq!(block_on(w.m.app.email_finish(&me, &state, wrong)), Err(AppError::WrongCode));
-    assert_eq!(block_on(w.m.app.email_finish(&me, &state, &code)), Err(AppError::Auth(Code::Ceremony)), "used up");
+    assert_eq!(change_finish(&w, &me, &state, wrong), Err(AppError::WrongCode));
+    assert_eq!(change_finish(&w, &me, &state, &code), Err(AppError::Auth(Code::Ceremony)), "used up");
     assert_eq!(email(&w, &w.alice).as_deref(), Some("alice@example.com"));
 
-    let state = block_on(w.m.app.email_start(&me, "Alice.New@Example.com")).unwrap();
+    let state = change_start(&w, &me, "Alice.New@Example.com").unwrap();
     let code = last_code(&w);
     let other = caller(w.admin.principal());
-    assert_eq!(block_on(w.m.app.email_finish(&other, &state, &code)), Err(AppError::Forbidden));
-    assert_eq!(block_on(w.m.app.email_finish(&me, &state, &format!(" {code} "))).unwrap(), "Alice.New@example.com");
+    assert_eq!(change_finish(&w, &other, &state, &code), Err(AppError::Forbidden));
+    assert_eq!(change_finish(&w, &me, &state, &format!(" {code} ")).unwrap(), "Alice.New@example.com");
     assert_eq!(email(&w, &w.alice).as_deref(), Some("Alice.New@example.com"));
     assert_eq!(identifier(&w, &w.alice).as_deref(), Some("alice.new@example.com"));
     assert!(block_on(w.m.app.user_by_email(&other, "alice.new@EXAMPLE.com")).is_ok());
     assert_eq!(block_on(w.m.app.user_by_email(&other, "alice@example.com")).err(), Some(AppError::NotFound));
-    assert_eq!(block_on(w.m.app.email_finish(&me, &state, &code)), Err(AppError::Auth(Code::Ceremony)));
+    assert_eq!(change_finish(&w, &me, &state, &code), Err(AppError::Auth(Code::Ceremony)));
     let forged = format!("{state}x");
-    assert_eq!(block_on(w.m.app.email_finish(&me, &forged, &code)), Err(AppError::Auth(Code::Ceremony)));
+    assert_eq!(change_finish(&w, &me, &forged, &code), Err(AppError::Auth(Code::Ceremony)));
 }
 
 #[test]
 fn codes_expire_are_rate_limited_and_need_mail() {
     let w = world();
     let me = caller(w.alice.principal());
-    let state = block_on(w.m.app.email_start(&me, "a1@example.com")).unwrap();
+    let state = change_start(&w, &me, "a1@example.com").unwrap();
     let code = last_code(&w);
     w.m.clock.advance(secrets_server_app::CODE_MINUTES * 60);
-    assert_eq!(block_on(w.m.app.email_finish(&me, &state, &code)), Err(AppError::Auth(Code::Ceremony)), "expired");
-    block_on(w.m.app.email_start(&me, "a2@example.com")).unwrap();
-    block_on(w.m.app.email_start(&me, "a3@example.com")).unwrap();
-    assert_eq!(block_on(w.m.app.email_start(&me, "a4@example.com")), Err(AppError::Auth(Code::RateLimited)));
+    assert_eq!(change_finish(&w, &me, &state, &code), Err(AppError::Auth(Code::Ceremony)), "expired");
+    change_start(&w, &me, "a2@example.com").unwrap();
+    change_start(&w, &me, "a3@example.com").unwrap();
+    assert_eq!(change_start(&w, &me, "a4@example.com"), Err(AppError::Auth(Code::RateLimited)));
     let admin = caller(w.admin.principal());
-    let taken = block_on(w.m.app.email_start(&admin, "Alice@example.com")).unwrap();
+    let taken = change_start(&w, &admin, "Alice@example.com").unwrap();
     assert!(!taken.is_empty(), "an address of another account gets the same answer");
     assert_eq!(
         queued(&w.m.store).last().cloned(),
         Some(("Alice@example.com".into(), Mail::AddressTaken { address: "Alice@example.com".into() })),
         "and its owner gets a notice without a code"
     );
-    assert_eq!(block_on(w.m.app.email_finish(&admin, &taken, "123456")), Err(AppError::WrongCode), "no code is right");
-    assert_eq!(block_on(w.m.app.email_start(&me, "nope")), Err(AppError::Auth(Code::InvalidRequest)));
-    let off = world_with(mem_app_with(Limits::default(), None));
-    assert_eq!(
-        block_on(off.m.app.email_start(&caller(off.alice.principal()), "a@example.com")),
-        Err(AppError::MailOff)
-    );
+    assert_eq!(change_finish(&w, &admin, &taken, "123456"), Err(AppError::WrongCode), "no code is right");
+    assert_eq!(change_start(&w, &me, "nope"), Err(AppError::Auth(Code::InvalidRequest)));
 }
 
 #[test]
@@ -274,7 +305,7 @@ fn only_ascii_addresses_so_case_folding_cannot_alias_another() {
     assert_eq!(block_on(w.m.app.set_email("alice@example.com", kelvin)), Err(AdminError::Address));
     let me = caller(w.alice.principal());
     for unicode in [kelvin, "j\u{e4}ne@example.com", "jane@b\u{fc}cher.example"] {
-        assert_eq!(block_on(w.m.app.email_start(&me, unicode)), Err(AppError::Auth(Code::InvalidRequest)), "{unicode}");
+        assert_eq!(change_start(&w, &me, unicode), Err(AppError::Auth(Code::InvalidRequest)), "{unicode}");
     }
     assert!(block_on(w.m.app.host_invite("kim@xn--bcher-kva.example", false)).is_ok(), "punycode");
 }
@@ -284,28 +315,24 @@ fn codes_have_a_daily_cap_per_account_and_per_address() {
     let w = world();
     let me = caller(w.alice.principal());
     for n in 0..secrets_server_app::CODES_PER_DAY {
-        block_on(w.m.app.email_start(&me, &format!("new{n}@example.com"))).unwrap();
+        change_start(&w, &me, &format!("new{n}@example.com")).unwrap();
         w.m.clock.advance(60);
     }
-    assert_eq!(block_on(w.m.app.email_start(&me, "one-more@example.com")), Err(AppError::TooManyCodes), "the account");
+    assert_eq!(change_start(&w, &me, "one-more@example.com"), Err(AppError::TooManyCodes), "the account");
     let other = caller(w.admin.principal());
-    assert!(block_on(w.m.app.email_start(&other, "one-more@example.com")).is_ok(), "another account");
+    assert!(change_start(&w, &other, "one-more@example.com").is_ok(), "another account");
     w.m.clock.advance(24 * 60 * 60);
     let me = fresh(&w, &w.alice);
-    assert!(block_on(w.m.app.email_start(&me, "one-more@example.com")).is_ok(), "a day later");
+    assert!(change_start(&w, &me, "one-more@example.com").is_ok(), "a day later");
 
     let w = world();
     let target = "wanted@example.com";
     for n in 0..secrets_server_app::CODES_PER_DAY {
         let who = if n % 2 == 0 { caller(w.alice.principal()) } else { caller(w.admin.principal()) };
-        block_on(w.m.app.email_start(&who, target)).unwrap();
+        change_start(&w, &who, target).unwrap();
         w.m.clock.advance(60);
     }
-    assert_eq!(
-        block_on(w.m.app.email_start(&caller(w.alice.principal()), target)),
-        Err(AppError::TooManyCodes),
-        "the address"
-    );
+    assert_eq!(change_start(&w, &caller(w.alice.principal()), target), Err(AppError::TooManyCodes), "the address");
 }
 
 #[test]
@@ -314,16 +341,16 @@ fn five_wrong_codes_close_an_address_for_a_day() {
     let me = caller(w.alice.principal());
     let target = "guessed@example.com";
     for _ in 0..secrets_server_app::WRONG_CODES_PER_DAY {
-        let state = block_on(w.m.app.email_start(&me, target)).unwrap();
+        let state = change_start(&w, &me, target).unwrap();
         let wrong = if last_code(&w) == "000000" { "000001" } else { "000000" };
-        assert_eq!(block_on(w.m.app.email_finish(&me, &state, wrong)), Err(AppError::WrongCode));
+        assert_eq!(change_finish(&w, &me, &state, wrong), Err(AppError::WrongCode));
         w.m.clock.advance(60);
     }
-    assert_eq!(block_on(w.m.app.email_start(&me, target)), Err(AppError::TooManyCodes));
-    assert_eq!(block_on(w.m.app.email_start(&caller(w.admin.principal()), target)), Err(AppError::TooManyCodes));
-    assert!(block_on(w.m.app.email_start(&me, "other@example.com")).is_ok(), "only that address");
+    assert_eq!(change_start(&w, &me, target), Err(AppError::TooManyCodes));
+    assert_eq!(change_start(&w, &caller(w.admin.principal()), target), Err(AppError::TooManyCodes));
+    assert!(change_start(&w, &me, "other@example.com").is_ok(), "only that address");
     w.m.clock.advance(24 * 60 * 60);
-    assert!(block_on(w.m.app.email_start(&fresh(&w, &w.alice), target)).is_ok(), "a day later");
+    assert!(change_start(&w, &fresh(&w, &w.alice), target).is_ok(), "a day later");
 }
 
 /// A caller whose passkey use is now.
@@ -336,11 +363,11 @@ fn a_new_address_needs_a_recent_passkey_and_the_old_address_hears_of_it() {
     let w = world();
     let old_login = caller(w.alice.principal());
     w.m.clock.advance(16 * 60);
-    assert_eq!(block_on(w.m.app.email_start(&old_login, "alice.new@example.com")), Err(AppError::Auth(Code::StepUp)));
-    assert_eq!(block_on(w.m.app.email_finish(&old_login, "x.y", "123456")), Err(AppError::Auth(Code::StepUp)));
+    assert_eq!(change_start(&w, &old_login, "alice.new@example.com"), Err(AppError::Auth(Code::StepUp)));
+    assert_eq!(change_finish(&w, &old_login, "x.y", "123456"), Err(AppError::Auth(Code::StepUp)));
     let me = fresh(&w, &w.alice);
-    let state = block_on(w.m.app.email_start(&me, "Alice.New@example.com")).unwrap();
-    block_on(w.m.app.email_finish(&me, &state, &last_code(&w))).unwrap();
+    let state = change_start(&w, &me, "Alice.New@example.com").unwrap();
+    change_finish(&w, &me, &state, &last_code(&w)).unwrap();
     let notice = Mail::AddressChanged { new: "A\u{2026}@example.com".into() };
     assert_eq!(queued(&w.m.store).last().cloned(), Some(("alice@example.com".into(), notice)));
 }

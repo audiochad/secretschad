@@ -118,10 +118,6 @@ pub struct HttpOptions {
 #[derive(Clone, Copy)]
 pub struct ClientIp(pub IpAddr);
 
-/// `client_ip_header` is set, and the request has no usable value in it: the proxy does not set it.
-#[derive(Clone, Copy)]
-pub struct MissingClientIp;
-
 #[derive(Clone, Default)]
 pub struct ActorSlot(pub Arc<OnceLock<String>>);
 
@@ -264,9 +260,6 @@ pub async fn middleware<P: Ports, W: LogSink>(
         || ops.limiter.allow(ip.unwrap_or(IpAddr::V4(Ipv4Addr::UNSPECIFIED)), per_minute, now.0);
     let slot = ActorSlot::default();
     req.extensions_mut().insert(slot.clone());
-    if ip.is_none() && ops.options.client_ip_header.is_some() {
-        req.extensions_mut().insert(MissingClientIp);
-    }
     if let Some(ip) = ip.map(|i| i.to_canonical()) {
         req.extensions_mut().insert(ip);
         if !ops.options.hide_ips {

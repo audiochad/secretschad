@@ -1,9 +1,9 @@
-//! A person deletes their own account: after a fresh passkey check, with the typed address, and with a signed leave
-//! of every project. The only owner of a project must give it another owner first.
+//! A person deletes their own account with authchad's `me/delete`: after a fresh passkey check, with the typed address,
+//! and with a signed leave of every project. The only owner of a project must give it another owner first.
 
 use auth_chad_core::row::Field;
 use auth_chad_core::rows::{DeviceRequest, RequestState, User as Account};
-use auth_chad_core::{Code, Reader, Write};
+use auth_chad_core::{Code, Reader, Write, Writes};
 use secrets_core::id::{Device as DeviceKindId, Id, Project};
 use secrets_core::log::{EntryBody, Role, SignedEntry};
 
@@ -13,7 +13,7 @@ use crate::devices::parse_scope;
 use crate::error::AppError;
 use crate::ports::{Batch, Commit, Conflict, Ports, Principal, ProfileStore, ProjectStore, Scope};
 
-pub use auth_chad_account::DELETE_FRESH;
+pub use auth_chad_account::{DELETE_FRESH, Deleted};
 
 /// The projects of an account, for its deletion.
 #[derive(Clone, PartialEq, Eq, Debug, Default)]
@@ -29,16 +29,6 @@ pub struct DeletePlan {
 pub struct ProjectLeave {
     pub project: Id<Project>,
     pub entries: Vec<SignedEntry>,
-}
-
-/// Is `confirm` the account's identifier, as the person typed it? An account from before addresses types its handle,
-/// with or without `@`.
-pub fn confirmed(identifier: Option<&str>, confirm: &str) -> bool {
-    identifier.is_some() && auth_chad_account::confirmed(identifier, typed(confirm))
-}
-
-fn typed(confirm: &str) -> &str {
-    confirm.trim().trim_start_matches('@')
 }
 
 /// Is this change exactly a leave of `user`: one `member_remove` of the user, without rotations or devices?
@@ -90,25 +80,23 @@ impl<P: Ports> App<P> {
         Ok(plan)
     }
 
-    /// Deletes the caller's account: authchad's rows of it (sessions, tokens, user devices, passkeys, recovery key,
-    /// envelopes, events, open invites), its profile and device envelopes, and leaves every project in the same
-    /// transaction. The address is free afterwards.
-    pub async fn delete_account(
+    /// Commits the deletion of the caller's account that authchad's `me/delete` decided: its writes (sessions, tokens,
+    /// user devices, passkeys, recovery key, envelopes, events, open invites), the profile and device envelopes, and a
+    /// leave of every project, in one transaction. Refuses an account without an address, the only owner of a project,
+    /// the last admin, and leaves that are not exactly one per project. The address is free afterwards.
+    pub async fn commit_delete(
         &self,
         caller: &Caller,
-        confirm: &str,
+        deleted: &Deleted,
         leaves: &[ProjectLeave],
+        writes: Writes,
     ) -> Result<(), AppError> {
-        let id = caller.who.in_person()?;
+        let id = deleted.user;
         let user = from_user(id);
-        let fresh = caller.who.fresh::<DELETE_FRESH>(self.ctx(None).now).map_err(|_| AppError::Auth(Code::StepUp))?;
         let stored = self.store.get::<Account>(&[id.store()]).await?.ok_or(AppError::NotFound)?;
         if stored.row.identifier.is_none() {
             return Err(AppError::Unconfirmed);
         }
-        let ctx = self.ctx(None);
-        let store = crate::ports::AuthStore(self.store.clone());
-        let deleted = auth_chad_account::delete(&ctx, &store, &mut self.dice(), fresh, typed(confirm)).await?;
         let admin = self.store.profile(&user).await?.is_some_and(|p| p.admin);
         let other_admin =
             if admin { Some(self.other_admin(id).await?.ok_or(AppError::LastAdmin)?.require()) } else { None };
@@ -131,8 +119,8 @@ impl<P: Ports> App<P> {
             prepared.push((self.prepare(&actor, None, change, &[]).await?, change));
         }
         let commits: Vec<Commit<'_>> = prepared.iter().map(|(p, change)| p.commit(*change)).collect();
-        let envelopes: Vec<Id<DeviceKindId>> = deleted.out.devices.iter().map(|d| from_device(*d)).collect();
-        let mut writes = deleted.writes;
+        let envelopes: Vec<Id<DeviceKindId>> = deleted.devices.iter().map(|d| from_device(*d)).collect();
+        let mut writes = writes;
         writes.extend(other_admin);
         let batch = Batch {
             projects: &commits,
@@ -141,18 +129,5 @@ impl<P: Ports> App<P> {
             ..Batch::auth(writes)
         };
         Ok(self.store.commit(batch).await?)
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn the_typed_address_ignores_case_and_spaces() {
-        assert!(confirmed(Some("alice@example.com"), " Alice@Example.COM "));
-        assert!(confirmed(Some("alice"), "@alice"), "an account from before addresses types its handle");
-        assert!(!confirmed(Some("alice@example.com"), "bob@example.com"));
-        assert!(!confirmed(None, ""));
     }
 }

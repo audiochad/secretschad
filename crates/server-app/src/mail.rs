@@ -217,6 +217,57 @@ pub fn unqueue(kind: &str, data: &str) -> Option<(UnixTime, Mail)> {
     (kind.starts_with(KIND_PREFIX) && queued.mail.kind() == kind).then_some((UnixTime(queued.time), queued.mail))
 }
 
+/// This application's mail for a mail of authchad's email flows, with its address. `None` for another mail of
+/// authchad: recovery links and notices never come, because end-to-end encryption turns recovery by mail off.
+pub fn library(mail: &auth_chad_recovery::Mail<'_>) -> Option<(String, Mail)> {
+    use auth_chad_email::Purpose;
+    use auth_chad_recovery::Mail as Library;
+    let signup = Purpose::Signup.name();
+    let identifier = Purpose::Identifier.name();
+    match *mail {
+        Library::Code { to, purpose, code, minutes } => {
+            let (code, address) = (code.to_owned(), to.to_owned());
+            let made = if purpose == signup {
+                Mail::SignupCode { code, address, minutes }
+            } else if purpose == identifier {
+                Mail::Code { code, address, minutes }
+            } else {
+                return None;
+            };
+            Some((to.into(), made))
+        }
+        Library::Known { to, purpose } => {
+            let address = to.to_owned();
+            let made = if purpose == signup {
+                Mail::AccountExists { address }
+            } else if purpose == identifier {
+                Mail::AddressTaken { address }
+            } else {
+                return None;
+            };
+            Some((to.into(), made))
+        }
+        Library::Changed { to, new } => Some((to.into(), Mail::AddressChanged { new: new.into() })),
+        Library::Link { .. } | Library::Notice { .. } | Library::App { .. } => None,
+    }
+}
+
+/// The mail of an outbox entry: of this application, or of authchad's email flows. `None` for another entry.
+pub fn read(kind: &str, to: &str, data: &str) -> Option<Mail> {
+    use auth_chad_recovery::{EMAIL_CHANGED, EMAIL_CODE, EMAIL_KNOWN, Mail as Library};
+    let mail = match kind {
+        EMAIL_CODE => {
+            let mut parts = data.splitn(3, ' ');
+            let (purpose, code, minutes) = (parts.next()?, parts.next()?, parts.next()?.parse().ok()?);
+            Library::Code { to, purpose, code, minutes }
+        }
+        EMAIL_KNOWN => Library::Known { to, purpose: data },
+        EMAIL_CHANGED => Library::Changed { to, new: data },
+        _ => return unqueue(kind, data).map(|(_, m)| m),
+    };
+    library(&mail).map(|(_, m)| m)
+}
+
 /// Where the mail comes from: the web app that people know, for example `https://secrets.example.com`.
 #[derive(Clone, Copy, Debug)]
 pub struct Sender<'a> {

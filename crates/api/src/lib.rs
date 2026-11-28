@@ -244,7 +244,8 @@ pub struct SignupInfo {
     pub open: bool,
 }
 
-/// The token of an invite for the address that a signup code proved. It works for a short time, with `signup/start`.
+/// `POST {auth}/signup/code`: the token of an invite for the address that a signup code proved. It works for a short
+/// time, with `signup/start`.
 #[derive(Clone, PartialEq, Eq, Debug, Serialize, Deserialize)]
 pub struct SignupInviteResponse {
     pub invite: String,
@@ -273,11 +274,24 @@ pub struct DeleteProjectRequest {
     pub confirm: String,
 }
 
-/// `POST /v1/me/delete`: the typed address, and one signed `member_remove` of the caller for each project.
+/// `POST {auth}/me/delete`: the typed address, and in `app` one signed `member_remove` of the caller for each project.
 #[derive(Clone, PartialEq, Eq, Debug, Serialize, Deserialize)]
 pub struct DeleteAccountRequest {
     pub confirm: String,
+    pub app: DeleteAccountApp,
+}
+
+/// The `app` field of `POST {auth}/me/delete`.
+#[derive(Clone, PartialEq, Eq, Debug, Serialize, Deserialize)]
+pub struct DeleteAccountApp {
     pub projects: Vec<ProjectRekeyDto>,
+}
+
+/// The `app` field of `GET {auth}/me/export`: the profile.
+#[derive(Clone, PartialEq, Eq, Debug, Serialize, Deserialize)]
+pub struct ExportApp {
+    pub email: Option<String>,
+    pub display_name: String,
 }
 
 /// A server invite for one address. Admins only.
@@ -296,10 +310,10 @@ pub struct InviteResponse {
     pub mailed: bool,
 }
 
-/// A new address of the caller: the server mails a code to it.
+/// `POST {auth}/me/identifier/start` and `POST {auth}/signup/code/start`: the server mails a code to this address.
 #[derive(Clone, PartialEq, Eq, Debug, Serialize, Deserialize)]
 pub struct EmailStartRequest {
-    pub email: String,
+    pub address: String,
 }
 
 #[derive(Clone, PartialEq, Eq, Debug, Serialize, Deserialize)]
@@ -485,6 +499,41 @@ pub mod auth {
         pub created: UnixTime,
         pub last_used: Option<UnixTime>,
         pub syncs: bool,
+    }
+
+    /// From `GET {auth}/me/export`: what the account API knows about the account, and this application's part.
+    #[derive(Clone, PartialEq, Eq, Debug, Serialize, Deserialize)]
+    pub struct Export {
+        pub identifier: Option<String>,
+        pub created: UnixTime,
+        pub devices: Vec<ExportDevice>,
+        pub passkeys: Vec<ExportPasskey>,
+        /// Newest first, at most 10,000.
+        pub events: Vec<ExportEvent>,
+        pub app: super::ExportApp,
+    }
+
+    #[derive(Clone, PartialEq, Eq, Debug, Serialize, Deserialize)]
+    pub struct ExportDevice {
+        pub name: String,
+        pub machine: bool,
+        pub created: UnixTime,
+        pub revoked: bool,
+    }
+
+    #[derive(Clone, PartialEq, Eq, Debug, Serialize, Deserialize)]
+    pub struct ExportPasskey {
+        pub created: UnixTime,
+        pub last_used: Option<UnixTime>,
+        pub syncs: bool,
+    }
+
+    #[derive(Clone, PartialEq, Eq, Debug, Serialize, Deserialize)]
+    pub struct ExportEvent {
+        pub time: UnixTime,
+        pub action: String,
+        pub target: Option<String>,
+        pub ip: Option<String>,
     }
 }
 

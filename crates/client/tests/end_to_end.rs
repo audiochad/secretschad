@@ -34,6 +34,10 @@ use secrets_store_tests::fixtures::{ISSUER, MASTER, MemPorts, Person, mem_app, s
 use serde_json::{Value, json};
 
 type Edit = Box<dyn Fn(&mut Value)>;
+
+/// The address that the proxy in front of the server sets in `x-real-ip`, as Cloudflare sets `CF-Connecting-IP`.
+const PROXIED: &str = "198.51.100.200";
+const AUTH: &str = "/v1/auth";
 type Tamper = Rc<RefCell<Option<Box<dyn Fn(&str, &mut Value)>>>>;
 
 #[derive(Clone)]
@@ -142,7 +146,7 @@ fn world_on(m: secrets_store_tests::fixtures::MemApp, hide_ips: bool, auth_per_m
         router: router_with(Arc::clone(&app), &accounts, options, NoLog),
         tamper: Rc::default(),
         outgoing: Rc::default(),
-        ip: Rc::default(),
+        ip: Rc::new(RefCell::new(Some(PROXIED))),
     };
     World { app, clock: m.clock, wire, random: Random(Rc::new(RefCell::new(1))) }
 }
@@ -1407,6 +1411,7 @@ fn audit_rows_carry_the_address_unless_it_is_hidden() {
     run(async {
         for hidden in [false, true] {
             let w = world_with(hidden, 10_000);
+            *w.wire.ip.borrow_mut() = None;
             let mut a = w.user(&Person::new(1)).await;
             let (id, env) = a.new_project().await;
             *w.wire.ip.borrow_mut() = Some("203.0.113.7");
@@ -1577,15 +1582,9 @@ fn a_new_address_needs_the_mailed_code() {
         assert!(mailed, "the code goes to the new address");
         let wrong = api.email_finish(&started.state, "abcdef").await;
         assert!(matches!(wrong, Err(Error::Status { status: 400, .. })), "{wrong:?}");
+        let before = mails(&w);
         let started = api.email_start("Jane.Doe@example.com").await.unwrap();
-        let code = secrets_store_tests::fixtures::queued(w.app.store())
-            .into_iter()
-            .rev()
-            .find_map(|(_, m)| match m {
-                secrets_server_app::Mail::Code { code, .. } => Some(code),
-                _ => None,
-            })
-            .unwrap();
+        let code = new_code(&w, &before);
         api.email_finish(&started.state, &code).await.unwrap();
         assert_eq!(api.me().await.unwrap().user.email.as_deref(), Some("Jane.Doe@example.com"));
         let bob = Account::new(&w, 80, "bob").await;
@@ -1694,12 +1693,15 @@ fn mails(w: &World) -> Vec<(String, secrets_server_app::Mail)> {
     secrets_store_tests::fixtures::queued(w.app.store())
 }
 
-fn signup_code(w: &World) -> String {
+/// The code of the code mail that is not in `before`. Outbox rows sort by time only to the millisecond.
+fn new_code(w: &World, before: &[(String, secrets_server_app::Mail)]) -> String {
     mails(w)
         .into_iter()
-        .rev()
+        .filter(|m| !before.contains(m))
         .find_map(|(_, m)| match m {
-            secrets_server_app::Mail::SignupCode { code, .. } => Some(code),
+            secrets_server_app::Mail::SignupCode { code, .. } | secrets_server_app::Mail::Code { code, .. } => {
+                Some(code)
+            }
             _ => None,
         })
         .unwrap()
@@ -1711,18 +1713,19 @@ fn open_signup_proves_the_address_then_creates_a_passkey() {
     run(async {
         let w = open_world();
         assert!(signup_info(&w.wire, ISSUER).await.unwrap().open);
-        let started = start(&w.wire, ISSUER, " Jane@Example.com ").await.unwrap();
+        let started = start(&w.wire, ISSUER, AUTH, " Jane@Example.com ").await.unwrap();
         assert_eq!(started.minutes, 10);
         assert_eq!(mails(&w).last().unwrap().0, "Jane@example.com");
-        let code = signup_code(&w);
+        let code = new_code(&w, &[]);
         let wrong = if code == "000000" { "000001" } else { "000000" };
-        let refused = signup_invite(&w.wire, ISSUER, &started.state, wrong).await;
+        let refused = signup_invite(&w.wire, ISSUER, AUTH, &started.state, wrong).await;
         assert_eq!(refused, Err(Error::Status { status: 400, code: "wrong_code".into(), message: None }));
-        let used_up = signup_invite(&w.wire, ISSUER, &started.state, &code).await;
+        let used_up = signup_invite(&w.wire, ISSUER, AUTH, &started.state, &code).await;
         assert!(matches!(used_up, Err(Error::Status { status: 400, .. })), "{used_up:?}");
 
-        let started = start(&w.wire, ISSUER, "Jane@example.com").await.unwrap();
-        let invite = signup_invite(&w.wire, ISSUER, &started.state, &signup_code(&w)).await.unwrap();
+        let before = mails(&w);
+        let started = start(&w.wire, ISSUER, AUTH, "Jane@example.com").await.unwrap();
+        let invite = signup_invite(&w.wire, ISSUER, AUTH, &started.state, &new_code(&w, &before)).await.unwrap();
         assert_eq!(invite.minutes, 30);
         let keys = Soft::new(5);
         let mut api =
@@ -1734,16 +1737,16 @@ fn open_signup_proves_the_address_then_creates_a_passkey() {
         api.create_project(&me, "shop", "production").await.unwrap();
 
         w.clock.advance(60);
-        let before = mails(&w).len();
-        let again = start(&w.wire, ISSUER, "JANE@example.com").await.unwrap();
+        let before = mails(&w);
+        let again = start(&w.wire, ISSUER, AUTH, "JANE@example.com").await.unwrap();
         assert_eq!(again.minutes, started.minutes, "the same answer for an address with an account");
-        assert_eq!(mails(&w).len(), before + 1);
-        let (to, mail) = mails(&w).pop().unwrap();
+        let new: Vec<_> = mails(&w).into_iter().filter(|m| !before.contains(m)).collect();
+        let [(to, mail)] = new.as_slice() else { panic!("one new mail: {new:?}") };
         assert_eq!(
             (to.as_str(), mail),
-            ("JANE@example.com", secrets_server_app::Mail::AccountExists { address: "JANE@example.com".into() })
+            ("JANE@example.com", &secrets_server_app::Mail::AccountExists { address: "JANE@example.com".into() })
         );
-        let refused = signup_invite(&w.wire, ISSUER, &again.state, &code).await;
+        let refused = signup_invite(&w.wire, ISSUER, AUTH, &again.state, &code).await;
         assert_eq!(refused, Err(Error::Status { status: 400, code: "wrong_code".into(), message: None }));
 
         let invited = token(&w.app.host_invite("bob@example.com", false).await.unwrap());
@@ -1761,28 +1764,70 @@ fn signup_is_closed_by_default_and_limited_per_client_address() {
         let w = world();
         *w.wire.ip.borrow_mut() = Some("192.0.2.1");
         assert!(!signup_info(&w.wire, ISSUER).await.unwrap().open);
-        let closed = start(&w.wire, ISSUER, "jane@example.com").await;
+        let closed = start(&w.wire, ISSUER, AUTH, "jane@example.com").await;
         assert!(matches!(&closed, Err(Error::Status { code, .. }) if code == "signup_closed"), "{closed:?}");
 
         let w = open_world();
         *w.wire.ip.borrow_mut() = Some("192.0.2.7");
         for n in 0..5 {
-            start(&w.wire, ISSUER, &format!("p{n}@example.com")).await.unwrap();
+            start(&w.wire, ISSUER, AUTH, &format!("p{n}@example.com")).await.unwrap();
         }
-        let over = start(&w.wire, ISSUER, "p9@example.com").await;
+        let over = start(&w.wire, ISSUER, AUTH, "p9@example.com").await;
         assert_eq!(over, Err(Error::Status { status: 429, code: "rate_limited".into(), message: None }));
         *w.wire.ip.borrow_mut() = Some("192.0.2.8");
-        start(&w.wire, ISSUER, "p9@example.com").await.unwrap();
+        start(&w.wire, ISSUER, AUTH, "p9@example.com").await.unwrap();
         *w.wire.ip.borrow_mut() = None;
-        let unknown = start(&w.wire, ISSUER, "p8@example.com").await;
+        let unknown = start(&w.wire, ISSUER, AUTH, "p8@example.com").await;
         assert_eq!(
             unknown,
             Err(Error::Status { status: 400, code: "client_ip_missing".into(), message: None }),
             "the proxy sets no IP"
         );
+        let url = format!("{ISSUER}/v1/auth/login/start");
+        let headers = vec![("content-type", "application/json".to_owned())];
+        let login = w.wire.send(Request { method: "POST", url, headers, body: b"{}".to_vec() }).await.unwrap();
+        let body: Value = serde_json::from_slice(&login.body).unwrap();
+        assert_eq!((login.status, body), (400, json!({ "error": "client_ip_missing" })), "every public route");
         *w.wire.ip.borrow_mut() = Some("192.0.2.8");
-        let invalid = start(&w.wire, ISSUER, "not an address").await;
+        let invalid = start(&w.wire, ISSUER, AUTH, "not an address").await;
         assert!(matches!(&invalid, Err(Error::Status { status: 400, .. })), "{invalid:?}");
+    });
+}
+
+#[test]
+fn open_signup_follows_the_domain_lists() {
+    use secrets_client::signup::signup_code as start;
+    run(async {
+        let blocked = secrets_server_app::SignupSettings {
+            blocked_domains: vec!["example.org".into()],
+            ..secrets_server_app::SignupSettings::default()
+        };
+        let w = world_on(secrets_store_tests::fixtures::open_app(blocked), false, 10_000);
+        let refused = start(&w.wire, ISSUER, AUTH, "jane@Example.ORG").await;
+        assert_eq!(refused, Err(Error::Status { status: 403, code: "domain_refused".into(), message: None }));
+        start(&w.wire, ISSUER, AUTH, "jane@example.com").await.unwrap();
+    });
+}
+
+#[test]
+fn the_account_features_are_routes_of_the_account_api() {
+    run(async {
+        let w = world();
+        let mut jane = Account::new(&w, 70, "jane").await;
+        let api = &mut jane.user.api;
+        for path in ["/v1/me/email/start", "/v1/me/email", "/v1/signup/code/start", "/v1/signup/code", "/v1/me/delete"]
+        {
+            let gone = api.submit(Call::post(path), &json!({})).await;
+            assert!(matches!(gone, Err(Error::Status { status: 404 | 405, .. })), "{path}: {gone:?}");
+        }
+        let silent = world_on(
+            secrets_store_tests::fixtures::mem_app_with(secrets_server_app::Limits::default(), None),
+            false,
+            10_000,
+        );
+        let mut bob = Account::new(&silent, 80, "bob").await;
+        let off = bob.user.api.email_start("bob.new@example.com").await;
+        assert!(matches!(off, Err(Error::Status { status: 404, .. })), "no address change without mail: {off:?}");
     });
 }
 
@@ -1844,7 +1889,7 @@ fn an_export_has_the_account_and_no_keys_or_values() {
         for absent in ["DB_PASSWORD", "hunter2-value", "public_key", "sealed", "envelope", "fingerprint", "enc_key"] {
             assert!(!json.contains(absent), "{absent} in {json}");
         }
-        assert!(json.contains("secretschad-account-export/1") && json.contains("no secret names or values"));
+        assert!(json.contains("secretschad-account-export/2") && json.contains("no secret names or values"));
     });
 }
 

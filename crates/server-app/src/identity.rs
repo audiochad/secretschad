@@ -6,8 +6,8 @@ use auth_chad_core::email::{self, Address};
 use auth_chad_core::encoding::b64;
 use auth_chad_core::rows::User as Account;
 use auth_chad_core::shared::{counted, mark};
-use auth_chad_core::{Code, Ctx, Draws, Stored, UserId, Write, shared};
-use auth_chad_email::{self as codes, Checked, Mailing, Mails, Purpose};
+use auth_chad_core::{Code, Ctx, Draws, Stored, UserId, Write, Writes, shared};
+use auth_chad_email as codes;
 use auth_chad_signup as signup;
 use secrets_core::id::{Id, User};
 use secrets_core::keys::PublicKeys;
@@ -20,39 +20,11 @@ use crate::app::App;
 use crate::auth::{Caller, from_user, user_id};
 use crate::error::AppError;
 use crate::mail::{self, Mail, Notice, Sender};
-use crate::ports::{AuthStore, Batch, Conflict, MailTransport, Ports, ProfileStore, ProjectStore};
+use crate::ports::{AuthStore, Batch, Conflict, MailTransport, Ports, Profile, ProfileStore, ProjectStore};
 
 const DAY: u64 = 24 * 60 * 60;
 /// Lookups by address that one account makes in a minute.
 pub const LOOKUPS_PER_MINUTE: u32 = 30;
-
-/// The code mails of authchad's email flows, as this application's mails.
-pub(crate) struct AppMails;
-
-impl Mails for AppMails {
-    fn queue<D: Draws>(
-        &self,
-        ctx: &Ctx<'_>,
-        draws: &mut D,
-        purpose: Purpose,
-        to: &Address,
-        mail: Mailing<'_>,
-    ) -> Write {
-        let address = to.display.clone();
-        let mail = match (purpose, mail) {
-            (Purpose::Identifier, Mailing::Code { code, minutes }) => {
-                Mail::Code { code: code.into(), address, minutes }
-            }
-            (Purpose::Signup, Mailing::Code { code, minutes }) => {
-                Mail::SignupCode { code: code.into(), address, minutes }
-            }
-            (Purpose::Identifier, Mailing::Known) => Mail::AddressTaken { address },
-            (Purpose::Signup, Mailing::Known) => Mail::AccountExists { address },
-            (_, Mailing::Changed { new }) => Mail::AddressChanged { new: new.into() },
-        };
-        mail::queue(ctx, draws, &to.display, mail)
-    }
-}
 
 #[derive(Serialize, Deserialize)]
 struct InviteData {
@@ -70,7 +42,7 @@ fn invite_data(admin: bool, address: &Address) -> String {
 }
 
 /// The data of the invite that a proved address gets in an open signup. It never makes an admin.
-pub(crate) fn open_invite_data(address: &Address) -> String {
+pub fn open_invite_data(address: &Address) -> String {
     serde_json::to_string(&InviteData { admin: false, email: address.display.clone(), open: true }).unwrap_or_default()
 }
 
@@ -159,6 +131,18 @@ impl<P: Ports> App<P> {
         self.mail.send(&message).await.is_ok()
     }
 
+    /// Sends a mail of the outbox: of this application, or of authchad's email flows, with this application's
+    /// templates. `false` tries again later; an entry that is neither is dropped.
+    pub async fn send(&self, mail: auth_chad_recovery::Mail<'_>) -> bool {
+        if let auth_chad_recovery::Mail::App { kind, to, data } = mail {
+            return self.deliver(kind, to, data).await;
+        }
+        let Some((to, mail)) = mail::library(&mail) else { return true };
+        let now = UnixTime(self.ctx(None).now.0);
+        let message = mail::render(&self.sender(), &to, now, &mail);
+        self.mail.send(&message).await.is_ok()
+    }
+
     /// Sends a test mail now, without the outbox. Returns the address.
     pub async fn mail_test(&self, to: &str) -> Result<String, AppError> {
         let address = email::parse(to).ok_or(AppError::Auth(Code::InvalidRequest))?;
@@ -237,46 +221,16 @@ impl<P: Ports> App<P> {
         Ok((record, keys))
     }
 
-    /// The caller's passkey use of the last 15 minutes, which a change of the address needs.
-    fn fresh(&self, caller: &Caller) -> Result<auth_chad_core::Fresh<{ codes::CHANGE_FRESH }>, AppError> {
-        caller.who.fresh(self.ctx(None).now).map_err(|_| AppError::Auth(Code::StepUp))
+    /// Commits a new address that a mailed code proved (authchad's `me/identifier`): authchad's writes, and the address
+    /// as written in the profile.
+    pub async fn commit_identifier(&self, user: UserId, address: &Address, writes: Writes) -> Result<(), AppError> {
+        let user = from_user(user);
+        Ok(self.store.commit(Batch { new_email: Some((&user, &address.display)), ..Batch::auth(writes) }).await?)
     }
 
-    /// Mails a code to a new address of the caller. Needs `[mail]`. Returns the state that `email_finish` takes back.
-    pub async fn email_start(&self, caller: &Caller, email: &str) -> Result<String, AppError> {
-        caller.who.in_person()?;
-        if self.settings.mail.is_none() {
-            return Err(AppError::MailOff);
-        }
-        let fresh = self.fresh(caller)?;
-        let ip = caller.address();
-        let ctx = self.ctx_of(caller, ip.as_deref());
-        let store = AuthStore(self.store.clone());
-        let made = codes::change_start(&ctx, &store, &mut self.dice(), &AppMails, fresh, ip.as_deref(), email).await?;
-        self.store.commit(Batch::auth(made.writes)).await?;
-        Ok(made.out)
-    }
-
-    /// Takes the mailed code back. A state works once: a wrong code uses it up, and the person asks for a new code.
-    pub async fn email_finish(&self, caller: &Caller, token: &str, code: &str) -> Result<String, AppError> {
-        let user = from_user(caller.who.in_person()?);
-        let fresh = self.fresh(caller)?;
-        let ip = caller.address();
-        let ctx = self.ctx_of(caller, ip.as_deref());
-        let store = AuthStore(self.store.clone());
-        let done =
-            codes::change_finish(&ctx, &store, &mut self.dice(), &AppMails, fresh, ip.as_deref(), token, code).await?;
-        match done.out {
-            Checked::Wrong => {
-                self.store.commit(Batch::auth(done.writes)).await?;
-                Err(AppError::WrongCode)
-            }
-            Checked::Right(address) => {
-                let batch = Batch { new_email: Some((&user, &address.display)), ..Batch::auth(done.writes) };
-                self.store.commit(batch).await?;
-                Ok(address.display)
-            }
-        }
+    /// This application's part of an account export (authchad's `me/export`): the profile.
+    pub async fn export_profile(&self, user: UserId) -> Result<Option<Profile>, AppError> {
+        Ok(self.store.profile(&from_user(user)).await?)
     }
 
     /// Gives an account an address, from the host. `who` is its address, or its old handle while it has none.

@@ -112,14 +112,15 @@ fn same_person(sig_pub: &[u8; 32], enc_pub: &[u8; 32], shown_elsewhere: &str) ->
 | **Email address** | The identifier of an account: how owners add a member, and where notices go. Never a login factor and never a recovery path | `email::parse`, `Profile::email` |
 | **Lookup key** | An address in lower case: the account identifier, unique, used for every lookup | `Address::key`, `User::identifier` (authchad) |
 | **Display form** | An address as written, with a lower-case domain: shown and mailed to | `Address::display` |
-| **Email code** | Six digits mailed to a new address. It proves the address once and logs no one in | `App::email_start`, `App::email_finish` on authchad's `change_start`, `change_finish` |
+| **Email code** | Six digits mailed to a new address. It proves the address once and logs no one in | authchad's `me/identifier/start` and `me/identifier`, the hook `commit_identifier` |
 | **Signup mode** | Who may create an account: `invite` (the default) or `open`. Invites work in both modes | `SignupMode`, `[signup] mode` |
-| **Open signup** | Signup without an invite: a mailed signup code proves an address and gives a 30-minute invite for it. Needs `[mail]` | `App::signup_start`, `App::signup_finish` on authchad's `signup_start`, `signup_finish` |
+| **Open signup** | Signup without an invite: a mailed signup code proves an address and gives a 30-minute invite for it. Needs `[mail]` | authchad's `signup/code/start` and `signup/code`, `SignupSettings::open`, the hook `open_invite_data` |
 | **Signup code** | Six digits mailed to an address that asks to sign up. An address with an account gets an "account exists" mail instead, with the same answer | `Mail::SignupCode`, `Mail::AccountExists` |
-| **Account deletion** | A person deletes their account after a fresh passkey check and the typed address. It leaves every project and frees the address; the only owner of a project is refused | `App::delete_account` on authchad's `account::delete`, `POST /v1/me/delete` |
+| **Account deletion** | A person deletes their account after a fresh passkey check and the typed address. It leaves every project and frees the address; the only owner of a project is refused | authchad's `POST {auth}/me/delete`, the hook `commit_delete`, `App::commit_delete` |
 | **Project deletion** | An owner deletes a project after a fresh passkey check and the typed name. Its log, wraps, records and audit rows go; members and machines lose access | `App::delete_project`, `DELETE /v1/projects/{p}` |
 | **Client bucket** | What abuse limits count per client: an IPv4 address or an IPv6 /64 | authchad's `shared::ip_bucket` |
-| **Account export** | The account's data as JSON: profile, devices, passkeys, projects and roles, events. No keys and no secret values | `AccountExport`, `secrets-chad account export` |
+| **Account export** | The account's data as JSON: profile, devices, passkeys, projects and roles, events. No keys and no secret values | authchad's `GET {auth}/me/export`, the hook `export_data`, `AccountExport`, `secrets-chad account export` |
+| **Client IP header** | The header in which the proxy in front of the server puts the client address (`client_ip_header`). The server and authchad read it; a request without a session that lacks it is refused | `client_ip_header`, `Auth::with_client_ip_header` |
 | **Notice** | A mail to an account about a security event: device approved, recovery key used, account disabled, added to a project | `Notice`, `Mail` |
 | **Outbox** | authchad's table of work after a commit; it holds the queued mails until they are sent | `Outbox`, `mail::queue` |
 | **Mail worker** | The process that sends the queued mails: the server (`[mail] worker = "in-process"`) or `secrets-server mail-worker` (`"separate"`). Each send holds a lease row, so one mail goes out once | `deliver`, `mail_worker`, `App::mail_status` |
