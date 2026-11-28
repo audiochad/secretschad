@@ -115,6 +115,7 @@ fn same_person(sig_pub: &[u8; 32], enc_pub: &[u8; 32], shown_elsewhere: &str) ->
 | **Email code** | Six digits mailed to a new address. It proves the address once and logs no one in | `App::email_start`, `App::email_finish` |
 | **Notice** | A mail to an account about a security event: device approved, recovery key used, account disabled, added to a project | `Notice`, `Mail` |
 | **Outbox** | auth-chad's table of work after a commit; it holds the queued mails until they are sent | `Outbox`, `mail::queue` |
+| **Mail worker** | The process that sends the queued mails: the server (`[mail] worker = "in-process"`) or `secrets-server mail-worker` (`"separate"`). Each send holds a lease row, so one mail goes out once | `deliver`, `mail_worker`, `App::mail_status` |
 | **Disabled account** | An account that cannot log in. Disabling ends its sessions and tokens and revokes its user devices | `User::disabled` (auth-chad) |
 | **Limits** | Who creates projects, and maximums for the projects an account owns and the environments, members and machines of a project. 0 is no limit | `Limits`, `[limits]` in `server.toml` |
 | **Brand** | The product name, dot, logo and colors that a deployment shows. The web app reads them from `config.json` and `brand.css`, the mails from `[brand]` of `server.toml`; the default is secretschad | `WebBrand`, `Brand`, `[brand]` |

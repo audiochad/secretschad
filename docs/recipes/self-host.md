@@ -63,6 +63,7 @@ lower-case DNS name. To show your own name, logo and accent color, add the optio
 |---|---|
 | `server.toml` | `issuer`, `web_origins`, `rp_id` and `client_ip_header` for the deployment, the default rate limits, the request log off, and a commented `[limits]` block: uncomment it to let only admins create projects or to set maximums |
 | `secrets-server.service` | The systemd unit with the hardening of [spec §14.6](../spec.md#146-process-hardening-recommended-systemd-settings) |
+| `secrets-mail.service` | `--mail-worker separate` only: the unit of the mail worker ([Send mail](#send-mail-optional)) |
 | `web/config.json`, `web/_headers`, `web/.well-known/secrets-server` | The per-domain files of the web app: the API URL, the page headers with the CSP, the discovery document |
 | `worker/worker.js`, `worker/wrangler.jsonc` | Edge only: the Worker and its route, with the API paths first |
 | `Caddyfile` | Server only: TLS and a reverse proxy to the server |
@@ -139,6 +140,7 @@ codes for new addresses and security notices, add an SMTP account to `/etc/secre
 
 ```toml
 [mail]
+worker        = "separate"              # or "in-process" (the default): see below
 host          = "smtp.example.com"
 port          = 465
 tls           = "implicit"              # or "starttls" with port 587
@@ -151,7 +153,29 @@ Write the password to `/etc/secrets/smtp-password` (owned by `secrets`, mode `06
 
 ```sh
 sudo -u secrets /usr/local/bin/secrets-server --config /etc/secrets/server.toml admin mail-test you@example.com
+sudo -u secrets /usr/local/bin/secrets-server --config /etc/secrets/server.toml admin mail-status
 ```
+
+### Choose who sends mail
+
+The unit that `setup` writes without `--mail-worker` allows only localhost connections, so it blocks SMTP. Run setup
+with `--mail-worker in-process` or `--mail-worker separate`; it writes the units and a commented `[mail]` block:
+
+| `worker` | Who sends | Units |
+|---|---|---|
+| `in-process` | The server | `secrets-server.service` may connect out |
+| `separate` | `secrets-server mail-worker` | `secrets-server.service` stays on localhost; `secrets-mail.service` sends and has no listener |
+
+With `separate`, install and start the second unit after you fill in `[mail]`:
+
+```sh
+sudo install -m 0644 secrets-setup/secrets-mail.service /etc/systemd/system/secrets-mail.service
+sudo systemctl daemon-reload
+sudo systemctl enable --now secrets-mail
+```
+
+The server then only queues mails. If `secrets-mail` stops, mails wait: `admin mail-status` shows the count of waiting
+mails and the age of the oldest. The count goes back to 0 within a minute when the worker runs.
 
 ## Manage accounts
 
