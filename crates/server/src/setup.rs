@@ -2,7 +2,7 @@ use std::fmt::Write as _;
 use std::io;
 use std::path::Path;
 
-use secrets_deploy::{BrandOptions, DEFAULT_DATABASE, DEFAULT_LISTEN, Deployment, LOGO_MAX, Logo, Options};
+use secrets_deploy::{BrandOptions, DEFAULT_DATABASE, DEFAULT_LISTEN, Deployment, LOGO_MAX, Logo, MailWorker, Options};
 
 #[derive(Debug, PartialEq, Eq)]
 pub struct Args<'a> {
@@ -14,7 +14,7 @@ pub struct Args<'a> {
 }
 
 pub fn args<'a>(flags: &[&'a str]) -> Result<Args<'a>, String> {
-    let mut found: [Option<&str>; 9] = [None; 9];
+    let mut found: [Option<&str>; 10] = [None; 10];
     let names = [
         "--deployment",
         "--domain",
@@ -25,6 +25,7 @@ pub fn args<'a>(flags: &[&'a str]) -> Result<Args<'a>, String> {
         "--brand-name",
         "--logo",
         "--accent",
+        "--mail-worker",
     ];
     let mut dry_run = false;
     let mut rest = flags.iter();
@@ -43,8 +44,12 @@ pub fn args<'a>(flags: &[&'a str]) -> Result<Args<'a>, String> {
             return Err(format!("{name} given twice"));
         }
     }
-    let [deployment, domain, api_domain, out, database, listen, brand_name, logo, accent] = found;
+    let [deployment, domain, api_domain, out, database, listen, brand_name, logo, accent, mail_worker] = found;
     let deployment = deployment.ok_or("missing --deployment")?;
+    let mail_worker = match mail_worker {
+        Some(name) => Some(MailWorker::parse(name).ok_or("--mail-worker must be in-process or separate")?),
+        None => None,
+    };
     Ok(Args {
         options: Options {
             deployment: Deployment::parse(deployment).ok_or("--deployment must be separate, edge or server")?,
@@ -53,6 +58,7 @@ pub fn args<'a>(flags: &[&'a str]) -> Result<Args<'a>, String> {
             database: database.unwrap_or(DEFAULT_DATABASE),
             listen: listen.unwrap_or(DEFAULT_LISTEN),
             brand: BrandOptions { name: brand_name, logo: None, accent },
+            mail_worker,
         },
         logo,
         out: out.ok_or("missing --out")?.trim_end_matches('/'),
@@ -351,6 +357,36 @@ mod tests {
     }
 
     #[test]
+    fn mail_worker_option_writes_the_units() {
+        let base = ["--deployment", "edge", "--domain", "secrets.example.com", "--out", "/out"];
+        let with = |extra: &[&'static str]| {
+            let mut flags = base.to_vec();
+            flags.extend(extra);
+            args(&flags)
+        };
+        assert_eq!(with(&[]).unwrap().options.mail_worker, None);
+        assert_eq!(with(&["--mail-worker", "in-process"]).unwrap().options.mail_worker, Some(MailWorker::InProcess));
+        for bad in [
+            &["--mail-worker", "sidecar"][..],
+            &["--mail-worker"],
+            &["--mail-worker", "separate", "--mail-worker", "separate"],
+        ] {
+            assert!(with(bad).is_err(), "{bad:?}");
+        }
+        let disk = FakeDisk::default();
+        let dry = Args { dry_run: true, ..with(&["--mail-worker", "separate"]).unwrap() };
+        let listed = run(&disk, &dry).unwrap();
+        assert!(listed.starts_with(
+            "write /out/server.toml\nwrite /out/secrets-server.service\nwrite /out/secrets-mail.service\n"
+        ));
+        assert!(disk.0.borrow().is_empty());
+        let next = run(&disk, &Args { dry_run: false, ..dry }).unwrap();
+        assert!(next.contains("sudo systemctl enable --now secrets-mail"));
+        assert!(disk.text("/out/secrets-mail.service").unwrap().contains(" mail-worker\n"));
+        assert!(run(&disk, &dry).unwrap_err().contains("/out/server.toml exists"));
+    }
+
+    #[test]
     fn written_config_loads() {
         for (deployment, api, issuer) in [
             (Deployment::Separate, Some("secrets-api.example.com"), "https://secrets-api.example.com"),
@@ -364,6 +400,7 @@ mod tests {
                 database: DEFAULT_DATABASE,
                 listen: DEFAULT_LISTEN,
                 brand: BrandOptions::default(),
+                mail_worker: None,
             };
             let files = secrets_deploy::setup(&options, "/out").unwrap().files;
             let toml =
@@ -381,6 +418,34 @@ mod tests {
             let block: Vec<&str> = block.lines().map(|l| l.strip_prefix("# ").unwrap_or(l)).collect();
             let uncommented = format!("{head}[limits]{}", block.join("\n"));
             assert_eq!(config::load(&uncommented, |_| None).unwrap().limits, config::LimitsConfig::default());
+        }
+    }
+
+    #[test]
+    fn written_mail_block_loads_with_its_worker() {
+        for (worker, expect) in
+            [(MailWorker::InProcess, config::Worker::InProcess), (MailWorker::Separate, config::Worker::Separate)]
+        {
+            let options = Options {
+                deployment: Deployment::Edge,
+                domain: "secrets.example.com",
+                api_domain: None,
+                database: DEFAULT_DATABASE,
+                listen: DEFAULT_LISTEN,
+                brand: BrandOptions::default(),
+                mail_worker: Some(worker),
+            };
+            let files = secrets_deploy::setup(&options, "/out").unwrap().files;
+            let toml =
+                files.iter().find(|(n, _)| *n == "server.toml").map(|(_, t)| std::str::from_utf8(t).unwrap()).unwrap();
+            assert_eq!(config::load(toml, |_| None).unwrap().mail, None, "commented out");
+            let (head, rest) = toml.split_once("# [mail]\n").unwrap();
+            let (block, tail) = rest.split_once("\n\n").unwrap();
+            let block: Vec<&str> = block.lines().map(|l| l.strip_prefix("# ").unwrap_or(l)).collect();
+            let uncommented = format!("{head}[mail]\n{}\n\n{tail}", block.join("\n"));
+            let mail = config::load(&uncommented, |_| None).unwrap().mail.unwrap();
+            assert_eq!((mail.worker, mail.host.as_str()), (expect, "smtp.example.com"));
+            assert_eq!(mail.password_file, "/etc/secrets/smtp-password");
         }
     }
 }

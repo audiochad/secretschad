@@ -43,11 +43,13 @@ one `write <dir>/<file>` line per file. Then run it without `--dry-run`. Setup n
 ./secrets-server setup --deployment <deployment> --domain <domain> --out <dir>
 ./secrets-server setup --deployment separate --domain <domain> --api-domain <api-domain> --out <dir> --dry-run
 ./secrets-server setup --deployment server --domain <domain> --out <dir> --database <database> --listen <listen>
+./secrets-server setup --deployment <deployment> --domain <domain> --out <dir> --mail-worker separate --dry-run
 ```
 
 `--database` is `sqlite://` with an absolute path or `postgres://` without a password (default
 `sqlite:///var/lib/secrets/secrets.db`). `--listen` is a loopback address (default `127.0.0.1:8470`). For the person's
-own name, logo and accent, add `--brand-name`, `--logo` and `--accent` (see `docs/recipes/branding.md`).
+own name, logo and accent, add `--brand-name`, `--logo` and `--accent` (see `docs/recipes/branding.md`). When the
+person wants mail, add `--mail-worker in-process` or `--mail-worker separate` (see "Mail" below).
 
 Read the files and explain them to the person:
 
@@ -55,6 +57,7 @@ Read the files and explain them to the person:
 |---|---|
 | `server.toml` | The server configuration: `issuer`, `web_origins`, `rp_id`, `client_ip_header`, rate limits, and a commented `[limits]` block (who creates projects, maximums per account and project) |
 | `secrets-server.service` | The systemd unit with its sandbox settings |
+| `secrets-mail.service` | `--mail-worker separate` only: the unit of the mail worker |
 | `web/config.json`, `web/_headers`, `web/.well-known/secrets-server` | The per-domain files of the web app |
 | `worker/worker.js`, `worker/wrangler.jsonc` | Edge only: the Worker that filters what the server sends |
 | `Caddyfile` | Server only: TLS and a reverse proxy to the server |
@@ -82,7 +85,7 @@ Ask before each of these steps, and let the person run the commands that need ro
   or copy the link.
 - Mail (`[mail]` in `server.toml`, optional): the SMTP host, port, TLS mode and the paths of a user name file and a password file.
   The person writes the password file (`chmod 600`, owned by `secrets`); never read or print it. Without `[mail]`, the
-  server sends nothing. After a change, the person checks it with `admin mail-test <email>`.
+  server sends nothing. After a change, the person checks it with `admin mail-test <email>` and `admin mail-status`.
 - Disabling or enabling an account (see below).
 - Backups of the database.
 - Any deletion of data: the database, its directory, a volume, a backup or an account.
@@ -99,6 +102,7 @@ sudo -u secrets /usr/local/bin/secrets-server --config /etc/secrets/server.toml 
 sudo -u secrets /usr/local/bin/secrets-server --config /etc/secrets/server.toml admin enable <email> --dry-run
 sudo -u secrets /usr/local/bin/secrets-server --config /etc/secrets/server.toml admin set-email <handle> <email>
 sudo -u secrets /usr/local/bin/secrets-server --config /etc/secrets/server.toml admin mail-test <email>
+sudo -u secrets /usr/local/bin/secrets-server --config /etc/secrets/server.toml admin mail-status
 ```
 
 An account is named by its email address. Accounts from before addresses have only a handle: `admin users` shows them
@@ -113,11 +117,28 @@ as `@handle (no email)`, and `set-email` gives them an address. After that, the 
 | `admin invite <email> [--admin]` | Prints a server invite link for one address, and mails it with `[mail]`. The account gets that address. Never run it for the person, and never read the link |
 | `admin set-email <email-or-handle> <new-email>` | Gives an account a new address, for example an account from before addresses. Ask the person first |
 | `admin mail-test <email>` | Sends one test mail now and says whether the SMTP server took it |
+| `admin mail-status [--json]` | Who sends the mails (`off`, `in-process` or `separate`), the count of waiting mails, the age of the oldest in seconds, and the count that failed at least once. No address and no content |
 
 Run `disable` and `enable` with `--dry-run` first and show the plan to the person. Run them without `--dry-run` only
 when the person asks. The dry run names the machines that the user approved: ask the person whether to add
 `--revoke-machines`. After a disable, tell the person that owners must rotate the marked environments and remove the
 user as a member of their projects.
+
+## Mail
+
+The SMTP connection leaves the machine, and the sandbox of `secrets-server.service` allows only localhost. Ask the
+person which mode they want, with `[mail] worker`:
+
+| `worker` | `--mail-worker` | Who sends | Units |
+|---|---|---|---|
+| `in-process` (default) | `in-process` | The server process | `secrets-server.service` may connect out |
+| `separate` | `separate` | `secrets-server mail-worker` | `secrets-server.service` stays on localhost; `secrets-mail.service` may connect out and opens no listener |
+
+Recommend `separate` when other people log in to the server: the process that answers requests then cannot connect
+out. The mail worker reads `server.toml`, the database and the SMTP credential files. It refuses to start without
+`[mail]` or with `worker = "in-process"`. With `separate`, the server only queues mails: if `secrets-mail` does not
+run, mails wait. Check it with `admin mail-status`: `waiting` should go back to 0 within a minute. If it grows, ask the
+person for `systemctl status secrets-mail` and `journalctl -u secrets-mail`.
 
 ## Verify
 
@@ -139,8 +160,9 @@ In the separate deployment, check the discovery document on both host names. Its
 - Email addresses of accounts are personal data. Do not copy them out of `admin users` or `admin activity` into notes,
   issues or other tools.
 - Never print, copy or query the contents of the database or of a backup.
-- Never weaken the sandbox settings of the systemd unit. If the server does not start, ask the person for the output of
-  `journalctl -u secrets-server`, and fix the cause.
+- Never weaken the sandbox settings of the systemd units. If the server does not start, ask the person for the output of
+  `journalctl -u secrets-server`, and fix the cause. To let mail out, choose a mail mode (see "Mail"); do not remove
+  `IPAddressDeny` by hand.
 - Never make the server listen beyond the loopback address. Publish it through the proxy, the tunnel or the Worker. In
   a container, publish the port on the loopback address of the host only (`-p 127.0.0.1:8470:8470`).
 - Never delete the database. To start again with an empty server, ask the person.

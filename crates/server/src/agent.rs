@@ -38,7 +38,7 @@ mod tests {
     #[test]
     fn every_command_in_the_guide_parses() {
         let commands = server_commands();
-        assert_eq!(commands.len(), 11);
+        assert_eq!(commands.len(), 13);
         for line in commands {
             assert!(!line.contains('<') && !line.contains('>'), "{line}");
             let args: Vec<String> = line.split_whitespace().skip(1).map(str::to_owned).collect();
@@ -54,6 +54,8 @@ mod tests {
             "admin invite <email> --admin",
             "admin set-email",
             "admin mail-test",
+            "admin mail-status",
+            "--mail-worker separate",
             "admin disable",
             "SHA256SUMS",
             "/healthz",

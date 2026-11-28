@@ -152,6 +152,7 @@ mod tests {
     #[test]
     fn refuses_a_bad_sender() {
         let mail = Mail {
+            worker: crate::config::Worker::InProcess,
             host: "smtp.example.com".into(),
             port: 465,
             tls: Tls::Implicit,

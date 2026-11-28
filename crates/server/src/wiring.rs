@@ -8,17 +8,17 @@ use secrets_server_app::{
 };
 use secrets_server_http::{
     Accounts, BundleError, HttpOptions, LogField, LogFormat, LogSink, MAX_BUNDLE, RateLimits, RequestLogConfig,
-    WebBundle, accounts, router_with, work,
+    WebBundle, accounts, deliver, router_with, work, work_without_mail,
 };
 use tokio::net::TcpListener;
 
 use crate::admin::{self, Admin};
-use crate::config::{Audit, Config, ConfigError, Database};
+use crate::config::{Audit, Config, ConfigError, Database, Worker};
 use crate::smtp::{Bounded, SEND_TIMEOUT, ServerMail, Smtp};
 
 const AUDIT_FLUSH: std::time::Duration = std::time::Duration::from_secs(1);
 const AUDIT_PRUNE: std::time::Duration = std::time::Duration::from_secs(3600);
-/// How often the account API removes expired rows.
+/// How often the account API removes expired rows, and how often a mail worker looks for waiting mails.
 const ACCOUNT_WORK: std::time::Duration = std::time::Duration::from_secs(5);
 
 #[derive(Clone, Copy, Debug, Default)]
@@ -148,6 +148,10 @@ pub enum StartError {
     MailFailed,
     #[error("the [mail] settings do not make an SMTP client")]
     Mail,
+    #[error(
+        "[mail] worker is \"in-process\": the server sends the mails itself (set worker = \"separate\" for a mail worker)"
+    )]
+    WorkerInProcess,
 }
 
 impl StartError {
@@ -178,12 +182,19 @@ fn master() -> Result<[u8; 32], StartError> {
     Ok(master)
 }
 
+/// A separate mail worker sends the mails: the server process only queues them.
+fn separate_worker(config: &Config) -> bool {
+    config.mail.as_ref().is_some_and(|m| m.worker == Worker::Separate)
+}
+
+/// `send`: the process sends mail, so it reads the SMTP credentials. Without it, it only queues.
 fn app<S: Store + Clone + 'static>(
     store: S,
     config: &Config,
     master: &[u8; 32],
+    send: bool,
 ) -> Result<Arc<App<Wired<S>>>, StartError> {
-    let mail = match &config.mail {
+    let mail = match config.mail.as_ref().filter(|_| send) {
         None => ServerMail::Off,
         Some(m) => {
             let text = |path: &str| String::from_utf8(read_secret_file(path)?).map_err(|_| StartError::Mail);
@@ -212,11 +223,13 @@ fn app<S: Store + Clone + 'static>(
     Ok(Arc::new(App::new(settings, master, store, SystemClock, OsRandom, audit, limits, mail)?))
 }
 
-/// Stores the audit rows of reads, removes old audit rows and runs the background work of the account API.
+/// Stores the audit rows of reads, removes old audit rows and runs the background work of the account API. `mail`:
+/// that work sends the waiting mails too; without it, a mail worker sends them.
 async fn housekeeping<P: Ports>(
     app: Arc<App<P>>,
     accounts: Arc<Accounts<P>>,
     keep: Audit,
+    mail: bool,
     mut stopped: tokio::sync::oneshot::Receiver<()>,
 ) {
     let mut tick = tokio::time::interval(AUDIT_FLUSH);
@@ -230,7 +243,11 @@ async fn housekeeping<P: Ports>(
         }
         app.flush_audit().await.ok();
         if due(last_work, ACCOUNT_WORK) {
-            work(accounts.as_ref()).await.ok();
+            if mail {
+                work(accounts.as_ref()).await.ok();
+            } else {
+                work_without_mail(accounts.as_ref()).await.ok();
+            }
             last_work = Some(tokio::time::Instant::now());
         }
         if due(last_prune, AUDIT_PRUNE) {
@@ -241,6 +258,20 @@ async fn housekeeping<P: Ports>(
     app.flush_audit().await.ok();
 }
 
+/// Sends the waiting mails every few seconds until `stop`. A send that started ends before it stops.
+async fn mail_worker<P: Ports>(accounts: Arc<Accounts<P>>, stop: impl Future<Output = ()>) {
+    let mut tick = tokio::time::interval(ACCOUNT_WORK);
+    tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    let mut stop = std::pin::pin!(stop);
+    loop {
+        tokio::select! {
+            () = &mut stop => break,
+            _ = tick.tick() => {}
+        }
+        deliver(accounts.as_ref()).await.ok();
+    }
+}
+
 async fn serve<S: Store + Clone + 'static>(
     store: S,
     config: &Config,
@@ -248,11 +279,12 @@ async fn serve<S: Store + Clone + 'static>(
     shutdown: impl Future<Output = ()> + Send + 'static,
 ) -> Result<(), StartError> {
     let master = master()?;
-    let app = app(store, config, &master)?;
+    let separate = separate_worker(config);
+    let app = app(store, config, &master, !separate)?;
     let options = HttpOptions { web_bundle: web_bundle(config)?, ..http_options(config) };
     let accounts = accounts(&app, &master, &options).map_err(|_| StartError::Accounts)?;
     let (stop, stopped) = tokio::sync::oneshot::channel();
-    let work = tokio::spawn(housekeeping(Arc::clone(&app), Arc::clone(&accounts), config.audit, stopped));
+    let work = tokio::spawn(housekeeping(Arc::clone(&app), Arc::clone(&accounts), config.audit, !separate, stopped));
     let routes = router_with(app, &accounts, options, StdoutSink);
     let served = axum::serve(listener, routes.into_make_service_with_connect_info::<std::net::SocketAddr>())
         .with_graceful_shutdown(shutdown)
@@ -281,7 +313,35 @@ fn read_secret_file(path: &str) -> Result<Vec<u8>, StartError> {
 
 pub enum Task<'a> {
     Serve(TcpListener, std::pin::Pin<Box<dyn Future<Output = ()> + Send>>),
+    /// Sends the waiting mails until the future ends. Opens no listener.
+    MailWorker(std::pin::Pin<Box<dyn Future<Output = ()> + Send>>),
     Admin(Admin<'a>),
+}
+
+/// Who sends the mails: `off`, `in-process` or `separate`.
+fn mail_mode(config: &Config) -> &'static str {
+    match config.mail.as_ref().map(|m| m.worker) {
+        None => "off",
+        Some(Worker::InProcess) => "in-process",
+        Some(Worker::Separate) => "separate",
+    }
+}
+
+async fn run_mail_worker<S: Store + Clone + 'static>(
+    store: S,
+    config: &Config,
+    stop: impl Future<Output = ()>,
+) -> Result<(), StartError> {
+    match config.mail.as_ref().map(|m| m.worker) {
+        None => return Err(StartError::MailOff),
+        Some(Worker::InProcess) => return Err(StartError::WorkerInProcess),
+        Some(Worker::Separate) => {}
+    }
+    let master = master()?;
+    let app = app(store, config, &master, true)?;
+    let accounts = accounts(&app, &master, &http_options(config)).map_err(|_| StartError::Accounts)?;
+    mail_worker(accounts, stop).await;
+    Ok(())
 }
 
 fn admin_error(who: &str, email: &str, e: AdminError) -> StartError {
@@ -310,9 +370,10 @@ async fn run_task<S: Store + Clone + 'static>(store: S, config: &Config, task: T
         Task::Serve(listener, shutdown) => {
             return serve(store, config, listener, shutdown).await.map(|()| String::new());
         }
+        Task::MailWorker(stop) => return run_mail_worker(store, config, stop).await.map(|()| String::new()),
         Task::Admin(admin) => admin,
     };
-    let app = app(store, config, &master()?)?;
+    let app = app(store, config, &master()?, true)?;
     match admin {
         Admin::Invite { email, admin } => {
             let made = app.host_invite(email, admin).await.map_err(|e| app_error(email, e))?;
@@ -338,6 +399,10 @@ async fn run_task<S: Store + Clone + 'static>(store: S, config: &Config, task: T
         Admin::Activity { limit, json } => {
             let rows = app.activity(limit).await.map_err(|_| StartError::Database)?;
             Ok(admin::activity(&rows, json, config.audit.ip_days > 0))
+        }
+        Admin::MailStatus { json } => {
+            let status = app.mail_status().await.map_err(|_| StartError::Database)?;
+            Ok(admin::mail_status(&status, mail_mode(config), json))
         }
     }
 }
@@ -410,7 +475,7 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("secrets-audit-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let store = SqliteStore::open(&dir.join("s.db"), 2).unwrap();
-        let app = app(store.clone(), &config, &[1; 32]).unwrap();
+        let app = app(store.clone(), &config, &[1; 32], true).unwrap();
         let accounts = accounts(&app, &[1; 32], &http_options(&config)).unwrap();
         let project = Id::from_bytes([1; 16]);
         let event = |time, ip: Option<[u8; 4]>| AuditEvent {
@@ -429,7 +494,7 @@ mod tests {
         let last_month = event(now - 40 * 86_400, Some([203, 0, 113, 7]));
         store.append_audit(&[event(now - 400 * 86_400, None), last_month, last_week]).await.unwrap();
         let (stop, stopped) = tokio::sync::oneshot::channel();
-        let task = tokio::spawn(housekeeping(Arc::clone(&app), accounts, config.audit, stopped));
+        let task = tokio::spawn(housekeeping(Arc::clone(&app), accounts, config.audit, true, stopped));
         while store.audit(&project, None, 10).await.unwrap().len() != 2 {
             tokio::task::yield_now().await;
         }
@@ -460,7 +525,7 @@ mod tests {
         seed_user(&store, &alice, "alice", false).await;
         seed_legacy_user(&store, &carol, "carol", false).await;
         let (entries, wraps) = new_project(&alice, &PROJECT);
-        app(store.clone(), &config, &[1; 32])
+        app(store.clone(), &config, &[1; 32], true)
             .unwrap()
             .create_project(&alice.principal(), &entries, &wraps)
             .await
@@ -483,6 +548,8 @@ mod tests {
         assert!(users.contains("Carol@example.com\tcarol\t") && !users.contains("@carol"), "{users}");
         let mail = run(Admin::MailTest { email: "alice@example.com" }).await;
         assert!(matches!(mail, Err(StartError::MailOff)));
+        let status = run(Admin::MailStatus { json: false }).await.unwrap();
+        assert_eq!(status, "mail\toff\nwaiting\t0\noldest_age_seconds\t-\nretried\t0\n");
         let dry = run(Admin::Access { who: "alice@example.com", disable: true, dry_run: true, revoke_machines: false })
             .await
             .unwrap();
@@ -514,6 +581,28 @@ mod tests {
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
+    #[tokio::test]
+    async fn mail_status_counts_waiting_mail_in_sqlite() {
+        let dir = std::env::temp_dir().join(format!("secrets-mail-status-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let text = format!(
+            "{TEXT}\ndatabase = \"sqlite://{}\"\n[mail]\nworker = \"separate\"\nhost = \"smtp.example.com\"\nfrom = \"secrets@example.com\"",
+            dir.join("s.db").display()
+        );
+        let config = crate::config::load(&text, |_| None).unwrap();
+        let run = |a| start(config.clone(), Task::Admin(a));
+        let made = run(Admin::Invite { email: "jane@example.com", admin: false }).await.unwrap();
+        assert!(made.contains("\nmailed to jane@example.com"), "{made}");
+        let status = run(Admin::MailStatus { json: true }).await.unwrap();
+        let parsed: serde_json::Value = serde_json::from_str(&status).unwrap();
+        assert_eq!(
+            (&parsed["mail"], &parsed["waiting"], &parsed["retried"]),
+            (&"separate".into(), &1.into(), &0.into())
+        );
+        assert!(!status.contains("jane"), "{status}");
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
     #[test]
     fn reads_a_bundle_directory() {
         let dir = std::env::temp_dir().join(format!("secrets-bundle-{}", std::process::id()));
@@ -542,5 +631,174 @@ mod tests {
         let options = |extra: &str| http_options(&crate::config::load(&format!("{TEXT}{extra}"), |_| None).unwrap());
         assert!(!options("").hide_ips);
         assert!(options("\n[audit]\nip_days = 0").hide_ips);
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+mod mail_tests {
+    use std::time::Duration;
+
+    use secrets_core::testing::ManualClock;
+    use secrets_server_app::{MailError, MailTransport, MemoryMail, Message};
+    use secrets_store_tests::MemStore;
+    use secrets_store_tests::fixtures::{ISSUER, MASTER, MemApp, NOW, SeqRandom, WEB_APP, mem_app, queued};
+
+    use super::*;
+
+    const TEXT: &str = "issuer = \"https://api.example.com\"\nweb_origins = [\"https://secrets.example.com\"]";
+    const MAIL: &str = "[mail]\nhost = \"smtp.example.com\"\nfrom = \"secrets@example.com\"";
+
+    fn config(extra: &str) -> Config {
+        crate::config::load(&format!("{TEXT}\n{extra}"), |_| None).unwrap()
+    }
+
+    /// An application that mails, its account API, its outbox and what it sent.
+    fn mailing() -> (Arc<App<secrets_store_tests::fixtures::MemPorts>>, MemStore, Arc<MemoryMail>, Arc<ManualClock>) {
+        let MemApp { app, store, clock, mail } = mem_app();
+        (Arc::new(app), store, mail, clock)
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_server_with_a_separate_worker_queues_and_never_sends() {
+        let (app, store, mail, _) = mailing();
+        let accounts = accounts(&app, &MASTER, &HttpOptions::default()).unwrap();
+        app.host_invite("jane@example.com", false).await.unwrap();
+        let keep = config("").audit;
+        let (stop, stopped) = tokio::sync::oneshot::channel();
+        let server = tokio::spawn(housekeeping(Arc::clone(&app), Arc::clone(&accounts), keep, false, stopped));
+        tokio::time::sleep(Duration::from_secs(60)).await;
+        drop(stop);
+        server.await.unwrap();
+        assert_eq!(mail.sent().len(), 0);
+        assert_eq!(queued(&store).len(), 1);
+        let (stop, stopped) = tokio::sync::oneshot::channel();
+        let server = tokio::spawn(housekeeping(Arc::clone(&app), accounts, keep, true, stopped));
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        drop(stop);
+        server.await.unwrap();
+        assert_eq!(mail.sent().len(), 1, "in process, the server sends");
+        assert_eq!(queued(&store).len(), 0);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn the_mail_worker_sends_waiting_mail_until_it_stops() {
+        let (app, store, mail, _) = mailing();
+        let accounts = accounts(&app, &MASTER, &HttpOptions::default()).unwrap();
+        app.host_invite("jane@example.com", false).await.unwrap();
+        let (stop, stopped) = tokio::sync::oneshot::channel::<()>();
+        let worker = tokio::spawn(mail_worker(accounts, async move {
+            stopped.await.ok();
+        }));
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        assert_eq!(mail.sent().len(), 1);
+        app.host_invite("john@example.com", false).await.unwrap();
+        tokio::time::sleep(ACCOUNT_WORK).await;
+        assert_eq!(mail.sent().len(), 2);
+        assert_eq!(queued(&store).len(), 0);
+        stop.send(()).unwrap();
+        worker.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_failed_send_waits_for_its_lease() {
+        let (app, _, mail, clock) = mailing();
+        let first = accounts(&app, &MASTER, &HttpOptions::default()).unwrap();
+        let second = accounts(&app, &MASTER, &HttpOptions::default()).unwrap();
+        app.host_invite("jane@example.com", false).await.unwrap();
+        mail.fail(true);
+        assert_eq!(deliver(first.as_ref()).await.unwrap(), 0);
+        mail.fail(false);
+        assert_eq!(deliver(second.as_ref()).await.unwrap(), 0, "the lease of the failed send holds");
+        clock.advance(60);
+        assert_eq!(deliver(second.as_ref()).await.unwrap(), 1);
+        assert_eq!(deliver(first.as_ref()).await.unwrap(), 0);
+        assert_eq!(mail.sent().len(), 1);
+    }
+
+    /// A transport that holds each send until the test releases it.
+    #[derive(Default)]
+    struct Gate {
+        entered: tokio::sync::Notify,
+        release: tokio::sync::Notify,
+        sent: MemoryMail,
+    }
+
+    impl MailTransport for Gate {
+        async fn send(&self, message: &Message) -> Result<(), MailError> {
+            self.entered.notify_one();
+            self.release.notified().await;
+            self.sent.send(message).await
+        }
+    }
+
+    struct GatePorts;
+
+    impl Ports for GatePorts {
+        type Store = MemStore;
+        type Clock = Arc<ManualClock>;
+        type Random = SeqRandom;
+        type Audit = MemoryAuditBuffer;
+        type Mail = Arc<Gate>;
+        type Entitlements = Limits;
+    }
+
+    fn gated(store: &MemStore, clock: &Arc<ManualClock>, gate: &Arc<Gate>) -> Arc<App<GatePorts>> {
+        let settings = Settings {
+            issuer: ISSUER.into(),
+            web_app: WEB_APP.into(),
+            web_origins: vec![WEB_APP.into()].into(),
+            rp_id: "secrets.example.com".into(),
+            auth_path: "/v1/auth".into(),
+            server_version: "0.0.0",
+            mail: Some(MailSettings { notices: secrets_server_app::Notices::ALL }),
+            brand: secrets_server_app::Brand::SECRETSCHAD,
+        };
+        let (random, audit, limits) = (SeqRandom::default(), MemoryAuditBuffer::default(), Limits::default());
+        let app =
+            App::new(settings, &MASTER, store.clone(), Arc::clone(clock), random, audit, limits, Arc::clone(gate));
+        Arc::new(app.unwrap())
+    }
+
+    #[tokio::test]
+    async fn two_workers_send_a_mail_once() {
+        let (store, clock, gate) = (MemStore::default(), Arc::new(ManualClock::new(NOW)), Arc::new(Gate::default()));
+        let (one, two) = (gated(&store, &clock, &gate), gated(&store, &clock, &gate));
+        one.host_invite("jane@example.com", false).await.unwrap();
+        let first = accounts(&one, &MASTER, &HttpOptions::default()).unwrap();
+        let second = accounts(&two, &MASTER, &HttpOptions::default()).unwrap();
+        let sending = tokio::spawn(async move { deliver(first.as_ref()).await.unwrap() });
+        gate.entered.notified().await;
+        assert_eq!(deliver(second.as_ref()).await.unwrap(), 0, "the first worker holds the lease");
+        gate.release.notify_one();
+        assert_eq!(sending.await.unwrap(), 1);
+        assert_eq!(deliver(second.as_ref()).await.unwrap(), 0);
+        assert_eq!(gate.sent.sent().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn the_mail_worker_needs_a_separate_worker() {
+        let run = |c: Config| async move { run_mail_worker(MemStore::default(), &c, std::future::ready(())).await };
+        assert!(matches!(run(config("")).await, Err(StartError::MailOff)));
+        assert!(matches!(run(config(MAIL)).await, Err(StartError::WorkerInProcess)));
+        assert!(matches!(
+            run(config(&format!("{MAIL}\nworker = \"in-process\""))).await,
+            Err(StartError::WorkerInProcess)
+        ));
+        run(config(&format!("{MAIL}\nworker = \"separate\""))).await.unwrap();
+    }
+
+    #[test]
+    fn only_a_process_that_sends_reads_the_smtp_credentials() {
+        let login = "username_file = \"/nonexistent/smtp-username\"\npassword_file = \"/nonexistent/smtp-password\"";
+        let separate = config(&format!("{MAIL}\nworker = \"separate\"\n{login}"));
+        assert!(separate_worker(&separate));
+        assert!(app(MemStore::default(), &separate, &MASTER, false).is_ok());
+        assert!(matches!(app(MemStore::default(), &separate, &MASTER, true), Err(StartError::Read(_))));
+        assert!(!separate_worker(&config(MAIL)) && !separate_worker(&config("")));
+        assert_eq!(
+            [mail_mode(&config("")), mail_mode(&config(MAIL)), mail_mode(&separate)],
+            ["off", "in-process", "separate"]
+        );
     }
 }
