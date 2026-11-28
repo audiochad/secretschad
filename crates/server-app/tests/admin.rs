@@ -1,13 +1,14 @@
 #![allow(clippy::unwrap_used, clippy::indexing_slicing)]
 
 use auth_chad_core::row::Field;
-use auth_chad_core::rows::{Device, Invite, Session, Token, User as Account};
+use auth_chad_core::rows::{Device, Invite, Outbox, Session, Token, User as Account};
 use auth_chad_core::{DeviceId, Reader, Tenant, UnixTime, UserId, Write};
 use secrets_core::id::{Device as DeviceKind, Id};
 use secrets_core::log::{Access, EntryBody};
 use secrets_server_app::Batch;
 use secrets_server_app::{
-    AccessOptions, AccessPlan, AdminError, MachinePlan, MachineProject, Principal, ProfileStore, ProjectStore,
+    AccessOptions, AccessPlan, AdminError, MachinePlan, MachineProject, MailStatus, Principal, ProfileStore,
+    ProjectStore,
 };
 use secrets_store_tests::block_on;
 use secrets_store_tests::fixtures::{
@@ -94,6 +95,22 @@ fn users_lists_every_account_without_project_names() {
     assert_eq!(alice.display_name, "alice");
     assert!(users[1].admin);
     assert_eq!(users[1].projects, 0);
+}
+
+#[test]
+fn mail_status_counts_the_outbox() {
+    let w = world();
+    assert_eq!(block_on(w.m.app.mail_status()).unwrap(), MailStatus::default());
+    block_on(w.m.app.host_invite("jane@example.com", false)).unwrap();
+    w.m.clock.advance(90);
+    block_on(w.m.app.host_invite("john@example.com", false)).unwrap();
+    w.m.clock.advance(10);
+    let first = block_on(w.m.store.find_by::<Outbox>("attempts", 0u32.store())).unwrap().remove(0);
+    let failed = Outbox { attempts: 2, ..first.row.clone() };
+    block_on(w.m.store.commit(Batch::auth(vec![first.replace(failed)]))).unwrap();
+    let status = block_on(w.m.app.mail_status()).unwrap();
+    assert_eq!(status, MailStatus { waiting: 2, oldest_age: Some(100), retried: 1 });
+    assert_eq!(w.m.mail.sent().len(), 0);
 }
 
 #[test]

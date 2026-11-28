@@ -21,11 +21,30 @@ use tower_http::set_header::SetResponseHeaderLayer;
 use tower_http::timeout::TimeoutLayer;
 
 pub use auth::{Accounts, AppClock, AppDraws, Rules, accounts};
+/// The mail part of [`work`]: sends the mails that wait in the outbox, each under a lease.
+pub use auth_chad_axum::deliver;
 /// The background work of the account API: call it every few seconds.
 pub use auth_chad_axum::work;
 pub use error::{ApiError, Failure};
 pub use ops::{HttpOptions, LogField, LogFormat, LogSink, NoLog, RateLimits, RequestLogConfig};
 pub use web::{BundleError, MAX_BUNDLE, WebBundle};
+
+/// Most prune batches in one call of [`work_without_mail`], as in [`work`]. The next call continues.
+const PRUNE_BATCHES: usize = 100;
+
+/// [`work`] without [`deliver`]: removes expired rows and runs the work of places. A server with a separate mail worker
+/// calls it instead of [`work`].
+pub async fn work_without_mail<A: auth_chad_axum::Service>(auth: &A) -> Result<(), auth_chad_core::Error> {
+    use auth_chad_core::Store as _;
+    let p = auth.auth();
+    for _ in 0..PRUNE_BATCHES {
+        if p.store.prune(p.now).await? == 0 {
+            break;
+        }
+    }
+    auth_chad_axum::run_places(auth).await?;
+    Ok(())
+}
 
 pub const SMALL_BODY: usize = 128 * 1024;
 pub const BULK_BODY: usize = 1024 * 1024;

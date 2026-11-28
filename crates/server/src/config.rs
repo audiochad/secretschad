@@ -185,9 +185,22 @@ pub enum Tls {
     Starttls,
 }
 
+/// Which process sends the queued mails.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum Worker {
+    /// The server process.
+    #[default]
+    InProcess,
+    /// `secrets-server mail-worker`, in a process of its own. The server only queues.
+    Separate,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Mail {
+    #[serde(default)]
+    pub worker: Worker,
     pub host: String,
     #[serde(default = "default_smtp_port")]
     pub port: u16,
@@ -726,6 +739,9 @@ mod tests {
         .unwrap();
         let device = secrets_server_app::Notices::NONE.with(secrets_server_app::Notice::Device);
         assert_eq!((m.port, m.tls, m.notices()), (465, Tls::Implicit, device));
+        assert_eq!(with("").unwrap().mail.unwrap().worker, Worker::InProcess);
+        assert_eq!(with("worker = \"in-process\"").unwrap().mail.unwrap().worker, Worker::InProcess);
+        assert_eq!(with("worker = \"separate\"").unwrap().mail.unwrap().worker, Worker::Separate);
         assert_eq!(with("notices = []").unwrap().mail.unwrap().notices(), secrets_server_app::Notices::NONE);
         for bad in [
             "tls = \"none\"",
@@ -738,6 +754,10 @@ mod tests {
             "notices = [\"devices\"]",
             "reply_to = \"not an address\"",
             "port = 0",
+            "worker = \"sidecar\"",
+            "worker = \"in_process\"",
+            "worker = \"Separate\"",
+            "worker = true",
         ] {
             assert!(with(bad).is_err(), "{bad}");
         }

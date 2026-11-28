@@ -1,11 +1,11 @@
 use std::collections::BTreeMap;
 
 use auth_chad_core::row::{Field, Row};
-use auth_chad_core::rows::{Device, DeviceKind, Event, Invite, User as Account};
+use auth_chad_core::rows::{Device, DeviceKind, Event, Invite, Outbox, User as Account};
 use auth_chad_core::store::{Query, Stored};
 use auth_chad_core::{Reader, Tenant, UserId, Write, Writes};
 use secrets_core::id::{Env, Id, Project, User};
-use secrets_core::ports::UnixTime;
+use secrets_core::ports::{Clock as _, UnixTime};
 
 use crate::app::App;
 use crate::auth::{from_device, from_user, user_id};
@@ -16,6 +16,8 @@ use crate::ports::{Batch, Ports, Principal, ProfileStore, ProjectStore};
 const PAGE: u32 = 500;
 /// Account events that the host's admin commands write: a disable revokes devices too.
 const ADMIN_ACTIONS: [&str; 3] = ["disable", "enable", "device_revoke"];
+/// The most send attempts of the outbox of `auth-chad`. An entry keeps this count from its last claim to its removal.
+const OUTBOX_ATTEMPTS: u32 = 5;
 
 /// An account as the host's admin commands show it. It names no project.
 #[derive(Clone, PartialEq, Eq, Debug)]
@@ -86,6 +88,17 @@ pub struct Activity {
     pub who: Option<String>,
     pub action: String,
     pub ip: Option<String>,
+}
+
+/// The outbox as `admin mail-status` shows it: counts and an age, no address and no content.
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+pub struct MailStatus {
+    /// Mails that wait to be sent.
+    pub waiting: usize,
+    /// Seconds since the oldest waiting mail was queued.
+    pub oldest_age: Option<u64>,
+    /// Waiting mails that failed at least once.
+    pub retried: usize,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug, thiserror::Error)]
@@ -179,6 +192,39 @@ impl<P: Ports> App<P> {
     async fn name_of(&self, account: &Account) -> Result<Option<String>, AppError> {
         let email = self.store.profile(&from_user(account.id)).await?.and_then(|p| p.email);
         Ok(email.or_else(|| account.identifier.as_ref().map(|h| format!("@{h}"))))
+    }
+
+    /// The mails in the outbox.
+    pub async fn mail_status(&self) -> Result<MailStatus, AppError> {
+        let now = self.clock.now().0;
+        let mut status = MailStatus::default();
+        for attempts in 0..=OUTBOX_ATTEMPTS {
+            let mut after = None;
+            loop {
+                let query = Query {
+                    table: Outbox::TABLE,
+                    column: "attempts",
+                    value: attempts.store(),
+                    descending: false,
+                    after: after.take(),
+                    limit: PAGE,
+                };
+                let page = self.store.find::<Outbox>(query).await?;
+                status.waiting += page.len();
+                if attempts > 0 {
+                    status.retried += page.len();
+                }
+                for entry in &page {
+                    let age = now.saturating_sub(entry.row.created.0);
+                    status.oldest_age = Some(status.oldest_age.map_or(age, |a| a.max(age)));
+                }
+                if page.len() < PAGE as usize {
+                    break;
+                }
+                after = page.last().map(|e| e.row.id.store());
+            }
+        }
+        Ok(status)
     }
 
     /// Every account, by address.

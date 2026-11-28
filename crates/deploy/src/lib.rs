@@ -7,7 +7,8 @@ mod setup;
 pub use brand::{BrandError, BrandOptions, LOGO_MAX, Logo, svg_ok};
 pub use secrets_api::WebBrand;
 pub use setup::{
-    BINARY_PATH, CONFIG_PATH, DEFAULT_DATABASE, DEFAULT_LISTEN, Deployment, Options, Setup, SetupError, WORKER, setup,
+    BINARY_PATH, CONFIG_PATH, DEFAULT_DATABASE, DEFAULT_LISTEN, Deployment, MailWorker, Options, Setup, SetupError,
+    WORKER, setup,
 };
 
 /// Where the account API is, below the issuer, when a deployment does not say.
