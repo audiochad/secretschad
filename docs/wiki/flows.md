@@ -4,8 +4,8 @@
 > **Key terms:** DPoP, envelope, device grant, user code, wrap, record, rotation, rotation required, recovery hold, integrity error, signup code, leave.\
 > **Related:** [Data](data.md) · [Concepts](concepts.md) · [Spec §7](../spec.md#7-identity-and-authentication) · [Spec §9](../spec.md#9-key-lifecycle)
 
-Every request carries an access token and a DPoP proof made with the client's private key, and auth-chad checks both
-before a route runs. Account flows (signup, login, device approval, recovery) are auth-chad's routes at `/v1/auth`,
+Every request carries an access token and a DPoP proof made with the client's private key, and authchad checks both
+before a route runs. Account flows (signup, login, device approval, recovery) are authchad's routes at `/v1/auth`,
 with this application's rules in its hooks. Project flows send signed log entries, wraps and records that the client
 built; the server validates them and stores them in one transaction. Clients verify everything they read before they
 use it, and stop with an integrity error if a check fails.
@@ -18,7 +18,7 @@ which cannot open them. **Local** items never leave the client.
 ```mermaid
 sequenceDiagram
     participant C as Client
-    participant A as auth-chad layer
+    participant A as authchad layer
     participant R as Route
     participant DB as Database
     C->>A: access token + DPoP proof (method, URL, time, server nonce, token hash)
@@ -329,4 +329,4 @@ None of these lets the server read a secret.
 - Authentication, DPoP and device approval: [spec §7](../spec.md#7-identity-and-authentication).
 - Members, removal, rotation and account reset: [spec §9](../spec.md#9-key-lifecycle).
 - Every route and code: [spec §10](../spec.md#10-http-api).
-- auth-chad's account flows: auth-chad's [flows page](https://github.com/audiochad/auth-chad/blob/main/docs/wiki/flows.md).
+- authchad's account flows: authchad's [flows page](https://github.com/audiochad/auth-chad/blob/main/docs/wiki/flows.md).

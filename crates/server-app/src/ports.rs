@@ -75,7 +75,7 @@ impl From<CommitError> for StoreError {
     }
 }
 
-/// The store as auth-chad sees it: its writes are a batch of their own.
+/// The store as authchad sees it: its writes are a batch of their own.
 #[derive(Clone, Debug)]
 pub struct AuthStore<S>(pub S);
 

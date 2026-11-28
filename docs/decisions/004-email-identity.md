@@ -39,11 +39,11 @@
   STARTTLS; plaintext is refused), a password file instead of an inline password, a `from` mailbox, an optional
   `reply_to`, and `notices` to turn notices off one by one. The client is the `lettre` crate with SMTP, rustls,
   `webpki-roots` and `ring` only: no native TLS, no sendmail, no file transport.
-- **Mail goes through the outbox of auth-chad.** A mail is an outbox entry in the commit of the change it tells about;
+- **Mail goes through the outbox of authchad.** A mail is an outbox entry in the commit of the change it tells about;
   the worker of the account API sends it, retries a failed send after a minute, five times at most, and removes a sent
   entry. A whole send ends after 40 seconds, below the lease of one minute, so a mail is not sent twice. An invite
   link or a code is in the outbox only until its mail is sent; until then a reader of the database could use an unsent
-  invite link, as with auth-chad's recovery links.
+  invite link, as with authchad's recovery links.
 - **What is mailed:** the server invite (the only link), the email change code, the signup code or the "account
   exists" mail of an open signup, and security notices to the account's
   address: a new device or machine approved, the recovery key used, the account disabled by the host, added to a
@@ -118,7 +118,7 @@ Open signup is built, without the bot check. `[signup] mode = "open"` in `server
 - Export: `secrets-chad account export --out FILE` and **Download my data** write one JSON document with the profile,
   devices, passkeys, projects and roles, and the account's events. It holds no key and no secret value.
 - Recovery expectations stay: the recovery key is the only way back; the signup page says so before the passkey.
-- Entitlements stay config-based (`[limits]`, issue #47); there are no plans or payments for an account.
+- Entitlements stay config-based (`[limits]`, issue #47); every account has the same limits.
 - Not built: an optional bot check (a proof of work or a challenge service) before the code is sent.
 
 ## Not now

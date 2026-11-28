@@ -7,7 +7,7 @@
 The server stores three kinds of data. Signed objects (log entries and secret records) are stored as JSON text, exactly
 as the client sent them, so every reader can verify the signatures. Encrypted keys (wraps and device envelopes) are
 opaque bytes that only their recipient can open. Index tables (project access, latest versions, rotation marks) let the
-server answer and enforce rules without reading any secret. Account tables come from auth-chad, with the prefix `auth_`,
+server answer and enforce rules without reading any secret. Account tables come from authchad, with the prefix `auth_`,
 in the same database.
 
 ```mermaid
@@ -44,7 +44,7 @@ erDiagram
 | `profiles` | What this application knows about a user | Display name, identity fingerprint, admin flag, email address as written (`email`, null for an account from before addresses; schema version 101). Deleted with the account (`Batch::delete_profile`), which the store refuses while the user can still see a project |
 | `device_envelopes` | A user's identity key sealed to one user device | 112 bytes; deleted when the device is revoked |
 | `audit` | An audit event | Time, actor, device, IP address, action, project, environment, secret, number. No names or values |
-| `auth_*` | Accounts, passkeys, sessions, tokens, devices, invites, events, the outbox of mails | auth-chad's tables. `auth_users.identifier` is the lookup key of the account's address (an old handle until the account has one); `auth_invites.identifier` the invited address; see auth-chad's [data page](https://github.com/audiochad/auth-chad/blob/main/docs/wiki/data.md) |
+| `auth_*` | Accounts, passkeys, sessions, tokens, devices, invites, events, the outbox of mails | authchad's tables. `auth_users.identifier` is the lookup key of the account's address (an old handle until the account has one); `auth_invites.identifier` the invited address; see authchad's [data page](https://github.com/audiochad/auth-chad/blob/main/docs/wiki/data.md) |
 
 The SQLite schema is in `crates/store-sqlite/src/schema.sql`. PostgreSQL has the same tables in the `secrets` schema.
 A database of schema version 100 gets the `profiles.email` column at the first start of version 101; its rows stay.
@@ -94,17 +94,17 @@ client that opens the value learns it. A `string` record has the same form as ev
 
 | Type | Holds | Created by |
 |---|---|---|
-| `Principal` | A user or a device, as the actor or recipient of something | The HTTP layer, from auth-chad's proof |
-| `Caller` | auth-chad's `Authenticated` proof and the client address | `secrets-server-http`, per request |
+| `Principal` | A user or a device, as the actor or recipient of something | The HTTP layer, from authchad's proof |
+| `Caller` | authchad's `Authenticated` proof and the client address | `secrets-server-http`, per request |
 | `Actor` | The principal, its device and its address, for the audit log | `App`, from a `Caller` |
 | `Commit` | One project's change: entries, wraps, records, access changes, rotations, audit rows | A use case in `App` |
-| `Batch` | One transaction: project commits, auth-chad writes (outbox mails among them), a profile, a new address, device envelopes, rotation marks | A use case, or an auth-chad hook |
+| `Batch` | One transaction: project commits, authchad writes (outbox mails among them), a profile, a new address, device envelopes, rotation marks | A use case, or an authchad hook |
 | `Wrap` | An environment key sealed to one principal | Clients; checked by `policy` |
 | `Profile` | Display name, fingerprint, admin flag | Signup |
 | `AuditEvent` | One audit row | `App` |
 
 `ProjectStore::commit` stores a whole `Batch`, or nothing. A signup, a device approval or a rotation is therefore one
-transaction across auth-chad's tables and this application's tables.
+transaction across authchad's tables and this application's tables.
 
 ## Local state of the CLI
 

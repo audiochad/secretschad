@@ -75,6 +75,7 @@ pub struct Ctx {
 
 fn explain(e: &Error) -> String {
     match e {
+        Error::Status { message: Some(told), .. } => told.clone(),
         Error::LoggedOut => "Your session ended. Log in again.".into(),
         Error::Status { code, .. } if code == "on_hold" => {
             "Not possible for 72 hours after a recovery of the account.".into()
@@ -94,15 +95,15 @@ fn explain(e: &Error) -> String {
             "That is not valid. An email address is ASCII only; write an internationalized domain in its xn-- form.".into()
         }
         Error::Status { code, .. } if code == "limit_reached" => "This server allows no more of these.".into(),
-        Error::Status { code, .. } if code == "payment_required" => {
-            "This server needs a payment before this change.".into()
-        }
         Error::Network => "Cannot reach the server.".into(),
-        Error::Status { status: 429, .. } => "Too many requests. Wait a minute and try again.".into(),
+        Error::Status { status: 429, code, .. } if code == "rate_limited" => {
+            "Too many requests. Wait a minute and try again.".into()
+        }
         Error::Status { status: 409 | 412, .. } => {
             "Someone else changed this at the same time. Reload and try again.".into()
         }
-        Error::Status { status: 403, .. } => "You are not allowed to do this.".into(),
+        Error::Status { status: 403, code, .. } if code == "forbidden" => "You are not allowed to do this.".into(),
+        Error::Status { status: 402 | 403 | 429, code, .. } => format!("This server refused the change: {code}."),
         Error::Core(secrets_core::Error::InvalidName) => {
             "This name is not valid. Projects and environments: lower-case letters, digits, - and _. Secrets: letters, digits and _, and no digit first.".into()
         }
@@ -192,13 +193,13 @@ impl Ctx {
         self.busy.update(|n| *n += 1);
         spawn_local(async move {
             if let Err(e) = work.await {
-                let code = match &e {
-                    Error::Status { code, .. } => code.as_str(),
-                    _ => "",
+                let (code, told) = match &e {
+                    Error::Status { code, message, .. } => (code.as_str(), message.is_some()),
+                    _ => ("", false),
                 };
-                let limited = ["limit_reached", "projects_admins_only", "payment_required"].contains(&code);
+                let limited = told || ["limit_reached", "projects_admins_only"].contains(&code);
                 match place.out.filter(|_| limited) {
-                    Some(out) if code == "limit_reached" => out.try_set(place.full.get_untracked()),
+                    Some(out) if code == "limit_reached" && !told => out.try_set(place.full.get_untracked()),
                     Some(out) => out.try_set(explain(&e)),
                     None => self.message.try_set(explain(&e)),
                 };
@@ -265,5 +266,30 @@ impl Ctx {
             send.send(yes).ok();
         }
         self.tapping.set(None);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn status(status: u16, code: &str, message: Option<&str>) -> Error {
+        Error::status(status, code.into(), message.map(String::from))
+    }
+
+    #[test]
+    fn a_server_message_is_shown() {
+        assert_eq!(explain(&status(403, "frozen", Some("Changes resume at noon."))), "Changes resume at noon.");
+        assert_eq!(explain(&status(429, "rate_limited", Some("Slow down."))), "Slow down.");
+    }
+
+    #[test]
+    fn a_refusal_without_a_message_is_neutral() {
+        for code in [402, 403, 429] {
+            assert_eq!(explain(&status(code, "new_account", None)), "This server refused the change: new_account.");
+        }
+        assert_eq!(explain(&status(403, "forbidden", None)), "You are not allowed to do this.");
+        assert_eq!(explain(&status(429, "rate_limited", None)), "Too many requests. Wait a minute and try again.");
+        assert_eq!(explain(&status(403, "frozen", Some("<b>\u{7}</b>"))), "This server refused the change: frozen.");
     }
 }

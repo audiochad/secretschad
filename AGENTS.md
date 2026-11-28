@@ -3,6 +3,8 @@
 Read [docs/wiki/INDEX.md](docs/wiki/INDEX.md) first, then the wiki page and the part of `docs/spec.md` that you
 change. The spec is the contract; change it in the same PR as any behavior change.
 
+Product names: authchad and secretschad (no dash); the CLI binaries are `auth-chad` and `secrets-chad`.
+
 ## The wiki
 
 - A change to a concept, a table, a flow, an interface (port, hook, client or CLI trait), a crate or the operation of
@@ -26,7 +28,7 @@ change. The spec is the contract; change it in the same PR as any behavior chang
 - `crates/client`: `secrets-client`, everything a client checks and plans (log, keys, records, pins, login), on top of
   `auth-chad-client` (one transport, DPoP and tokens for every route), generic over its `Http`, `Clock` and `Draws`.
   Shared by the CLI and the web app (`auth-chad-client`'s `browser` feature). Its tests run the real router in memory.
-- `auth-chad` (another repository, pinned by commit in `Cargo.toml`): accounts, passkeys, sessions, invites, devices, DPoP,
+- authchad (another repository, pinned by commit in `Cargo.toml`): accounts, passkeys, sessions, invites, devices, DPoP,
   identity envelopes, recovery, their tables and their HTTP routes. Change it there. This repository adds projects,
   records and the rules for them.
 - `crates/server-app`: the server's application layer. Use cases (`App`) and the ports they need (`Store`, …), generic
@@ -36,7 +38,7 @@ change. The spec is the contract; change it in the same PR as any behavior chang
 - `crates/store-sqlite`: `Store` adapter for SQLite (`rusqlite`, bundled).
 - `crates/store-postgres`: `Store` adapter for PostgreSQL (`tokio-postgres`). Its tests run when `SECRETS_TEST_PG`
   holds a connection URL to a disposable database (CI starts one), and skip otherwise.
-- `crates/server-http`: the HTTP adapter (axum): this application's routes, and `auth-chad`'s account API (`auth-chad-axum`)
+- `crates/server-http`: the HTTP adapter (axum): this application's routes, and authchad's account API (`auth-chad-axum`)
   mounted at `/v1/auth`, with this application's rules in its hooks (`Rules`). Errors are `{"error": code}`. Generic over a `Ports`
   bundle; tests drive the router in memory with real DPoP proofs.
 - `crates/server`: `secrets-server`, the composition root: config (file + `SECRETS_SERVER_*`), backend choice, real
@@ -86,7 +88,7 @@ cargo xtask ci --all    # every crate, plus cargo-deny
 cargo xtask check secrets-core   # one crate
 ```
 
-## Working on auth-chad at the same time
+## Working on authchad at the same time
 
 ```sh
 cargo --config patch.toml test    # patch.toml: [patch."https://github.com/audiochad/auth-chad"] with paths; do not commit it
@@ -94,5 +96,5 @@ cargo --config patch.toml test    # patch.toml: [patch."https://github.com/audio
 
 ## Transactions
 
-`ProjectStore::commit` takes a `Batch`: project commits, `auth-chad` writes, a profile, device envelopes, rotation flags. All
-or nothing. A flow of `auth-chad` returns writes; put them into the batch.
+`ProjectStore::commit` takes a `Batch`: project commits, authchad writes, a profile, device envelopes, rotation flags. All
+or nothing. A flow of authchad returns writes; put them into the batch.

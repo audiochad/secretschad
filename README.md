@@ -29,7 +29,7 @@ secrets-chad -e shop/prod run -- ./deploy.sh     # a program with its secrets, a
 secrets-chad docs --open                         # this wiki, offline
 ```
 
-Accounts, passkeys, sessions, recovery and devices come from [auth-chad](https://github.com/audiochad/auth-chad),
+Accounts, passkeys, sessions, recovery and devices come from [authchad](https://github.com/audiochad/auth-chad),
 mounted at `/v1/auth`.
 
 ## Development

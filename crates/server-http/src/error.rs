@@ -5,9 +5,9 @@ use axum::http::{HeaderValue, StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use secrets_api::ErrorBody;
 use secrets_core::id::{Id, Secret, User};
-use secrets_server_app::{AppError, Conflict, Refusal};
+use secrets_server_app::{AppError, Conflict, DenyStatus, Limit, Refusal};
 
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+#[derive(Clone, PartialEq, Eq, Debug)]
 pub enum Failure {
     App(AppError),
     BadRequest,
@@ -26,7 +26,7 @@ impl From<AppError> for Failure {
     }
 }
 
-/// A refusal: a status and `{"error": "<code>"}`, as the account API answers.
+/// A refusal: a status and `{"error": "<code>"}`, as the account API answers, with more fields for some codes.
 #[derive(Debug)]
 pub struct ApiError {
     failure: Failure,
@@ -37,13 +37,22 @@ struct Shape {
     code: &'static str,
     head: Option<u64>,
     secret_id: Option<Id<Secret>>,
+    message: Option<Cow<'static, str>>,
     limit: Option<&'static str>,
     max: Option<u32>,
     user_id: Option<Id<User>>,
 }
 
 const fn shape(status: StatusCode, code: &'static str) -> Shape {
-    Shape { status, code, head: None, secret_id: None, limit: None, max: None, user_id: None }
+    Shape { status, code, message: None, head: None, secret_id: None, limit: None, max: None, user_id: None }
+}
+
+const fn deny_status(s: DenyStatus) -> StatusCode {
+    match s {
+        DenyStatus::Forbidden => StatusCode::FORBIDDEN,
+        DenyStatus::PaymentRequired => StatusCode::PAYMENT_REQUIRED,
+        DenyStatus::TooManyRequests => StatusCode::TOO_MANY_REQUESTS,
+    }
 }
 
 fn refusal(r: Refusal) -> Shape {
@@ -52,9 +61,11 @@ fn refusal(r: Refusal) -> Shape {
         Refusal::Limit { limit, max } => {
             Shape { limit: Some(limit.as_str()), max: Some(max), ..shape(StatusCode::FORBIDDEN, "limit_reached") }
         }
-        Refusal::PaymentRequired { limit } => {
-            Shape { limit: Some(limit.as_str()), ..shape(StatusCode::PAYMENT_REQUIRED, "payment_required") }
-        }
+        Refusal::Denied(d) => Shape {
+            limit: d.limit().map(Limit::as_str),
+            message: d.message().map(|m| Cow::Owned(m.to_owned())),
+            ..shape(deny_status(d.status()), d.code())
+        },
     }
 }
 
@@ -111,8 +122,8 @@ impl ApiError {
         Self { failure }
     }
 
-    pub const fn failure(&self) -> Failure {
-        self.failure
+    pub const fn failure(&self) -> &Failure {
+        &self.failure
     }
 }
 
@@ -124,6 +135,7 @@ impl IntoResponse for ApiError {
         let s = describe(self.failure);
         let body = ErrorBody {
             error: Cow::Borrowed(s.code),
+            message: s.message,
             head: s.head,
             secret_id: s.secret_id,
             limit: s.limit.map(Cow::Borrowed),
@@ -133,5 +145,44 @@ impl IntoResponse for ApiError {
         let mut res = (s.status, Json(body)).into_response();
         res.headers_mut().insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
         res
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+mod tests {
+    use super::*;
+    use http_body_util::BodyExt;
+    use secrets_server_app::Denial;
+    use serde_json::{Value, json};
+
+    async fn answer(r: Refusal) -> (StatusCode, Value) {
+        let res = ApiError::new(Failure::App(AppError::Refused(r))).into_response();
+        let status = res.status();
+        let bytes = res.into_body().collect().await.unwrap().to_bytes();
+        (status, serde_json::from_slice(&bytes).unwrap())
+    }
+
+    #[tokio::test]
+    async fn a_denial_has_its_status_code_message_and_limit() {
+        for (status, http) in [
+            (DenyStatus::Forbidden, StatusCode::FORBIDDEN),
+            (DenyStatus::PaymentRequired, StatusCode::PAYMENT_REQUIRED),
+            (DenyStatus::TooManyRequests, StatusCode::TOO_MANY_REQUESTS),
+        ] {
+            let told = Denial::new(status, "frozen", Some("Changes resume at noon.".into()), None).unwrap();
+            let body = json!({ "error": "frozen", "message": "Changes resume at noon." });
+            assert_eq!(answer(Refusal::Denied(told)).await, (http, body));
+            let plain = Denial::new(status, "new_account", None, Some(Limit::ProjectsPerAccount)).unwrap();
+            let body = json!({ "error": "new_account", "limit": "projects_per_account" });
+            assert_eq!(answer(Refusal::Denied(plain)).await, (http, body));
+        }
+    }
+
+    #[test]
+    fn the_account_api_gets_the_status_and_code() {
+        let d = Denial::new(DenyStatus::TooManyRequests, "frozen", Some("Later.".into()), None).unwrap();
+        let got = status_and_code(AppError::Refused(Refusal::Denied(d)));
+        assert_eq!(got, (StatusCode::TOO_MANY_REQUESTS, "frozen"));
     }
 }

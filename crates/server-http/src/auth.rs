@@ -1,4 +1,4 @@
-//! The account API of auth-chad, with this application's rules in its hooks.
+//! The account API of authchad, with this application's rules in its hooks.
 
 use std::sync::Arc;
 

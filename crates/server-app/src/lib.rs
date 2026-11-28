@@ -26,7 +26,8 @@ pub use auth::Caller;
 pub use deletion::{DELETE_FRESH, DeletePlan, ProjectLeave, confirmed};
 pub use devices::{Approval, DeviceData, MAX_SCOPE_ENVS, MeKeys, device_keys, device_kind, parse_scope, valid_request};
 pub use entitlements::{
-    Ask, CreateProjects, Entitlements, Limit, Limits, Refusal, check, first_owner, grown, is_owner, new_owners, usage,
+    Ask, CreateProjects, Denial, DenyStatus, Entitlements, Limit, Limits, Refusal, check, first_owner, grown, is_owner,
+    new_owners, usage,
 };
 pub use error::AppError;
 pub use identity::{

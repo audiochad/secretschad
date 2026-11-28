@@ -6,8 +6,10 @@ pub enum Error {
     Response,
     #[error("this server speaks no protocol version this client supports")]
     Protocol,
+    /// `message` is the server's text for the person, kept only if it is valid plain text
+    /// ([`secrets_core::refusal::message_ok`]).
     #[error("server error {status}: {code}")]
-    Status { status: u16, code: String },
+    Status { status: u16, code: String, message: Option<String> },
     #[error("your session ended: log in again")]
     LoggedOut,
     #[error("use your passkey again, then repeat this")]
@@ -30,6 +32,13 @@ pub enum Error {
     Core(#[from] secrets_core::Error),
 }
 
+impl Error {
+    /// A refusal of the server, with its message only if that is valid plain text.
+    pub fn status(status: u16, code: String, message: Option<String>) -> Self {
+        Self::Status { status, code, message: message.filter(|m| secrets_core::refusal::message_ok(m)) }
+    }
+}
+
 /// What a browser says when a passkey gives no PRF output.
 pub const NO_PRF: &str =
     "This passkey cannot unlock your key: the browser or the password manager does not support the PRF extension.";
@@ -43,7 +52,7 @@ impl From<auth_chad_client::Error> for Error {
             E::Malformed => Self::Response,
             E::Refused { code, .. } if code == "rotation_required" => Self::RotationRequired,
             E::Refused { code, .. } if code == "invalid_grant" => Self::LoggedOut,
-            E::Refused { status, code } => Self::Status { status, code },
+            E::Refused { status, code, message } => Self::status(status, code, message),
             E::StepUp => Self::StepUp,
             E::LoggedOut => Self::LoggedOut,
             E::Passkey(why) => Self::Passkey(why),

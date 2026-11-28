@@ -351,11 +351,11 @@ fn admin_error(who: &str, email: &str, e: AdminError) -> StartError {
         AdminError::LastAdmin => StartError::LastAdmin(who.into()),
         AdminError::Address => StartError::Address(email.into()),
         AdminError::Taken => StartError::Taken(email.into()),
-        AdminError::App(e) => app_error(email, e),
+        AdminError::App(e) => app_error(email, &e),
     }
 }
 
-fn app_error(email: &str, e: AppError) -> StartError {
+fn app_error(email: &str, e: &AppError) -> StartError {
     match e {
         AppError::Auth(auth_chad_core::Code::InvalidRequest) => StartError::Address(email.into()),
         AppError::Conflict(secrets_server_app::Conflict::Duplicate) => StartError::Taken(email.into()),
@@ -377,7 +377,7 @@ async fn run_task<S: Store + Clone + 'static>(store: S, config: &Config, task: T
     let app = app(store, config, &master()?, true)?;
     match admin {
         Admin::Invite { email, admin } => {
-            let made = app.host_invite(email, admin).await.map_err(|e| app_error(email, e))?;
+            let made = app.host_invite(email, admin).await.map_err(|e| app_error(email, &e))?;
             Ok(admin::invite(&made))
         }
         Admin::SetEmail { who, email } => {
@@ -385,7 +385,7 @@ async fn run_task<S: Store + Clone + 'static>(store: S, config: &Config, task: T
             Ok(admin::email_change(&change))
         }
         Admin::MailTest { email } => {
-            let to = app.mail_test(email).await.map_err(|e| app_error(email, e))?;
+            let to = app.mail_test(email).await.map_err(|e| app_error(email, &e))?;
             Ok(format!("sent a test mail to {to}\n"))
         }
         Admin::Users { json } => {

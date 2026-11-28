@@ -42,7 +42,7 @@ pub struct Settings {
 
 pub const NAMESPACE: &str = "secrets/v1";
 
-/// Shorter than the profile of `auth-chad` where this application wants it.
+/// Shorter than the profile of authchad where this application wants it.
 pub const LIMITS: AuthLimits =
     AuthLimits { browser_idle: 60 * 60, browser_absolute: 12 * 60 * 60, device_code: 10 * 60, ..AuthLimits::PROFILE };
 

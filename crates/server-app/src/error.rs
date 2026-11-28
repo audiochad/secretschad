@@ -5,7 +5,7 @@ use secrets_core::id::{Id, User};
 use crate::entitlements::Refusal;
 use crate::ports::{Conflict, StoreError};
 
-#[derive(Clone, Copy, PartialEq, Eq, Debug, thiserror::Error)]
+#[derive(Clone, PartialEq, Eq, Debug, thiserror::Error)]
 pub enum AppError {
     #[error("not found")]
     NotFound,
