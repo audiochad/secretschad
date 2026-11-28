@@ -41,11 +41,19 @@ struct InviteData {
     #[serde(default)]
     admin: bool,
     email: String,
+    /// The invite of an open signup, made when the mailed code was entered.
+    #[serde(default, skip_serializing_if = "core::ops::Not::not")]
+    open: bool,
 }
 
 /// The data of a server invite: the address as written, and the admin flag that only the host gives.
 fn invite_data(admin: bool, address: &Address) -> String {
-    serde_json::to_string(&InviteData { admin, email: address.display.clone() }).unwrap_or_default()
+    serde_json::to_string(&InviteData { admin, email: address.display.clone(), open: false }).unwrap_or_default()
+}
+
+/// The data of the invite that a proved address gets in an open signup. It never makes an admin.
+pub(crate) fn open_invite_data(address: &Address) -> String {
+    serde_json::to_string(&InviteData { admin: false, email: address.display.clone(), open: true }).unwrap_or_default()
 }
 
 fn read_invite(data: &str) -> Option<InviteData> {
@@ -79,25 +87,35 @@ struct CodeState {
 }
 
 /// Six digits from the server's key and the challenge: the code is stored nowhere.
-fn code_of(keys: &auth_chad_core::Keys, challenge: &[u8; 32]) -> Result<String, AppError> {
+pub(crate) fn code_of(keys: &auth_chad_core::Keys, challenge: &[u8; 32]) -> Result<String, AppError> {
     let mac = keys.ceremony_mac(&[CODE_LABEL, b"code", challenge]).map_err(|_| AppError::Backend)?;
     let [a, b, c, d, ..] = mac;
     Ok(format!("{:06}", u32::from_be_bytes([a, b, c, d]) % 1_000_000))
 }
 
-fn same(a: &str, b: &str) -> bool {
+pub(crate) fn same(a: &str, b: &str) -> bool {
     a.len() == b.len() && a.bytes().zip(b.bytes()).fold(0, |acc, (x, y)| acc | (x ^ y)) == 0
 }
 
 /// One counted event for `key`, for a day.
-fn day_mark(key: &str, now: AuthTime, draws: &mut impl Draws) -> Write {
-    Write::insert(Limit { hash: day_hash(key), id: draws.bytes("day"), expires: now.plus(DAY) })
+pub(crate) fn day_mark(key: &str, now: AuthTime, draws: &mut impl Draws) -> Write {
+    mark(key, now, DAY, draws)
 }
 
-fn used_mark(challenge: &[u8; 32], expires: u64) -> Used {
+/// One counted event for `key`, for `seconds`.
+pub(crate) fn mark(key: &str, now: AuthTime, seconds: u64, draws: &mut impl Draws) -> Write {
+    Write::insert(Limit { hash: day_hash(key), id: draws.bytes("day"), expires: now.plus(seconds) })
+}
+
+pub(crate) fn used_mark(challenge: &[u8; 32], expires: u64) -> Used {
     let mut input = Vec::from(CODE_LABEL);
     input.extend_from_slice(challenge);
     Used { hash: sha256(&input), expires: AuthTime(expires) }
+}
+
+/// Is this the invite of an open signup, made for an address that a mailed code proved?
+pub fn is_open_invite(data: &str) -> bool {
+    read_invite(data).is_some_and(|i| i.open)
 }
 
 /// Does this invite give the admin flag?
@@ -246,32 +264,17 @@ impl<P: Ports> App<P> {
         let ip = caller.address();
         let ctx = self.ctx_of(caller, ip.as_deref());
         let mut dice = self.dice();
-        let store = AuthStore(self.store.clone());
-        for key in [format!("email_code.{}", b64(user.as_bytes())), format!("email_code_to.{}", address.key)] {
-            if !shared::allow(&store, &mut dice, &key, ctx.now, CODES_PER_MINUTE).await? {
-                return Err(AppError::Auth(Code::RateLimited));
-            }
-        }
-        let (mine, theirs) = (format!("codes.{}", b64(user.as_bytes())), format!("codes_to.{}", address.key));
-        if self.in_last_day(&format!("wrong.{}", address.key), ctx.now).await? >= WRONG_CODES_PER_DAY {
-            return Err(AppError::TooManyCodes);
-        }
-        for key in [&mine, &theirs] {
-            if self.in_last_day(key, ctx.now).await? >= CODES_PER_DAY {
-                return Err(AppError::TooManyCodes);
-            }
-        }
+        let mine = format!("codes.{}", b64(user.as_bytes()));
+        self.codes_allowed(&mut dice, &format!("email_code.{}", b64(user.as_bytes())), &mine, ctx.now).await?;
+        self.address_allowed(&mut dice, &address, ctx.now).await?;
+        let theirs = format!("codes_to.{}", address.key);
         if self.by_key(&address.key).await?.is_some() {
             return Err(AppError::Conflict(Conflict::Duplicate));
         }
         let challenge: [u8; 32] = dice.bytes("email_code");
         let expires = ctx.now.plus(CODE_MINUTES * 60).0;
         let state = CodeState { user, address: address.display.clone(), challenge, expires };
-        let json = serde_json::to_vec(&state).map_err(|_| AppError::Backend)?;
-        let tag = self.keys.ceremony_mac(&[CODE_LABEL, b"state", &json]).map_err(|_| AppError::Backend)?;
-        let mut token = b64(&json);
-        token.push('.');
-        b64_into(&tag, &mut token);
+        let token = self.seal_state(b"state", &state)?;
         let code = code_of(&self.keys, &challenge)?;
         let mail = Mail::Code { code, address: address.display.clone(), minutes: CODE_MINUTES };
         let writes = vec![
@@ -284,32 +287,83 @@ impl<P: Ports> App<P> {
         Ok(token)
     }
 
-    /// The counter rows of `key` that have not expired.
-    async fn in_last_day(&self, key: &str, now: AuthTime) -> Result<usize, AppError> {
+    /// A minute limit and a day limit of codes for one sender: an account, or an address that asks to sign up.
+    pub(crate) async fn codes_allowed(
+        &self,
+        dice: &mut impl Draws,
+        minute_key: &str,
+        day_key: &str,
+        now: AuthTime,
+    ) -> Result<(), AppError> {
+        let store = AuthStore(self.store.clone());
+        if !shared::allow(&store, dice, minute_key, now, CODES_PER_MINUTE).await? {
+            return Err(AppError::Auth(Code::RateLimited));
+        }
+        if self.counted(day_key, now, CODES_PER_DAY).await? >= CODES_PER_DAY {
+            return Err(AppError::TooManyCodes);
+        }
+        Ok(())
+    }
+
+    /// The limits of the codes that one address gets, for an address change and a signup together.
+    pub(crate) async fn address_allowed(
+        &self,
+        dice: &mut impl Draws,
+        address: &Address,
+        now: AuthTime,
+    ) -> Result<(), AppError> {
+        if self.counted(&format!("wrong.{}", address.key), now, WRONG_CODES_PER_DAY).await? >= WRONG_CODES_PER_DAY {
+            return Err(AppError::TooManyCodes);
+        }
+        let minute = format!("email_code_to.{}", address.key);
+        self.codes_allowed(dice, &minute, &format!("codes_to.{}", address.key), now).await
+    }
+
+    /// The counter rows of `key` that have not expired, up to `max`.
+    pub(crate) async fn counted(&self, key: &str, now: AuthTime, max: usize) -> Result<usize, AppError> {
         let query = Query {
             table: Limit::TABLE,
             column: "hash",
             value: day_hash(key).store(),
             descending: false,
             after: None,
-            limit: 100,
+            limit: u32::try_from(max.saturating_add(1)).unwrap_or(u32::MAX),
         };
         let rows = self.store.find::<Limit>(query).await?;
         Ok(rows.iter().filter(|r| r.row.expires > now).count())
     }
 
-    fn code_state(&self, token: &str) -> Result<CodeState, AppError> {
+    /// A state that the client keeps and gives back: JSON and a MAC under the server's key, for one `purpose`.
+    pub(crate) fn seal_state(&self, purpose: &[u8], state: &impl Serialize) -> Result<String, AppError> {
+        let json = serde_json::to_vec(state).map_err(|_| AppError::Backend)?;
+        let tag = self.keys.ceremony_mac(&[CODE_LABEL, purpose, &json]).map_err(|_| AppError::Backend)?;
+        let mut token = b64(&json);
+        token.push('.');
+        b64_into(&tag, &mut token);
+        Ok(token)
+    }
+
+    /// A state of `seal_state` back, if its MAC is right. A wrong one is `ceremony`.
+    pub(crate) fn open_state<T: serde::de::DeserializeOwned>(
+        &self,
+        purpose: &[u8],
+        token: &str,
+    ) -> Result<T, AppError> {
         let refused = AppError::Auth(Code::Ceremony);
         let (body, tag) = token.split_once('.').ok_or(refused)?;
         let json = unb64(body).map_err(|_| refused)?;
         let tag: [u8; 32] = unb64_array(tag).map_err(|_| refused)?;
-        let expected = self.keys.ceremony_mac(&[CODE_LABEL, b"state", &json]).map_err(|_| AppError::Backend)?;
+        let expected = self.keys.ceremony_mac(&[CODE_LABEL, purpose, &json]).map_err(|_| AppError::Backend)?;
         if !auth_chad_core::crypto::equal(&expected, &tag) {
             return Err(refused);
         }
-        let state: CodeState = serde_json::from_slice(&json).map_err(|_| refused)?;
+        serde_json::from_slice(&json).map_err(|_| refused)
+    }
+
+    fn code_state(&self, token: &str) -> Result<CodeState, AppError> {
+        let state: CodeState = self.open_state(b"state", token)?;
         if state.expires <= self.ctx(None).now.0 {
-            return Err(refused);
+            return Err(AppError::Auth(Code::Ceremony));
         }
         Ok(state)
     }
@@ -388,10 +442,13 @@ mod tests {
         let a = email::parse("Jane@Example.com").unwrap();
         let data = invite_data(true, &a);
         assert!(makes_admin(&data) && !makes_admin(&invite_data(false, &a)) && !makes_admin("admin"));
-        assert_eq!(signup_address(Some("jane@example.com"), Some(&data)), Some(a));
+        assert_eq!(signup_address(Some("jane@example.com"), Some(&data)), Some(a.clone()));
         assert_eq!(signup_address(Some("bob@example.com"), Some(&data)), None);
         assert_eq!(signup_address(None, Some(&data)), None);
         assert_eq!(signup_address(Some("jane@example.com"), Some("admin")), None, "an invite from before addresses");
+        let open = open_invite_data(&a);
+        assert!(is_open_invite(&open) && !makes_admin(&open) && !is_open_invite(&data));
+        assert_eq!(signup_address(Some("jane@example.com"), Some(&open)), Some(a));
     }
 
     #[test]

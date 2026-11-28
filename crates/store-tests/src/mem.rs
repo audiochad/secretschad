@@ -264,6 +264,13 @@ impl ProjectStore for MemStore {
             next.envelopes.remove(device);
         }
         next.flags.extend(batch.rotation_flags.iter().copied());
+        if let Some(user) = batch.delete_profile {
+            if next.access.iter().any(|(_, p)| *p == Principal::User(*user)) {
+                return Err(StoreError::Conflict(Conflict::Projects));
+            }
+            next.profiles.remove(user).ok_or(StoreError::Conflict(Conflict::State))?;
+            next.envelopes.retain(|_, (owner, _)| owner != user);
+        }
         crate::block_on(self.auth.commit(batch.auth))?;
         *g = next;
         Ok(())

@@ -76,6 +76,7 @@ fn world_with(name: &str, limits: Limits) -> World {
         server_version: "0",
         mail: None,
         brand: secrets_server_app::Brand::SECRETSCHAD,
+        signup: secrets_server_app::SignupSettings::default(),
     };
     let master = [5; 32];
     let audit = MemoryAuditBuffer::default();
@@ -1489,4 +1490,49 @@ fn a_device_file_holds_the_credential() {
     let script = "printf '%s|%s' \"${SECRETS_DEVICE_FILE-unset}\" \"${SECRETS_DEVICE-unset}\"";
     assert_eq!(with_file(0o600, "", &["run", "--", "sh", "-c", script]).stdout, b"unset|unset");
     assert_eq!(w.run_with("", &["get", "A"], "", &[("SECRETS_DEVICE_FILE", "missing.key")]).status.code(), Some(2));
+}
+
+#[cfg(unix)]
+#[test]
+fn account_export_writes_the_account_without_keys_or_values() {
+    let w = world("account-export");
+    let jane = w.device_for(1, "jane");
+    w.ok(&jane, &["project", "create", "shop", "--env", "dev"], "");
+    w.ok(&jane, &["set", "DB_PASSWORD", "-e", "shop/dev"], "hunter2-value");
+    let out = w.dir.join("me.json");
+    let path = out.to_str().unwrap();
+    let dry = w.run(&jane, &["account", "export", "--out", path, "--dry-run"], "");
+    assert!(dry.status.success() && !out.exists(), "{}", String::from_utf8_lossy(&dry.stderr));
+    let written = w.agent(&jane, &["account", "export", "--out", path], "");
+    assert!(written.status.success(), "{}", String::from_utf8_lossy(&written.stderr));
+    assert_eq!(mode(&out), 0o600);
+    let text = std::fs::read_to_string(&out).unwrap();
+    let json: serde_json::Value = serde_json::from_str(&text).unwrap();
+    assert_eq!(json["format"], "secretschad-account-export/1");
+    assert_eq!(json["profile"]["email"], "jane@example.com");
+    assert_eq!(json["projects"][0]["name"], "shop");
+    assert_eq!(json["projects"][0]["role"], "owner");
+    assert_eq!(json["devices"][0]["name"], "laptop");
+    for absent in ["DB_PASSWORD", "hunter2-value", "public_key", "sealed", "fingerprint", "enc_key"] {
+        assert!(!text.contains(absent), "{absent}");
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn account_delete_is_for_a_person_and_checks_the_projects_first() {
+    let w = world("account-delete");
+    let jane = w.device_for(1, "jane");
+    let refused = w.agent(&jane, &["account", "delete"], "jane@example.com\n");
+    assert_eq!(refused.status.code(), Some(9));
+    assert!(String::from_utf8_lossy(&refused.stderr).contains("A person runs it in their own terminal"));
+    let no_terminal = w.run(&jane, &["account", "delete"], "jane@example.com\n");
+    assert_eq!(no_terminal.status.code(), Some(2), "the address is typed at a terminal");
+    let dry = w.run(&jane, &["account", "delete", "--dry-run"], "");
+    assert!(dry.status.success(), "{}", String::from_utf8_lossy(&dry.stderr));
+    assert!(String::from_utf8_lossy(&dry.stdout).ends_with("/#/account\n"));
+    w.ok(&jane, &["project", "create", "shop", "--env", "dev"], "");
+    let owner = w.run(&jane, &["account", "delete"], "jane@example.com\n");
+    assert_eq!(owner.status.code(), Some(1));
+    assert!(String::from_utf8_lossy(&owner.stderr).contains("only owner of these projects: shop"));
 }

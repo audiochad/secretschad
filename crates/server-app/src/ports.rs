@@ -205,6 +205,8 @@ pub struct Batch<'a> {
     /// For each user, sorted by ID, how many projects the user sees before the batch. The store checks each under a
     /// lock of the user, so two batches that both counted the same projects cannot both commit.
     pub projects_seen: &'a [(Id<User>, usize)],
+    /// A deleted account: its profile and its address go.
+    pub delete_profile: Option<&'a Id<User>>,
 }
 
 impl Batch<'_> {

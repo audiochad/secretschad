@@ -602,6 +602,7 @@ struct OwnedBatch {
     drop_envelopes: Vec<[u8; 16]>,
     flags: Vec<([u8; 16], [u8; 16])>,
     seen: Vec<([u8; 16], usize)>,
+    deleted: Option<[u8; 16]>,
 }
 
 impl OwnedBatch {
@@ -616,6 +617,7 @@ impl OwnedBatch {
             drop_envelopes: batch.drop_device_envelopes.iter().map(blob).collect(),
             flags: batch.rotation_flags.iter().map(|(p, e)| (blob(p), blob(e))).collect(),
             seen: batch.projects_seen.iter().map(|(u, n)| (blob(u), *n)).collect(),
+            deleted: batch.delete_profile.map(blob),
         })
     }
 
@@ -668,6 +670,17 @@ impl OwnedBatch {
         }
         for (project, env) in &self.flags {
             run("INSERT OR IGNORE INTO rotation_required (project, env) VALUES (?1, ?2)", &[project, env])?;
+        }
+        if let Some(user) = &self.deleted {
+            let visible = "SELECT COUNT(*) FROM project_access WHERE kind = ?1 AND principal = ?2";
+            let projects: i64 = tx.query_row(visible, params![KIND_USER, user], |r| r.get(0)).map_err(backend)?;
+            if projects != 0 {
+                return Err(StoreError::Conflict(Conflict::Projects));
+            }
+            if run("DELETE FROM profiles WHERE owner = ?1", &[user])? != 1 {
+                return Err(StoreError::Conflict(Conflict::State));
+            }
+            run("DELETE FROM device_envelopes WHERE owner = ?1", &[user])?;
         }
         Ok(())
     }

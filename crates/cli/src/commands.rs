@@ -20,7 +20,7 @@ use zeroize::Zeroizing;
 use crate::adapters::{Net, OsEntropy, SystemAws, SystemBrowser, SystemClock, SystemGh};
 use crate::agent;
 use crate::args::{
-    AccessArg, Cli, Command, DeviceCommand, EnvCommand, MachineCommand, ProjectCommand, RoleArg, Select,
+    AccessArg, AccountCommand, Cli, Command, DeviceCommand, EnvCommand, MachineCommand, ProjectCommand, RoleArg, Select,
 };
 use crate::client::{CliApi, Client, Open, find_env};
 use crate::doctor;
@@ -585,6 +585,60 @@ async fn approve<F: Fn(&str) -> Option<String>>(ctx: &Ctx<'_, F>, code: &str) ->
     let web = web_app(ctx).await?;
     say("Approve devices in the browser, with your passkey. Compare the fingerprint there.");
     print(&format!("{web}/device?user_code={code}\n"))
+}
+
+async fn account_export<F: Fn(&str) -> Option<String>>(ctx: &Ctx<'_, F>, out: &Path) -> Result<()> {
+    let mut c = ctx.connect().await?;
+    let export = c.account_export().await?;
+    c.save()?;
+    let mut json = serde_json::to_vec_pretty(&export).map_err(|_| Failure::new(1, "cannot write the export"))?;
+    json.push(b'\n');
+    ctx.effects.write(out, &json, true)?;
+    if !ctx.effects.dry() {
+        say(&format!("Wrote the data of your account to {}. Secret values are not in it.", out.display()));
+    }
+    Ok(())
+}
+
+/// A device has no passkey, and a deletion needs one: the CLI checks, and the person confirms in the browser.
+async fn account_delete<F: Fn(&str) -> Option<String>>(ctx: &Ctx<'_, F>) -> Result<()> {
+    if ctx.agent() {
+        return Err(Failure::new(
+            agent::REFUSED,
+            "refused: account delete deletes a person's account. A person runs it in their own terminal.",
+        ));
+    }
+    let mut c = ctx.connect().await?;
+    let plan = c.delete_plan().await?;
+    if !plan.sole_owner.is_empty() {
+        let names: Vec<&str> = plan.sole_owner.iter().map(|p| p.name.as_str()).collect();
+        return Err(Failure::new(
+            1,
+            format!(
+                "you are the only owner of these projects: {}. Make another member an owner of each one first.",
+                names.join(", ")
+            ),
+        ));
+    }
+    let email = c.me().await?.user.email.unwrap_or_default();
+    say(&format!(
+        "Deleting your account leaves {} project(s): the other members must rotate their keys. It deletes your devices, passkeys and recovery key. This cannot be undone.",
+        plan.projects.len()
+    ));
+    if !ctx.cli.dry_run {
+        if !std::io::stdin().is_terminal() {
+            return Err(Failure::new(2, "account delete needs a person at a terminal to type the address"));
+        }
+        write!(std::io::stderr(), "Type your email address to go on: ").ok();
+        let mut line = String::new();
+        std::io::stdin().read_line(&mut line).map_err(|_| Failure::new(1, "cannot read the answer"))?;
+        if email.is_empty() || !line.trim().eq_ignore_ascii_case(&email) {
+            return Err(Failure::new(1, "cancelled: that is not the address of this account"));
+        }
+    }
+    let web = web_app(ctx).await?;
+    say("A deletion needs your passkey. Open the account page, choose Delete account, and confirm there.");
+    print(&format!("{web}/#/account\n"))
 }
 
 async fn generate<F: Fn(&str) -> Option<String>>(
@@ -1409,6 +1463,8 @@ async fn execute<F: Fn(&str) -> Option<String>>(ctx: &Ctx<'_, F>) -> Result<u8> 
         }
         Command::Share { email, role } => share(ctx, email, *role).await?,
         Command::Approve { user_code } => approve(ctx, user_code).await?,
+        Command::Account(AccountCommand::Export { out }) => account_export(ctx, out).await?,
+        Command::Account(AccountCommand::Delete) => account_delete(ctx).await?,
         Command::Agent | Command::Docs { .. } => print(&crate::docs::reference(&cli.command)?)?,
         Command::Generate { name, kind, options, overwrite } => {
             generate(ctx, name, kind.0, &options.get(), *overwrite).await?;

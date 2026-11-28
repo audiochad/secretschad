@@ -7,6 +7,7 @@ pub mod plan;
 pub mod ports;
 mod project;
 mod session;
+pub mod signup;
 mod workspace;
 
 pub use api::{Api, discover};

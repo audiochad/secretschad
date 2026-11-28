@@ -83,6 +83,10 @@ Ask before each of these steps, and let the person run the commands that need ro
 - Mail (`[mail]` in `server.toml`, optional): the SMTP host, port, TLS mode and the paths of a user name file and a password file.
   The person writes the password file (`chmod 600`, owned by `secrets`); never read or print it. Without `[mail]`, the
   server sends nothing. After a change, the person checks it with `admin mail-test <email>`.
+- Open signup (`[signup] mode = "open"` in `server.toml`, default `"invite"`). It needs `[mail]`, and the server refuses
+  to start without it. Ask the person for the limits (`per_ip_per_hour`, default 5; `per_hour`, default 100) and the
+  domain lists (`allowed_domains` for a company's own server, `blocked_domains`), and tell them that there is no bot
+  check. Each domain is lower case, such as `example.com`.
 - Disabling or enabling an account (see below).
 - Backups of the database.
 - Any deletion of data: the database, its directory, a volume, a backup or an account.
@@ -144,6 +148,7 @@ In the separate deployment, check the discovery document on both host names. Its
 - Never make the server listen beyond the loopback address. Publish it through the proxy, the tunnel or the Worker. In
   a container, publish the port on the loopback address of the host only (`-p 127.0.0.1:8470:8470`).
 - Never delete the database. To start again with an empty server, ask the person.
+- Never delete an account. A person deletes their own account on the account page of the web app.
 
 ## When something fails
 

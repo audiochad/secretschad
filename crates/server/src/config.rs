@@ -3,7 +3,7 @@ use std::net::SocketAddr;
 use std::path::PathBuf;
 
 use secrets_core::brand::{self, Color};
-use secrets_server_app::{Brand, Colors, CreateProjects, Limits};
+use secrets_server_app::{Brand, Colors, CreateProjects, Limits, SignupMode, SignupSettings};
 use serde::Deserialize;
 
 pub const DEFAULT_PATH: &str = "/etc/secrets/server.toml";
@@ -44,6 +44,91 @@ pub struct Config {
     /// The product name and the colors of the mails. Without it, the mails are secretschad's.
     #[serde(default)]
     pub brand: BrandConfig,
+    /// Who may create an account. Without it, only server invites.
+    #[serde(default)]
+    pub signup: SignupConfig,
+}
+
+/// `[signup]`: invite only by default. `mode = "open"` needs `[mail]`.
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SignupConfig {
+    #[serde(default)]
+    pub mode: SignupModeConfig,
+    #[serde(default = "default_per_ip_per_hour")]
+    pub per_ip_per_hour: u32,
+    #[serde(default = "default_signups_per_hour")]
+    pub per_hour: u32,
+    #[serde(default)]
+    pub blocked_domains: Vec<String>,
+    #[serde(default)]
+    pub allowed_domains: Vec<String>,
+}
+
+impl Default for SignupConfig {
+    fn default() -> Self {
+        Self {
+            mode: SignupModeConfig::Invite,
+            per_ip_per_hour: default_per_ip_per_hour(),
+            per_hour: default_signups_per_hour(),
+            blocked_domains: Vec::new(),
+            allowed_domains: Vec::new(),
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum SignupModeConfig {
+    #[default]
+    Invite,
+    Open,
+}
+
+const fn default_per_ip_per_hour() -> u32 {
+    5
+}
+
+const fn default_signups_per_hour() -> u32 {
+    100
+}
+
+impl SignupConfig {
+    pub fn settings(&self) -> SignupSettings {
+        SignupSettings {
+            mode: match self.mode {
+                SignupModeConfig::Invite => SignupMode::Invite,
+                SignupModeConfig::Open => SignupMode::Open,
+            },
+            per_ip_per_hour: self.per_ip_per_hour,
+            per_hour: self.per_hour,
+            blocked_domains: self.blocked_domains.clone(),
+            allowed_domains: self.allowed_domains.clone(),
+        }
+    }
+
+    fn check(&self, mail: bool) -> Result<(), ConfigError> {
+        if self.mode == SignupModeConfig::Open && !mail {
+            return Err(ConfigError::SignupMail);
+        }
+        let limit_ok = |n: u32| (1..=secrets_server_app::MAX_PER_HOUR).contains(&n);
+        if !limit_ok(self.per_ip_per_hour) || !limit_ok(self.per_hour) {
+            return Err(ConfigError::SignupLimits);
+        }
+        let list_ok = |list: &[String]| {
+            let mut sorted: Vec<&str> = list.iter().map(String::as_str).collect();
+            sorted.sort_unstable();
+            sorted.dedup();
+            list.len() <= secrets_server_app::MAX_DOMAINS
+                && sorted.len() == list.len()
+                && list.iter().all(|d| secrets_server_app::valid_domain(d))
+        };
+        let both = self.blocked_domains.iter().any(|d| self.allowed_domains.contains(d));
+        if !list_ok(&self.blocked_domains) || !list_ok(&self.allowed_domains) || both {
+            return Err(ConfigError::SignupDomains);
+        }
+        Ok(())
+    }
 }
 
 /// `[brand]`: every key is optional, and replaces the value of secretschad's brand.
@@ -335,6 +420,14 @@ pub enum ConfigError {
     BrandName,
     #[error("the colors of [brand] must be #rrggbb, such as #d5f33d")]
     BrandColor,
+    #[error("[signup] mode = \"open\" needs [mail]: the server mails a code to each new address")]
+    SignupMail,
+    #[error("signup.per_ip_per_hour and signup.per_hour must be 1 to 10000")]
+    SignupLimits,
+    #[error(
+        "signup.blocked_domains and signup.allowed_domains must hold lower-case domains such as example.com, each once, at most 1000, and no domain in both"
+    )]
+    SignupDomains,
     #[error("this build has no {0} support")]
     NotBuilt(&'static str),
 }
@@ -412,12 +505,14 @@ pub fn load(text: &str, env: impl Fn(&str) -> Option<String>) -> Result<Config, 
         mail.check()?;
     }
     config.brand.brand()?;
+    config.signup.check(config.mail.is_some())?;
     Ok(config)
 }
 
 /// A path of its own: not the root, and not a path of this application's routes.
 fn auth_path_ok(path: &str) -> bool {
-    let taken = ["/v1/me", "/v1/users", "/v1/invites", "/v1/projects", "/oauth", "/.well-known", "/healthz"];
+    let taken =
+        ["/v1/me", "/v1/users", "/v1/invites", "/v1/projects", "/v1/signup", "/oauth", "/.well-known", "/healthz"];
     let under = |p: &str, of: &str| p == of || p.strip_prefix(of).is_some_and(|r| r.starts_with('/'));
     let chars = path.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b"-_/".contains(&b));
     path.len() > 1
@@ -653,6 +748,52 @@ mod tests {
             Some(Mailbox { name: Some("secrets chad".into()), address: "S@example.com".into() })
         );
         assert_eq!(Mailbox::parse("s@example.com").map(|m| m.name), Some(None));
+    }
+
+    #[test]
+    fn signup_is_invite_only_by_default_and_open_needs_mail() {
+        let s = load(MINIMAL, no_env).unwrap().signup.settings();
+        assert_eq!(s, SignupSettings::default());
+        let mail = "[mail]\nhost = \"smtp.example.com\"\nfrom = \"secrets@example.com\"";
+        let with = |signup: &str, mail: &str| load(&format!("{MINIMAL}\n{mail}\n[signup]\n{signup}"), no_env);
+        assert_eq!(with("mode = \"open\"", "").err(), Some(ConfigError::SignupMail));
+        let open = with(
+            "mode = \"open\"\nper_ip_per_hour = 3\nper_hour = 50\nblocked_domains = [\"example.org\"]\nallowed_domains = [\"example.com\"]",
+            mail,
+        )
+        .unwrap()
+        .signup
+        .settings();
+        assert_eq!((open.mode, open.per_ip_per_hour, open.per_hour), (SignupMode::Open, 3, 50));
+        assert_eq!(
+            (open.blocked_domains, open.allowed_domains),
+            (vec!["example.org".into()], vec!["example.com".into()])
+        );
+        assert_eq!(
+            with("mode = \"invite\"\nblocked_domains = [\"example.org\"]", "").unwrap().signup.mode,
+            SignupModeConfig::Invite
+        );
+        for (bad, error) in [
+            ("mode = \"closed\"", None),
+            ("modes = \"open\"", None),
+            ("per_ip_per_hour = 0", Some(ConfigError::SignupLimits)),
+            ("per_hour = 10001", Some(ConfigError::SignupLimits)),
+            ("blocked_domains = [\"Example.com\"]", Some(ConfigError::SignupDomains)),
+            ("blocked_domains = [\"example\"]", Some(ConfigError::SignupDomains)),
+            ("blocked_domains = [\"@example.com\"]", Some(ConfigError::SignupDomains)),
+            ("allowed_domains = [\"example.com\", \"example.com\"]", Some(ConfigError::SignupDomains)),
+            (
+                "allowed_domains = [\"example.com\"]\nblocked_domains = [\"example.com\"]",
+                Some(ConfigError::SignupDomains),
+            ),
+        ] {
+            let got = with(bad, mail);
+            assert!(got.is_err(), "{bad}");
+            if let Some(e) = error {
+                assert_eq!(got.err(), Some(e), "{bad}");
+            }
+        }
+        assert!(load(&format!("{MINIMAL}\nsignup = \"open\""), no_env).is_err(), "the mode is in [signup]");
     }
 
     #[test]

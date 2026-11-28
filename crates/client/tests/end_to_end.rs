@@ -126,7 +126,10 @@ fn world() -> World {
 }
 
 fn world_with(hide_ips: bool, auth_per_minute: u32) -> World {
-    let m = mem_app();
+    world_on(mem_app(), hide_ips, auth_per_minute)
+}
+
+fn world_on(m: secrets_store_tests::fixtures::MemApp, hide_ips: bool, auth_per_minute: u32) -> World {
     let app = Arc::new(m.app);
     let options = HttpOptions {
         rate_limits: RateLimits { auth_per_minute, writes_per_minute: 10_000 },
@@ -1677,5 +1680,158 @@ fn a_denied_device_gets_nothing() {
         let (mut api, pending) = w.device("user").await;
         jane.user.api.deny_device(&pending.authorization.user_code).await.unwrap();
         assert!(matches!(api.poll_login(&pending).await, Err(Error::OAuth(c)) if c == "access_denied"));
+    });
+}
+
+fn open_world() -> World {
+    world_on(secrets_store_tests::fixtures::open_app(secrets_server_app::SignupSettings::default()), false, 10_000)
+}
+
+fn mails(w: &World) -> Vec<(String, secrets_server_app::Mail)> {
+    secrets_store_tests::fixtures::queued(w.app.store())
+}
+
+fn signup_code(w: &World) -> String {
+    mails(w)
+        .into_iter()
+        .rev()
+        .find_map(|(_, m)| match m {
+            secrets_server_app::Mail::SignupCode { code, .. } => Some(code),
+            _ => None,
+        })
+        .unwrap()
+}
+
+#[test]
+fn open_signup_proves_the_address_then_creates_a_passkey() {
+    use secrets_client::signup::{signup_code as start, signup_info, signup_invite};
+    run(async {
+        let w = open_world();
+        assert!(signup_info(&w.wire, ISSUER).await.unwrap().open);
+        let started = start(&w.wire, ISSUER, " Jane@Example.com ").await.unwrap();
+        assert_eq!(started.minutes, 10);
+        assert_eq!(mails(&w).last().unwrap().0, "Jane@example.com");
+        let code = signup_code(&w);
+        let wrong = if code == "000000" { "000001" } else { "000000" };
+        let refused = signup_invite(&w.wire, ISSUER, &started.state, wrong).await;
+        assert_eq!(refused, Err(Error::Status { status: 400, code: "wrong_code".into() }));
+        let used_up = signup_invite(&w.wire, ISSUER, &started.state, &code).await;
+        assert!(matches!(used_up, Err(Error::Status { status: 400, .. })), "{used_up:?}");
+
+        let started = start(&w.wire, ISSUER, "Jane@example.com").await.unwrap();
+        let invite = signup_invite(&w.wire, ISSUER, &started.state, &signup_code(&w)).await.unwrap();
+        assert_eq!(invite.minutes, 30);
+        let keys = Soft::new(5);
+        let mut api =
+            Api::new(w.wire.clone(), w.clocked(), w.random.clone(), ISSUER.into(), &SigningKey::from_seed(&[70; 32]));
+        let (me, _) = api.signup(&keys, &invite.invite, "Jane Doe").await.unwrap();
+        let shown = api.me().await.unwrap();
+        assert_eq!(shown.user.email.as_deref(), Some("Jane@example.com"));
+        assert!(!shown.admin && shown.created > 0);
+        api.create_project(&me, "shop", "production").await.unwrap();
+
+        w.clock.advance(60);
+        let before = mails(&w).len();
+        let again = start(&w.wire, ISSUER, "JANE@example.com").await.unwrap();
+        assert_eq!(again.minutes, started.minutes, "the same answer for an address with an account");
+        assert_eq!(mails(&w).len(), before + 1);
+        let (to, mail) = mails(&w).pop().unwrap();
+        assert_eq!(
+            (to.as_str(), mail),
+            ("JANE@example.com", secrets_server_app::Mail::AccountExists { address: "JANE@example.com".into() })
+        );
+        let refused = signup_invite(&w.wire, ISSUER, &again.state, &code).await;
+        assert_eq!(refused, Err(Error::Status { status: 400, code: "wrong_code".into() }));
+
+        let invited = token(&w.app.host_invite("bob@example.com", false).await.unwrap());
+        let mut bob =
+            Api::new(w.wire.clone(), w.clocked(), w.random.clone(), ISSUER.into(), &SigningKey::from_seed(&[71; 32]));
+        bob.signup(&Soft::new(9), &invited, "Bob").await.unwrap();
+        assert_eq!(bob.me().await.unwrap().user.email.as_deref(), Some("bob@example.com"), "invites work in open mode");
+    });
+}
+
+#[test]
+fn signup_is_closed_by_default_and_limited_per_client_address() {
+    use secrets_client::signup::{signup_code as start, signup_info};
+    run(async {
+        let w = world();
+        assert!(!signup_info(&w.wire, ISSUER).await.unwrap().open);
+        let closed = start(&w.wire, ISSUER, "jane@example.com").await;
+        assert!(matches!(&closed, Err(Error::Status { code, .. }) if code == "signup_closed"), "{closed:?}");
+
+        let w = open_world();
+        *w.wire.ip.borrow_mut() = Some("192.0.2.7");
+        for n in 0..5 {
+            start(&w.wire, ISSUER, &format!("p{n}@example.com")).await.unwrap();
+        }
+        let over = start(&w.wire, ISSUER, "p9@example.com").await;
+        assert_eq!(over, Err(Error::Status { status: 429, code: "rate_limited".into() }));
+        *w.wire.ip.borrow_mut() = Some("192.0.2.8");
+        start(&w.wire, ISSUER, "p9@example.com").await.unwrap();
+        let invalid = start(&w.wire, ISSUER, "not an address").await;
+        assert!(matches!(&invalid, Err(Error::Status { status: 400, .. })), "{invalid:?}");
+    });
+}
+
+#[test]
+fn a_person_deletes_their_account_after_the_projects_have_another_owner() {
+    run(async {
+        let w = world();
+        let mut jane = Account::new(&w, 70, "jane").await;
+        let bob = Account::new(&w, 80, "bob").await;
+        let new = jane.user.new_project().await;
+        jane.user.share(&new.0, &bob.person(), Role::Writer).await.unwrap();
+        let plan = jane.user.api.delete_plan().await.unwrap();
+        assert_eq!(plan.sole_owner.iter().map(|p| p.name.as_str()).collect::<Vec<_>>(), ["shop"]);
+        assert_eq!(plan.projects, vec![new.0]);
+        let u = &mut jane.user;
+        let refused = u.api.delete_account(&u.identity, "jane@example.com", &mut u.pins).await;
+        assert_eq!(refused, Err(Error::Status { status: 409, code: "sole_owner".into() }));
+
+        let (project, _) = u.open(&new.0).await.unwrap();
+        let body = EntryBody::MemberRole { user_id: bob.person().id, role: Role::Owner };
+        let change = plan::change(&u.api.clock(), Owner::of(&u.identity).unwrap(), &project, body).unwrap();
+        u.api.append(&project, &change).await.unwrap();
+        let wrong = u.api.delete_account(&u.identity, "bob@example.com", &mut u.pins).await;
+        assert_eq!(wrong, Err(Error::Status { status: 400, code: "unconfirmed".into() }));
+        w.clock.advance(901);
+        let stale = u.api.delete_account(&u.identity, "jane@example.com", &mut u.pins).await;
+        assert_eq!(stale, Err(Error::StepUp));
+        u.api.step_up(&jane.keys, "delete account").await.unwrap();
+        u.api.delete_account(&u.identity, "Jane@Example.com", &mut u.pins).await.unwrap();
+        assert!(u.api.me().await.is_err(), "the session ended with the account");
+
+        let mut bob = bob.user;
+        let (project, _) = bob.open(&new.0).await.unwrap();
+        assert!(project.state.member(&jane.person().id).is_none());
+        assert!(project.state.envs().iter().all(|e| e.status == EnvStatus::RotationRequired));
+        bob.rotate(&new.0, Trigger::Manual(&new.1)).await.unwrap();
+        let again = Account::new(&w, 90, "jane").await;
+        assert_ne!(again.person().id, jane.person().id, "the address is free for a new account");
+    });
+}
+
+#[test]
+fn an_export_has_the_account_and_no_keys_or_values() {
+    run(async {
+        let w = world();
+        let mut jane = Account::new(&w, 70, "jane").await;
+        let new = jane.user.new_project().await;
+        jane.user.set(&new.0, &new.1, &[("DB_PASSWORD", Some("hunter2-value"))]).await.unwrap();
+        let u = &mut jane.user;
+        let export = u.api.account_export(&u.identity, &mut u.pins).await.unwrap();
+        assert_eq!(export.profile.email.as_deref(), Some("jane@example.com"));
+        assert_eq!(export.profile.display_name, "Jane Doe");
+        assert!(export.profile.created > 0);
+        assert_eq!(export.passkeys.len(), 1);
+        assert_eq!(export.projects.len(), 1);
+        assert_eq!((export.projects[0].name.as_str(), export.projects[0].role), ("shop", "owner"));
+        assert!(export.events.iter().any(|e| e.action == "signup"));
+        let json = serde_json::to_string(&export).unwrap();
+        for absent in ["DB_PASSWORD", "hunter2-value", "public_key", "sealed", "envelope", "fingerprint", "enc_key"] {
+            assert!(!json.contains(absent), "{absent} in {json}");
+        }
+        assert!(json.contains("secretschad-account-export/1") && json.contains("no secret names or values"));
     });
 }

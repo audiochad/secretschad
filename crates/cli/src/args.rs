@@ -271,6 +271,9 @@ pub enum Command {
     /// Manage your own devices
     #[command(subcommand)]
     Device(DeviceCommand),
+    /// Export the data of your account, or delete the account
+    #[command(subcommand)]
+    Account(AccountCommand),
     /// Check this computer: server, login, project and the GitHub CLI
     Doctor,
     /// Show who read and changed a project (owners)
@@ -288,6 +291,19 @@ pub enum ProjectCommand {
     Create { name: String },
     /// List projects
     Ls,
+}
+
+#[derive(Subcommand)]
+pub enum AccountCommand {
+    /// Write the data of your account to a JSON file: profile, devices, passkeys, projects with roles, and account
+    /// events. Secret values are not in it: use `export` for the values of an environment
+    Export {
+        #[arg(long)]
+        out: PathBuf,
+    },
+    /// Delete your account. It checks your projects and the typed address, then you confirm with your passkey in the
+    /// browser
+    Delete,
 }
 
 #[derive(Subcommand)]

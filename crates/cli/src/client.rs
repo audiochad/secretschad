@@ -168,6 +168,14 @@ impl<'a> Client<'a> {
         Ok(self.api.audit(project, cursor).await?)
     }
 
+    pub async fn account_export(&mut self) -> Result<secrets_client::accounts::AccountExport> {
+        Ok(self.api.account_export(&self.session.identity, &mut self.pins).await?)
+    }
+
+    pub async fn delete_plan(&mut self) -> Result<secrets_api::DeletePlanResponse> {
+        Ok(self.api.delete_plan().await?)
+    }
+
     pub async fn account_events(&mut self, before: Option<&str>) -> Result<secrets_client::accounts::Events> {
         Ok(self.api.account_events(before).await?)
     }

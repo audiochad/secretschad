@@ -566,6 +566,34 @@ pub async fn addresses_change_with_their_key<S: Store>(store: S) {
     assert_eq!(store.commit(missing).await, Err(StoreError::Conflict(Conflict::State)));
 }
 
+pub async fn profiles_go_with_their_account<S: Store>(store: S) {
+    let owner = Person::new(1);
+    seeded(&store, &owner, &PROJECT).await;
+    let (jane, bob) = (profile(1), profile(2));
+    let sealed = Sealed { enc: [5; 32], ciphertext: [6; 64], tag: [7; 16] };
+    let (hers, his) = (Id::from_bytes([40; 16]), Id::from_bytes([41; 16]));
+    for (p, d) in [(&jane, &hers), (&bob, &his)] {
+        let envelope = Some((d, &p.user, &sealed));
+        store.commit(Batch { new_profile: Some(p), device_envelope: envelope, ..Batch::default() }).await.unwrap();
+    }
+    let shown = [AccessChange { principal: owner.principal(), visible: true }];
+    one(&store, Commit { access: &shown, ..Commit::new(&PROJECT, 3) }).await.unwrap();
+    let delete = |projects| Batch { projects, delete_profile: Some(&jane.user), ..Batch::default() };
+    assert_eq!(store.commit(delete(&[])).await, Err(StoreError::Conflict(Conflict::Projects)), "still a member");
+    let failing = Batch { auth: vec![Write::insert(mark(1)), Write::insert(mark(1))], ..delete(&[]) };
+    assert!(store.commit(failing).await.is_err());
+    assert_eq!(store.profile(&jane.user).await.unwrap(), Some(jane.clone()), "all or nothing");
+    let hidden = [AccessChange { principal: owner.principal(), visible: false }];
+    let leave = [Commit { access: &hidden, ..Commit::new(&PROJECT, 3) }];
+    store.commit(delete(&leave)).await.unwrap();
+    assert_eq!(store.profile(&jane.user).await.unwrap(), None);
+    assert_eq!(store.device_envelope(&hers).await.unwrap(), None);
+    assert_eq!(store.profile(&bob.user).await.unwrap(), Some(bob));
+    assert_eq!(store.device_envelope(&his).await.unwrap(), Some(sealed));
+    assert_eq!(store.projects_for(&owner.principal()).await.unwrap(), vec![]);
+    assert_eq!(store.commit(delete(&[])).await, Err(StoreError::Conflict(Conflict::State)), "deleted already");
+}
+
 pub async fn audit_rows<S: Store>(store: S) {
     let owner = Person::new(1);
     let (entries, wraps) = new_project(&owner, &PROJECT);
@@ -652,6 +680,7 @@ macro_rules! conformance {
             flags_stop_writes_until_a_rotation,
             identity_replacement,
             addresses_change_with_their_key,
+            profiles_go_with_their_account,
             audit_rows
         );
     };

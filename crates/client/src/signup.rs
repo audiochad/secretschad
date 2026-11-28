@@ -1,0 +1,55 @@
+//! Open signup, before there is a session: the server mails a code to an address, and the code gives an invite for it.
+
+use secrets_api::{
+    EmailFinishRequest, EmailStartRequest, EmailStartResponse, ErrorBody, SignupInfo, SignupInviteResponse,
+};
+use serde::Serialize;
+use serde::de::DeserializeOwned;
+
+use crate::Error;
+use crate::ports::{Http, Request, Response};
+
+fn answer<T: DeserializeOwned>(res: &Response) -> Result<T, Error> {
+    if res.status < 300 {
+        return serde_json::from_slice(&res.body).map_err(|_| Error::Response);
+    }
+    let code = serde_json::from_slice::<ErrorBody>(&res.body).map_or_default(|b| b.error.into_owned());
+    Err(Error::Status { status: res.status, code })
+}
+
+async fn call<H: Http, T: DeserializeOwned>(
+    http: &H,
+    issuer: &str,
+    method: &'static str,
+    path: &str,
+    body: Option<&impl Serialize>,
+) -> Result<T, Error> {
+    let body = body.map(serde_json::to_vec).transpose().map_err(|_| Error::Response)?.unwrap_or_default();
+    let headers = if body.is_empty() { Vec::new() } else { vec![("content-type", "application/json".to_owned())] };
+    let url = format!("{}{path}", issuer.trim_end_matches('/'));
+    answer(&http.send(Request { method, url, headers, body }).await?)
+}
+
+/// Whether anyone may sign up on the server at `issuer`.
+pub async fn signup_info<H: Http>(http: &H, issuer: &str) -> Result<SignupInfo, Error> {
+    call(http, issuer, "GET", "/v1/signup", None::<&()>).await
+}
+
+/// Asks the server to mail a signup code to `email`. The answer is the same for an address that has an account: its
+/// mail says so, and no code is right for it.
+pub async fn signup_code<H: Http>(http: &H, issuer: &str, email: &str) -> Result<EmailStartResponse, Error> {
+    let body = EmailStartRequest { email: email.trim().into() };
+    call(http, issuer, "POST", "/v1/signup/code/start", Some(&body)).await
+}
+
+/// The code from the mail gives the token of an invite for the address. It logs nobody in: the person creates a
+/// passkey with the invite, as with a server invite.
+pub async fn signup_invite<H: Http>(
+    http: &H,
+    issuer: &str,
+    state: &str,
+    code: &str,
+) -> Result<SignupInviteResponse, Error> {
+    let body = EmailFinishRequest { state: state.into(), code: code.trim().into() };
+    call(http, issuer, "POST", "/v1/signup/code", Some(&body)).await
+}

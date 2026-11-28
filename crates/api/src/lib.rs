@@ -229,6 +229,46 @@ pub struct MeResponse {
     /// Absent from older servers: then nothing is limited.
     #[serde(default)]
     pub limits: LimitsDto,
+    /// When the account was created, in Unix seconds. 0 from older servers.
+    #[serde(default)]
+    pub created: u64,
+}
+
+/// `GET /v1/signup`: who may create an account on this server.
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Serialize, Deserialize)]
+pub struct SignupInfo {
+    /// Anyone who proves an address with a mailed code. Invites work in both modes.
+    pub open: bool,
+}
+
+/// The token of an invite for the address that a signup code proved. It works for a short time, with `signup/start`.
+#[derive(Clone, PartialEq, Eq, Debug, Serialize, Deserialize)]
+pub struct SignupInviteResponse {
+    pub invite: String,
+    pub minutes: u64,
+}
+
+/// A project and its name.
+#[derive(Clone, PartialEq, Eq, Debug, Serialize, Deserialize)]
+pub struct ProjectNameDto {
+    pub project_id: Id<Project>,
+    pub name: String,
+}
+
+/// `GET /v1/me/delete`: what a deletion of the account does.
+#[derive(Clone, PartialEq, Eq, Debug, Serialize, Deserialize)]
+pub struct DeletePlanResponse {
+    /// The projects where the account is the only owner. While there is one, the server refuses the deletion.
+    pub sole_owner: Vec<ProjectNameDto>,
+    /// Every project of the account: the request leaves each one.
+    pub projects: Vec<Id<Project>>,
+}
+
+/// `POST /v1/me/delete`: the typed address, and one signed `member_remove` of the caller for each project.
+#[derive(Clone, PartialEq, Eq, Debug, Serialize, Deserialize)]
+pub struct DeleteAccountRequest {
+    pub confirm: String,
+    pub projects: Vec<ProjectRekeyDto>,
 }
 
 /// A server invite for one address. Admins only.

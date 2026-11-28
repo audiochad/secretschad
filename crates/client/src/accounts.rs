@@ -9,12 +9,13 @@ pub use auth_chad_e2ee::{RecoveryError, RecoveryKey};
 pub use auth_chad_passkey::RequestOptions;
 use secrets_api::auth::{Event, Invite, Passkey, RecoveryStatus, Session};
 use secrets_api::{
-    EmailFinishRequest, EmailStartRequest, EmailStartResponse, InviteRequest, InviteResponse, MeResponse,
-    ProjectRekeyDto, PublicKeysDto, ReplaceIdentityRequest, SignupApp,
+    DeleteAccountRequest, DeletePlanResponse, EmailFinishRequest, EmailStartRequest, EmailStartResponse, InviteRequest,
+    InviteResponse, MeResponse, ProjectRekeyDto, PublicKeysDto, ReplaceIdentityRequest, SignupApp,
 };
 use secrets_core::fingerprint::Fingerprint;
 use secrets_core::id::{Id, User};
 use secrets_core::keys::{KeyPair, Purpose};
+use secrets_core::log::{EntryBody, Role};
 use serde::Serialize;
 use serde_json::json;
 
@@ -89,6 +90,65 @@ fn identity(user: UserId, secret: &[u8; 64]) -> Identity {
 struct IdentityProof<'a> {
     challenge: &'a str,
     user_id: Id<User>,
+}
+
+/// The most account events that an export holds.
+const EXPORT_EVENTS: usize = 10_000;
+
+/// What `secrets-chad account export` and the web app's "Download my data" write. It holds no key, no secret name and
+/// no secret value.
+#[derive(Clone, PartialEq, Eq, Debug, Serialize)]
+pub struct AccountExport {
+    pub format: &'static str,
+    pub note: &'static str,
+    /// Unix seconds.
+    pub exported: u64,
+    pub profile: ExportProfile,
+    pub devices: Vec<ExportDevice>,
+    pub passkeys: Vec<ExportPasskey>,
+    pub projects: Vec<ExportProject>,
+    /// The account's own events, newest first.
+    pub events: Vec<Event>,
+}
+
+#[derive(Clone, PartialEq, Eq, Debug, Serialize)]
+pub struct ExportProfile {
+    pub email: Option<String>,
+    pub display_name: String,
+    pub created: u64,
+}
+
+#[derive(Clone, PartialEq, Eq, Debug, Serialize)]
+pub struct ExportDevice {
+    pub name: String,
+    pub created: u64,
+    pub revoked: bool,
+}
+
+#[derive(Clone, PartialEq, Eq, Debug, Serialize)]
+pub struct ExportPasskey {
+    pub created: u64,
+    pub last_used: Option<u64>,
+    /// The passkey syncs between devices of its provider.
+    pub syncs: bool,
+}
+
+#[derive(Clone, PartialEq, Eq, Debug, Serialize)]
+pub struct ExportProject {
+    pub project_id: String,
+    pub name: String,
+    pub role: &'static str,
+}
+
+pub const EXPORT_FORMAT: &str = "secretschad-account-export/1";
+pub const EXPORT_NOTE: &str = "This file has no keys and no secret names or values. Export the values of an environment with secrets-chad export.";
+
+const fn role_name(role: Role) -> &'static str {
+    match role {
+        Role::Owner => "owner",
+        Role::Writer => "writer",
+        Role::Reader => "reader",
+    }
 }
 
 /// A page of account events, newest first.
@@ -259,6 +319,72 @@ impl<H: Http, C: Clock, D: Draws + Clone> Api<H, C, D> {
         let events: Vec<Event> = self.account_get(&path).await?;
         let next = events.last().filter(|_| events.len() == EVENTS_PAGE).map(|e| e.id.clone());
         Ok(Events { events, next })
+    }
+
+    /// The projects of the account, and those where it is the only owner: they block a deletion.
+    pub async fn delete_plan(&mut self) -> Result<DeletePlanResponse, Error> {
+        self.fetch(Call::get("/v1/me/delete")).await
+    }
+
+    /// Deletes the account. It signs a leave of every project, so the other members see it in the log. The server
+    /// needs a passkey used in the last 15 minutes ([`Error::StepUp`] otherwise) and `confirm`, the account's address.
+    pub async fn delete_account(&mut self, identity: &Identity, confirm: &str, pins: &mut Pins) -> Result<(), Error> {
+        let me = Owner::of(identity)?;
+        let found = self.delete_plan().await?;
+        if !found.sole_owner.is_empty() {
+            return Err(Error::Status { status: 409, code: "sole_owner".into() });
+        }
+        let mut projects = Vec::with_capacity(found.projects.len());
+        for project_id in found.projects {
+            let project = self.project(&project_id, pins).await?;
+            let body = EntryBody::MemberRemove { user_id: *me.id, devices: Vec::new(), rotations: Vec::new() };
+            let change = plan::change(&self.clock(), me, &project, body)?;
+            projects.push(ProjectRekeyDto { project_id, change });
+        }
+        let body = DeleteAccountRequest { confirm: confirm.trim().into(), projects };
+        self.submit(Call::post("/v1/me/delete"), &body).await
+    }
+
+    /// The account's data, without keys and secret values: profile, devices, passkeys, the projects with their names
+    /// and roles from the verified logs, and the account's own events.
+    pub async fn account_export(&mut self, identity: &Identity, pins: &mut Pins) -> Result<AccountExport, Error> {
+        let me = self.me().await?;
+        let user = Owner::of(identity)?.id;
+        let devices = self.my_devices().await?;
+        let passkeys = self.passkeys().await?;
+        let mut projects = Vec::new();
+        for project_id in self.project_ids().await? {
+            let project = self.project(&project_id, pins).await?;
+            let role = project.state.member(user).map_or("member", |m| role_name(m.role));
+            let name = project.state.name().to_owned();
+            projects.push(ExportProject { project_id: project_id.encode().as_str().to_owned(), name, role });
+        }
+        let mut events = Vec::new();
+        let mut before: Option<String> = None;
+        loop {
+            let page = self.account_events(before.as_deref()).await?;
+            events.extend(page.events);
+            match page.next {
+                Some(next) if events.len() < EXPORT_EVENTS => before = Some(next),
+                _ => break,
+            }
+        }
+        Ok(AccountExport {
+            format: EXPORT_FORMAT,
+            note: EXPORT_NOTE,
+            exported: secrets_core::ports::Clock::now(&self.clock()).0,
+            profile: ExportProfile { email: me.user.email, display_name: me.user.display_name, created: me.created },
+            devices: devices
+                .into_iter()
+                .map(|d| ExportDevice { name: d.device_name, created: d.created, revoked: d.revoked })
+                .collect(),
+            passkeys: passkeys
+                .into_iter()
+                .map(|p| ExportPasskey { created: p.created.0, last_used: p.last_used.map(|t| t.0), syncs: p.syncs })
+                .collect(),
+            projects,
+            events,
+        })
     }
 
     /// The challenge to sign for a new identity key, with the passkey and its PRF.

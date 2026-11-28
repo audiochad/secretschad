@@ -18,6 +18,7 @@ use crate::ports::{
     AccessChange, Batch, Commit, Conflict, KeyStore, Ports, Principal, ProfileStore, ProjectStore, Random, StoreError,
     Wrap,
 };
+use crate::signup::SignupSettings;
 
 /// How often a new project is counted and committed again when the account's projects changed in between.
 const PROJECT_TRIES: usize = 3;
@@ -35,6 +36,8 @@ pub struct Settings {
     pub mail: Option<MailSettings>,
     /// How the mails look.
     pub brand: Brand,
+    /// Who may create an account.
+    pub signup: SignupSettings,
 }
 
 pub const NAMESPACE: &str = "secrets/v1";

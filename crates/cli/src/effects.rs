@@ -4,7 +4,7 @@ use std::path::Path;
 use secrets_core::value::SecretType;
 use serde_json::{Value, json};
 
-use crate::args::{Command, DeviceCommand, EnvCommand, MachineCommand, ProjectCommand};
+use crate::args::{AccountCommand, Command, DeviceCommand, EnvCommand, MachineCommand, ProjectCommand};
 use crate::error::Failure;
 use crate::files;
 
@@ -128,6 +128,7 @@ pub fn dry_run(command: &Command) -> DryRun {
         | Command::Docs { .. }
         | Command::Export { out: None, .. }
         | Command::Approve { .. }
+        | Command::Account(AccountCommand::Delete)
         | Command::Machine(MachineCommand::Ls)
         | Command::Device(DeviceCommand::Ls)
         | Command::Doctor
@@ -143,6 +144,7 @@ pub fn dry_run(command: &Command) -> DryRun {
         | Command::Rm { .. }
         | Command::Import { .. }
         | Command::Export { out: Some(_), .. }
+        | Command::Account(AccountCommand::Export { .. })
         | Command::Share { .. }
         | Command::Unshare { .. }
         | Command::Rotate { .. }

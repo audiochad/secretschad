@@ -206,6 +206,7 @@ fn app<S: Store + Clone + 'static>(
         server_version: env!("CARGO_PKG_VERSION"),
         mail: config.mail.as_ref().map(|m| MailSettings { notices: m.notices() }),
         brand: config.brand.brand()?,
+        signup: config.signup.settings(),
     };
     let audit = MemoryAuditBuffer::default();
     let limits = config.limits.limits();

@@ -1,0 +1,10 @@
+Your signup code for {{host}}: {{code}}
+---
+Confirm your address
+---
+Enter this code on the signup page to create a {{product}} account with {{address}}. The code works once, for {{minutes}} minutes.
+
+The code only proves that you get mail at this address. It does not log anyone in. After the code, you choose a name and create a passkey. There is no password.
+---
+---
+Someone asked to create an account with this address on {{host}}. Ignore this mail: without the code, nothing happens.

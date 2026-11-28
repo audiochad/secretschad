@@ -567,6 +567,19 @@ impl ProjectStore for PostgresStore {
             let (project, env) = (project.as_bytes().as_slice(), env.as_bytes().as_slice());
             tx.execute(sql, &[&project, &env]).await.map_err(backend)?;
         }
+        if let Some(user) = batch.delete_profile {
+            let user = user.as_bytes().as_slice();
+            let visible = "SELECT COUNT(*) FROM project_access WHERE kind = $1 AND principal = $2";
+            let row = tx.query_one(visible, &[&KIND_USER, &user]).await.map_err(backend)?;
+            let projects: i64 = row.try_get(0).map_err(backend)?;
+            if projects != 0 {
+                return Err(StoreError::Conflict(Conflict::Projects));
+            }
+            if tx.execute("DELETE FROM profiles WHERE owner = $1", &[&user]).await.map_err(backend)? != 1 {
+                return Err(StoreError::Conflict(Conflict::State));
+            }
+            tx.execute("DELETE FROM device_envelopes WHERE owner = $1", &[&user]).await.map_err(backend)?;
+        }
         tx.commit().await.map_err(on_unique(Conflict::Head))
     }
 
