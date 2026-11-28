@@ -12,7 +12,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::ports::{MailError, MailTransport};
 
-/// The prefix of this application's kinds in the outbox of `auth-chad`.
+/// The prefix of this application's kinds in the outbox of authchad.
 const KIND_PREFIX: &str = "secrets.";
 
 /// Mail clients do not load web fonts reliably, so a stack of installed monospace fonts.

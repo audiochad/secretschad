@@ -348,7 +348,7 @@ Unlock methods:
    - Registration requires an authenticator that supports PRF. If the authenticator does not return PRF output, the
      web app refuses the registration and explains why.
 2. **Recovery key.** `unlock_secret` is the 32-byte recovery key. One envelope. The recovery key also gives the key that
-   proves a recovery (`auth-chad`'s `recovery_signer`): the server keeps its public key, the **recovery verifier**, and
+   proves a recovery (authchad's `recovery_signer`): the server keeps its public key, the **recovery verifier**, and
    replaces it with the envelope. The recovery key is shown to the user
    once, at signup, as 56 upper-case Crockford base32 characters in 14 groups of 4, joined by `-`: 52 characters for
    the key, then 4 for a checksum (the first 2 bytes of SHA-256 of the key). Each part is encoded most significant bit
@@ -604,11 +604,11 @@ The server rejects an invalid entry. A client that sees an invalid log stops wit
 | User device (CLI on a laptop) | Device grant once; then JWT bearer assertions | DPoP, device Ed25519 key |
 | Machine device (server, CI) | Device grant once; then JWT bearer assertions | DPoP, device Ed25519 key |
 
-- **Accounts, sessions, invites, devices and tokens are `auth-chad`** (its specification, profile `AC1`), with namespace
+- **Accounts, sessions, invites, devices and tokens are authchad** (its specification, profile `AC1`), with namespace
   `secrets/v1`, signup by invite only at the account API (open signup gives an invite too, [§7.7](#77-email-addresses)), key-bound sessions only, end-to-end encryption (its spec 12), and the limits of this
   section. Its account API is mounted below `/v1/auth` (the server's `auth_path`, written `{auth}` here) and its OAuth
   endpoints at `/oauth/*`. This document has what is different or added: the rules of this application are its hooks.
-  `auth-chad` knows nothing of projects or secrets.
+  authchad knows nothing of projects or secrets.
 - IDs in the account API are base64url of their 16 bytes. This application's own routes and its signed log use the
   `usr_…`/`dev_…` text of the same bytes. Clients map between the two.
 - **Access tokens** are opaque, 32 random bytes, valid 15 minutes. The server stores only their
@@ -699,7 +699,7 @@ The server implements RFC 9449 with these choices:
 - **More passkeys:** a logged-in user can add passkeys (each with its own PRF envelope) and remove them, as long as one
   passkey remains. A new passkey's user name is the account's email address; an account without one adds an address
   first.
-- **Recovery** (`auth-chad`'s recovery with the key, end-to-end): `POST {auth}/recovery/key/start` with the account's
+- **Recovery** (authchad's recovery with the key, end-to-end): `POST {auth}/recovery/key/start` with the account's
   email address (any case; the old handle for an account that has no address yet) returns the options of a new passkey
   and the recovery envelope (for an unknown address, a decoy of the same shape, the same each time). The web app opens the envelope with the recovery key, signs the challenge with the recovery key's
   signer, and finishes (`/recovery/key/finish`) with the new passkey and its envelope. The account is then on hold
@@ -796,7 +796,7 @@ identity fingerprint that the approving browser shows, and compare it, before it
 `device_name`, `user_id` (user devices) and `envelope` (the identity key sealed to the device, user devices only).
 A machine device lists its projects with `GET /v1/projects` and fetches its EK wraps per project.
 
-The approval API used by the web app is `auth-chad`'s, with this application's rules in its hooks:
+The approval API used by the web app is authchad's, with this application's rules in its hooks:
 
 - `GET {auth}/device/{user_code}`, as above. For a machine scope with a project, only an owner of the project sees it;
   anyone else gets `403`.
@@ -1154,8 +1154,8 @@ coding agent is refused with exit `9`.
   | 400 | `wraps_mismatch` | Key wraps missing for a recipient, or given for someone who is not one |
   | 400 | `records_mismatch` | A rotation did not re-encrypt exactly the latest record of every secret |
   | 401 | `unauthenticated`, `invalid_dpop_proof`, `use_dpop_nonce`, `step_up_required` | With a `WWW-Authenticate: DPoP …` challenge |
-  | 402 | `payment_required` | An operator's entitlements want a payment first (`limit` field); the default never answers it ([§14.8](#148-entitlements)) |
   | 403 | `forbidden` | Authenticated, but the role or grant does not allow it |
+  | 402, 403, 429 | the operator's code | A refusal of an operator's own entitlements (`Denied`): `{"error": code}` with an optional `message` (plain text) and `limit`. The default never answers it ([§14.8](#148-entitlements)) |
   | 403 | `limit_reached` | The change would go over a limit of the server (`limit` and `max` fields), for example `{"error":"limit_reached","limit":"projects_per_account","max":3}`. A `user_id` field names another account that would own too many projects ([§14.3](#143-limits-and-abuse-controls)) |
   | 403 | `projects_admins_only` | `create_projects = "admins"` and the caller is not an admin |
   | 404 | `not_found` | Also returned for projects the caller cannot see, so existence does not leak |
@@ -1171,8 +1171,8 @@ coding agent is refused with exit `9`.
   | 429 | `rate_limited` | Too many requests; see `Retry-After` |
   | 503 | `backend` | Storage is unavailable |
 
-  The account API has more codes, with the statuses of `auth-chad` (for example `403 on_hold`, `409 last_passkey`,
-  `400 passkey_refused`). A refusal of a machine approval through the account API has the code only: `auth-chad`
+  The account API has more codes, with the statuses of authchad (for example `403 on_hold`, `409 last_passkey`,
+  `400 passkey_refused`). A refusal of a machine approval through the account API has the code only: authchad
   gives its hooks no other fields.
 
 - Every response carries a fresh `DPoP-Nonce`. A request without a valid nonce gets `use_dpop_nonce`, and the client
@@ -1194,13 +1194,13 @@ Discovery, health and OAuth:
 | `POST /oauth/token` | RFC 8628 device code grant, RFC 7523 JWT bearer grant |
 | `POST /oauth/revoke` | Revoke the current access token (RFC 7009) |
 
-`auth-chad`'s OAuth router also serves its metadata (`/.well-known/oauth-authorization-server`,
+authchad's OAuth router also serves its metadata (`/.well-known/oauth-authorization-server`,
 `/.well-known/oauth-protected-resource`, `/.well-known/openid-configuration`, `/oauth/jwks`) and the routes for connected
 apps (`/oauth/authorize`, `/oauth/par`, `/oauth/register`, and `{auth}/consent`, `{auth}/apps`). This application
 registers no connected app and has dynamic registration off, so these routes give no access. Its own routes accept
 first-party callers only.
 
-The account API (`auth-chad`, below `{auth}`, by default `/v1/auth`). Bodies and answers are those of `auth-chad`; what
+The account API (authchad, below `{auth}`, by default `/v1/auth`). Bodies and answers are those of authchad; what
 this application adds:
 
 | Method and path | Purpose |
@@ -1274,7 +1274,7 @@ written secret). It does not record the user agent: a client can send any text t
   The server keeps these rows in memory and stores them at least once per second and at shutdown. A crash can lose the
   last second of reads, but never a change. When the rows cannot be stored and the memory buffer (16,384 rows) is
   full, the server answers reads with `503`: it does not serve what it cannot record.
-- **Account:** `auth-chad`'s events, one row per account action, in the same transaction as the action: `signup`, `login`
+- **Account:** authchad's events, one row per account action, in the same transaction as the action: `signup`, `login`
   (passkey), `logout`, `step_up`, `recovered`, `recovery_key_set`, `passkey_add`, `passkey_remove`, `session_end`,
   `device_approve`, `device_deny`, `device_login` (the approved device collects its first token), `device_revoke`,
   `invite_create`, `invite_cancel`, `disable`, `enable` (by the admin CLI), and this application's `identity_replace`. Approve, deny and revoke rows name the
@@ -1551,8 +1551,8 @@ bias by rejection sampling.
 - Human output by default; `--json` gives machine-readable output for `ls`, `get`, `check`, `project ls`, `env ls`,
   `import --from` and `--dry-run` plans (other commands: **planned**).
 - Exit codes: `0` success, `1` generic error, `2` usage error, `3` no host, not logged in or device revoked, `4` permission
-  denied (also a limit of the server: `limit_reached`, `projects_admins_only`, `payment_required`; the message names
-  the limit), `5` not found, `6` integrity error (verification failed, possible rollback or fork), `7` network or server
+  denied (also a limit of the server: `limit_reached`, `projects_admins_only`, and a refusal of
+  an operator's entitlements; the message names the limit, or is the server's own message), `5` not found, `6` integrity error (verification failed, possible rollback or fork), `7` network or server
   error, `8` rotation required (writes refused).
 - Every command is non-interactive when stdin is not a TTY or `--yes` is given; it fails instead of prompting.
 - The CLI never prints a secret value unless the command's purpose is to print it (`get`, `export` to stdout).
@@ -1984,8 +1984,8 @@ A release binary includes both. The server refuses to start if the URL scheme na
 
 **Both:**
 
-- Account tables are those of `auth-chad`, with the prefix `auth_`, in the same database. A change that needs both, such as
-  a signup, a device approval or a new identity key, is one transaction. The server runs `auth-chad`'s background work
+- Account tables are those of authchad, with the prefix `auth_`, in the same database. A change that needs both, such as
+  a signup, a device approval or a new identity key, is one transaction. The server runs authchad's background work
   every 5 seconds: it removes expired tokens, challenges, invites, marks and limits.
 - Migrations are embedded per backend and run at startup in a transaction. The schema version is stored in the
   database (`PRAGMA user_version` for SQLite, a `schema_version` table for PostgreSQL).
@@ -2203,9 +2203,11 @@ before and after the change. The account is:
 - for `envs_per_project`, `members_per_project` and `machines_per_project`: the project's first current owner (of the
   current owners, the one who became an owner first in the log), whoever makes the change.
  The server needs no secret content for this. The default implementation is the `[limits]` section.
-An operator who charges for the service can build a server binary with another implementation, for example one that
-answers `402 payment_required`. Payment providers are out of scope for this repository. The interface is in
-`docs/wiki/interfaces.md`.
+An operator with other rules builds a server binary with another implementation. It can refuse a change with its own
+refusal: a status of `403`, `402` or `429`, a code of 1 to 48 characters `a`–`z`, `0`–`9` and `_`, an optional
+message (plain text, at most 200 characters, no control character) and an optional limit. The answer is
+`{"error": code, "message": …, "limit": …}`. A client shows the message as plain text; without one, it says
+"This server refused the change: <code>." The interface is in `docs/wiki/interfaces.md`.
 
 ## 15. Repository, build and release
 

@@ -3,7 +3,7 @@ name: secrets-chad
 description: Use secrets (API keys, passwords, connection strings) in a project without seeing them, with the secrets-chad CLI. Use when a program needs a secret, when a .env file should go away, when a project or environment for secrets must be set up, when a secret is missing, when a server or CI job needs secrets, or when secrets move from AWS Secrets Manager.
 ---
 
-# secrets-chad for coding agents
+# secretschad for coding agents
 
 You can set up a project, add secrets and run programs with them, and **never see a value**. Never ask a person to paste
 a secret into the chat. Never read `.env` files. Never write a value into a file, a command line, a test or a commit.

@@ -66,7 +66,7 @@ fn label(user: UserId) -> String {
     Id::<User>::from_bytes(user.0).encode().as_str().to_owned()
 }
 
-/// One account's (or one device's) connection to one server: the account API of auth-chad, and this application's own
+/// One account's (or one device's) connection to one server: the account API of authchad, and this application's own
 /// routes with the same login.
 pub struct Api<H, C, D> {
     pub client: Client<H, C, D>,

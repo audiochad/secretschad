@@ -37,6 +37,7 @@ impl From<secrets_client::Error> for Failure {
         let code = match &e {
             E::OAuth(_) | E::LoggedOut | E::StepUp | E::Status { status: 401, .. } => 3,
             E::Forbidden(_) | E::Status { status: 402 | 403, .. } => 4,
+            E::Status { status: 429, code, .. } if !matches!(code.as_str(), "rate_limited" | "too_many_codes") => 4,
             E::NotFound(_) | E::Status { status: 404, .. } => 5,
             E::Integrity(_) => 6,
             E::Network | E::Response | E::Protocol | E::Status { status: 429 | 500..=599, .. } => 7,
@@ -44,15 +45,14 @@ impl From<secrets_client::Error> for Failure {
             _ => 1,
         };
         let message = match &e {
+            E::Status { message: Some(told), .. } => told.clone(),
             E::Status { code, .. } if code == "projects_admins_only" => {
                 "only admins of this server can create projects".into()
             }
             E::Status { code, .. } if code == "limit_reached" => {
                 "a limit of this server is reached: ask its operator".into()
             }
-            E::Status { code, .. } if code == "payment_required" => {
-                "this server needs a payment before this change: see its web app".into()
-            }
+            E::Status { status: 402 | 403 | 429, code, .. } => refused(code),
             E::LoggedOut => "not logged in, or this device was revoked".into(),
             E::OAuth(c) if c == "invalid_grant" => "not logged in, or this device was revoked".into(),
             E::Integrity(m) => format!("INTEGRITY ERROR: {m}. Nothing was read or written."),
@@ -60,6 +60,11 @@ impl From<secrets_client::Error> for Failure {
         };
         Self { code, message }
     }
+}
+
+/// What a client says for a refusal that the server gave no message for.
+fn refused(code: &str) -> String {
+    format!("this server refused the change: {code}")
 }
 
 /// The refusal of a change that met a limit of the server, with the limit that a change of this kind meets.
@@ -70,9 +75,8 @@ pub fn limited(limit: &'static str) -> impl Fn(secrets_client::Error) -> Failure
 /// The refusal of a change that met a limit of the server, with what `limit_reached` means for this change.
 pub fn refused_as(reached: String) -> impl Fn(secrets_client::Error) -> Failure {
     move |e| match &e {
-        secrets_client::Error::Status { code, .. } if code == "limit_reached" => Failure::new(4, reached.clone()),
-        secrets_client::Error::Status { code, .. } if code == "payment_required" => {
-            Failure::new(4, "this server needs a payment before this change: see its web app")
+        secrets_client::Error::Status { code, message: None, .. } if code == "limit_reached" => {
+            Failure::new(4, reached.clone())
         }
         _ => e.into(),
     }
@@ -81,5 +85,44 @@ pub fn refused_as(reached: String) -> impl Fn(secrets_client::Error) -> Failure 
 impl From<secrets_core::Error> for Failure {
     fn from(e: secrets_core::Error) -> Self {
         secrets_client::Error::Core(e).into()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use secrets_client::Error as E;
+
+    fn status(status: u16, code: &str, message: Option<&str>) -> E {
+        E::status(status, code.into(), message.map(String::from))
+    }
+
+    #[test]
+    fn a_server_message_is_shown() {
+        let f = Failure::from(status(403, "frozen", Some("Changes resume at noon.")));
+        assert_eq!((f.code, f.message.as_str()), (4, "Changes resume at noon."));
+        let f = Failure::from(status(402, "limit_reached", Some("Ask the operator.")));
+        assert_eq!((f.code, f.message.as_str()), (4, "Ask the operator."));
+        let f = limited("envs_per_project")(status(403, "limit_reached", Some("Not today.")));
+        assert_eq!(f.message, "Not today.");
+    }
+
+    #[test]
+    fn a_refusal_without_a_message_is_neutral() {
+        for code in [402, 403] {
+            let f = Failure::from(status(code, "new_account", None));
+            assert_eq!((f.code, f.message.as_str()), (4, "this server refused the change: new_account"));
+        }
+        let f = Failure::from(status(429, "frozen", None));
+        assert_eq!((f.code, f.message.as_str()), (4, "this server refused the change: frozen"));
+        assert_eq!(Failure::from(status(429, "rate_limited", None)).code, 7);
+        let f = Failure::from(status(403, "limit_reached", None));
+        assert_eq!(f.message, "a limit of this server is reached: ask its operator");
+    }
+
+    #[test]
+    fn a_message_that_is_not_plain_text_is_dropped() {
+        let f = Failure::from(status(403, "frozen", Some("\u{1b}[2Jgone")));
+        assert_eq!(f.message, "this server refused the change: frozen");
     }
 }

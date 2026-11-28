@@ -1,13 +1,13 @@
 # Map
 
 > **Summary:** how the repository and the Rust crates are laid out, which crate may depend on which, and where to make a change.\
-> **Key terms:** crate, ports and adapters, use case, port, adapter, composition root, auth-chad, xtask.\
+> **Key terms:** crate, ports and adapters, use case, port, adapter, composition root, authchad, xtask.\
 > **Related:** [Interfaces](interfaces.md) · [Data](data.md) · [AGENTS.md](../../AGENTS.md)
 
 The repository is one Rust workspace. `secrets-core` holds all cryptography, encodings and log validation, and the
 CLI, the web app and the server all use it. The server follows a ports-and-adapters layout: `secrets-server-app` holds
 the use cases and the traits they need, the store and HTTP crates implement those traits, and `secrets-server` wires
-them together. Accounts come from auth-chad, a separate repository pinned by commit in `Cargo.toml`.
+them together. Accounts come from authchad, a separate repository pinned by commit in `Cargo.toml`.
 
 ```mermaid
 flowchart TB
@@ -60,11 +60,11 @@ flowchart TB
 |---|---|---|
 | `secrets-core` | shared | All cryptography, encodings, IDs, records, the project log and its validation. `no_std` with `alloc`, no I/O |
 | `secrets-api` | shared | The JSON request and response types of the HTTP API |
-| `secrets-client` | client | Everything a client checks and plans: discovery, login, pins, log verification, keys, records, changes. Generic over `Http`, `Clock` and `Draws`; runs on auth-chad's client |
+| `secrets-client` | client | Everything a client checks and plans: discovery, login, pins, log verification, keys, records, changes. Generic over `Http`, `Clock` and `Draws`; runs on authchad's client |
 | `secrets-cli` | client | The `secrets-chad` binary: commands, export and run, the sidecar (`serve`), files, GitHub, agent mode |
 | `secrets-web` | client | The web app (Leptos, client-side rendered, wasm) |
 | `secrets-server-app` | server | Use cases (`App`), policy functions, email addresses and the mail templates (`mail/`), and the ports they need (`Store`, `Random`, `AuditBuffer`, `MailTransport`). No I/O |
-| `secrets-server-http` | server | The axum routes, auth-chad's account API at `/v1/auth` with this application's hooks (`Rules`), errors, limits, the request log, the web bundle of `serve_web_bundle` |
+| `secrets-server-http` | server | The axum routes, authchad's account API at `/v1/auth` with this application's hooks (`Rules`), errors, limits, the request log, the web bundle of `serve_web_bundle` |
 | `secrets-store-sqlite` | server | `Store` on SQLite (`rusqlite`, bundled) |
 | `secrets-store-postgres` | server | `Store` on PostgreSQL (`tokio-postgres`) |
 | `secrets-store-tests` | test | The `Store` conformance suite (`conformance!`), the in-memory `MemStore`, shared fixtures |
@@ -81,8 +81,8 @@ flowchart TB
 3. `secrets-core` is `no_std` with `alloc` and does no I/O. Use cases in `secrets-server-app` do no I/O; every effect
    is a port.
 4. Adapters hold no rules. Use cases know no HTTP and no SQL.
-5. Account rules live in auth-chad. This repository adds projects, records and the hooks that join the two. A change to
-   accounts goes to auth-chad.
+5. Account rules live in authchad. This repository adds projects, records and the hooks that join the two. A change to
+   accounts goes to authchad.
 
 ## Where to make a change
 

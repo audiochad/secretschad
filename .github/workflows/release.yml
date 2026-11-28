@@ -31,7 +31,7 @@ jobs:
         env:
           TAG: ${{ github.ref_name }}
         run: test "$TAG" = "v$(sed -n 's/^version = "\(.*\)"$/\1/p' Cargo.toml | head -1)"
-      # auth-chad is private for now: a read-only deploy key. Remove this step and the secret when it is public.
+      # authchad is private for now: a read-only deploy key. Remove this step and the secret when it is public.
       - env:
           KEY: ${{ secrets.AUTH_CHAD_READ }}
         run: |
@@ -83,7 +83,7 @@ jobs:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
         with:
           persist-credentials: false
-      # auth-chad is private for now: a read-only deploy key. Remove this step and the secret when it is public.
+      # authchad is private for now: a read-only deploy key. Remove this step and the secret when it is public.
       - env:
           KEY: ${{ secrets.AUTH_CHAD_READ }}
         run: |
@@ -135,7 +135,7 @@ jobs:
           sha256sum ./*.tar.gz | sed 's# \./# #' > SHA256SUMS
           pre=
           case "$TAG" in *-*) pre=--prerelease ;; esac
-          gh release create "$TAG" --repo "$GITHUB_REPOSITORY" --verify-tag --title "secrets-chad $TAG" --generate-notes $pre ./*
+          gh release create "$TAG" --repo "$GITHUB_REPOSITORY" --verify-tag --title "secretschad $TAG" --generate-notes $pre ./*
 
   try:
     needs: publish

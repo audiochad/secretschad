@@ -1133,7 +1133,7 @@ fn an_incomplete_identity_replacement_changes_nothing() {
         jane.user.new_project().await;
         jane.user.set(&shop, &env, &[("A", Some("1"))]).await.unwrap();
         let status = |r: Result<_, Error>| match r {
-            Err(Error::Status { status, code }) => (status, code),
+            Err(Error::Status { status, code, .. }) => (status, code),
             other => (0, format!("{:?}", other.map(|_: secrets_client::accounts::NewIdentity| ()))),
         };
         let at =
@@ -1717,7 +1717,7 @@ fn open_signup_proves_the_address_then_creates_a_passkey() {
         let code = signup_code(&w);
         let wrong = if code == "000000" { "000001" } else { "000000" };
         let refused = signup_invite(&w.wire, ISSUER, &started.state, wrong).await;
-        assert_eq!(refused, Err(Error::Status { status: 400, code: "wrong_code".into() }));
+        assert_eq!(refused, Err(Error::Status { status: 400, code: "wrong_code".into(), message: None }));
         let used_up = signup_invite(&w.wire, ISSUER, &started.state, &code).await;
         assert!(matches!(used_up, Err(Error::Status { status: 400, .. })), "{used_up:?}");
 
@@ -1744,7 +1744,7 @@ fn open_signup_proves_the_address_then_creates_a_passkey() {
             ("JANE@example.com", secrets_server_app::Mail::AccountExists { address: "JANE@example.com".into() })
         );
         let refused = signup_invite(&w.wire, ISSUER, &again.state, &code).await;
-        assert_eq!(refused, Err(Error::Status { status: 400, code: "wrong_code".into() }));
+        assert_eq!(refused, Err(Error::Status { status: 400, code: "wrong_code".into(), message: None }));
 
         let invited = token(&w.app.host_invite("bob@example.com", false).await.unwrap());
         let mut bob =
@@ -1770,14 +1770,14 @@ fn signup_is_closed_by_default_and_limited_per_client_address() {
             start(&w.wire, ISSUER, &format!("p{n}@example.com")).await.unwrap();
         }
         let over = start(&w.wire, ISSUER, "p9@example.com").await;
-        assert_eq!(over, Err(Error::Status { status: 429, code: "rate_limited".into() }));
+        assert_eq!(over, Err(Error::Status { status: 429, code: "rate_limited".into(), message: None }));
         *w.wire.ip.borrow_mut() = Some("192.0.2.8");
         start(&w.wire, ISSUER, "p9@example.com").await.unwrap();
         *w.wire.ip.borrow_mut() = None;
         let unknown = start(&w.wire, ISSUER, "p8@example.com").await;
         assert_eq!(
             unknown,
-            Err(Error::Status { status: 400, code: "client_ip_missing".into() }),
+            Err(Error::Status { status: 400, code: "client_ip_missing".into(), message: None }),
             "the proxy sets no IP"
         );
         *w.wire.ip.borrow_mut() = Some("192.0.2.8");
@@ -1799,14 +1799,14 @@ fn a_person_deletes_their_account_after_the_projects_have_another_owner() {
         assert_eq!(plan.projects, vec![new.0]);
         let u = &mut jane.user;
         let refused = u.api.delete_account(&u.identity, "jane@example.com", &mut u.pins).await;
-        assert_eq!(refused, Err(Error::Status { status: 409, code: "sole_owner".into() }));
+        assert_eq!(refused, Err(Error::Status { status: 409, code: "sole_owner".into(), message: None }));
 
         let (project, _) = u.open(&new.0).await.unwrap();
         let body = EntryBody::MemberRole { user_id: bob.person().id, role: Role::Owner };
         let change = plan::change(&u.api.clock(), Owner::of(&u.identity).unwrap(), &project, body).unwrap();
         u.api.append(&project, &change).await.unwrap();
         let wrong = u.api.delete_account(&u.identity, "bob@example.com", &mut u.pins).await;
-        assert_eq!(wrong, Err(Error::Status { status: 400, code: "unconfirmed".into() }));
+        assert_eq!(wrong, Err(Error::Status { status: 400, code: "unconfirmed".into(), message: None }));
         w.clock.advance(901);
         let stale = u.api.delete_account(&u.identity, "jane@example.com", &mut u.pins).await;
         assert_eq!(stale, Err(Error::StepUp));
@@ -1858,10 +1858,10 @@ fn an_owner_deletes_a_project_and_the_members_lose_it() {
         jane.user.share(&new.0, &bob.person(), Role::Writer).await.unwrap();
         let mut bob = bob.user;
         let refused = bob.api.delete_project(&new.0, "shop").await;
-        assert_eq!(refused, Err(Error::Status { status: 403, code: "forbidden".into() }), "a writer");
+        assert_eq!(refused, Err(Error::Status { status: 403, code: "forbidden".into(), message: None }), "a writer");
         let u = &mut jane.user;
         let wrong = u.api.delete_project(&new.0, "shoe").await;
-        assert_eq!(wrong, Err(Error::Status { status: 400, code: "unconfirmed".into() }));
+        assert_eq!(wrong, Err(Error::Status { status: 400, code: "unconfirmed".into(), message: None }));
         w.clock.advance(901);
         assert_eq!(u.api.delete_project(&new.0, "shop").await, Err(Error::StepUp));
         u.api.step_up(&jane.keys, "delete project").await.unwrap();

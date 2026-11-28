@@ -16,7 +16,7 @@ use crate::ports::{Batch, Ports, Principal, ProfileStore, ProjectStore};
 const PAGE: u32 = 500;
 /// Account events that the host's admin commands write: a disable revokes devices too.
 const ADMIN_ACTIONS: [&str; 3] = ["disable", "enable", "device_revoke"];
-/// The most send attempts of the outbox of `auth-chad`. An entry keeps this count from its last claim to its removal.
+/// The most send attempts of the outbox of authchad. An entry keeps this count from its last claim to its removal.
 const OUTBOX_ATTEMPTS: u32 = 5;
 
 /// An account as the host's admin commands show it. It names no project.
@@ -101,7 +101,7 @@ pub struct MailStatus {
     pub retried: usize,
 }
 
-#[derive(Clone, Copy, PartialEq, Eq, Debug, thiserror::Error)]
+#[derive(Clone, PartialEq, Eq, Debug, thiserror::Error)]
 pub enum AdminError {
     #[error("no account with this address")]
     NotFound,

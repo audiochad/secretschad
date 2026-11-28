@@ -85,7 +85,7 @@ the web app should be served from a host other than the API server; see [Operati
 - The threat model, adversary by adversary: [spec §3](../spec.md#3-threat-model).
 - The formats and the cryptography: [spec §5](../spec.md#5-cryptography) and `docs/test-vectors/`.
 - The log entries and their validation: [spec §6](../spec.md#6-the-project-log), `crates/core/src/log.rs`.
-- Accounts, passkeys and sessions: auth-chad's [concepts](https://github.com/audiochad/auth-chad/blob/main/docs/wiki/concepts.md).
+- Accounts, passkeys and sessions: authchad's [concepts](https://github.com/audiochad/auth-chad/blob/main/docs/wiki/concepts.md).
 
 ## Fingerprints in code
 
@@ -110,7 +110,7 @@ fn same_person(sig_pub: &[u8; 32], enc_pub: &[u8; 32], shown_elsewhere: &str) ->
 | **Admin CLI** | `secrets-server admin`: the commands that the operator runs on the host to invite, list, disable and enable accounts and to read instance activity | `crates/server/src/admin.rs`, `App::set_access` |
 | **Server invite** | A link that creates one account on the server, with the email address it was made for. It works once, for 7 days, and gives no project access | `host_invite`, `App::invite`, `POST /v1/invites` |
 | **Email address** | The identifier of an account: how owners add a member, and where notices go. Never a login factor and never a recovery path | `email::parse`, `Profile::email` |
-| **Lookup key** | An address in lower case: the account identifier, unique, used for every lookup | `Address::key`, `User::identifier` (auth-chad) |
+| **Lookup key** | An address in lower case: the account identifier, unique, used for every lookup | `Address::key`, `User::identifier` (authchad) |
 | **Display form** | An address as written, with a lower-case domain: shown and mailed to | `Address::display` |
 | **Email code** | Six digits mailed to a new address. It proves the address once and logs no one in | `App::email_start`, `App::email_finish` |
 | **Signup mode** | Who may create an account: `invite` (the default) or `open`. Invites work in both modes | `SignupMode`, `[signup] mode` |
@@ -121,9 +121,9 @@ fn same_person(sig_pub: &[u8; 32], enc_pub: &[u8; 32], shown_elsewhere: &str) ->
 | **Client bucket** | What abuse limits count per client: an IPv4 address or an IPv6 /64 | `ip_bucket` |
 | **Account export** | The account's data as JSON: profile, devices, passkeys, projects and roles, events. No keys and no secret values | `AccountExport`, `secrets-chad account export` |
 | **Notice** | A mail to an account about a security event: device approved, recovery key used, account disabled, added to a project | `Notice`, `Mail` |
-| **Outbox** | auth-chad's table of work after a commit; it holds the queued mails until they are sent | `Outbox`, `mail::queue` |
+| **Outbox** | authchad's table of work after a commit; it holds the queued mails until they are sent | `Outbox`, `mail::queue` |
 | **Mail worker** | The process that sends the queued mails: the server (`[mail] worker = "in-process"`) or `secrets-server mail-worker` (`"separate"`). Each send holds a lease row, so one mail goes out once | `deliver`, `mail_worker`, `App::mail_status` |
-| **Disabled account** | An account that cannot log in. Disabling ends its sessions and tokens and revokes its user devices | `User::disabled` (auth-chad) |
+| **Disabled account** | An account that cannot log in. Disabling ends its sessions and tokens and revokes its user devices | `User::disabled` (authchad) |
 | **Limits** | Who creates projects, and maximums for the projects an account owns and the environments, members and machines of a project. 0 is no limit | `Limits`, `[limits]` in `server.toml` |
 | **Brand** | The product name, dot, logo and colors that a deployment shows. The web app reads them from `config.json` and `brand.css`, the mails from `[brand]` of `server.toml`; the default is secretschad | `WebBrand`, `Brand`, `[brand]` |
 | **Entitlements** | The server port that decides what an account may create; `Limits` is the default | `Entitlements`, `Refusal` |
@@ -139,7 +139,7 @@ fn same_person(sig_pub: &[u8; 32], enc_pub: &[u8; 32], shown_elsewhere: &str) ->
 | **Project log** | The hash-chained, owner-signed entries that define a project's access | `SignedEntry`, `ProjectState` |
 | **Log head** | The sequence number and hash of the newest verified entry | `Head` |
 | **Identity key** | A user's long-term Ed25519 and X25519 key pair | `PublicKeys` |
-| **Envelope** | The identity private key, encrypted for one passkey, the recovery key or one user device | auth-chad's `Envelope` (passkey, recovery key); `Sealed<64>` (user device) |
+| **Envelope** | The identity private key, encrypted for one passkey, the recovery key or one user device | authchad's `Envelope` (passkey, recovery key); `Sealed<64>` (user device) |
 | **Device key** | A device's Ed25519 and X25519 key pair. It also signs DPoP proofs | `KeyPair` |
 | **Device credential** | A device key and its server in one string, `sdc1_…`, for `SECRETS_DEVICE` | `DeviceCredential` |
 | **Environment key** | The 32-byte key of one environment and epoch | `EnvKey` |
@@ -152,7 +152,7 @@ fn same_person(sig_pub: &[u8; 32], enc_pub: &[u8; 32], shown_elsewhere: &str) ->
 | **Rotation required** | A mark on an environment after a removal without an owner; writes stop until rotation | `rotation_required` |
 | **Fingerprint** | A short hash of a public key pair, for comparison by people | `Fingerprint` |
 | **Pin** | A fingerprint that a client stored at first use and compares later | `Pins` |
-| **Recovery key** | A 32-byte key the person stores, which opens the recovery envelope | auth-chad's e2ee recovery |
+| **Recovery key** | A 32-byte key the person stores, which opens the recovery envelope | authchad's e2ee recovery |
 | **Workspace** | A verified project with the environment keys the caller can open | `Workspace` |
 | **Web bundle** | The static files of the web app. A release has one generic bundle; a deployment adds `config.json`, `_headers` and the discovery document | `secrets_deploy::web_files`, `WebBundle` |
 | **Setup** | `secrets-server setup`: writes the files of one deployment for one domain. With `--dry-run`, it makes the same checks and lists the files without writing them | `secrets_deploy::setup` |

@@ -1,7 +1,9 @@
 use core::future::Future;
+use std::borrow::Cow;
 
 use secrets_core::id::{Id, Project, User};
 use secrets_core::log::{EntryBody, EnvStatus, ProjectState, Role, SignedEntry};
+use secrets_core::refusal;
 
 /// A number that the server counts and an operator can limit.
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Debug)]
@@ -77,7 +79,7 @@ pub struct Ask<'a> {
     pub creates: bool,
 }
 
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+#[derive(Clone, PartialEq, Eq, Debug)]
 pub enum Refusal {
     /// Only admins create projects.
     AdminsOnly,
@@ -85,10 +87,68 @@ pub enum Refusal {
         limit: Limit,
         max: u32,
     },
-    /// The account must pay first. The default never answers this.
-    PaymentRequired {
-        limit: Limit,
-    },
+    /// A refusal of an operator's own rules. The default never answers this.
+    Denied(Denial),
+}
+
+/// The HTTP status of a [`Denial`].
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum DenyStatus {
+    /// 403.
+    Forbidden,
+    /// 402.
+    PaymentRequired,
+    /// 429.
+    TooManyRequests,
+}
+
+impl DenyStatus {
+    pub const fn code(self) -> u16 {
+        match self {
+            Self::Forbidden => 403,
+            Self::PaymentRequired => 402,
+            Self::TooManyRequests => 429,
+        }
+    }
+}
+
+/// A refusal with a status, a code and an optional message for the person. Only valid values construct one. The code
+/// is a name in the operator's code, so the account API can answer it too.
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub struct Denial {
+    status: DenyStatus,
+    code: &'static str,
+    message: Option<Cow<'static, str>>,
+    limit: Option<Limit>,
+}
+
+impl Denial {
+    /// `None` unless `code` passes [`refusal::code_ok`] and `message`, if given, passes [`refusal::message_ok`].
+    pub fn new(
+        status: DenyStatus,
+        code: &'static str,
+        message: Option<Cow<'static, str>>,
+        limit: Option<Limit>,
+    ) -> Option<Self> {
+        let valid = refusal::code_ok(code) && message.as_deref().is_none_or(refusal::message_ok);
+        valid.then_some(Self { status, code, message, limit })
+    }
+
+    pub const fn status(&self) -> DenyStatus {
+        self.status
+    }
+
+    pub const fn code(&self) -> &'static str {
+        self.code
+    }
+
+    pub fn message(&self) -> Option<&str> {
+        self.message.as_deref()
+    }
+
+    pub const fn limit(&self) -> Option<Limit> {
+        self.limit
+    }
 }
 
 /// The answer of the default limits.
@@ -218,6 +278,51 @@ mod tests {
         let new_owner = Ask { creates: false, ..ask(Limit::ProjectsPerAccount, false, 1) };
         assert_eq!(check(&limits, &new_owner), Ok(()), "a new owner creates nothing");
         assert!(!limits.may_create_projects(false) && limits.may_create_projects(true));
+    }
+
+    #[test]
+    fn a_denial_needs_a_valid_code_and_message() {
+        let told = Denial::new(DenyStatus::Forbidden, "frozen", Some("Changes resume at noon.".into()), None);
+        let d = told.unwrap();
+        assert_eq!(
+            (d.status(), d.code(), d.message(), d.limit()),
+            (DenyStatus::Forbidden, "frozen", Some("Changes resume at noon."), None)
+        );
+        let d = Denial::new(DenyStatus::PaymentRequired, "new_account", None, Some(Limit::ProjectsPerAccount)).unwrap();
+        assert_eq!((d.status().code(), d.message(), d.limit()), (402, None, Some(Limit::ProjectsPerAccount)));
+        assert_eq!(DenyStatus::Forbidden.code(), 403);
+        assert_eq!(DenyStatus::TooManyRequests.code(), 429);
+        for code in ["", "Frozen", "a-b", "a b", "x\n"] {
+            assert_eq!(Denial::new(DenyStatus::Forbidden, code, None, None), None, "{code:?}");
+        }
+        let long = "a".repeat(49);
+        assert_eq!(Denial::new(DenyStatus::Forbidden, long.leak(), None, None), None);
+        for message in ["", " lead", "line\nbreak", "\u{1b}[2J", &"x".repeat(201)] {
+            let message = Some(Cow::Owned(message.to_owned()));
+            assert_eq!(Denial::new(DenyStatus::TooManyRequests, "frozen", message, None), None);
+        }
+    }
+
+    proptest::proptest! {
+        #[test]
+        fn the_default_never_denies(
+            admins in proptest::bool::ANY,
+            admin in proptest::bool::ANY,
+            maxes in proptest::array::uniform4(0u32..4),
+            limit in 0usize..4,
+            after in 0u32..6,
+        ) {
+            let limits = Limits {
+                create_projects: if admins { CreateProjects::Admins } else { CreateProjects::Everyone },
+                projects_per_account: maxes[0],
+                envs_per_project: maxes[1],
+                members_per_project: maxes[2],
+                machines_per_project: maxes[3],
+            };
+            let all = [Limit::ProjectsPerAccount, Limit::EnvsPerProject, Limit::MembersPerProject, Limit::MachinesPerProject];
+            let answer = check(&limits, &ask(all[limit % 4], admin, after));
+            proptest::prop_assert!(!matches!(answer, Err(Refusal::Denied(_))));
+        }
     }
 
     #[test]

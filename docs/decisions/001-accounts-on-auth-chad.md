@@ -1,25 +1,25 @@
-# 001 Accounts on auth-chad
+# 001 Accounts on authchad
 
-> **Summary:** why secretschad uses auth-chad's account API for passkeys, sessions, devices and recovery, and what stays in secretschad.\
-> **Key terms:** auth-chad, account API, hook, e2ee mode, recovery verifier, auth_path.\
+> **Summary:** why secretschad uses authchad's account API for passkeys, sessions, devices and recovery, and what stays in secretschad.\
+> **Key terms:** authchad, account API, hook, e2ee mode, recovery verifier, auth_path.\
 > **Related:** [Interfaces](../wiki/interfaces.md#hooks-into-auth-chad) · [Flows](../wiki/flows.md)
 
-**Date:** 2026-11-26. **State:** in force. Deployed on the test service with server `2a36178` and auth-chad `bf07bcd`.
+**Date:** 2026-11-26. **State:** in force. Deployed on the test service with server `2a36178` and authchad `bf07bcd`.
 
 ## Decided
 
-- **The account API is auth-chad's**, mounted at `/v1/auth` (the server's `auth_path`, configurable). secretschad's own
+- **The account API is authchad's**, mounted at `/v1/auth` (the server's `auth_path`, configurable). secretschad's own
   account routes are gone.
-- **auth-chad's formats.** IDs in the account API are base64url, and errors on every route are `{"error": code}`. The
+- **authchad's formats.** IDs in the account API are base64url, and errors on every route are `{"error": code}`. The
   web app and the CLI changed in one release (`v0.1.0-alpha.2`).
-- **auth-chad's end-to-end encryption mode** (`Auth::with_e2ee`): envelopes at signup, login, passkey add and remove,
+- **authchad's end-to-end encryption mode** (`Auth::with_e2ee`): envelopes at signup, login, passkey add and remove,
   and recovery, with a recovery verifier. Recovery for an unknown account returns a decoy, so identifiers do not leak. (Handles were the identifier
   until [004](004-email-identity.md) replaced them with email addresses.)
-- **Rules through hooks.** `Rules` implements auth-chad's `Hooks`: profile at signup, identifier rules, invite rules,
+- **Rules through hooks.** `Rules` implements authchad's `Hooks`: profile at signup, identifier rules, invite rules,
   device scopes and kinds, machine grants at approval, rotation marks at revocation and at undo.
 - **Admin invites from the host only.** The `invite_data` hook refuses an admin flag from the API; the server's
   `admin invite --admin` command makes admins.
-- **Rate limits.** auth-chad's shared limits count account calls (`auth_per_minute`, default 20). secretschad keeps its own
+- **Rate limits.** authchad's shared limits count account calls (`auth_per_minute`, default 20). secretschad keeps its own
   write limit for project routes (`writes_per_minute`, 600).
 - **Extra functions used:** the session list (end one, end all), recovery status with the hold, and recovery undo. The
   device approval page shows the requesting address.
@@ -43,7 +43,7 @@ grants and the choice of machines at a member's removal; discovery, the request 
 | Not now | What can change it |
 |---|---|
 | Connected apps (OAuth for other companies' apps) | Read access for AI apps; the routes exist, with no app registered and dynamic registration off |
-| Encrypted data sync (auth-chad spec 16) | The open questions at the end of that draft |
+| Encrypted data sync (authchad spec 16) | The open questions at the end of that draft |
 
 ## Consequences
 

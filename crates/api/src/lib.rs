@@ -105,7 +105,7 @@ fn auth_path() -> Cow<'static, str> {
 pub struct Discovery<'a> {
     pub issuer: Cow<'a, str>,
     pub api_base: Cow<'a, str>,
-    /// The path of the account API (auth-chad) below the issuer.
+    /// The path of the account API (authchad) below the issuer.
     #[serde(default = "auth_path")]
     pub auth_path: Cow<'a, str>,
     pub web_app: Cow<'a, str>,
@@ -121,11 +121,14 @@ pub struct Discovery<'a> {
 #[derive(Clone, PartialEq, Eq, Debug, Serialize, Deserialize)]
 pub struct ErrorBody<'a> {
     pub error: Cow<'a, str>,
+    /// Plain text for the person, from an operator's own rules.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub message: Option<Cow<'a, str>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub head: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub secret_id: Option<Id<Secret>>,
-    /// The limit of a `limit_reached` or `payment_required` refusal, for example `projects_per_account`.
+    /// The limit of a `limit_reached` refusal or of an operator's refusal, for example `projects_per_account`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub limit: Option<Cow<'a, str>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -516,6 +519,7 @@ mod tests {
     fn errors_have_one_shape() {
         let e = ErrorBody {
             error: "log_changed".into(),
+            message: None,
             head: None,
             secret_id: None,
             limit: None,

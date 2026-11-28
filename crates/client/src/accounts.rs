@@ -332,7 +332,7 @@ impl<H: Http, C: Clock, D: Draws + Clone> Api<H, C, D> {
         let me = Owner::of(identity)?;
         let found = self.delete_plan().await?;
         if !found.sole_owner.is_empty() {
-            return Err(Error::Status { status: 409, code: "sole_owner".into() });
+            return Err(Error::Status { status: 409, code: "sole_owner".into(), message: None });
         }
         let mut projects = Vec::with_capacity(found.projects.len());
         for project_id in found.projects {

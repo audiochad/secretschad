@@ -1,20 +1,20 @@
 # Interfaces
 
-> **Summary:** the traits where the parts of secretschad meet: the server's ports, the hooks into auth-chad, the client's transport, and the CLI's adapters.\
+> **Summary:** the traits where the parts of secretschad meet: the server's ports, the hooks into authchad, the client's transport, and the CLI's adapters.\
 > **Key terms:** port, Ports, Store, ProjectStore, Random, AuditBuffer, Entitlements, Limits, MailTransport, Rules, Hooks, Http, KeyDirectory, Gh, Aws, Opener, Monotonic.\
 > **Related:** [Map](map.md) · [Data](data.md) · [AGENTS.md](../../AGENTS.md)
 
 Every side effect in secretschad is a trait that the caller injects, used through generic parameters. On the server, the
 use cases in `App<P: Ports>` name six ports: a store, a clock, a random source, an audit buffer, the entitlements and a mail transport. The stores and the
-test fakes implement them. auth-chad's account API calls back into this application through its `Hooks` trait, which
-`Rules` implements. Clients reach the server through auth-chad's `Http` trait, so the same client code runs in the CLI
+test fakes implement them. authchad's account API calls back into this application through its `Hooks` trait, which
+`Rules` implements. Clients reach the server through authchad's `Http` trait, so the same client code runs in the CLI
 and in the browser.
 
 ```mermaid
 flowchart LR
     subgraph http [secrets-server-http]
         R[routes]
-        H[Rules: auth-chad Hooks]
+        H[Rules: authchad Hooks]
     end
     subgraph app [secrets-server-app]
         A["App, generic over Ports"]
@@ -38,7 +38,7 @@ flowchart LR
 | Trait | Methods | Implemented by |
 |---|---|---|
 | `Ports` | Names the six types: `Store`, `Clock`, `Random`, `Audit`, `Entitlements`, `Mail` | `secrets-server`'s wiring; `MemPorts` in tests |
-| `Store` | `Health` + `KeyStore` + `ProjectStore` + `ProfileStore` + `AuditStore` + auth-chad's `Reader` | Blanket: any type with all six |
+| `Store` | `Health` + `KeyStore` + `ProjectStore` + `ProfileStore` + `AuditStore` + authchad's `Reader` | Blanket: any type with all six |
 | `Health` | `ping` | Both stores, `MemStore` |
 | `KeyStore` | `keys` by fingerprint, `put_keys` | Both stores, `MemStore` |
 | `ProjectStore` | Log entries, wraps, records, `commit(Batch)`, `projects_for`, `rotation_required` | Both stores, `MemStore` |
@@ -109,47 +109,57 @@ The answer is `Ok(())` or a `Refusal`:
 |---|---|
 | `AdminsOnly` | `403 {"error":"projects_admins_only"}` |
 | `Limit { limit, max }` | `403 {"error":"limit_reached","limit":"…","max":N}`, with `"user_id"` when a new owner other than the caller is over `projects_per_account` |
-| `PaymentRequired { limit }` | `402 {"error":"payment_required","limit":"…"}`; `Limits` never answers it |
+| `Denied(Denial)` | The status of the `Denial` (`403`, `402` or `429`) and `{"error":"<code>","message":"…","limit":"…"}`; `message` and `limit` only when set. `Limits` never answers it |
 
 `limits` answers the `Limits` of one account; `GET /v1/me` shows them, so a client can hide what the account may not
 do. `check` has a default body that applies those limits; an implementation overrides it to answer
-`PaymentRequired`. The count and the change are one commit: the log head guards the counts of a project, and
-`Batch::projects_seen` guards the projects of each counted account ([spec §14.3](../spec.md#143-limits-and-abuse-controls)).
+`Refusal::Denied` for rules of its own. The count and the change are one commit: the log head guards the counts of a
+project, and `Batch::projects_seen` guards the projects of each counted account
+([spec §14.3](../spec.md#143-limits-and-abuse-controls)).
 
-`Limits`, built from the `[limits]` section of `server.toml`, is the default implementation. An operator who charges
-for the service writes another one in their own binary, which depends on these crates. Payment code stays out of this
-repository.
+A `Denial` holds a `DenyStatus` (`Forbidden`, `PaymentRequired` or `TooManyRequests`), a code, an optional message
+and an optional `Limit`. `Denial::new` answers `None` unless the code is 1 to 48 of `a`–`z`, `0`–`9` and `_`, and the
+message is plain text of 1 to 200 characters with no control character and no space at either end. The HTTP layer
+therefore sends only valid values. Clients show the message as plain text; without one, they say that the server
+refused the change, with the code.
+
+`Limits`, built from the `[limits]` section of `server.toml`, is the default implementation. An operator with other
+rules writes another one in their own binary, which depends on these crates.
 
 ```rust
+use std::borrow::Cow;
+
 use secrets_core::id::{Id, User};
-use secrets_server_app::{Ask, Entitlements, Limit, Limits, Refusal};
+use secrets_server_app::{Ask, Denial, DenyStatus, Entitlements, Limits, Refusal, check};
 
-/// Accounts on the free plan have one project; more need a payment.
-struct Plans;
+/// During a maintenance freeze, nobody creates a project; the other limits stay the defaults.
+struct Freeze {
+    on: bool,
+}
 
-impl Entitlements for Plans {
+impl Entitlements for Freeze {
     async fn limits(&self, _: &Id<User>, _: bool) -> Limits {
-        Limits { projects_per_account: 1, ..Limits::default() }
+        Limits::default()
     }
 
     async fn check(&self, ask: &Ask<'_>) -> Result<(), Refusal> {
-        let max = self.limits(ask.account, ask.admin).await.max(ask.limit);
-        if ask.limit == Limit::ProjectsPerAccount && max != 0 && ask.after > max {
-            return Err(Refusal::PaymentRequired { limit: ask.limit });
+        let message = Cow::Borrowed("New projects are possible again after the maintenance.");
+        match Denial::new(DenyStatus::Forbidden, "frozen", Some(message), None) {
+            Some(denial) if self.on && ask.creates => Err(Refusal::Denied(denial)),
+            _ => check(&self.limits(ask.account, ask.admin).await, ask),
         }
-        Ok(())
     }
 }
 ```
 
-## Hooks into auth-chad
+## Hooks into authchad
 
-`Rules<P>` in `crates/server-http/src/auth.rs` implements auth-chad's `Hooks`. auth-chad decides the account step;
+`Rules<P>` in `crates/server-http/src/auth.rs` implements authchad's `Hooks`. authchad decides the account step;
 `Rules` adds this application's checks and rows to the same transaction.
 
 | Hook | What secretschad does there |
 |---|---|
-| `commit_signup` | Reads the identity public keys from the signup's `app` field and stores the profile, with the address of the invite, with auth-chad's writes. An invite without an address creates nothing |
+| `commit_signup` | Reads the identity public keys from the signup's `app` field and stores the profile, with the address of the invite, with authchad's writes. An invite without an address creates nothing |
 | `valid_names` | No identifier (a signup takes the invite's address), an email address, or an old handle; and a display name |
 | `invite_data`, `may_invite` | `invite_data` refuses every invite of the account API: invites come from `POST /v1/invites` and the host. `may_invite` lets users with the admin flag list and cancel them |
 | `find_account` | A recovery names the account by its address in any case, or by its old handle while it has none |
@@ -160,7 +170,7 @@ impl Entitlements for Plans {
 | `commit_approve` | A user device: the sealed identity key. A machine: the signed `device_grant` entries and wraps. With the "new device" notice. One transaction |
 | `commit_revoke`, `commit_undo` | Deletes envelopes and marks the user's environments `rotation_required` |
 
-The full contract of each hook is on auth-chad's [interfaces page](https://github.com/audiochad/auth-chad/blob/main/docs/wiki/interfaces.md#hooks).
+The full contract of each hook is on authchad's [interfaces page](https://github.com/audiochad/auth-chad/blob/main/docs/wiki/interfaces.md#hooks).
 
 ## Other server traits
 
@@ -180,12 +190,12 @@ The full contract of each hook is on auth-chad's [interfaces page](https://githu
 
 ## Client traits
 
-`secrets-client` re-exports auth-chad's client traits, so one transport serves the account API and this application's
+`secrets-client` re-exports authchad's client traits, so one transport serves the account API and this application's
 routes.
 
 | Trait | You give | In the browser |
 |---|---|---|
-| `Http` | `send(request) -> response` | auth-chad's `browser::Fetch` |
+| `Http` | `send(request) -> response` | authchad's `browser::Fetch` |
 | `Clock`, `Draws` | Time and random bytes | The system |
 
 The CLI's `adapters.rs` implements them with `ureq` and the OS. Tests run the real router in memory through the same
@@ -210,4 +220,4 @@ private, so a command cannot send a change past it. With `--dry-run`, `Effects` 
 
 - The ports and the `Batch` type: `crates/server-app/src/ports.rs`.
 - The hooks: `crates/server-http/src/auth.rs`.
-- The client API: `crates/client/src/lib.rs`, and auth-chad's [client recipe](https://github.com/audiochad/auth-chad/blob/main/docs/recipes/client.md).
+- The client API: `crates/client/src/lib.rs`, and authchad's [client recipe](https://github.com/audiochad/auth-chad/blob/main/docs/recipes/client.md).

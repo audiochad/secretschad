@@ -30,7 +30,7 @@ flowchart LR
 | Audit of reads | Read events wait in a memory buffer and are stored once per second |
 | Capacity | A small VM (1 vCPU, 1 GB RAM) serves hundreds of users; a bulk read answers in milliseconds |
 
-PostgreSQL can be made highly available on its own, but the server does not coordinate several processes. auth-chad's
+PostgreSQL can be made highly available on its own, but the server does not coordinate several processes. authchad's
 account limits are already counted in the database.
 
 ## Origins and discovery
@@ -238,7 +238,7 @@ that is the operator's responsibility. The [branding recipe](../recipes/branding
 | PostgreSQL 15 or later | `postgres://…` (no password in the URL) | The operator's: `pg_dump` or WAL archiving |
 
 - Migrations are embedded and run at startup in a transaction.
-- auth-chad's account tables are in the same database, so a signup or a device approval is one transaction.
+- authchad's account tables are in the same database, so a signup or a device approval is one transaction.
 - A backup holds no plaintext secret and no usable credential. It shows the metadata listed in
   [what the server sees](concepts.md#what-the-server-sees).
 - For PostgreSQL, prefer authentication without a password (a Unix socket with `peer`). Otherwise put the password in
@@ -261,7 +261,7 @@ A change over a `[limits]` maximum gets `403 limit_reached` with the `limit` and
 non-admin under `create_projects = "admins"` gets `403 projects_admins_only`. The server counts and commits in one
 transaction, so two concurrent changes cannot both pass a maximum. A lower maximum never blocks a change that does not
 make a count grow, so lowering one is safe. The CLI and the web app explain both refusals; a CLI dry run does not know
-the limits. To charge for the service, an operator builds a binary with its own `Entitlements`
+the limits. For other rules, an operator builds a binary with its own `Entitlements`
 ([interfaces](interfaces.md#entitlements)).
 
 ## Logging and metrics

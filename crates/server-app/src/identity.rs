@@ -144,7 +144,7 @@ pub(crate) fn signup_address(identifier: Option<&str>, data: Option<&str>) -> Op
     (Some(address.key.as_str()) == identifier).then_some(address)
 }
 
-/// The counter rows of `key` in the last day are rows of auth-chad's limits table with a hash of their own and a day of
+/// The counter rows of `key` in the last day are rows of authchad's limits table with a hash of their own and a day of
 /// expiry.
 fn day_hash(key: &str) -> [u8; 32] {
     sha256(format!("day.{key}").as_bytes())
@@ -380,15 +380,15 @@ impl<P: Ports> App<P> {
         purpose: &[u8],
         token: &str,
     ) -> Result<T, AppError> {
-        let refused = AppError::Auth(Code::Ceremony);
-        let (body, tag) = token.split_once('.').ok_or(refused)?;
-        let json = unb64(body).map_err(|_| refused)?;
-        let tag: [u8; 32] = unb64_array(tag).map_err(|_| refused)?;
+        const REFUSED: AppError = AppError::Auth(Code::Ceremony);
+        let (body, tag) = token.split_once('.').ok_or(REFUSED)?;
+        let json = unb64(body).map_err(|_| REFUSED)?;
+        let tag: [u8; 32] = unb64_array(tag).map_err(|_| REFUSED)?;
         let expected = self.keys.ceremony_mac(&[CODE_LABEL, purpose, &json]).map_err(|_| AppError::Backend)?;
         if !auth_chad_core::crypto::equal(&expected, &tag) {
-            return Err(refused);
+            return Err(REFUSED);
         }
-        serde_json::from_slice(&json).map_err(|_| refused)
+        serde_json::from_slice(&json).map_err(|_| REFUSED)
     }
 
     fn code_state(&self, token: &str) -> Result<CodeState, AppError> {

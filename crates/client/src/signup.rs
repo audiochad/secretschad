@@ -1,5 +1,7 @@
 //! Open signup, before there is a session: the server mails a code to an address, and the code gives an invite for it.
 
+use std::borrow::Cow;
+
 use secrets_api::{
     EmailFinishRequest, EmailStartRequest, EmailStartResponse, ErrorBody, SignupInfo, SignupInviteResponse,
 };
@@ -13,8 +15,9 @@ fn answer<T: DeserializeOwned>(res: &Response) -> Result<T, Error> {
     if res.status < 300 {
         return serde_json::from_slice(&res.body).map_err(|_| Error::Response);
     }
-    let code = serde_json::from_slice::<ErrorBody>(&res.body).map_or_default(|b| b.error.into_owned());
-    Err(Error::Status { status: res.status, code })
+    let (code, message) = serde_json::from_slice::<ErrorBody>(&res.body)
+        .map_or_default(|b| (b.error.into_owned(), b.message.map(Cow::into_owned)));
+    Err(Error::status(res.status, code, message))
 }
 
 async fn call<H: Http, T: DeserializeOwned>(
