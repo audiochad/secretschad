@@ -59,6 +59,10 @@ pub struct SignupConfig {
     pub per_ip_per_hour: u32,
     #[serde(default = "default_signups_per_hour")]
     pub per_hour: u32,
+    #[serde(default = "default_per_domain_per_hour")]
+    pub per_domain_per_hour: u32,
+    #[serde(default = "default_lookups_per_day")]
+    pub lookups_per_day: u32,
     #[serde(default)]
     pub blocked_domains: Vec<String>,
     #[serde(default)]
@@ -71,6 +75,8 @@ impl Default for SignupConfig {
             mode: SignupModeConfig::Invite,
             per_ip_per_hour: default_per_ip_per_hour(),
             per_hour: default_signups_per_hour(),
+            per_domain_per_hour: default_per_domain_per_hour(),
+            lookups_per_day: default_lookups_per_day(),
             blocked_domains: Vec::new(),
             allowed_domains: Vec::new(),
         }
@@ -93,6 +99,14 @@ const fn default_signups_per_hour() -> u32 {
     100
 }
 
+const fn default_per_domain_per_hour() -> u32 {
+    20
+}
+
+const fn default_lookups_per_day() -> u32 {
+    50
+}
+
 impl SignupConfig {
     pub fn settings(&self) -> SignupSettings {
         SignupSettings {
@@ -102,6 +116,8 @@ impl SignupConfig {
             },
             per_ip_per_hour: self.per_ip_per_hour,
             per_hour: self.per_hour,
+            per_domain_per_hour: self.per_domain_per_hour,
+            lookups_per_day: self.lookups_per_day,
             blocked_domains: self.blocked_domains.clone(),
             allowed_domains: self.allowed_domains.clone(),
         }
@@ -112,7 +128,8 @@ impl SignupConfig {
             return Err(ConfigError::SignupMail);
         }
         let limit_ok = |n: u32| (1..=secrets_server_app::MAX_PER_HOUR).contains(&n);
-        if !limit_ok(self.per_ip_per_hour) || !limit_ok(self.per_hour) {
+        let limits = [self.per_ip_per_hour, self.per_hour, self.per_domain_per_hour, self.lookups_per_day];
+        if !limits.into_iter().all(limit_ok) {
             return Err(ConfigError::SignupLimits);
         }
         let list_ok = |list: &[String]| {
@@ -435,7 +452,7 @@ pub enum ConfigError {
     BrandColor,
     #[error("[signup] mode = \"open\" needs [mail]: the server mails a code to each new address")]
     SignupMail,
-    #[error("signup.per_ip_per_hour and signup.per_hour must be 1 to 10000")]
+    #[error("signup.per_ip_per_hour, per_hour, per_domain_per_hour and lookups_per_day must be 1 to 10000")]
     SignupLimits,
     #[error(
         "signup.blocked_domains and signup.allowed_domains must hold lower-case domains such as example.com, each once, at most 1000, and no domain in both"

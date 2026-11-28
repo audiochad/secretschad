@@ -1,3 +1,4 @@
+mod abuse;
 mod accounts;
 mod admin;
 mod app;
@@ -14,6 +15,7 @@ pub mod policy;
 pub mod ports;
 mod signup;
 
+pub use abuse::{address_bucket, ip_bucket};
 pub use accounts::{NewIdentity, ProjectRekey, UserRecord, valid_handle, valid_names};
 pub use admin::{
     AccessOptions, AccessPlan, Activity, AdminError, MachinePlan, MachineProject, MailStatus, UserSummary,
@@ -28,8 +30,8 @@ pub use entitlements::{
 };
 pub use error::AppError;
 pub use identity::{
-    CODE_MINUTES, CODES_PER_DAY, EmailChange, LOOKUPS_PER_MINUTE, NewInvite, WRONG_CODES_PER_DAY, is_open_invite,
-    makes_admin,
+    ADDRESS_CODES_PER_DAY, CODE_MINUTES, CODES_PER_DAY, EmailChange, LOOKUPS_PER_MINUTE, NewInvite,
+    WRONG_CODES_PER_DAY, is_open_invite, makes_admin,
 };
 pub use mail::{Brand, Colors, Mail, MailSettings, MemoryMail, Message, Notice, Notices};
 pub use ports::{

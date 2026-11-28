@@ -114,6 +114,17 @@ pub async fn create_project<P: Ports>(
     Ok((StatusCode::CREATED, head(h)).into_response())
 }
 
+pub async fn delete_project<P: Ports>(
+    State(s): St<P>,
+    Authed(caller): Authed,
+    Path(p): Path<String>,
+    Body(req): Body<secrets_api::DeleteProjectRequest>,
+) -> Result<StatusCode> {
+    let project: Id<Project> = id(&s, &p)?;
+    s.delete_project(&caller, &project, &req.confirm).await.map_err(|e| s.fail(e))?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
 pub async fn log<P: Ports>(
     State(s): St<P>,
     Authed(caller): Authed,

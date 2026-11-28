@@ -603,6 +603,7 @@ struct OwnedBatch {
     flags: Vec<([u8; 16], [u8; 16])>,
     seen: Vec<([u8; 16], usize)>,
     deleted: Option<[u8; 16]>,
+    project_gone: Option<([u8; 16], u64)>,
 }
 
 impl OwnedBatch {
@@ -618,6 +619,7 @@ impl OwnedBatch {
             flags: batch.rotation_flags.iter().map(|(p, e)| (blob(p), blob(e))).collect(),
             seen: batch.projects_seen.iter().map(|(u, n)| (blob(u), *n)).collect(),
             deleted: batch.delete_profile.map(blob),
+            project_gone: batch.delete_project.map(|(p, head)| (blob(p), head)),
         })
     }
 
@@ -670,6 +672,20 @@ impl OwnedBatch {
         }
         for (project, env) in &self.flags {
             run("INSERT OR IGNORE INTO rotation_required (project, env) VALUES (?1, ?2)", &[project, env])?;
+        }
+        if let Some((project, expected)) = &self.project_gone {
+            let head: Option<i64> = tx
+                .query_row("SELECT head FROM projects WHERE id = ?1", [project], |r| r.get(0))
+                .optional()
+                .map_err(backend)?;
+            if head.and_then(|h| u64::try_from(h).ok()) != Some(*expected) {
+                return Err(StoreError::Conflict(Conflict::Head));
+            }
+            for table in ["records", "secrets", "wraps", "project_access", "rotation_required", "log_entries", "audit"]
+            {
+                run(&format!("DELETE FROM {table} WHERE project = ?1"), &[project])?;
+            }
+            run("DELETE FROM projects WHERE id = ?1", &[project])?;
         }
         if let Some(user) = &self.deleted {
             let visible = "SELECT COUNT(*) FROM project_access WHERE kind = ?1 AND principal = ?2";

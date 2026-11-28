@@ -264,6 +264,19 @@ impl ProjectStore for MemStore {
             next.envelopes.remove(device);
         }
         next.flags.extend(batch.rotation_flags.iter().copied());
+        if let Some((project, expected)) = batch.delete_project {
+            let head = next.logs.get(project).map(|l| l.len() as u64);
+            if head != Some(expected) {
+                return Err(StoreError::Conflict(Conflict::Head));
+            }
+            next.logs.remove(project);
+            next.wraps.retain(|(p, _)| p != project);
+            next.records.retain(|(p, _, _), _| p != project);
+            next.names.retain(|(p, _, _), _| p != project);
+            next.access.retain(|(p, _)| p != project);
+            next.flags.retain(|(p, _)| p != project);
+            next.audit.retain(|(_, e)| e.project.as_ref() != Some(project));
+        }
         if let Some(user) = batch.delete_profile {
             if next.access.iter().any(|(_, p)| *p == Principal::User(*user)) {
                 return Err(StoreError::Conflict(Conflict::Projects));

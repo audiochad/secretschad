@@ -119,7 +119,7 @@ pub fn dry_run(command: &Command) -> DryRun {
         Command::Whoami
         | Command::DefaultHost { host: None }
         | Command::Activity { .. }
-        | Command::Project(ProjectCommand::Ls)
+        | Command::Project(ProjectCommand::Ls | ProjectCommand::Delete { .. })
         | Command::Env(EnvCommand::Ls)
         | Command::Ls
         | Command::Get { .. }

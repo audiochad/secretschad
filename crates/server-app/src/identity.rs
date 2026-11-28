@@ -14,6 +14,7 @@ use secrets_core::keys::PublicKeys;
 use secrets_core::ports::UnixTime;
 use serde::{Deserialize, Serialize};
 
+use crate::abuse::{address_bucket, ip_bucket};
 use crate::accounts::UserRecord;
 use crate::admin::AdminError;
 use crate::app::App;
@@ -27,9 +28,12 @@ use crate::ports::{AuthStore, Batch, Conflict, MailTransport, Ports, ProfileStor
 pub const CODE_MINUTES: u64 = 10;
 /// Codes that one account, or one address, gets in a minute.
 const CODES_PER_MINUTE: u32 = 2;
-/// Codes that one account, or one address, gets in a day.
+/// Codes that one account, or one address from one client address bucket, gets in a day.
 pub const CODES_PER_DAY: usize = 10;
-/// Wrong codes for one address in a day, after which it gets no code for a day.
+/// Codes that one address gets in a day from all client addresses together: the hard cap.
+pub const ADDRESS_CODES_PER_DAY: usize = 30;
+/// Wrong codes for one address from one client address bucket in a day, after which that bucket gets no code for it for
+/// a day.
 pub const WRONG_CODES_PER_DAY: usize = 5;
 const DAY: u64 = 24 * 60 * 60;
 /// Lookups by address that one account makes in a minute.
@@ -105,6 +109,17 @@ pub(crate) fn day_mark(key: &str, now: AuthTime, draws: &mut impl Draws) -> Writ
 /// One counted event for `key`, for `seconds`.
 pub(crate) fn mark(key: &str, now: AuthTime, seconds: u64, draws: &mut impl Draws) -> Write {
     Write::insert(Limit { hash: day_hash(key), id: draws.bytes("day"), expires: now.plus(seconds) })
+}
+
+/// The daily counts of a code to `address`, from client address `bucket`.
+pub(crate) fn address_marks(address: &Address, bucket: &str, now: AuthTime, draws: &mut impl Draws) -> [Write; 2] {
+    let a = address_bucket(&address.key);
+    [day_mark(&format!("codes_to.{a}.{bucket}"), now, draws), day_mark(&format!("codes_to.{a}"), now, draws)]
+}
+
+/// One wrong code for `address` from client address `bucket`.
+pub(crate) fn wrong_mark(address: &Address, bucket: &str, now: AuthTime, draws: &mut impl Draws) -> Write {
+    day_mark(&format!("wrong.{}.{bucket}", address_bucket(&address.key)), now, draws)
 }
 
 pub(crate) fn used_mark(challenge: &[u8; 32], expires: u64) -> Used {
@@ -244,9 +259,16 @@ impl<P: Ports> App<P> {
         let mut dice = self.dice();
         let key = format!("lookup.{}", b64(user.as_bytes()));
         let store = AuthStore(self.store.clone());
-        if !shared::allow(&store, &mut dice, &key, self.ctx(None).now, LOOKUPS_PER_MINUTE).await? {
+        let now = self.ctx(None).now;
+        if !shared::allow(&store, &mut dice, &key, now, LOOKUPS_PER_MINUTE).await? {
             return Err(AppError::Auth(Code::RateLimited));
         }
+        let per_day = usize::try_from(self.settings.signup.lookups_per_day).unwrap_or(usize::MAX);
+        let day = format!("lookups.{}", b64(user.as_bytes()));
+        if self.counted(&day, now, per_day).await? >= per_day {
+            return Err(AppError::Auth(Code::RateLimited));
+        }
+        self.store.commit(Batch::auth(vec![day_mark(&day, now, &mut dice)])).await?;
         let key = email::key(text).ok_or(AppError::NotFound)?;
         let account = self.by_key(&key).await?.map(|s| s.row).filter(|a| !a.disabled).ok_or(AppError::NotFound)?;
         let record = self.record(account).await?;
@@ -266,23 +288,27 @@ impl<P: Ports> App<P> {
         let mut dice = self.dice();
         let mine = format!("codes.{}", b64(user.as_bytes()));
         self.codes_allowed(&mut dice, &format!("email_code.{}", b64(user.as_bytes())), &mine, ctx.now).await?;
-        self.address_allowed(&mut dice, &address, ctx.now).await?;
-        let theirs = format!("codes_to.{}", address.key);
-        if self.by_key(&address.key).await?.is_some() {
-            return Err(AppError::Conflict(Conflict::Duplicate));
-        }
+        let bucket = ip_bucket(ip.as_deref());
+        self.address_allowed(&mut dice, &address, &bucket, ctx.now).await?;
         let challenge: [u8; 32] = dice.bytes("email_code");
         let expires = ctx.now.plus(CODE_MINUTES * 60).0;
         let state = CodeState { user, address: address.display.clone(), challenge, expires };
         let token = self.seal_state(b"state", &state)?;
-        let code = code_of(&self.keys, &challenge)?;
-        let mail = Mail::Code { code, address: address.display.clone(), minutes: CODE_MINUTES };
-        let writes = vec![
+        let mail = if self.by_key(&address.key).await?.is_some() {
+            Mail::AddressTaken { address: address.display.clone() }
+        } else {
+            Mail::Code {
+                code: code_of(&self.keys, &challenge)?,
+                address: address.display.clone(),
+                minutes: CODE_MINUTES,
+            }
+        };
+        let mut writes = vec![
             mail::queue(&ctx, &mut dice, &address.display, mail),
             Write::insert(ctx.event(&mut dice, Some(user_id(&user)), "email_code")),
             day_mark(&mine, ctx.now, &mut dice),
-            day_mark(&theirs, ctx.now, &mut dice),
         ];
+        writes.extend(address_marks(&address, &bucket, ctx.now, &mut dice));
         self.store.commit(Batch::auth(writes)).await?;
         Ok(token)
     }
@@ -305,18 +331,23 @@ impl<P: Ports> App<P> {
         Ok(())
     }
 
-    /// The limits of the codes that one address gets, for an address change and a signup together.
+    /// The limits of the codes that one address gets, for an address change and a signup together. Wrong codes and the
+    /// daily count are per address and client address bucket, so one client cannot block an address for everyone; the
+    /// address has a higher daily cap over all buckets. A `+tag` counts as the address.
     pub(crate) async fn address_allowed(
         &self,
         dice: &mut impl Draws,
         address: &Address,
+        bucket: &str,
         now: AuthTime,
     ) -> Result<(), AppError> {
-        if self.counted(&format!("wrong.{}", address.key), now, WRONG_CODES_PER_DAY).await? >= WRONG_CODES_PER_DAY {
+        let a = address_bucket(&address.key);
+        let wrong = self.counted(&format!("wrong.{a}.{bucket}"), now, WRONG_CODES_PER_DAY).await?;
+        let all = self.counted(&format!("codes_to.{a}"), now, ADDRESS_CODES_PER_DAY).await?;
+        if wrong >= WRONG_CODES_PER_DAY || all >= ADDRESS_CODES_PER_DAY {
             return Err(AppError::TooManyCodes);
         }
-        let minute = format!("email_code_to.{}", address.key);
-        self.codes_allowed(dice, &minute, &format!("codes_to.{}", address.key), now).await
+        self.codes_allowed(dice, &format!("email_code_to.{a}"), &format!("codes_to.{a}.{bucket}"), now).await
     }
 
     /// The counter rows of `key` that have not expired, up to `max`.
@@ -381,16 +412,14 @@ impl<P: Ports> App<P> {
         }
         let spent = Write::insert(mark);
         let address = email::parse(&state.address).ok_or(AppError::Auth(Code::InvalidRequest))?;
-        if !same(code.trim(), &code_of(&self.keys, &state.challenge)?) {
-            let wrong = day_mark(&format!("wrong.{}", address.key), self.ctx(None).now, &mut self.dice());
+        let stored = self.store.get::<Account>(&[user_id(&user).store()]).await?.ok_or(AppError::NotFound)?;
+        let ip = caller.address();
+        let right = same(code.trim(), &code_of(&self.keys, &state.challenge)?);
+        if !right || taken_by_other(self.by_key(&address.key).await?.as_ref(), stored.row.id) {
+            let wrong = wrong_mark(&address, &ip_bucket(ip.as_deref()), self.ctx(None).now, &mut self.dice());
             self.store.commit(Batch::auth(vec![spent, wrong])).await?;
             return Err(AppError::WrongCode);
         }
-        let stored = self.store.get::<Account>(&[user_id(&user).store()]).await?.ok_or(AppError::NotFound)?;
-        if taken_by_other(self.by_key(&address.key).await?.as_ref(), stored.row.id) {
-            return Err(AppError::Conflict(Conflict::Duplicate));
-        }
-        let ip = caller.address();
         let ctx = self.ctx_of(caller, ip.as_deref());
         let mut dice = self.dice();
         let row = Account { identifier: Some(address.key.clone()), ..stored.row.clone() };

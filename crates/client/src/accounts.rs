@@ -345,6 +345,17 @@ impl<H: Http, C: Clock, D: Draws + Clone> Api<H, C, D> {
         self.submit(Call::post("/v1/me/delete"), &body).await
     }
 
+    /// Deletes a project. Owners only; the server needs a passkey used in the last 15 minutes ([`Error::StepUp`]
+    /// otherwise) and `confirm`, the project's name.
+    pub async fn delete_project(
+        &mut self,
+        project: &Id<secrets_core::id::Project>,
+        confirm: &str,
+    ) -> Result<(), Error> {
+        let body = secrets_api::DeleteProjectRequest { confirm: confirm.trim().into() };
+        self.submit(Call::delete(&format!("/v1/projects/{project}")), &body).await
+    }
+
     /// The account's data, without keys and secret values: profile, devices, passkeys, the projects with their names
     /// and roles from the verified logs, and the account's own events.
     pub async fn account_export(&mut self, identity: &Identity, pins: &mut Pins) -> Result<AccountExport, Error> {
@@ -369,6 +380,7 @@ impl<H: Http, C: Clock, D: Draws + Clone> Api<H, C, D> {
                 _ => break,
             }
         }
+        events.truncate(EXPORT_EVENTS);
         Ok(AccountExport {
             format: EXPORT_FORMAT,
             note: EXPORT_NOTE,

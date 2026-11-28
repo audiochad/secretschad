@@ -151,3 +151,81 @@ fn an_account_in_no_project_is_deleted_at_once() {
     assert_eq!(w.account(&w.bob), None);
     assert_eq!(block_on(w.m.app.delete_account(&me, "bob@example.com", &[])), Err(AppError::NotFound));
 }
+
+fn project_name(w: &World) -> String {
+    replay(&w.entries(), [w.alice.public(), w.bob.public()].as_slice()).unwrap().name().to_owned()
+}
+
+#[test]
+fn only_an_owner_deletes_a_project_with_a_fresh_passkey_and_its_name() {
+    let w = world();
+    w.add_bob(Role::Writer);
+    let name = project_name(&w);
+    let bob = caller(w.bob.principal());
+    assert_eq!(block_on(w.m.app.delete_project(&bob, &PROJECT, &name)), Err(AppError::Forbidden), "a writer");
+    let stale = caller_at(w.alice.principal(), Some(secrets_store_tests::fixtures::NOW - 901));
+    assert_eq!(block_on(w.m.app.delete_project(&stale, &PROJECT, &name)), Err(AppError::Auth(Code::StepUp)));
+    let me = caller(w.alice.principal());
+    assert_eq!(block_on(w.m.app.delete_project(&me, &PROJECT, "another name")), Err(AppError::Unconfirmed));
+    let outsider = Person::new(9);
+    block_on(seed_user(&w.m.store, &outsider, "carol", false));
+    let refused = block_on(w.m.app.delete_project(&caller(outsider.principal()), &PROJECT, &name));
+    assert_eq!(refused, Err(AppError::NotFound), "a non-member does not see it");
+    assert_eq!(w.entries().len(), 4);
+}
+
+#[test]
+fn a_deleted_project_is_gone_for_members_and_machines() {
+    let w = world();
+    w.add_bob(Role::Writer);
+    let dev = device_keys();
+    block_on(w.m.store.put_keys(&dev.public())).unwrap();
+    let machine = secrets_server_app::Principal::Device(DEVICE);
+    let grant = EntryBody::DeviceGrant {
+        device_id: DEVICE,
+        device_fpr: dev.public().fingerprint(),
+        env_id: ENV,
+        access: secrets_core::log::Access::Read,
+    };
+    w.append(&w.alice, grant, &[wrap(&PROJECT, &ENV, 1, machine, &dev.public())]);
+    assert_eq!(block_on(w.m.store.projects_for(&machine)).unwrap(), vec![PROJECT]);
+    let name = project_name(&w);
+    block_on(w.m.app.delete_project(&caller(w.alice.principal()), &PROJECT, &format!(" {name} "))).unwrap();
+    for who in [w.alice.principal(), w.bob.principal(), machine] {
+        assert_eq!(block_on(w.m.store.projects_for(&who)).unwrap(), Vec::<Id<Project>>::new());
+        assert_eq!(block_on(w.m.app.log(&who, &PROJECT, 0)).err(), Some(AppError::NotFound));
+    }
+    assert_eq!(block_on(w.m.store.wraps(&PROJECT, &machine, None)).unwrap(), vec![], "the grant's wraps go");
+    let id = UserId(*w.alice.id.as_bytes());
+    let events = block_on(w.m.store.find_by::<Event>("user", Some(id).store())).unwrap();
+    let deleted = events.iter().find(|e| e.row.action == "project_delete").unwrap();
+    assert_eq!(deleted.row.target.as_deref(), Some(PROJECT.encode().as_str()), "the event names the ID only");
+    assert_eq!(deleted.row.ip, None);
+}
+
+#[test]
+fn an_account_is_deleted_after_its_sole_owner_projects() {
+    let w = world();
+    w.add_bob(Role::Writer);
+    let me = caller(w.alice.principal());
+    assert_eq!(
+        block_on(w.m.app.delete_account(&me, "alice@example.com", &w.leave(&w.alice))),
+        Err(AppError::SoleOwner)
+    );
+    block_on(w.m.app.delete_project(&me, &PROJECT, &project_name(&w))).unwrap();
+    assert_eq!(block_on(w.m.app.delete_plan(&me)).unwrap(), DeletePlan::default());
+    block_on(w.m.app.delete_account(&me, "alice@example.com", &[])).unwrap();
+    assert_eq!(w.account(&w.alice), None);
+}
+
+#[test]
+fn the_last_enabled_admin_keeps_the_account() {
+    let w = world();
+    let admin = Person::new(5);
+    block_on(seed_user(&w.m.store, &admin, "root", true));
+    let me = caller(admin.principal());
+    assert_eq!(block_on(w.m.app.delete_account(&me, "root@example.com", &[])), Err(AppError::LastAdmin));
+    let other = Person::new(6);
+    block_on(seed_user(&w.m.store, &other, "second", true));
+    block_on(w.m.app.delete_account(&me, "root@example.com", &[])).unwrap();
+}

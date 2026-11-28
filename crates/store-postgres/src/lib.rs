@@ -567,6 +567,23 @@ impl ProjectStore for PostgresStore {
             let (project, env) = (project.as_bytes().as_slice(), env.as_bytes().as_slice());
             tx.execute(sql, &[&project, &env]).await.map_err(backend)?;
         }
+        if let Some((project, expected)) = batch.delete_project {
+            let project = project.as_bytes().as_slice();
+            let row = tx
+                .query_opt("SELECT head FROM projects WHERE id = $1 FOR UPDATE", &[&project])
+                .await
+                .map_err(backend)?;
+            let head = row.map(|r| r.try_get::<_, i64>(0)).transpose().map_err(backend)?;
+            if head.and_then(|h| u64::try_from(h).ok()) != Some(expected) {
+                return Err(StoreError::Conflict(Conflict::Head));
+            }
+            for table in ["records", "secrets", "wraps", "project_access", "rotation_required", "log_entries", "audit"]
+            {
+                let sql = format!("DELETE FROM {table} WHERE project = $1");
+                tx.execute(sql.as_str(), &[&project]).await.map_err(backend)?;
+            }
+            tx.execute("DELETE FROM projects WHERE id = $1", &[&project]).await.map_err(backend)?;
+        }
         if let Some(user) = batch.delete_profile {
             let user = user.as_bytes().as_slice();
             let visible = "SELECT COUNT(*) FROM project_access WHERE kind = $1 AND principal = $2";

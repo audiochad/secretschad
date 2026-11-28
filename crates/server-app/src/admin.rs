@@ -282,7 +282,7 @@ impl<P: Ports> App<P> {
     }
 
     /// A stored enabled admin other than `user`, if there is one.
-    async fn other_admin(&self, user: UserId) -> Result<Option<Stored<Account>>, AppError> {
+    pub(crate) async fn other_admin(&self, user: UserId) -> Result<Option<Stored<Account>>, AppError> {
         for stored in self.all_accounts().await? {
             if stored.row.disabled || stored.row.id == user {
                 continue;

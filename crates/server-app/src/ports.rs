@@ -207,6 +207,9 @@ pub struct Batch<'a> {
     pub projects_seen: &'a [(Id<User>, usize)],
     /// A deleted account: its profile and its address go.
     pub delete_profile: Option<&'a Id<User>>,
+    /// A deleted project, with the log head that its deletion saw: its log, wraps, records, access rows, rotation marks
+    /// and audit rows go. Another head is `Conflict::Head`.
+    pub delete_project: Option<(&'a Id<Project>, u64)>,
 }
 
 impl Batch<'_> {

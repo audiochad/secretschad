@@ -152,6 +152,10 @@ pub enum Mail {
     AccountExists {
         address: String,
     },
+    /// An account asked to use an address that another account has: the mail says so, and has no code.
+    AddressTaken {
+        address: String,
+    },
     Device {
         name: String,
         machine: bool,
@@ -173,6 +177,7 @@ impl Mail {
             Self::Code { .. } => "secrets.code",
             Self::SignupCode { .. } => "secrets.signup_code",
             Self::AccountExists { .. } => "secrets.account_exists",
+            Self::AddressTaken { .. } => "secrets.address_taken",
             Self::Device { .. } => "secrets.device",
             Self::Recovery => "secrets.recovery",
             Self::Disabled => "secrets.disabled",
@@ -237,6 +242,7 @@ fn content(mail: &Mail) -> &'static str {
         Mail::Code { .. } => include_str!("../mail/code.txt"),
         Mail::SignupCode { .. } => include_str!("../mail/signup.txt"),
         Mail::AccountExists { .. } => include_str!("../mail/exists.txt"),
+        Mail::AddressTaken { .. } => include_str!("../mail/taken.txt"),
         Mail::Device { .. } => include_str!("../mail/device.txt"),
         Mail::Recovery => include_str!("../mail/recovery.txt"),
         Mail::Disabled => include_str!("../mail/disabled.txt"),
@@ -339,7 +345,7 @@ fn values(mail: &Mail, host: &str) -> Vec<(&'static str, String)> {
         Mail::Member { by, project, role } => {
             vec![("by", by.clone()), ("project", project.clone()), ("role", role.clone())]
         }
-        Mail::AccountExists { address } => vec![("address", address.clone())],
+        Mail::AccountExists { address } | Mail::AddressTaken { address } => vec![("address", address.clone())],
         Mail::Recovery | Mail::Disabled | Mail::Test => Vec::new(),
     }
 }
@@ -452,6 +458,7 @@ mod tests {
             Mail::Recovery,
             Mail::SignupCode { code: "654321".into(), address: "alice@example.com".into(), minutes: 10 },
             Mail::AccountExists { address: "alice@example.com".into() },
+            Mail::AddressTaken { address: "alice@example.com".into() },
             Mail::Disabled,
             Mail::Member { by: "Bob".into(), project: "api & <web>".into(), role: "writer".into() },
             Mail::Test,
@@ -487,7 +494,7 @@ mod tests {
 
     #[test]
     fn values_are_escaped_in_html_only() {
-        let member = render(&SENDER, "a@example.com", UnixTime(0), &all()[7]);
+        let member = render(&SENDER, "a@example.com", UnixTime(0), &all()[8]);
         assert!(member.html.contains("api &amp; &lt;web&gt;") && !member.html.contains("<web>"));
         assert!(
             member.text.contains("\"api & <web>\"")
@@ -509,6 +516,8 @@ mod tests {
         let exists = render(&SENDER, "a@example.com", UnixTime(0), &all()[5]);
         assert!(!exists.text.contains("Code:") && exists.text.contains("already has an account"));
         assert!(exists.text.contains("open https://secrets.example.com and use your passkey"));
+        let taken = render(&SENDER, "a@example.com", UnixTime(0), &all()[6]);
+        assert!(!taken.text.contains("Code:") && taken.text.contains("already belongs to your account"));
     }
 
     #[test]

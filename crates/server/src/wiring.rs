@@ -754,6 +754,7 @@ mod mail_tests {
             server_version: "0.0.0",
             mail: Some(MailSettings { notices: secrets_server_app::Notices::ALL }),
             brand: secrets_server_app::Brand::SECRETSCHAD,
+            signup: secrets_server_app::SignupSettings::default(),
         };
         let (random, audit, limits) = (SeqRandom::default(), MemoryAuditBuffer::default(), Limits::default());
         let app =

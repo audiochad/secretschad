@@ -1684,7 +1684,10 @@ fn a_denied_device_gets_nothing() {
 }
 
 fn open_world() -> World {
-    world_on(secrets_store_tests::fixtures::open_app(secrets_server_app::SignupSettings::default()), false, 10_000)
+    let w =
+        world_on(secrets_store_tests::fixtures::open_app(secrets_server_app::SignupSettings::default()), false, 10_000);
+    *w.wire.ip.borrow_mut() = Some("192.0.2.1");
+    w
 }
 
 fn mails(w: &World) -> Vec<(String, secrets_server_app::Mail)> {
@@ -1756,6 +1759,7 @@ fn signup_is_closed_by_default_and_limited_per_client_address() {
     use secrets_client::signup::{signup_code as start, signup_info};
     run(async {
         let w = world();
+        *w.wire.ip.borrow_mut() = Some("192.0.2.1");
         assert!(!signup_info(&w.wire, ISSUER).await.unwrap().open);
         let closed = start(&w.wire, ISSUER, "jane@example.com").await;
         assert!(matches!(&closed, Err(Error::Status { code, .. }) if code == "signup_closed"), "{closed:?}");
@@ -1769,6 +1773,14 @@ fn signup_is_closed_by_default_and_limited_per_client_address() {
         assert_eq!(over, Err(Error::Status { status: 429, code: "rate_limited".into() }));
         *w.wire.ip.borrow_mut() = Some("192.0.2.8");
         start(&w.wire, ISSUER, "p9@example.com").await.unwrap();
+        *w.wire.ip.borrow_mut() = None;
+        let unknown = start(&w.wire, ISSUER, "p8@example.com").await;
+        assert_eq!(
+            unknown,
+            Err(Error::Status { status: 400, code: "client_ip_missing".into() }),
+            "the proxy sets no IP"
+        );
+        *w.wire.ip.borrow_mut() = Some("192.0.2.8");
         let invalid = start(&w.wire, ISSUER, "not an address").await;
         assert!(matches!(&invalid, Err(Error::Status { status: 400, .. })), "{invalid:?}");
     });
@@ -1833,5 +1845,31 @@ fn an_export_has_the_account_and_no_keys_or_values() {
             assert!(!json.contains(absent), "{absent} in {json}");
         }
         assert!(json.contains("secretschad-account-export/1") && json.contains("no secret names or values"));
+    });
+}
+
+#[test]
+fn an_owner_deletes_a_project_and_the_members_lose_it() {
+    run(async {
+        let w = world();
+        let mut jane = Account::new(&w, 70, "jane").await;
+        let bob = Account::new(&w, 80, "bob").await;
+        let new = jane.user.new_project().await;
+        jane.user.share(&new.0, &bob.person(), Role::Writer).await.unwrap();
+        let mut bob = bob.user;
+        let refused = bob.api.delete_project(&new.0, "shop").await;
+        assert_eq!(refused, Err(Error::Status { status: 403, code: "forbidden".into() }), "a writer");
+        let u = &mut jane.user;
+        let wrong = u.api.delete_project(&new.0, "shoe").await;
+        assert_eq!(wrong, Err(Error::Status { status: 400, code: "unconfirmed".into() }));
+        w.clock.advance(901);
+        assert_eq!(u.api.delete_project(&new.0, "shop").await, Err(Error::StepUp));
+        u.api.step_up(&jane.keys, "delete project").await.unwrap();
+        u.api.delete_project(&new.0, "shop").await.unwrap();
+        assert_eq!(bob.api.project_ids().await.unwrap(), vec![]);
+        assert!(matches!(bob.open(&new.0).await, Err(Error::Status { status: 404, .. })));
+        let u = &mut jane.user;
+        assert_eq!(u.api.delete_plan().await.unwrap().projects, vec![]);
+        u.api.delete_account(&u.identity, "jane@example.com", &mut u.pins).await.unwrap();
     });
 }

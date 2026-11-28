@@ -39,6 +39,8 @@ pub enum AppError {
     Unconfirmed,
     #[error("the account is the only owner of a project")]
     SoleOwner,
+    #[error("this is the last enabled admin")]
+    LastAdmin,
     #[error("refused by the entitlements")]
     Refused(Refusal),
     /// The change would make this user own more projects than the entitlements allow.

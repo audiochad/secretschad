@@ -1536,3 +1536,22 @@ fn account_delete_is_for_a_person_and_checks_the_projects_first() {
     assert_eq!(owner.status.code(), Some(1));
     assert!(String::from_utf8_lossy(&owner.stderr).contains("only owner of these projects: shop"));
 }
+
+#[cfg(unix)]
+#[test]
+fn project_delete_is_for_an_owner_at_a_terminal_and_finishes_in_the_browser() {
+    let w = world("project-delete");
+    let jane = w.device_for(1, "jane");
+    w.ok(&jane, &["project", "create", "shop", "--env", "dev"], "");
+    let refused = w.agent(&jane, &["project", "delete", "shop"], "shop\n");
+    assert_eq!(refused.status.code(), Some(9));
+    assert_eq!(w.code(&jane, &["project", "delete", "nothing"], ""), 5);
+    assert_eq!(w.code(&jane, &["project", "delete", "shop"], "shop\n"), 2, "the name is typed at a terminal");
+    let dry = w.run(&jane, &["project", "delete", "shop", "--dry-run"], "");
+    assert!(dry.status.success(), "{}", String::from_utf8_lossy(&dry.stderr));
+    let out = String::from_utf8_lossy(&dry.stdout).into_owned();
+    assert!(out.contains("/#/p/prj_") && out.ends_with("/settings\n"), "{out}");
+    let owner = w.run(&jane, &["account", "delete"], "jane@example.com\n");
+    assert!(String::from_utf8_lossy(&owner.stderr).contains("Delete each one"));
+    assert!(w.ok(&jane, &["project", "ls"], "").starts_with("shop\t"), "nothing is deleted");
+}

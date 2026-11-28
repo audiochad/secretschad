@@ -594,6 +594,44 @@ pub async fn profiles_go_with_their_account<S: Store>(store: S) {
     assert_eq!(store.commit(delete(&[])).await, Err(StoreError::Conflict(Conflict::State)), "deleted already");
 }
 
+pub async fn projects_are_deleted_with_their_rows<S: Store>(store: S) {
+    let owner = Person::new(1);
+    seeded(&store, &owner, &PROJECT).await;
+    seeded(&store, &owner, &OTHER).await;
+    let shown = [AccessChange { principal: owner.principal(), visible: true }];
+    let event = AuditEvent {
+        time: UnixTime(1),
+        actor: Some(owner.principal()),
+        device: None,
+        ip: None,
+        action: AuditAction::ProjectRename,
+        project: Some(PROJECT),
+        env: None,
+        secret: None,
+        number: None,
+    };
+    for id in [PROJECT, OTHER] {
+        one(&store, Commit { access: &shown, ..Commit::new(&id, 3) }).await.unwrap();
+    }
+    store.append_audit(&[event, AuditEvent { project: Some(OTHER), ..event }]).await.unwrap();
+    store.commit(Batch { rotation_flags: &[(PROJECT, ENV)], ..Batch::default() }).await.unwrap();
+    let r1 = rec(&owner, &PROJECT, 1, 1, None, "A");
+    write(&store, &PROJECT, 3, core::slice::from_ref(&r1)).await.ok();
+    let stale = Batch { delete_project: Some((&PROJECT, 2)), ..Batch::default() };
+    assert_eq!(store.commit(stale).await, Err(StoreError::Conflict(Conflict::Head)), "a change came in between");
+    let missing = Batch { delete_project: Some((&Id::from_bytes([77; 16]), 0)), ..Batch::default() };
+    assert_eq!(store.commit(missing).await, Err(StoreError::Conflict(Conflict::Head)));
+    store.commit(Batch { delete_project: Some((&PROJECT, 3)), ..Batch::default() }).await.unwrap();
+    assert_eq!(store.log_entries(&PROJECT).await.unwrap(), vec![]);
+    assert_eq!(store.wraps(&PROJECT, &owner.principal(), None).await.unwrap(), vec![]);
+    assert_eq!(store.latest_records(&PROJECT, &ENV).await.unwrap(), vec![]);
+    assert_eq!(store.rotation_required(&PROJECT).await.unwrap(), vec![]);
+    assert_eq!(store.audit(&PROJECT, None, 10).await.unwrap(), vec![]);
+    assert_eq!(store.projects_for(&owner.principal()).await.unwrap(), vec![OTHER]);
+    assert_eq!(store.log_entries(&OTHER).await.unwrap().len(), 3);
+    assert_eq!(store.audit(&OTHER, None, 10).await.unwrap().len(), 1);
+}
+
 pub async fn audit_rows<S: Store>(store: S) {
     let owner = Person::new(1);
     let (entries, wraps) = new_project(&owner, &PROJECT);
@@ -681,6 +719,7 @@ macro_rules! conformance {
             identity_replacement,
             addresses_change_with_their_key,
             profiles_go_with_their_account,
+            projects_are_deleted_with_their_rows,
             audit_rows
         );
     };

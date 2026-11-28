@@ -264,6 +264,12 @@ pub struct DeletePlanResponse {
     pub projects: Vec<Id<Project>>,
 }
 
+/// `DELETE /v1/projects/{p}`: the project's name, as the owner typed it.
+#[derive(Clone, PartialEq, Eq, Debug, Serialize, Deserialize)]
+pub struct DeleteProjectRequest {
+    pub confirm: String,
+}
+
 /// `POST /v1/me/delete`: the typed address, and one signed `member_remove` of the caller for each project.
 #[derive(Clone, PartialEq, Eq, Debug, Serialize, Deserialize)]
 pub struct DeleteAccountRequest {

@@ -7,10 +7,11 @@ use auth_chad_core::rows::{Invite, Used};
 use auth_chad_core::{Code, Draws, Reader, Tenant, token_hash};
 use serde::{Deserialize, Serialize};
 
+use crate::abuse::ip_bucket;
 use crate::app::App;
 use crate::email::{self, Address};
 use crate::error::AppError;
-use crate::identity::{CODE_MINUTES, code_of, day_mark, mark, open_invite_data, same, used_mark};
+use crate::identity::{CODE_MINUTES, address_marks, code_of, mark, open_invite_data, same, used_mark, wrong_mark};
 use crate::mail::{self, Mail};
 use crate::ports::{Batch, Ports, ProjectStore};
 
@@ -41,6 +42,10 @@ pub struct SignupSettings {
     pub per_ip_per_hour: u32,
     /// Signup codes for the whole server in an hour.
     pub per_hour: u32,
+    /// Signup codes for the addresses of one domain in an hour.
+    pub per_domain_per_hour: u32,
+    /// Lookups of an account by address that one account makes in a day, in both modes.
+    pub lookups_per_day: u32,
     /// Lower-case domains whose addresses cannot sign up.
     pub blocked_domains: Vec<String>,
     /// If not empty, the only lower-case domains whose addresses can sign up.
@@ -53,6 +58,8 @@ impl Default for SignupSettings {
             mode: SignupMode::Invite,
             per_ip_per_hour: 5,
             per_hour: 100,
+            per_domain_per_hour: 20,
+            lookups_per_day: 50,
             blocked_domains: Vec::new(),
             allowed_domains: Vec::new(),
         }
@@ -103,9 +110,10 @@ impl<P: Ports> App<P> {
         self.open_signup()?;
         let ctx = self.ctx(None);
         let limits = &self.settings.signup;
-        let by_ip = format!("signup_ip.{}", ip.unwrap_or("-"));
-        let per_ip = usize::try_from(limits.per_ip_per_hour).unwrap_or(usize::MAX);
-        let all = usize::try_from(limits.per_hour).unwrap_or(usize::MAX);
+        let bucket = ip_bucket(ip);
+        let by_ip = format!("signup_ip.{bucket}");
+        let max = |n: u32| usize::try_from(n).unwrap_or(usize::MAX);
+        let (per_ip, all) = (max(limits.per_ip_per_hour), max(limits.per_hour));
         if self.counted(&by_ip, ctx.now, per_ip).await? >= per_ip || self.counted("signup", ctx.now, all).await? >= all
         {
             return Err(AppError::Auth(Code::RateLimited));
@@ -114,8 +122,13 @@ impl<P: Ports> App<P> {
         if !domain_allowed(limits, domain_of(&address)) {
             return Err(AppError::DomainRefused);
         }
+        let by_domain = format!("signup_domain.{}", domain_of(&address));
+        let per_domain = max(limits.per_domain_per_hour);
+        if self.counted(&by_domain, ctx.now, per_domain).await? >= per_domain {
+            return Err(AppError::Auth(Code::RateLimited));
+        }
         let mut dice = self.dice();
-        self.address_allowed(&mut dice, &address, ctx.now).await?;
+        self.address_allowed(&mut dice, &address, &bucket, ctx.now).await?;
         let challenge: [u8; 32] = dice.bytes("signup_code");
         let expires = ctx.now.plus(CODE_MINUTES * 60).0;
         let token =
@@ -129,12 +142,13 @@ impl<P: Ports> App<P> {
                 minutes: CODE_MINUTES,
             }
         };
-        let writes = vec![
+        let mut writes = vec![
             mail::queue(&ctx, &mut dice, &address.display, mail),
             mark(&by_ip, ctx.now, HOUR, &mut dice),
             mark("signup", ctx.now, HOUR, &mut dice),
-            day_mark(&format!("codes_to.{}", address.key), ctx.now, &mut dice),
+            mark(&by_domain, ctx.now, HOUR, &mut dice),
         ];
+        writes.extend(address_marks(&address, &bucket, ctx.now, &mut dice));
         self.store.commit(Batch::auth(writes)).await?;
         Ok(token)
     }
@@ -142,7 +156,7 @@ impl<P: Ports> App<P> {
     /// Takes the mailed code back and answers the token of an invite for the proved address, valid for
     /// [`SIGNUP_INVITE_MINUTES`]. A state works once: a wrong code uses it up. An address that has an account has no
     /// right code, so every code for it is wrong.
-    pub async fn signup_finish(&self, token: &str, code: &str) -> Result<String, AppError> {
+    pub async fn signup_finish(&self, ip: Option<&str>, token: &str, code: &str) -> Result<String, AppError> {
         self.open_signup()?;
         let ctx = self.ctx(None);
         let state: SignupState = self.open_state(STATE_PURPOSE, token)?;
@@ -157,7 +171,7 @@ impl<P: Ports> App<P> {
         let mut dice = self.dice();
         let right = same(code.trim(), &code_of(&self.keys, &state.challenge)?);
         if !right || self.by_key(&address.key).await?.is_some() {
-            let wrong = day_mark(&format!("wrong.{}", address.key), ctx.now, &mut dice);
+            let wrong = wrong_mark(&address, &ip_bucket(ip), ctx.now, &mut dice);
             self.store.commit(Batch::auth(vec![Write::insert(used), wrong])).await?;
             return Err(AppError::WrongCode);
         }

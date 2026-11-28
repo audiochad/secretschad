@@ -3,17 +3,18 @@
 
 use auth_chad_core::row::Field;
 use auth_chad_core::rows::{
-    ApiKey, AuthCode, Device, DeviceKind, Envelope, Event, ExternalIdentity, Grant, Invite, Passkey, Recovery,
-    RecoveryKey, Session, Token, User as Account,
+    ApiKey, AuthCode, Device, DeviceKind, DeviceRequest, Envelope, Event, ExternalIdentity, Grant, Invite, Passkey,
+    Recovery, RecoveryKey, RequestState, Session, Token, User as Account,
 };
-use auth_chad_core::{Code, Reader, Write};
+use auth_chad_core::{Code, Reader, Stored, Write};
 use secrets_core::id::{Device as DeviceKindId, Id, Project};
 use secrets_core::log::{EntryBody, Role, SignedEntry};
 
 use crate::app::{App, Change};
 use crate::auth::{Caller, from_device, from_user};
+use crate::devices::parse_scope;
 use crate::error::AppError;
-use crate::ports::{Batch, Commit, Conflict, Ports, Principal, ProjectStore};
+use crate::ports::{Batch, Commit, Conflict, Ports, Principal, ProfileStore, ProjectStore, Scope};
 
 /// How recent the passkey check of a deletion must be, in seconds.
 pub const DELETE_FRESH: u64 = 900;
@@ -46,6 +47,32 @@ fn is_leave(entries: &[SignedEntry], user: &Id<secrets_core::id::User>) -> bool 
 }
 
 impl<P: Ports> App<P> {
+    /// Deletes a project: its log, wraps, records, access rows, rotation marks, audit rows and the machine grants of its
+    /// log, and the pending device requests that name it, in one transaction. Owners only, with a passkey used in the
+    /// last 15 minutes and the project's name typed. An entry appended since the read refuses the commit.
+    pub async fn delete_project(&self, caller: &Caller, project: &Id<Project>, confirm: &str) -> Result<(), AppError> {
+        let id = caller.who.in_person()?;
+        let user = from_user(id);
+        let now = self.ctx(None).now;
+        caller.who.fresh::<DELETE_FRESH>(now).map_err(|_| AppError::Auth(Code::StepUp))?;
+        let state = self.load(project, &Principal::User(user)).await?.state;
+        if !crate::entitlements::is_owner(&state, &user) {
+            return Err(AppError::Forbidden);
+        }
+        if confirm.trim() != state.name() {
+            return Err(AppError::Unconfirmed);
+        }
+        let pending = self.store.find_by::<DeviceRequest>("state", RequestState::Pending.store()).await?;
+        let names = |r: &DeviceRequest| matches!(parse_scope(&r.scope), Some(Scope::Machine { project: p, .. }) if p == *project);
+        let mut writes: Vec<Write> = pending.into_iter().filter(|r| names(&r.row)).map(|r| r.delete()).collect();
+        let target = project.encode().as_str().to_owned();
+        let mut event = self.ctx(None).event(&mut self.dice(), Some(id), "project_delete");
+        event.target = Some(target);
+        writes.push(Write::insert(event));
+        let batch = Batch { delete_project: Some((project, state.head().seq)), ..Batch::auth(writes) };
+        Ok(self.store.commit(batch).await?)
+    }
+
     /// The projects of the caller, and those where the caller is the only owner.
     pub async fn delete_plan(&self, caller: &Caller) -> Result<DeletePlan, AppError> {
         let user = from_user(caller.who.in_person()?);
@@ -77,6 +104,9 @@ impl<P: Ports> App<P> {
         if !confirmed(stored.row.identifier.as_deref(), confirm) {
             return Err(AppError::Unconfirmed);
         }
+        let admin = self.store.profile(&user).await?.is_some_and(|p| p.admin);
+        let other_admin =
+            if admin { Some(self.other_admin(id).await?.ok_or(AppError::LastAdmin)?.require()) } else { None };
         let plan = self.delete_plan(caller).await?;
         if !plan.sole_owner.is_empty() {
             return Err(AppError::SoleOwner);
@@ -97,9 +127,9 @@ impl<P: Ports> App<P> {
         }
         let commits: Vec<Commit<'_>> = prepared.iter().map(|(p, change)| p.commit(*change)).collect();
         let devices = self.store.find_by::<Device>("user", id.store()).await?;
-        let mine: Vec<_> = devices.into_iter().filter(|d| d.row.kind == DeviceKind::User).collect();
+        let (mine, machines): (Vec<_>, Vec<_>) = devices.into_iter().partition(|d| d.row.kind == DeviceKind::User);
         let envelopes: Vec<Id<DeviceKindId>> = mine.iter().map(|d| from_device(d.row.id)).collect();
-        let mut writes = Vec::new();
+        let mut writes: Vec<Write> = machines.iter().map(Stored::require).chain(other_admin).collect();
         for d in mine {
             writes.push(Write::delete_where::<Token>("device", d.row.id.store()));
             writes.push(d.delete());

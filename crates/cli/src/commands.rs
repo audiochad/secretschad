@@ -600,7 +600,52 @@ async fn account_export<F: Fn(&str) -> Option<String>>(ctx: &Ctx<'_, F>, out: &P
     Ok(())
 }
 
+/// Reads a line that a person types at a terminal.
+fn typed(question: &str, why: &str) -> Result<String> {
+    if !std::io::stdin().is_terminal() {
+        return Err(Failure::new(2, why.to_owned()));
+    }
+    write!(std::io::stderr(), "{question}").ok();
+    let mut line = String::new();
+    std::io::stdin().read_line(&mut line).map_err(|_| Failure::new(1, "cannot read the answer"))?;
+    Ok(line.trim().to_owned())
+}
+
 /// A device has no passkey, and a deletion needs one: the CLI checks, and the person confirms in the browser.
+async fn project_delete<F: Fn(&str) -> Option<String>>(ctx: &Ctx<'_, F>, name: &str) -> Result<()> {
+    if ctx.agent() {
+        return Err(Failure::new(
+            agent::REFUSED,
+            "refused: project delete deletes a project for every member. A person runs it in their own terminal.",
+        ));
+    }
+    let mut c = ctx.connect().await?;
+    let mut found = None;
+    for id in c.project_ids().await? {
+        let open = c.load(&id).await?;
+        if open.project.state.name() == name {
+            found = Some(open);
+            break;
+        }
+    }
+    let open = found.ok_or_else(|| Failure::new(5, format!("no project {name}")))?;
+    crate::client::may_own(&open, &c.session.identity)?;
+    c.save()?;
+    say(&format!(
+        "Deleting {name} deletes its environments, secrets, history and machine grants for every member. Copies and exports that members made stay theirs. This cannot be undone."
+    ));
+    if !ctx.cli.dry_run {
+        let line =
+            typed("Type the project name to go on: ", "project delete needs a person at a terminal to type the name")?;
+        if line != name {
+            return Err(Failure::new(1, "cancelled: that is not the name of the project"));
+        }
+    }
+    let (web, project) = (web_app(ctx).await?, *open.project.state.project());
+    say("A deletion needs your passkey. Open the project's settings, choose Delete project, and confirm there.");
+    print(&format!("{web}/#/p/{project}/settings\n"))
+}
+
 async fn account_delete<F: Fn(&str) -> Option<String>>(ctx: &Ctx<'_, F>) -> Result<()> {
     if ctx.agent() {
         return Err(Failure::new(
@@ -615,7 +660,7 @@ async fn account_delete<F: Fn(&str) -> Option<String>>(ctx: &Ctx<'_, F>) -> Resu
         return Err(Failure::new(
             1,
             format!(
-                "you are the only owner of these projects: {}. Make another member an owner of each one first.",
+                "you are the only owner of these projects: {}. Delete each one (secrets-chad project delete NAME), or make another member an owner of it, first.",
                 names.join(", ")
             ),
         ));
@@ -626,13 +671,9 @@ async fn account_delete<F: Fn(&str) -> Option<String>>(ctx: &Ctx<'_, F>) -> Resu
         plan.projects.len()
     ));
     if !ctx.cli.dry_run {
-        if !std::io::stdin().is_terminal() {
-            return Err(Failure::new(2, "account delete needs a person at a terminal to type the address"));
-        }
-        write!(std::io::stderr(), "Type your email address to go on: ").ok();
-        let mut line = String::new();
-        std::io::stdin().read_line(&mut line).map_err(|_| Failure::new(1, "cannot read the answer"))?;
-        if email.is_empty() || !line.trim().eq_ignore_ascii_case(&email) {
+        let why = "account delete needs a person at a terminal to type the address";
+        let line = typed("Type your email address to go on: ", why)?;
+        if email.is_empty() || !line.eq_ignore_ascii_case(&email) {
             return Err(Failure::new(1, "cancelled: that is not the address of this account"));
         }
     }
@@ -1465,6 +1506,7 @@ async fn execute<F: Fn(&str) -> Option<String>>(ctx: &Ctx<'_, F>) -> Result<u8> 
         Command::Approve { user_code } => approve(ctx, user_code).await?,
         Command::Account(AccountCommand::Export { out }) => account_export(ctx, out).await?,
         Command::Account(AccountCommand::Delete) => account_delete(ctx).await?,
+        Command::Project(ProjectCommand::Delete { name }) => project_delete(ctx, name).await?,
         Command::Agent | Command::Docs { .. } => print(&crate::docs::reference(&cli.command)?)?,
         Command::Generate { name, kind, options, overwrite } => {
             generate(ctx, name, kind.0, &options.get(), *overwrite).await?;

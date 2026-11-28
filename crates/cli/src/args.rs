@@ -291,6 +291,9 @@ pub enum ProjectCommand {
     Create { name: String },
     /// List projects
     Ls,
+    /// Delete a project for every member and machine. It checks that you own it and the typed name, then you confirm
+    /// with your passkey in the browser
+    Delete { name: String },
 }
 
 #[derive(Subcommand)]
