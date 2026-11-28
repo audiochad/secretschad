@@ -68,7 +68,7 @@ flowchart TB
 | `secrets-store-sqlite` | server | `Store` on SQLite (`rusqlite`, bundled) |
 | `secrets-store-postgres` | server | `Store` on PostgreSQL (`tokio-postgres`) |
 | `secrets-store-tests` | test | The `Store` conformance suite (`conformance!`), the in-memory `MemStore`, shared fixtures |
-| `secrets-server` | server | The composition root: configuration, backend choice, real clock and randomness, the SMTP transport (`lettre`), listeners, shutdown, `setup` |
+| `secrets-server` | server | The composition root: configuration, backend choice, real clock and randomness, the SMTP transport (authchad's `auth-chad-mail`), listeners, shutdown, `setup` |
 | `secrets-deploy` | server | The files of a deployment: the web bundle's per-domain files, `server.toml`, the systemd unit, the edge Worker, the Caddyfile, the brand files and the logo check. No I/O |
 | `secrets-test-vectors` | test | Generates and checks `docs/test-vectors/` |
 | `xtask` | tool | CI checks for changed crates, the web bundle, release packaging |

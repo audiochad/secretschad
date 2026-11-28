@@ -1914,6 +1914,11 @@ lookups_per_day = 50                    # lookups by address per account per day
 blocked_domains = []                    # lower-case domains that cannot sign up
 allowed_domains = []                    # if not empty: only these domains sign up
 
+[policy]                                # authchad's requirements, on top of invite-only signup and key-bound sessions
+device_bound_passkeys = false           # true: refuse passkeys that can sync between devices
+recovery_key_required = true            # a signup stores a recovery key and its envelope of the identity key
+max_proof_age_seconds = 2592000         # optional: the oldest passkey use a session may have (60 to 7776000); default none
+
 [brand]                                 # optional: the product name and colors of the mails. See §12.4
 name = "secretschad"
 dot  = true
@@ -1929,6 +1934,11 @@ from          = "secretschad <secrets@example.com>"
 reply_to      = ""                      # optional mailbox
 notices       = ["device", "recovery", "disabled", "member"]   # default: all
 ```
+
+`[policy]` maps onto authchad's `Policy`. Its keys are strict: an unknown key or a wrong type refuses to start, and
+`max_proof_age_seconds` outside 60 to 7776000 is refused. `recovery_key_required = false` lets a signup leave out the
+recovery key; the web app and the CLI still make one at signup, so the flow for people stays the same. A login whose
+passkey use is older than `max_proof_age_seconds` must use the passkey again (`step_up_required`).
 
 With `serve_web_bundle` set, the server reads the directory into memory at startup and answers `GET` and `HEAD` for
 its files on every path outside the API, with the headers of the bundle's `_headers` file (patterns `/*`, `/dir/*` or
@@ -2245,7 +2255,7 @@ in-memory fakes without HTTP or a database.
 - `#![forbid(unsafe_code)]` in `core`, `cli` and `web`; `server` allows `unsafe` only through dependencies.
 - Planned dependencies: `axum`, `tokio`, `tower`, `tower-http`, `rusqlite` (bundled), `tokio-postgres`, `rustls`,
   `auth-chad` (accounts, passkeys, sessions, devices), `serde`,
-  `serde_json`, `tracing`, `clap`, `reqwest` (rustls only), `keyring`, `leptos`, `lettre` (SMTP with rustls,
+  `serde_json`, `tracing`, `clap`, `reqwest` (rustls only), `keyring`, `leptos`, `lettre` through authchad's mail crate (SMTP with rustls,
   `webpki-roots` and `ring` only, for [§14.8](#148-mail)), crypto crates from
   [§5.1](#51-primitives). Any new dependency needs a reason in the PR.
 - `cargo-deny` checks licenses (permissive only: MIT, Apache-2.0, BSD, ISC, Zlib, Unicode, CC0, BSL-1.0, CDLA-Permissive-2.0), advisories and duplicate versions.

@@ -1,28 +1,15 @@
 //! Open signup: a person proves an address with a mailed code, and the proved address gets a short invite for itself.
 //! The code never logs anyone in. An address that has an account gets the same answer, and a mail that says so.
 
-use auth_chad_core::Write;
-use auth_chad_core::row::Field;
-use auth_chad_core::rows::{Invite, Used};
-use auth_chad_core::{Code, Draws, Reader, Tenant, token_hash};
-use serde::{Deserialize, Serialize};
+use auth_chad_core::Code;
+use auth_chad_email::{self as codes, Checked, OpenSignup};
 
-use crate::abuse::ip_bucket;
 use crate::app::App;
-use crate::email::{self, Address};
 use crate::error::AppError;
-use crate::identity::{CODE_MINUTES, address_marks, code_of, mark, open_invite_data, same, used_mark, wrong_mark};
-use crate::mail::{self, Mail};
-use crate::ports::{Batch, Ports, ProjectStore};
+use crate::identity::{AppMails, open_invite_data};
+use crate::ports::{AuthStore, Batch, Ports, ProjectStore};
 
-/// How long the invite of a proved address works: the time to choose a name and create a passkey.
-pub const SIGNUP_INVITE_MINUTES: u64 = 30;
-const HOUR: u64 = 60 * 60;
-/// The highest limit per hour that `[signup]` takes.
-pub const MAX_PER_HOUR: u32 = 10_000;
-/// The most domains in each list of `[signup]`.
-pub const MAX_DOMAINS: usize = 1_000;
-const STATE_PURPOSE: &[u8] = b"signup";
+pub use auth_chad_email::{MAX_DOMAINS, MAX_PER_HOUR, SIGNUP_INVITE_MINUTES, valid_domain};
 
 /// Who may create an account.
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
@@ -66,34 +53,22 @@ impl Default for SignupSettings {
     }
 }
 
-/// A domain of `[signup]`: lower-case ASCII, a dot, no empty or hyphen-edged label, at most 253 bytes.
-pub fn valid_domain(domain: &str) -> bool {
-    let labels_ok = domain.split('.').all(|l| {
-        !l.is_empty()
-            && l.len() <= 63
-            && !l.starts_with('-')
-            && !l.ends_with('-')
-            && l.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
-    });
-    domain.len() <= 253 && domain.contains('.') && labels_ok
+impl SignupSettings {
+    /// The settings of authchad's open signup.
+    pub fn open(&self) -> OpenSignup {
+        OpenSignup {
+            per_ip_per_hour: self.per_ip_per_hour,
+            per_hour: self.per_hour,
+            per_domain_per_hour: self.per_domain_per_hour,
+            blocked_domains: self.blocked_domains.clone(),
+            allowed_domains: self.allowed_domains.clone(),
+        }
+    }
 }
 
 /// May an address of this lower-case domain sign up? A blocked domain never; with an allow list, only its domains.
 pub fn domain_allowed(settings: &SignupSettings, domain: &str) -> bool {
-    let listed = |list: &[String]| list.iter().any(|d| d == domain);
-    !listed(&settings.blocked_domains) && (settings.allowed_domains.is_empty() || listed(&settings.allowed_domains))
-}
-
-fn domain_of(address: &Address) -> &str {
-    address.key.rsplit_once('@').map_or("", |(_, d)| d)
-}
-
-#[derive(Serialize, Deserialize)]
-struct SignupState {
-    address: String,
-    #[serde(with = "auth_chad_core::encoding::serde_b64::array")]
-    challenge: [u8; 32],
-    expires: u64,
+    settings.open().allows(domain)
 }
 
 impl<P: Ports> App<P> {
@@ -109,48 +84,11 @@ impl<P: Ports> App<P> {
     pub async fn signup_start(&self, ip: Option<&str>, email: &str) -> Result<String, AppError> {
         self.open_signup()?;
         let ctx = self.ctx(None);
-        let limits = &self.settings.signup;
-        let bucket = ip_bucket(ip);
-        let by_ip = format!("signup_ip.{bucket}");
-        let max = |n: u32| usize::try_from(n).unwrap_or(usize::MAX);
-        let (per_ip, all) = (max(limits.per_ip_per_hour), max(limits.per_hour));
-        if self.counted(&by_ip, ctx.now, per_ip).await? >= per_ip || self.counted("signup", ctx.now, all).await? >= all
-        {
-            return Err(AppError::Auth(Code::RateLimited));
-        }
-        let address = email::parse(email).ok_or(AppError::Auth(Code::InvalidRequest))?;
-        if !domain_allowed(limits, domain_of(&address)) {
-            return Err(AppError::DomainRefused);
-        }
-        let by_domain = format!("signup_domain.{}", domain_of(&address));
-        let per_domain = max(limits.per_domain_per_hour);
-        if self.counted(&by_domain, ctx.now, per_domain).await? >= per_domain {
-            return Err(AppError::Auth(Code::RateLimited));
-        }
-        let mut dice = self.dice();
-        self.address_allowed(&mut dice, &address, &bucket, ctx.now).await?;
-        let challenge: [u8; 32] = dice.bytes("signup_code");
-        let expires = ctx.now.plus(CODE_MINUTES * 60).0;
-        let token =
-            self.seal_state(STATE_PURPOSE, &SignupState { address: address.display.clone(), challenge, expires })?;
-        let mail = if self.by_key(&address.key).await?.is_some() {
-            Mail::AccountExists { address: address.display.clone() }
-        } else {
-            Mail::SignupCode {
-                code: code_of(&self.keys, &challenge)?,
-                address: address.display.clone(),
-                minutes: CODE_MINUTES,
-            }
-        };
-        let mut writes = vec![
-            mail::queue(&ctx, &mut dice, &address.display, mail),
-            mark(&by_ip, ctx.now, HOUR, &mut dice),
-            mark("signup", ctx.now, HOUR, &mut dice),
-            mark(&by_domain, ctx.now, HOUR, &mut dice),
-        ];
-        writes.extend(address_marks(&address, &bucket, ctx.now, &mut dice));
-        self.store.commit(Batch::auth(writes)).await?;
-        Ok(token)
+        let store = AuthStore(self.store.clone());
+        let settings = self.settings.signup.open();
+        let made = codes::signup_start(&ctx, &store, &mut self.dice(), &AppMails, &settings, ip, email).await?;
+        self.store.commit(Batch::auth(made.writes)).await?;
+        Ok(made.out)
     }
 
     /// Takes the mailed code back and answers the token of an invite for the proved address, valid for
@@ -159,34 +97,13 @@ impl<P: Ports> App<P> {
     pub async fn signup_finish(&self, ip: Option<&str>, token: &str, code: &str) -> Result<String, AppError> {
         self.open_signup()?;
         let ctx = self.ctx(None);
-        let state: SignupState = self.open_state(STATE_PURPOSE, token)?;
-        if state.expires <= ctx.now.0 {
-            return Err(AppError::Auth(Code::Ceremony));
+        let store = AuthStore(self.store.clone());
+        let done = codes::signup_finish(&ctx, &store, &mut self.dice(), ip, token, code, open_invite_data).await?;
+        self.store.commit(Batch::auth(done.writes)).await?;
+        match done.out {
+            Checked::Right(invite) => Ok(invite),
+            Checked::Wrong => Err(AppError::WrongCode),
         }
-        let used = used_mark(&state.challenge, state.expires);
-        if self.store.get::<Used>(&[used.hash.store()]).await?.is_some() {
-            return Err(AppError::Auth(Code::Ceremony));
-        }
-        let address = email::parse(&state.address).ok_or(AppError::Auth(Code::InvalidRequest))?;
-        let mut dice = self.dice();
-        let right = same(code.trim(), &code_of(&self.keys, &state.challenge)?);
-        if !right || self.by_key(&address.key).await?.is_some() {
-            let wrong = wrong_mark(&address, &ip_bucket(ip), ctx.now, &mut dice);
-            self.store.commit(Batch::auth(vec![Write::insert(used), wrong])).await?;
-            return Err(AppError::WrongCode);
-        }
-        let invite = dice.token("invite");
-        let row = Invite {
-            hash: token_hash(&invite),
-            tenant: Tenant::ROOT,
-            creator: None,
-            identifier: Some(address.key.clone()),
-            data: open_invite_data(&address),
-            created: ctx.now,
-            expires: ctx.now.plus(SIGNUP_INVITE_MINUTES * 60),
-        };
-        self.store.commit(Batch::auth(vec![Write::insert(used), Write::insert(row)])).await?;
-        Ok(invite)
     }
 }
 

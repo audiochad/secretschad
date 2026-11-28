@@ -22,20 +22,23 @@ secrets-server-http = { path = "crates/server-http" }
 secrets-store-sqlite = { path = "crates/store-sqlite" }
 secrets-store-postgres = { path = "crates/store-postgres" }
 
-auth-chad-core = { git = "https://github.com/audiochad/auth-chad", rev = "6a7fd5eee1b8210361b9f13ae44d6bd3ff912468" }
-auth-chad-dpop = { git = "https://github.com/audiochad/auth-chad", rev = "6a7fd5eee1b8210361b9f13ae44d6bd3ff912468" }
-auth-chad-e2ee = { git = "https://github.com/audiochad/auth-chad", rev = "6a7fd5eee1b8210361b9f13ae44d6bd3ff912468" }
-auth-chad-keys = { git = "https://github.com/audiochad/auth-chad", rev = "6a7fd5eee1b8210361b9f13ae44d6bd3ff912468" }
-auth-chad-passkey = { git = "https://github.com/audiochad/auth-chad", rev = "6a7fd5eee1b8210361b9f13ae44d6bd3ff912468" }
-auth-chad-recovery = { git = "https://github.com/audiochad/auth-chad", rev = "6a7fd5eee1b8210361b9f13ae44d6bd3ff912468" }
-auth-chad-signup = { git = "https://github.com/audiochad/auth-chad", rev = "6a7fd5eee1b8210361b9f13ae44d6bd3ff912468" }
-auth-chad-session = { git = "https://github.com/audiochad/auth-chad", rev = "6a7fd5eee1b8210361b9f13ae44d6bd3ff912468" }
-auth-chad-device = { git = "https://github.com/audiochad/auth-chad", rev = "6a7fd5eee1b8210361b9f13ae44d6bd3ff912468" }
-auth-chad-sqlite = { git = "https://github.com/audiochad/auth-chad", rev = "6a7fd5eee1b8210361b9f13ae44d6bd3ff912468" }
-auth-chad-postgres = { git = "https://github.com/audiochad/auth-chad", rev = "6a7fd5eee1b8210361b9f13ae44d6bd3ff912468" }
-auth-chad-testing = { git = "https://github.com/audiochad/auth-chad", rev = "6a7fd5eee1b8210361b9f13ae44d6bd3ff912468" }
-auth-chad-axum = { git = "https://github.com/audiochad/auth-chad", rev = "6a7fd5eee1b8210361b9f13ae44d6bd3ff912468" }
-auth-chad-client = { git = "https://github.com/audiochad/auth-chad", rev = "6a7fd5eee1b8210361b9f13ae44d6bd3ff912468" }
+auth-chad-core = { git = "https://github.com/audiochad/auth-chad", rev = "8e180a98078b42dd554a97379835ed84c2db4756" }
+auth-chad-dpop = { git = "https://github.com/audiochad/auth-chad", rev = "8e180a98078b42dd554a97379835ed84c2db4756" }
+auth-chad-e2ee = { git = "https://github.com/audiochad/auth-chad", rev = "8e180a98078b42dd554a97379835ed84c2db4756" }
+auth-chad-keys = { git = "https://github.com/audiochad/auth-chad", rev = "8e180a98078b42dd554a97379835ed84c2db4756" }
+auth-chad-passkey = { git = "https://github.com/audiochad/auth-chad", rev = "8e180a98078b42dd554a97379835ed84c2db4756" }
+auth-chad-recovery = { git = "https://github.com/audiochad/auth-chad", rev = "8e180a98078b42dd554a97379835ed84c2db4756" }
+auth-chad-signup = { git = "https://github.com/audiochad/auth-chad", rev = "8e180a98078b42dd554a97379835ed84c2db4756" }
+auth-chad-session = { git = "https://github.com/audiochad/auth-chad", rev = "8e180a98078b42dd554a97379835ed84c2db4756" }
+auth-chad-device = { git = "https://github.com/audiochad/auth-chad", rev = "8e180a98078b42dd554a97379835ed84c2db4756" }
+auth-chad-sqlite = { git = "https://github.com/audiochad/auth-chad", rev = "8e180a98078b42dd554a97379835ed84c2db4756" }
+auth-chad-postgres = { git = "https://github.com/audiochad/auth-chad", rev = "8e180a98078b42dd554a97379835ed84c2db4756" }
+auth-chad-testing = { git = "https://github.com/audiochad/auth-chad", rev = "8e180a98078b42dd554a97379835ed84c2db4756" }
+auth-chad-axum = { git = "https://github.com/audiochad/auth-chad", rev = "8e180a98078b42dd554a97379835ed84c2db4756" }
+auth-chad-client = { git = "https://github.com/audiochad/auth-chad", rev = "8e180a98078b42dd554a97379835ed84c2db4756" }
+auth-chad-email = { git = "https://github.com/audiochad/auth-chad", rev = "8e180a98078b42dd554a97379835ed84c2db4756" }
+auth-chad-account = { git = "https://github.com/audiochad/auth-chad", rev = "8e180a98078b42dd554a97379835ed84c2db4756" }
+auth-chad-mail = { git = "https://github.com/audiochad/auth-chad", rev = "8e180a98078b42dd554a97379835ed84c2db4756" }
 
 base64 = { version = "0.23", default-features = false, features = ["alloc"] }
 chacha20poly1305 = { version = "0.11", default-features = false, features = ["zeroize"] }
@@ -69,7 +72,6 @@ ureq = { version = "3.5", default-features = false, features = ["rustls"] }
 rpassword = "7.5"
 qrcodegen = { version = "1.8", default-features = false }
 tokio-postgres = { version = "0.7", default-features = false, features = ["runtime"] }
-lettre = { version = "0.11", default-features = false, features = ["smtp-transport", "builder", "tokio1-rustls", "webpki-roots", "ring"] }
 tokio-postgres-rustls = { version = "0.14", default-features = false, features = ["ring", "webpki-roots"] }
 
 proptest = { version = "1.12", default-features = false, features = ["std"] }

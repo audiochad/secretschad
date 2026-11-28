@@ -65,6 +65,10 @@ impl From<auth_chad_core::Error> for AppError {
             Code::Conflict => Self::Conflict(Conflict::State),
             Code::Taken => Self::Conflict(Conflict::Duplicate),
             Code::Backend => Self::Backend,
+            Code::WrongCode => Self::WrongCode,
+            Code::TooManyCodes => Self::TooManyCodes,
+            Code::DomainRefused => Self::DomainRefused,
+            Code::Unconfirmed => Self::Unconfirmed,
             code => Self::Auth(code),
         }
     }

@@ -42,6 +42,35 @@ pub struct Settings {
 
 pub const NAMESPACE: &str = "secrets/v1";
 
+/// `[policy]` of the configuration: requirements for every login and signup, on top of invite-only signup and
+/// key-bound sessions.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct PolicySettings {
+    /// Passkeys must not be able to sync.
+    pub device_bound_passkeys: bool,
+    /// A signup stores a recovery key (with its envelope of the identity key).
+    pub recovery_key_required: bool,
+    /// The oldest passkey use that a session may have, in seconds. `None`: no limit.
+    pub max_proof_age: Option<u64>,
+}
+
+impl Default for PolicySettings {
+    fn default() -> Self {
+        Self { device_bound_passkeys: false, recovery_key_required: true, max_proof_age: None }
+    }
+}
+
+/// authchad's policy for `[policy]`.
+pub fn policy(settings: PolicySettings) -> Policy {
+    Policy {
+        key_bound: true,
+        device_bound_passkeys: settings.device_bound_passkeys,
+        recovery_key_required: settings.recovery_key_required,
+        max_proof_age: settings.max_proof_age.unwrap_or(u64::MAX),
+        ..Policy::invite_only()
+    }
+}
+
 /// Shorter than the profile of authchad where this application wants it.
 pub const LIMITS: AuthLimits =
     AuthLimits { browser_idle: 60 * 60, browser_absolute: 12 * 60 * 60, device_code: 10 * 60, ..AuthLimits::PROFILE };
@@ -121,8 +150,15 @@ impl<P: Ports> App<P> {
         let origins: Vec<&str> = settings.web_origins.iter().map(AsRef::as_ref).collect();
         let config = Config::new(NAMESPACE, &settings.issuer, &settings.rp_id, &settings.rp_id, &origins)?
             .with_limits(LIMITS)
-            .with_policy(Policy { key_bound: true, ..Policy::invite_only() });
+            .with_policy(policy(PolicySettings::default()));
         Ok(Self { store, clock, random, audit, entitlements, mail, settings, config, keys, ticks: AtomicU64::new(0) })
+    }
+
+    /// The requirements of `[policy]`.
+    #[must_use]
+    pub fn with_policy(mut self, settings: PolicySettings) -> Self {
+        self.config = self.config.with_policy(policy(settings));
+        self
     }
 
     /// Orders the account events of one second.

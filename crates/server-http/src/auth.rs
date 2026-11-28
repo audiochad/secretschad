@@ -130,7 +130,7 @@ impl<P: Ports> Hooks<AuthStore<P::Store>> for Rules<P> {
     async fn send(&self, mail: Mail<'_>) -> bool {
         match mail {
             Mail::App { kind, to, data } => self.0.deliver(kind, to, data).await,
-            Mail::Link { .. } | Mail::Notice { .. } => true,
+            Mail::Link { .. } | Mail::Notice { .. } | Mail::Code { .. } | Mail::Known { .. } => true,
         }
     }
 

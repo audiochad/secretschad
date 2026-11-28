@@ -3,7 +3,7 @@ use std::collections::BTreeMap;
 use auth_chad_core::row::{Field, Row};
 use auth_chad_core::rows::{Device, DeviceKind, Event, Invite, Outbox, User as Account};
 use auth_chad_core::store::{Query, Stored};
-use auth_chad_core::{Reader, Tenant, UserId, Write, Writes};
+use auth_chad_core::{Reader, Tenant, UserId, Writes};
 use secrets_core::id::{Env, Id, Project, User};
 use secrets_core::ports::{Clock as _, UnixTime};
 
@@ -374,21 +374,16 @@ impl<P: Ports> App<P> {
         }
         let ctx = self.ctx(None);
         let mut dice = self.dice();
-        let mut writes: Writes = auth_chad_session::set_disabled(&ctx, &self.store, &mut dice, user_id(&user), disable)
+        let store = crate::ports::AuthStore(self.store.clone());
+        let decided = auth_chad_account::set_access(&ctx, &store, &mut dice, account.id, disable, revoke_machines)
             .await
-            .map_err(AppError::from)?
-            .writes;
-        let ended = machines.iter().filter(|_| revoke_machines).map(|(d, _)| d);
-        for device in devices.iter().chain(ended) {
-            let revoked = auth_chad_device::revoke(&ctx, &self.store, &mut dice, account.id, device.row.id).await;
-            writes.extend(revoked.map_err(AppError::from)?.writes);
-        }
+            .map_err(AppError::from)?;
+        let mut writes: Writes = decided.writes;
         writes.extend(guard);
         if cuts {
-            writes.push(Write::delete_where::<Invite>("creator", creator));
             writes.extend(self.notice(&ctx, &mut dice, &user, Notice::Disabled, Mail::Disabled).await?);
         }
-        let envelopes: Vec<_> = devices.iter().map(|d| from_device(d.row.id)).collect();
+        let envelopes: Vec<_> = decided.out.devices.iter().map(|d| from_device(d.row.id)).collect();
         let batch = Batch { rotation_flags: &flags, drop_device_envelopes: &envelopes, ..Batch::auth(writes) };
         self.store.commit(batch).await?;
         if cuts {
@@ -405,34 +400,24 @@ impl<P: Ports> App<P> {
         revoke_machines: bool,
         marked: &[(Id<Project>, Id<Env>)],
     ) -> Result<(), AppError> {
-        // An approval that commits between the reads of a disable and its commit escapes the first pass. After that
-        // commit, every approval by the user fails its check of `disabled`, so one more pass finds every such device.
-        let users = self.live_user_devices(user_id(&user)).await?;
+        let ctx = self.ctx(None);
+        let store = crate::ports::AuthStore(self.store.clone());
+        let left =
+            auth_chad_account::leftovers(&ctx, &store, &mut self.dice(), user_id(&user), revoke_machines).await?;
         let mut flags = self.rotation_flags(user).await?;
-        let machines = if revoke_machines {
-            let (machines, machine_flags) = self.approved_machines(user_id(&user)).await?;
+        if revoke_machines {
+            let (_, machine_flags) = self.approved_machines(user_id(&user)).await?;
             flags.extend(machine_flags);
-            machines.into_iter().map(|(d, _)| d).collect()
-        } else {
-            Vec::new()
-        };
+        }
         flags.sort_unstable();
         flags.dedup();
         flags.retain(|f| !marked.contains(f));
-        let devices: Vec<_> = users.iter().chain(&machines).collect();
-        if devices.is_empty() && flags.is_empty() {
+        if left.writes.is_empty() && flags.is_empty() {
             return Ok(());
         }
-        let ctx = self.ctx(None);
-        let mut dice = self.dice();
-        let mut writes = Vec::new();
-        for device in &devices {
-            writes.extend(
-                auth_chad_device::revoke(&ctx, &self.store, &mut dice, user_id(&user), device.row.id).await?.writes,
-            );
-        }
-        let envelopes: Vec<_> = users.iter().map(|d| from_device(d.row.id)).collect();
-        let batch = Batch { rotation_flags: &flags, drop_device_envelopes: &envelopes, ..Batch::auth(writes) };
+        let users = left.out.iter().filter(|d| d.row.kind == DeviceKind::User);
+        let envelopes: Vec<_> = users.map(|d| from_device(d.row.id)).collect();
+        let batch = Batch { rotation_flags: &flags, drop_device_envelopes: &envelopes, ..Batch::auth(left.writes) };
         Ok(self.store.commit(batch).await?)
     }
 }

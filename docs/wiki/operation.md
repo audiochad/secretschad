@@ -128,6 +128,11 @@ lookups_per_day = 50
 blocked_domains = []
 allowed_domains = []
 
+[policy]                                # optional: see Policy below
+device_bound_passkeys = false
+recovery_key_required = true
+# max_proof_age_seconds = 2592000
+
 [mail]                                  # optional: see Mail below
 worker        = "in-process"            # or "separate": secrets-server mail-worker sends
 host          = "smtp.example.com"
@@ -196,6 +201,17 @@ working. The server refuses to start with `mode = "open"` and no `[mail]`.
   last enabled admin. Owners delete a project in its settings.
 - There is no bot check yet. Watch `admin activity` and the mail volume after you turn open signup on.
 
+## Policy
+
+`[policy]` sets authchad's requirements for every account, on top of invite-only signup and key-bound sessions.
+
+- `device_bound_passkeys = true` refuses passkeys that sync between devices (for example in a password manager). People
+  then need a hardware key or a platform passkey that stays on one device.
+- `recovery_key_required` (default `true`) makes every signup store a recovery key. The web app and the CLI always make
+  one, so `false` changes nothing for people; it only lets other clients sign up without one.
+- `max_proof_age_seconds` (60 to 7776000, default none) makes a session use the passkey again after that time.
+- An unknown key, a wrong type or a value out of range refuses to start.
+
 ## Mail
 
 Mail is optional. Without `[mail]`, nothing is sent: an admin sends invite links, and only `admin set-email` changes an
@@ -205,7 +221,8 @@ new device or machine approved, the recovery key used, the account disabled, add
 `[mail]` turns notices off one by one (default: all four). A mail never holds a secret value, a login link or a recovery
 link.
 
-- SMTP over TLS only: `tls = "implicit"` (port 465) or `"starttls"` (port 587, the default). No plaintext.
+- SMTP over TLS only: `tls = "implicit"` (port 465) or `"starttls"` (port 587, the default). No plaintext. The sender
+  is authchad's (`auth-chad-mail` with `smtp`); a send stops after 40 seconds, before the outbox lease of a minute.
 - The user name and the password are in the files named by `username_file` and `password_file` (mode `0600`, owned
   by the server's user), never in `server.toml`.
 - Mails wait in the outbox of the account API and are sent within seconds of the change; a failed send is tried again
@@ -217,6 +234,8 @@ link.
 - With `separate`, mails wait when the worker does not run. `admin mail-status` shows it: `waiting` above 0 for more
   than a minute means that no worker sends or that the SMTP server refuses.
 - The templates are in `crates/server-app/mail/`: a text part and an HTML part with the secretschad look, no images.
+  authchad's mail crate fills them (placeholders, HTML escaping); this repository keeps the words, the layout and the
+  colors.
   `[brand]` changes the product name, the dot and the colors ([Branding](#branding)).
 
 ## Branding

@@ -47,7 +47,7 @@ flowchart LR
 | `Random` | `fill(buf)` | The OS random source; `SeqRandom` in tests |
 | `AuditBuffer` | `push`, `take`, `restore`: read events wait in memory and are stored once per second | `MemoryAuditBuffer` |
 | `Entitlements` | `limits` of an account; `check` of one `Ask` (default: the limits) | `Limits`, the `[limits]` of `server.toml` |
-| `MailTransport` | `send(message)`: one message with a text and an HTML part; an error tries again later | `Smtp` (lettre, TLS only) and `ServerMail::Off` in `secrets-server`; `MemoryMail` in tests, which keeps the messages |
+| `MailTransport` | `send(message)`: one message with a text and an HTML part; an error tries again later. authchad's `auth_chad_mail::Transport` | `ServerMail` in `secrets-server` (authchad's SMTP sender, TLS only, or off); `MemoryMail` in tests, which keeps the messages |
 
 A new storage backend implements these traits and runs `secrets_store_tests::conformance!` in its tests.
 

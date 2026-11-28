@@ -6,7 +6,6 @@ use auth_chad_core::{CommitError, Reader, Writes};
 
 use crate::audit::{AuditBuffer, AuditEvent};
 use crate::entitlements::Entitlements;
-use crate::mail::Message;
 use secrets_core::fingerprint::Fingerprint;
 use secrets_core::id::{Device, Env, Id, Project, Secret, User};
 use secrets_core::keys::PublicKeys;
@@ -309,20 +308,8 @@ pub trait Random: Send + Sync {
     fn fill(&self, buf: &mut [u8]);
 }
 
-#[derive(Clone, Copy, PartialEq, Eq, Debug, thiserror::Error)]
-#[error("the mail server did not take the message")]
-pub struct MailError;
-
 /// Sends one message, for example over SMTP. An error tries again later.
-pub trait MailTransport: Send + Sync {
-    fn send(&self, message: &Message) -> impl Future<Output = Result<(), MailError>> + Send;
-}
-
-impl<T: MailTransport> MailTransport for std::sync::Arc<T> {
-    fn send(&self, message: &Message) -> impl Future<Output = Result<(), MailError>> + Send {
-        (**self).send(message)
-    }
-}
+pub use auth_chad_mail::{MailError, Transport as MailTransport};
 
 pub trait Ports: Send + Sync + 'static {
     type Store: Store + Clone + 'static;
