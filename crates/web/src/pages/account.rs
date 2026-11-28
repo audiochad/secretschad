@@ -132,7 +132,7 @@ fn EmailCard() -> impl IntoView {
     let missing = move || ctx.who.get().is_some_and(|w| w.email.is_none());
     let send = move || {
         ctx.run(
-            async move |l: &mut Login| l.api.email_start(&email.get_untracked()).await,
+            async move |l: &mut Login| l.email_start(ctx, &email.get_untracked()).await,
             move |started| {
                 code.set(String::new());
                 state.set(Some((started.state, started.minutes)));
@@ -142,7 +142,7 @@ fn EmailCard() -> impl IntoView {
     let confirm = move || {
         let Some((s, _)) = state.get_untracked() else { return };
         ctx.run(
-            async move |l: &mut Login| l.api.email_finish(&s, &code.get_untracked()).await,
+            async move |l: &mut Login| l.email_finish(ctx, &s, &code.get_untracked()).await,
             move |()| {
                 state.set(None);
                 email.set(String::new());

@@ -48,6 +48,7 @@ impl Mails for AppMails {
             }
             (Purpose::Identifier, Mailing::Known) => Mail::AddressTaken { address },
             (Purpose::Signup, Mailing::Known) => Mail::AccountExists { address },
+            (_, Mailing::Changed { new }) => Mail::AddressChanged { new: new.into() },
         };
         mail::queue(ctx, draws, &to.display, mail)
     }
@@ -236,17 +237,22 @@ impl<P: Ports> App<P> {
         Ok((record, keys))
     }
 
+    /// The caller's passkey use of the last 15 minutes, which a change of the address needs.
+    fn fresh(&self, caller: &Caller) -> Result<auth_chad_core::Fresh<{ codes::CHANGE_FRESH }>, AppError> {
+        caller.who.fresh(self.ctx(None).now).map_err(|_| AppError::Auth(Code::StepUp))
+    }
+
     /// Mails a code to a new address of the caller. Needs `[mail]`. Returns the state that `email_finish` takes back.
     pub async fn email_start(&self, caller: &Caller, email: &str) -> Result<String, AppError> {
         caller.who.in_person()?;
         if self.settings.mail.is_none() {
             return Err(AppError::MailOff);
         }
+        let fresh = self.fresh(caller)?;
         let ip = caller.address();
         let ctx = self.ctx_of(caller, ip.as_deref());
         let store = AuthStore(self.store.clone());
-        let made =
-            codes::change_start(&ctx, &store, &mut self.dice(), &AppMails, &caller.who, ip.as_deref(), email).await?;
+        let made = codes::change_start(&ctx, &store, &mut self.dice(), &AppMails, fresh, ip.as_deref(), email).await?;
         self.store.commit(Batch::auth(made.writes)).await?;
         Ok(made.out)
     }
@@ -254,11 +260,12 @@ impl<P: Ports> App<P> {
     /// Takes the mailed code back. A state works once: a wrong code uses it up, and the person asks for a new code.
     pub async fn email_finish(&self, caller: &Caller, token: &str, code: &str) -> Result<String, AppError> {
         let user = from_user(caller.who.in_person()?);
+        let fresh = self.fresh(caller)?;
         let ip = caller.address();
         let ctx = self.ctx_of(caller, ip.as_deref());
         let store = AuthStore(self.store.clone());
         let done =
-            codes::change_finish(&ctx, &store, &mut self.dice(), &caller.who, ip.as_deref(), token, code).await?;
+            codes::change_finish(&ctx, &store, &mut self.dice(), &AppMails, fresh, ip.as_deref(), token, code).await?;
         match done.out {
             Checked::Wrong => {
                 self.store.commit(Batch::auth(done.writes)).await?;

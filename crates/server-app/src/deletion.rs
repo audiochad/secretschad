@@ -2,7 +2,7 @@
 //! of every project. The only owner of a project must give it another owner first.
 
 use auth_chad_core::row::Field;
-use auth_chad_core::rows::{DeviceRequest, RequestState};
+use auth_chad_core::rows::{DeviceRequest, RequestState, User as Account};
 use auth_chad_core::{Code, Reader, Write};
 use secrets_core::id::{Device as DeviceKindId, Id, Project};
 use secrets_core::log::{EntryBody, Role, SignedEntry};
@@ -102,6 +102,10 @@ impl<P: Ports> App<P> {
         let id = caller.who.in_person()?;
         let user = from_user(id);
         let fresh = caller.who.fresh::<DELETE_FRESH>(self.ctx(None).now).map_err(|_| AppError::Auth(Code::StepUp))?;
+        let stored = self.store.get::<Account>(&[id.store()]).await?.ok_or(AppError::NotFound)?;
+        if stored.row.identifier.is_none() {
+            return Err(AppError::Unconfirmed);
+        }
         let ctx = self.ctx(None);
         let store = crate::ports::AuthStore(self.store.clone());
         let deleted = auth_chad_account::delete(&ctx, &store, &mut self.dice(), fresh, typed(confirm)).await?;

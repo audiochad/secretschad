@@ -161,6 +161,10 @@ pub enum Mail {
     AddressTaken {
         address: String,
     },
+    /// To the old address of an account: the account now has the address `new`, shortened. No link.
+    AddressChanged {
+        new: String,
+    },
     Device {
         name: String,
         machine: bool,
@@ -183,6 +187,7 @@ impl Mail {
             Self::SignupCode { .. } => "secrets.signup_code",
             Self::AccountExists { .. } => "secrets.account_exists",
             Self::AddressTaken { .. } => "secrets.address_taken",
+            Self::AddressChanged { .. } => "secrets.address_changed",
             Self::Device { .. } => "secrets.device",
             Self::Recovery => "secrets.recovery",
             Self::Disabled => "secrets.disabled",
@@ -235,6 +240,7 @@ fn content(mail: &Mail) -> &'static str {
         Mail::SignupCode { .. } => include_str!("../mail/signup.txt"),
         Mail::AccountExists { .. } => include_str!("../mail/exists.txt"),
         Mail::AddressTaken { .. } => include_str!("../mail/taken.txt"),
+        Mail::AddressChanged { .. } => include_str!("../mail/changed.txt"),
         Mail::Device { .. } => include_str!("../mail/device.txt"),
         Mail::Recovery => include_str!("../mail/recovery.txt"),
         Mail::Disabled => include_str!("../mail/disabled.txt"),
@@ -260,6 +266,7 @@ fn values(mail: &Mail, host: &str) -> Vec<(&'static str, String)> {
             vec![("by", by.clone()), ("project", project.clone()), ("role", role.clone())]
         }
         Mail::AccountExists { address } | Mail::AddressTaken { address } => vec![("address", address.clone())],
+        Mail::AddressChanged { new } => vec![("new", new.clone())],
         Mail::Recovery | Mail::Disabled | Mail::Test => Vec::new(),
     }
 }
@@ -339,6 +346,7 @@ mod tests {
             Mail::Disabled,
             Mail::Member { by: "Bob".into(), project: "api & <web>".into(), role: "writer".into() },
             Mail::Test,
+            Mail::AddressChanged { new: "a\u{2026}@example.org".into() },
         ]
     }
 

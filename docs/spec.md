@@ -879,9 +879,11 @@ recovery is the recovery key.
 - **No enumeration at signup:** for an address that has an account, `signup/code/start` gives the same answer and
   counts the same limits. The mail to that address says that an account exists and how to log in, and holds no code.
   Every code for such a state is `400 wrong_code`.
-- **Change by code:** `POST /v1/me/email/start` `{email}` (a person's session; needs `[mail]`, else `409 mail_off`)
+- **Change by code:** `POST /v1/me/email/start` `{email}` (a person's session with a passkey use in the last 15
+  minutes, else `401 step_up_required`; needs `[mail]`, else `409 mail_off`)
   mails a six-digit code to the new address and returns `{state, minutes}`. `POST /v1/me/email` `{state, code}` sets
-  the address. The code is an HMAC of a random challenge under the server's ceremony key. It is kept only in the
+  the address, and the old address gets a notice without a link. The code is an HMAC of the account, the new address and
+a random challenge under the server's ceremony key. It is kept only in the
   outbox entry of its mail until that mail is sent, and then removed; the server keeps no other copy. The
   `state` is MAC-protected, names the account and the address, and expires after 10 minutes. A state works once: a
   wrong code (`400 wrong_code`) uses it up, and a used, expired or forged state is `400 ceremony`. The limits are
@@ -1222,7 +1224,7 @@ This application's account routes:
 | Method and path | Purpose |
 |---|---|
 | `GET /v1/me` | Profile (user ID, email address or `null`, display name), admin flag, `mail` (whether the server sends mail), and `limits`: `create_projects` (may this account create projects) and the four maximums of [§14.3](#143-limits-and-abuse-controls) (0: no limit) |
-| `POST /v1/me/email/start`, `POST /v1/me/email` | A new email address, proved by a mailed code ([§7.7](#77-email-addresses)); a person's session only |
+| `POST /v1/me/email/start`, `POST /v1/me/email` | A new email address, proved by a mailed code ([§7.7](#77-email-addresses)); a person's session with a recent passkey use only |
 | `GET /v1/signup` | `{open}`: whether open signup is on. No session |
 | `POST /v1/signup/code/start`, `POST /v1/signup/code` | Open signup: a mailed code proves an address and gives an invite for it ([§7.7](#77-email-addresses)). No session |
 | `GET /v1/me/delete`, `POST /v1/me/delete` | The projects that a deletion leaves and those that block it; delete the account ([§7.8](#78-account-deletion-and-export)) |
@@ -2181,6 +2183,7 @@ above 0 for more than a minute means that no worker sends or that the SMTP serve
 | Server invite | The invited address | `admin invite`, `POST /v1/invites` | No |
 | Email code | The new address | `POST /v1/me/email/start` | No |
 | Address taken | The address | `POST /v1/me/email/start`, for an address of another account: someone tried to use it, no code | No |
+| Address changed | The old address | `POST /v1/me/email`: the account now has another address, shortened (`a…@example.org`); no link | No |
 | Signup code | The address | `POST /v1/signup/code/start`, for an address without an account | No |
 | Account exists | The address | `POST /v1/signup/code/start`, for an address with an account: how to log in, no code | No |
 | New device approved | The account | A user device or a machine is approved | `device` |
