@@ -92,6 +92,8 @@ flowchart TB
 | A rule the server enforces | `crates/server-app/src/policy.rs` or `app.rs` |
 | A table or column | Both stores (`crates/store-sqlite/src/schema.sql`, `crates/store-postgres/src`: the schema, a step from the previous version, and a test on a database of that version) and the conformance suite |
 | A mail or its words | `crates/server-app/mail/` (templates), `crates/server-app/src/mail.rs`, and [spec §14.8](../spec.md#148-mail) |
+| Open signup, its limits and domain lists | `crates/server-app/src/signup.rs`, `[signup]` in `crates/server/src/config.rs`, and [spec §7.7](../spec.md#77-email-addresses) |
+| Account deletion | `crates/server-app/src/deletion.rs`, `Api::delete_account` in `crates/client/src/accounts.rs`, and [spec §7.8](../spec.md#78-account-deletion-and-export) |
 | The brand of a deployment | `crates/core/src/brand.rs` (rules), `crates/api/src/brand.rs` (`config.json`), `crates/web/src/brand.rs`, `crates/deploy/src/brand.rs` (setup), `[brand]` in `crates/server/src/config.rs`, and [spec §12.4](../spec.md#124-branding) |
 | A route | `crates/server-http/src/routes.rs`, the types in `crates/api`, and [spec §10](../spec.md#10-http-api) |
 | Signup, device approval or revocation rules | The hooks in `crates/server-http/src/auth.rs` |

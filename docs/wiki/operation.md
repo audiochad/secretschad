@@ -1,7 +1,7 @@
 # Operation
 
 > **Summary:** how to deploy and run a secretschad server: the two origins, the three deployments, configuration, instance admin, mail, branding, storage and backups, limits, logging, hardening, and the capacity of one process.\
-> **Key terms:** web origin, API origin, edge proxy, instance admin, admin CLI, server invite, mail, notice, discovery, setup, dry run, server agent guide, server.toml, serve_web_bundle, brand, brand.css, SQLite, PostgreSQL, backup, request log, one process per database.\
+> **Key terms:** web origin, API origin, edge proxy, instance admin, admin CLI, server invite, signup mode, open signup, mail, notice, discovery, setup, dry run, server agent guide, server.toml, serve_web_bundle, brand, brand.css, SQLite, PostgreSQL, backup, request log, one process per database.\
 > **Related:** [Self-host recipe](../recipes/self-host.md) · [Data](data.md) · [Spec §14](../spec.md#14-server-operation)
 
 A secretschad deployment is one `secrets-server` process, one database (SQLite or PostgreSQL), and a static web app. The
@@ -118,6 +118,13 @@ envs_per_project     = 0
 members_per_project  = 0
 machines_per_project = 0
 
+[signup]                                # optional: see Signup below
+mode            = "invite"              # or "open"; "open" needs [mail]
+per_ip_per_hour = 5
+per_hour        = 100
+blocked_domains = []
+allowed_domains = []
+
 [mail]                                  # optional: see Mail below
 host          = "smtp.example.com"
 port          = 465
@@ -163,10 +170,27 @@ secrets-server --config /etc/secrets/server.toml admin set-email @handle person@
 
 With `[mail]`, the person can also add it on the account page, with a mailed code. The address replaces the handle.
 
+## Signup
+
+By default, only a server invite creates an account. `[signup] mode = "open"` lets anyone sign up who proves an address
+with a mailed code. The code gives an invite for that address, valid 30 minutes, and logs no one in. Invites keep
+working. The server refuses to start with `mode = "open"` and no `[mail]`.
+
+- `per_ip_per_hour` (default 5) and `per_hour` (default 100) limit the signup codes per client address and for the
+  whole server; each is 1 to 10,000. The limits per address of an address change apply too.
+- `blocked_domains` refuses addresses of these domains. `allowed_domains`, if not empty, takes only addresses of its
+  domains, for a company's own server. Both hold exact lower-case domains, each once, and no domain is in both.
+- An address that has an account gets the same answer and an "account exists" mail without a code, so the answer
+  tells nobody which addresses have accounts.
+- People delete their own accounts on the account page, and export their data there or with `secrets-chad account
+  export`. A deletion frees the address. It is refused while the account is the only owner of a project.
+- There is no bot check yet. Watch `admin activity` and the mail volume after you turn open signup on.
+
 ## Mail
 
 Mail is optional. Without `[mail]`, nothing is sent: an admin sends invite links, and only `admin set-email` changes an
-address. With it, the server sends the invite link, the code for a new address, and notices to the account's address: a
+address. With it, the server sends the invite link, the code for a new address, the signup code or "account exists" mail of
+an open signup, and notices to the account's address: a
 new device or machine approved, the recovery key used, the account disabled, added to a project. `notices = [...]` in
 `[mail]` turns notices off one by one (default: all four). A mail never holds a secret value, a login link or a recovery
 link.

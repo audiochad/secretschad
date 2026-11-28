@@ -1,7 +1,7 @@
 # 004 Email identity
 
-> **Summary:** why an email address identifies an account, why it never logs anyone in, how an address is proved, and what the server mails.\
-> **Key terms:** address, lookup key, invite for an address, code, `[mail]`, notice, outbox, open signup.\
+> **Summary:** why an email address identifies an account, why it never logs anyone in, how an address is proved, what the server mails, and how open signup, account deletion and export work.\
+> **Key terms:** address, lookup key, invite for an address, code, `[mail]`, notice, outbox, open signup, signup code, account deletion, account export.\
 > **Related:** [Concepts](../wiki/concepts.md) · [Flows](../wiki/flows.md#email-addresses) · [Operation](../wiki/operation.md#mail) · [Spec §7.7](../spec.md#77-email-addresses) · [Spec §14.8](../spec.md#148-mail) · [001](001-accounts-on-auth-chad.md)
 
 **Date:** 2026-11-27. **State:** in force. It replaces the handles of [001](001-accounts-on-auth-chad.md).
@@ -20,7 +20,7 @@
   folding maps some characters to ASCII ones, such as the Kelvin sign to `k`), one `@`, a local part of 1 to 64 bytes, a domain with a dot and no empty or
   hyphen-edged label, at most 254 bytes, no space, control or quoting character.
 - **Proof of an address.**
-  - Signup is by invite only. An admin creates an invite **for one address** (`secrets-server admin invite
+  - By default, signup is by invite only. An admin creates an invite **for one address** (`secrets-server admin invite
     alice@example.com [--admin]`, or the web invite card). The account from that invite gets that address: the admin
     vouches for it. With `[mail]`, the server mails the link to the address; without it, the admin sends the link.
   - A person changes their own address on the account page: the server mails a six-digit code to the new address
@@ -40,7 +40,8 @@
   entry. A whole send ends after 40 seconds, below the lease of one minute, so a mail is not sent twice. An invite
   link or a code is in the outbox only until its mail is sent; until then a reader of the database could use an unsent
   invite link, as with auth-chad's recovery links.
-- **What is mailed:** the server invite (the only link), the email change code, and security notices to the account's
+- **What is mailed:** the server invite (the only link), the email change code, the signup code or the "account
+  exists" mail of an open signup, and security notices to the account's
   address: a new device or machine approved, the recovery key used, the account disabled by the host, added to a
   project (by whom, the project's name and role). `admin mail-test` sends one test mail at once. A mail never holds a
   secret value, a login link or a recovery link.
@@ -80,21 +81,35 @@ passkey step ("This invite is from before email addresses. Ask an admin for a ne
 | Remote images, a logo image, tracking pixels | Mail clients block them; they leak when a mail is read |
 | Plaintext SMTP | It sends the password and the codes in the clear |
 
-## Open signup (designed, not built)
+## Open signup (built)
 
-A later version can add `signup = "open"` to `server.toml`. Its design:
+Open signup is built, without the bot check. `[signup] mode = "open"` in `server.toml` turns it on; the default is
+`"invite"`. The mode is a key of `[signup]`, because a TOML file cannot hold both a key `signup` and a table
+`[signup]`.
 
-- It requires `[mail]`: a signup starts with an address, the server mails a code to it, and the code (as for an
-  address change) proves it before the passkey is created. The account gets that address.
-- Rate limits: signups per IP address per hour, a global limit per hour, and the code limits per address.
-- An optional bot check (a proof of work or a challenge service) before the code is sent.
-- Reserved addresses: the operator can refuse addresses or domains (for example role addresses of the server's own
-  domain).
-- Self-service deletion and export: a person can export their account data and delete the account; their projects
-  need another owner first.
+- It requires `[mail]`: the server refuses to start with `mode = "open"` and no `[mail]`. A signup starts with an
+  address, and the server mails a six-digit code to it. The code works as for an address change: single use, 10
+  minutes, a wrong code uses it up, and the limits per address are shared with address changes.
+- The code proves the address and logs no one in. It gives the token of a server invite for that address, valid 30
+  minutes, without the admin flag. The person creates the passkey with that invite, through the same signup of the
+  account API as every invite. The account API stays invite-only, and the account gets the proved address.
+- An address that has an account gets the same answer, and a mail that says an account exists and how to log in. That
+  mail has no code, so every code for it is wrong. The answer tells nobody whether an address has an account.
+- Invites keep working in open mode.
+- Rate limits: `[signup] per_ip_per_hour` (default 5) and `per_hour` (default 100), counted in the limits table of the
+  account API, besides the code limits per address.
+- Reserved domains: `[signup] blocked_domains` refuses addresses of these domains, and `allowed_domains`, if set, takes
+  only addresses of its domains (for a company's own server). The lists hold exact lower-case domains. There is no
+  built-in list of reserved local parts.
+- Self-service deletion: on the account page, after a fresh passkey check and the typed address. The deletion signs a
+  leave of every project and is refused while the account is the only owner of a project; the refusal names those
+  projects. It frees the address. `secrets-chad account delete` checks the same and sends the person to the account
+  page, because a device has no passkey. Agents are refused.
+- Export: `secrets-chad account export --out FILE` and **Download my data** write one JSON document with the profile,
+  devices, passkeys, projects and roles, and the account's events. It holds no key and no secret value.
 - Recovery expectations stay: the recovery key is the only way back; the signup page says so before the passkey.
-- The Entitlements hook (issue #47) decides what a new account may do (projects, members, machines) before it has a
-  plan; open signup calls it at signup and on each limited action.
+- Entitlements stay config-based (`[limits]`, issue #47); there are no plans or payments for an account.
+- Not built: an optional bot check (a proof of work or a challenge service) before the code is sent.
 
 ## Not now
 

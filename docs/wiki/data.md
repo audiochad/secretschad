@@ -41,7 +41,7 @@ erDiagram
 
 | Table | One row is | Notes |
 |---|---|---|
-| `profiles` | What this application knows about a user | Display name, identity fingerprint, admin flag, email address as written (`email`, null for an account from before addresses; schema version 101) |
+| `profiles` | What this application knows about a user | Display name, identity fingerprint, admin flag, email address as written (`email`, null for an account from before addresses; schema version 101). Deleted with the account (`Batch::delete_profile`), which the store refuses while the user can still see a project |
 | `device_envelopes` | A user's identity key sealed to one user device | 112 bytes; deleted when the device is revoked |
 | `audit` | An audit event | Time, actor, device, IP address, action, project, environment, secret, number. No names or values |
 | `auth_*` | Accounts, passkeys, sessions, tokens, devices, invites, events, the outbox of mails | auth-chad's tables. `auth_users.identifier` is the lookup key of the account's address (an old handle until the account has one); `auth_invites.identifier` the invited address; see auth-chad's [data page](https://github.com/audiochad/auth-chad/blob/main/docs/wiki/data.md) |

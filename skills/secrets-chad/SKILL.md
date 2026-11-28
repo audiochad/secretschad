@@ -135,6 +135,13 @@ Ask the person before `--github`: it writes a secret to their repository. It pri
 is a credential: put it where the machine reads it (a `0600` file named by `SECRETS_DEVICE_FILE`, or `SECRETS_DEVICE`),
 and never into the repository or your context.
 
+## Your account
+
+- `secrets-chad account export --out FILE` writes the data of the person's account as JSON: profile, devices,
+  passkeys, projects with roles, and account events. It holds no secret value and no key, but it holds personal data:
+  do not read the file into your context, and do not copy it anywhere.
+- Never run `secrets-chad account delete`. Only the person deletes their account. In your shell it exits 9.
+
 ## When something fails
 
 `secrets-chad doctor` checks the server, the login, the project and `gh`.
@@ -149,9 +156,9 @@ and never into the repository or your context.
 | 6 | Integrity error | **Stop.** Tell the person: the server may be lying |
 | 7 | Network or server | Try again later |
 | 8 | An owner must rotate keys first | Ask an owner: `secrets-chad rotate` |
-| 9 | It would show a secret to an agent | Use `run` |
+| 9 | It would show a secret to an agent, or it is for a person only (`account delete`) | Use `run`, or ask the person |
 
-A person must do these: `login`, approving devices, comparing fingerprints when adding a member, `get`.
+A person must do these: `login`, approving devices, comparing fingerprints when adding a member, `get`, `account delete`.
 
 ## More
 

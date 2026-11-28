@@ -18,7 +18,7 @@ The key words MUST, MUST NOT, SHOULD, SHOULD NOT and MAY are used as described i
 4. [Architecture](#4-architecture)
 5. [Cryptography](#5-cryptography)
 6. [The project log](#6-the-project-log)
-7. [Identity and authentication](#7-identity-and-authentication) (email addresses: [§7.7](#77-email-addresses))
+7. [Identity and authentication](#7-identity-and-authentication) (email addresses: [§7.7](#77-email-addresses), account deletion and export: [§7.8](#78-account-deletion-and-export))
 8. [Authorization](#8-authorization)
 9. [Key lifecycle: members, approval, removal, rotation](#9-key-lifecycle)
 10. [HTTP API](#10-http-api)
@@ -605,7 +605,7 @@ The server rejects an invalid entry. A client that sees an invalid log stops wit
 | Machine device (server, CI) | Device grant once; then JWT bearer assertions | DPoP, device Ed25519 key |
 
 - **Accounts, sessions, invites, devices and tokens are `auth-chad`** (its specification, profile `AC1`), with namespace
-  `secrets/v1`, invite-only signup, key-bound sessions only, end-to-end encryption (its spec 12), and the limits of this
+  `secrets/v1`, signup by invite only at the account API (open signup gives an invite too, [§7.7](#77-email-addresses)), key-bound sessions only, end-to-end encryption (its spec 12), and the limits of this
   section. Its account API is mounted below `/v1/auth` (the server's `auth_path`, written `{auth}` here) and its OAuth
   endpoints at `/oauth/*`. This document has what is different or added: the rules of this application are its hooks.
   `auth-chad` knows nothing of projects or secrets.
@@ -862,6 +862,22 @@ recovery is the recovery key.
 - **Proof at signup:** a server invite names one address ([§13](#13-instance-admin)). The account from it gets that
   address; the admin who invites vouches for it. With `[mail]` ([§14.8](#148-mail)) the server mails the link to the
   address.
+- **Signup modes:** `[signup] mode` in `server.toml` ([§14.1](#141-configuration)) is `"invite"` (the default) or
+  `"open"`. Invites work in both modes. `"open"` needs `[mail]`: the server refuses to start without it. `GET
+  /v1/signup` answers `{open}`.
+- **Open signup:** `POST /v1/signup/code/start` `{email}` (no session) mails a six-digit code to the address and returns
+  `{state, minutes}`. `POST /v1/signup/code` `{state, code}` returns `{invite, minutes}`: the token of a server invite
+  for that address, without the admin flag, valid 30 minutes. The person then signs up with it at `{auth}/signup/start`,
+  as with any server invite, and creates a passkey. The code proves the address only and logs no one in. Codes follow
+  the rules of a change by code below: an HMAC under the ceremony key, single use, 10 minutes, a wrong code uses up the
+  state (`400 wrong_code`), and a used, expired or forged state is `400 ceremony`. The limits per address are shared
+  with address changes: 2 codes per minute (`429 rate_limited`), 10 per 24 hours, and none for 24 hours after 5 wrong
+  codes (`429 too_many_codes`). Each start also counts against `[signup] per_ip_per_hour` and `per_hour`
+  ([§14.3](#143-limits-and-abuse-controls)). An address whose domain `[signup]` refuses is `403 domain_refused`. In
+  invite mode, both routes answer `403 signup_closed`.
+- **No enumeration at signup:** for an address that has an account, `signup/code/start` gives the same answer and
+  counts the same limits. The mail to that address says that an account exists and how to log in, and holds no code.
+  Every code for such a state is `400 wrong_code`.
 - **Change by code:** `POST /v1/me/email/start` `{email}` (a person's session; needs `[mail]`, else `409 mail_off`)
   mails a six-digit code to the new address and returns `{state, minutes}`. `POST /v1/me/email` `{state, code}` sets
   the address. The code is an HMAC of a random challenge under the server's ceremony key. It is kept only in the
@@ -881,6 +897,41 @@ recovery is the recovery key.
   use their projects, and a recovery finds them by the handle, but nobody can add them as a member. The web app asks
   them for an address. `admin set-email` replaces the handle. A later release removes the handle paths, and refuses to
   start while an account has no address.
+
+### 7.8 Account deletion and export
+
+**Deletion.** A person deletes their own account in the web app (Account, **Delete account**). `GET /v1/me/delete`
+answers `{sole_owner, projects}`: every project of the account, and the projects where it is the only owner, with their
+names. `POST /v1/me/delete` `{confirm, projects}` deletes the account. The server requires:
+
+- a person's session whose passkey was used in the last 15 minutes, else `401 step_up_required` (the client runs a
+  step-up and repeats the request). A device has no passkey, so it can never delete an account;
+- `confirm`, the account's address as the person typed it (case and spaces do not matter), else `400 unconfirmed`;
+- no project where the account is the only owner, else `409 sole_owner`. The person makes another member an owner of
+  each such project first;
+- one change per project of the account, exactly: a `member_remove` of the caller, signed by the caller, without
+  `rotations` or `devices` (a leave, [§9.4](#94-removal-and-mandatory-rotation)). A project missing or added is `409
+  projects_changed`; another entry is `400 integrity_error`.
+
+In one transaction the server appends each leave, which marks every live environment of the project `rotation_required`
+in its log, and deletes the account row, its sessions, tokens, user devices and their identity envelopes, passkeys,
+recovery key and recoveries, identity envelopes, OAuth grants, API keys, open server invites that it created, its
+account events and its profile. It writes one account event `account_delete` with the account ID and no address or IP
+address. The address is free afterwards: an invite or an open signup can create a new account with it. Machine devices
+that the person approved stay, as after a removal ([§9.4](#94-removal-and-mandatory-rotation)). The EK wraps sealed to
+the old identity key stay in the projects' history; later epochs are not sealed to it. A project log keeps the old user
+ID in its signed entries.
+
+`secrets-chad account delete` checks the projects (exit `1` with their names when the account is the only owner of one),
+asks a person at a terminal to type the address (exit `2` without one), and prints the account page of the web app,
+where the person confirms with a passkey. A coding agent is refused with exit `9`.
+
+**Export.** `secrets-chad account export --out FILE` (mode `0600`) and the web app's **Download my data** write the same
+JSON document, `format` `secretschad-account-export/1`: `profile` (`email`, `display_name`, `created`), `devices` (the
+user devices: `name`, `created`, `revoked`), `passkeys` (`created`, `last_used`, `syncs`), `projects` (`project_id`,
+`name` and `role`, read from the verified log of each project), `events` (the account's own events, as `GET
+{auth}/events` gives them, at most 10,000) and `exported`. It holds no key, no fingerprint, no secret name and no secret
+value: `export` writes the values of an environment ([§11.5](#115-export)).
 
 ---
 
@@ -990,7 +1041,8 @@ The server enforces this: it rejects a removal entry without the matching rotati
   user approved and marks every environment they have a grant on. The user stays a member of their projects. An owner
   should remove them as a member, so that later rotations do not seal keys to their identity.
 - A user revokes one of their own devices, but they are not the owner of every project the user is a member of.
-- A member leaves a project (a `member_remove` they author, with empty `rotations`).
+- A member leaves a project (a `member_remove` they author, with empty `rotations`). An account deletion leaves every
+  project this way ([§7.8](#78-account-deletion-and-export)).
 
 `DELETE {auth}/devices/{id}` revokes one of the caller's user devices (a machine is refused: it ends through its
 projects). In one transaction the server marks the device revoked, deletes its tokens and its identity envelope, and
@@ -1120,7 +1172,7 @@ this application adds:
 
 | Method and path | Purpose |
 |---|---|
-| `POST {auth}/signup/start`, `/signup/finish` | Invite-only signup. Needs a display name; the identifier comes from the invite's email address (a different one is `403`). `finish` carries the envelopes, the recovery verifier and, in `app`, the identity public keys |
+| `POST {auth}/signup/start`, `/signup/finish` | Signup with a server invite, or with the invite of an open signup ([§7.7](#77-email-addresses)). Needs a display name; the identifier comes from the invite's email address (a different one is `403`). `finish` carries the envelopes, the recovery verifier and, in `app`, the identity public keys |
 | `POST {auth}/login/start`, `/login/finish` | Passkey login; the answer has the passkey's envelope |
 | `GET/POST/DELETE {auth}/session` | The session; renewal; logout |
 | `POST {auth}/step-up/start`, `/step-up/finish` | A new passkey assertion in a session, for a named action |
@@ -1138,6 +1190,9 @@ This application's account routes:
 |---|---|
 | `GET /v1/me` | Profile (user ID, email address or `null`, display name), admin flag, `mail` (whether the server sends mail), and `limits`: `create_projects` (may this account create projects) and the four maximums of [§14.3](#143-limits-and-abuse-controls) (0: no limit) |
 | `POST /v1/me/email/start`, `POST /v1/me/email` | A new email address, proved by a mailed code ([§7.7](#77-email-addresses)); a person's session only |
+| `GET /v1/signup` | `{open}`: whether open signup is on. No session |
+| `POST /v1/signup/code/start`, `POST /v1/signup/code` | Open signup: a mailed code proves an address and gives an invite for it ([§7.7](#77-email-addresses)). No session |
+| `GET /v1/me/delete`, `POST /v1/me/delete` | The projects that a deletion leaves and those that block it; delete the account ([§7.8](#78-account-deletion-and-export)) |
 | `POST /v1/invites` | `{email}`: a server invite for one address, for users with the admin flag; never an admin invite. Answers `{email, link, expires, mailed}`; with `[mail]`, the server mails the link. An address that has an account is `409 duplicate` |
 | `GET /v1/me/keys` | For a device: its envelope (user device) or nothing (machine device) |
 | `POST /v1/me/identity/start`, `POST /v1/me/identity` | Replace the identity key ([§9.6](#96-account-reset)); browser session and passkey only |
@@ -1249,6 +1304,8 @@ project. The environment variables `SECRETS_PROJECT` and
 | `secrets-chad default-host [HOST]` | Prints the default host (exit `3` if none), or sets it. A host that the CLI is not logged in to is refused with exit `3` and the `login` command. |
 | `secrets-chad logout [--host H]` | Revokes this user device (with the rotation it requires, see [§9.4](#94-removal-and-mandatory-rotation)) and deletes local keys. `--local` deletes local keys only. |
 | `secrets-chad whoami` | Host, user and email address, device, fingerprints. |
+| `secrets-chad account export --out FILE` | Writes the account's data as JSON, without keys or secret values ([§7.8](#78-account-deletion-and-export)). |
+| `secrets-chad account delete` | Checks the projects and the typed address, then prints the account page, where the person confirms the deletion with a passkey ([§7.8](#78-account-deletion-and-export)). Refused for a coding agent (exit `9`). |
 | `secrets-chad fingerprint [EMAIL]` (**planned**) | Show own or another user's identity fingerprint, and whether it is pinned. |
 
 ### 11.4 Secret commands
@@ -1486,6 +1543,7 @@ at a third party. The CLI detects an agent by `SECRETS_AGENT` (`1` or `0`), or b
   base64 forms, from 6 characters on, also across write boundaries. `--mask` does the same for a person. The exit code is
   the command's.
 - `share` (add a member) is refused: a person compares the fingerprint.
+- `account delete` is refused with exit code 9: only a person deletes their account.
 
 An agent that wants to can defeat this: it can run a program that transforms a value. It prevents accidents. The
 boundary is access: give an agent's machine a device with read access to one environment.
@@ -1606,7 +1664,9 @@ rendering, no third-party scripts, fonts or analytics.
 
 ### 12.1 Screens
 
-1. **Signup** from a server invite, with recovery key display and confirmation.
+1. **Signup** from a server invite, with recovery key display and confirmation. With open signup, `/signup` without an
+   invite asks for an address and the mailed code first, and the login card links to it; an invite-only server says so
+   on that page. The page says before the passkey that the recovery key is the only way back.
 2. **Login** with passkey; **recovery** with the recovery key.
 3. **Projects**: list, create; per project: environments, secrets (names, types, versions, reveal and copy on demand,
    edit with a type picker: a text field for `string`, an item editor for `list`, a text field validated on save for
@@ -1618,7 +1678,8 @@ rendering, no third-party scripts, fonts or analytics.
 5. **Account**: passkeys (the one of this session marked), recovery key (status, a missing key, a hold after a recovery,
    replace), email address (add or change it with a mailed code when the server sends mail; otherwise the page says
    that an admin sets it; an account without an address is asked for one), sessions (end one), own devices, own
-   fingerprint, activity, account reset. For a user with the admin flag:
+   fingerprint, activity, account reset, **Download my data** and **Delete account**
+   ([§7.8](#78-account-deletion-and-export)). For a user with the admin flag:
    **Invite people to this server** (create, list and cancel server invites). A user without a recovery key, or on hold, sees it on every page.
 
 ### 12.2 Security requirements
@@ -1808,6 +1869,13 @@ enabled = false
 format  = "json"                        # "json" or "logfmt"
 fields  = ["time", "method", "route", "status", "duration_ms", "actor"]
 
+[signup]                                # who may create an account. See §7.7
+mode            = "invite"              # or "open": a mailed code proves the address; needs [mail]
+per_ip_per_hour = 5                     # signup codes per client address and hour
+per_hour        = 100                   # signup codes for the whole server per hour
+blocked_domains = []                    # lower-case domains that cannot sign up
+allowed_domains = []                    # if not empty: only these domains sign up
+
 [brand]                                 # optional: the product name and colors of the mails. See §12.4
 name = "secretschad"
 dot  = true
@@ -1892,6 +1960,12 @@ A release binary includes both. The server refuses to start if the URL scheme na
   every server process. The lookup of user codes has the same limit per user. Over the limit: `429 rate_limited`.
 - `rate_limits.writes_per_minute` (default 600): changes through this application's own routes, per address (token
   bucket, in memory). Over the limit: `429 rate_limited` with `Retry-After`.
+- `[signup]` (open signup, [§7.7](#77-email-addresses)): `per_ip_per_hour` (default 5) signup codes per client address
+  and hour, and `per_hour` (default 100) for the whole server, counted in the database (rows of the account API's
+  limits table that expire after an hour). Each is 1 to 10,000; over a limit: `429 rate_limited`. The client address is
+  counted also when `[audit] ip_days = 0`, as a hash in that table for one hour. `blocked_domains` and
+  `allowed_domains` hold lower-case domains (at most 1,000 each, each once, none in both); the domain of an address must
+  match exactly. A bot check before the code is sent (a proof of work or a challenge service) is future work.
 - Timeouts: 10 s per request, 60 s idle keep-alive.
 - `[limits]`: who creates projects, and maximums for the projects an account owns and for the environments, members
   and machines of a project. The defaults limit nothing. Unknown keys and other values are refused at startup.
@@ -2015,6 +2089,8 @@ a minute, longer than its whole timeout, so an entry is not sent twice. `admin m
 |---|---|---|---|
 | Server invite | The invited address | `admin invite`, `POST /v1/invites` | No |
 | Email code | The new address | `POST /v1/me/email/start` | No |
+| Signup code | The address | `POST /v1/signup/code/start`, for an address without an account | No |
+| Account exists | The address | `POST /v1/signup/code/start`, for an address with an account: how to log in, no code | No |
 | New device approved | The account | A user device or a machine is approved | `device` |
 | Recovery key used | The account | A recovery with the recovery key | `recovery` |
 | Account disabled | The account | `admin disable` | `disabled` |

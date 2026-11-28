@@ -113,6 +113,11 @@ fn same_person(sig_pub: &[u8; 32], enc_pub: &[u8; 32], shown_elsewhere: &str) ->
 | **Lookup key** | An address in lower case: the account identifier, unique, used for every lookup | `Address::key`, `User::identifier` (auth-chad) |
 | **Display form** | An address as written, with a lower-case domain: shown and mailed to | `Address::display` |
 | **Email code** | Six digits mailed to a new address. It proves the address once and logs no one in | `App::email_start`, `App::email_finish` |
+| **Signup mode** | Who may create an account: `invite` (the default) or `open`. Invites work in both modes | `SignupMode`, `[signup] mode` |
+| **Open signup** | Signup without an invite: a mailed signup code proves an address and gives a 30-minute invite for it. Needs `[mail]` | `App::signup_start`, `App::signup_finish` |
+| **Signup code** | Six digits mailed to an address that asks to sign up. An address with an account gets an "account exists" mail instead, with the same answer | `Mail::SignupCode`, `Mail::AccountExists` |
+| **Account deletion** | A person deletes their account after a fresh passkey check and the typed address. It leaves every project and frees the address; the only owner of a project is refused | `App::delete_account`, `POST /v1/me/delete` |
+| **Account export** | The account's data as JSON: profile, devices, passkeys, projects and roles, events. No keys and no secret values | `AccountExport`, `secrets-chad account export` |
 | **Notice** | A mail to an account about a security event: device approved, recovery key used, account disabled, added to a project | `Notice`, `Mail` |
 | **Outbox** | auth-chad's table of work after a commit; it holds the queued mails until they are sent | `Outbox`, `mail::queue` |
 | **Disabled account** | An account that cannot log in. Disabling ends its sessions and tokens and revokes its user devices | `User::disabled` (auth-chad) |
