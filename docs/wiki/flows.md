@@ -74,7 +74,7 @@ sequenceDiagram
     participant S as Server
     participant M as Mailbox
     B->>S: POST /v1/signup/code/start (address)
-    S->>S: limits per client address, per server and per address; domain lists
+    S->>S: limits per client address, per server and per address, and the domain lists
     S->>M: signup code, or "an account exists" without a code
     S-->>B: state (MAC, 10 minutes): the same for both mails
     B->>S: POST /v1/signup/code (state, code)
