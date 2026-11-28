@@ -12,14 +12,16 @@ use crate::admin::Admin;
 use crate::wiring::StartError;
 
 const USAGE: &str = "usage: secrets-server [--config PATH] | agent | --version
+       secrets-server [--config PATH] mail-worker
        secrets-server [--config PATH] admin invite EMAIL [--admin]
        secrets-server [--config PATH] admin users [--json]
        secrets-server [--config PATH] admin disable|enable EMAIL [--dry-run] [--revoke-machines]
        secrets-server [--config PATH] admin set-email EMAIL|HANDLE NEW_EMAIL
        secrets-server [--config PATH] admin mail-test EMAIL
+       secrets-server [--config PATH] admin mail-status [--json]
        secrets-server [--config PATH] admin activity [--limit N] [--json]
        secrets-server setup --deployment separate|edge|server --domain NAME [--api-domain NAME] --out DIR [--database URL] [--listen ADDR]
-         [--brand-name NAME] [--logo FILE] [--accent #RRGGBB] [--dry-run]";
+         [--brand-name NAME] [--logo FILE] [--accent #RRGGBB] [--mail-worker in-process|separate] [--dry-run]";
 
 const USAGE_ERROR: u8 = 2;
 
@@ -61,6 +63,7 @@ enum Command<'a> {
     Version,
     Agent,
     Serve(&'a str),
+    MailWorker(&'a str),
     Admin(&'a str, Admin<'a>),
     Setup(setup::Args<'a>),
 }
@@ -72,6 +75,8 @@ fn command(args: &[String]) -> Result<Command<'_>, Failure> {
         ["agent"] => Ok(Command::Agent),
         [] => Ok(Command::Serve(config::DEFAULT_PATH)),
         ["--config", path] => Ok(Command::Serve(path)),
+        ["mail-worker"] => Ok(Command::MailWorker(config::DEFAULT_PATH)),
+        ["--config", path, "mail-worker"] => Ok(Command::MailWorker(path)),
         ["admin", rest @ ..] => admin(config::DEFAULT_PATH, rest),
         ["--config", path, "admin", rest @ ..] => admin(path, rest),
         ["setup", flags @ ..] => {
@@ -85,6 +90,12 @@ fn admin<'a>(path: &'a str, words: &[&'a str]) -> Result<Command<'a>, Failure> {
     admin::parse(words).map(|a| Command::Admin(path, a)).ok_or_else(|| Failure::usage(USAGE))
 }
 
+enum Mode<'a> {
+    Serve,
+    MailWorker,
+    Admin(Admin<'a>),
+}
+
 fn run(args: &[String]) -> Result<(), Failure> {
     let (path, task) = match command(args)? {
         Command::Version => {
@@ -95,8 +106,9 @@ fn run(args: &[String]) -> Result<(), Failure> {
             write!(std::io::stdout(), "{}", agent::GUIDE).ok();
             return Ok(());
         }
-        Command::Serve(path) => (path, None),
-        Command::Admin(path, admin) => (path, Some(admin)),
+        Command::Serve(path) => (path, Mode::Serve),
+        Command::MailWorker(path) => (path, Mode::MailWorker),
+        Command::Admin(path, admin) => (path, Mode::Admin(admin)),
         Command::Setup(args) => {
             let out = setup::run(&setup::StdDisk, &args).map_err(|e| Failure::new(1, e))?;
             write!(std::io::stdout(), "{out}").ok();
@@ -111,8 +123,9 @@ fn run(args: &[String]) -> Result<(), Failure> {
         .map_err(|_| Failure::new(1, "cannot start the runtime"))?;
     let out = runtime.block_on(async {
         let task = match task {
-            Some(admin) => wiring::Task::Admin(admin),
-            None => wiring::Task::Serve(wiring::bind(&config).await?, Box::pin(wiring::shutdown_signal())),
+            Mode::Admin(admin) => wiring::Task::Admin(admin),
+            Mode::MailWorker => wiring::Task::MailWorker(Box::pin(wiring::shutdown_signal())),
+            Mode::Serve => wiring::Task::Serve(wiring::bind(&config).await?, Box::pin(wiring::shutdown_signal())),
         };
         wiring::start(config, task).await
     })?;
@@ -133,6 +146,8 @@ mod tests {
         assert_eq!(command(&s(&["--version"])), Ok(Command::Version));
         assert_eq!(command(&s(&["agent"])), Ok(Command::Agent));
         assert_eq!(command(&s(&["--config", "/x.toml"])), Ok(Command::Serve("/x.toml")));
+        assert_eq!(command(&s(&["mail-worker"])), Ok(Command::MailWorker(config::DEFAULT_PATH)));
+        assert_eq!(command(&s(&["--config", "/x.toml", "mail-worker"])), Ok(Command::MailWorker("/x.toml")));
         assert_eq!(
             command(&s(&["admin", "invite", "jane@example.com"])),
             admin(config::DEFAULT_PATH, Admin::Invite { email: "jane@example.com", admin: false })
@@ -153,6 +168,8 @@ mod tests {
             &["admin"],
             &["--config"],
             &["serve"],
+            &["mail-worker", "--config", "/x.toml"],
+            &["mail-worker", "now"],
             &["setup", "--domain"],
         ] {
             assert_eq!(command(&s(bad)).map_err(|f| f.code), Err(USAGE_ERROR), "{bad:?}");

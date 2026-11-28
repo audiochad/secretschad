@@ -1,7 +1,7 @@
 # Operation
 
 > **Summary:** how to deploy and run a secretschad server: the two origins, the three deployments, configuration, instance admin, mail, branding, storage and backups, limits, logging, hardening, and the capacity of one process.\
-> **Key terms:** web origin, API origin, edge proxy, instance admin, admin CLI, server invite, mail, notice, discovery, setup, dry run, server agent guide, server.toml, serve_web_bundle, brand, brand.css, SQLite, PostgreSQL, backup, request log, one process per database.\
+> **Key terms:** web origin, API origin, edge proxy, instance admin, admin CLI, server invite, mail, notice, mail worker, discovery, setup, dry run, server agent guide, server.toml, serve_web_bundle, brand, brand.css, SQLite, PostgreSQL, backup, request log, one process per database.\
 > **Related:** [Self-host recipe](../recipes/self-host.md) · [Data](data.md) · [Spec §14](../spec.md#14-server-operation)
 
 A secretschad deployment is one `secrets-server` process, one database (SQLite or PostgreSQL), and a static web app. The
@@ -73,7 +73,8 @@ the [self-host recipe](../recipes/self-host.md); the reasons are in [decision 00
 document), and the front: a Cloudflare Worker project for the edge single origin, a Caddyfile for the server single
 origin. It never overwrites a file and prints the next commands. The files come from pure functions in
 `secrets-deploy` ([spec §14.7](../spec.md#147-setup)). With `--dry-run`, setup makes the same checks, writes nothing,
-and prints one `write DIR/FILE` line per file.
+and prints one `write DIR/FILE` line per file. `--mail-worker in-process|separate` adds a commented `[mail]` block with
+that `worker` and writes the units of that mode ([Mail](#mail)).
 
 `secrets-server agent` prints the server agent guide: what a coding agent does alone, what it asks the person first,
 how it verifies the server, and its rules. A test parses every command in the guide, so the guide follows the
@@ -119,6 +120,7 @@ members_per_project  = 0
 machines_per_project = 0
 
 [mail]                                  # optional: see Mail below
+worker        = "in-process"            # or "separate": secrets-server mail-worker sends
 host          = "smtp.example.com"
 port          = 465
 tls           = "implicit"              # or "starttls"
@@ -144,6 +146,7 @@ case; an account from before addresses also by its old handle, until it has an a
 | `secrets-server [--config PATH] admin activity [--limit N] [--json]` | Account events of the instance (logins, invites, disables, address changes), newest first. IP addresses only when `[audit] ip_days` keeps them |
 | `secrets-server [--config PATH] admin set-email WHO EMAIL` | Gives an account a new address. `WHO` is its address, or its old handle while it has none |
 | `secrets-server [--config PATH] admin mail-test EMAIL` | Sends one test mail now and says whether the SMTP server took it |
+| `secrets-server [--config PATH] admin mail-status [--json]` | Reports the outbox: the mail mode (`off`, `in-process` or `separate`), the count of waiting mails, the age of the oldest in seconds, and the count that failed at least once. No address and no content |
 
 `--dry-run` prints the plan and changes nothing. Exit codes: `0` success, `1` failure, `2` usage error or an invalid
 address, `5` no account with this address. Without `--revoke-machines`, a machine device stays when its approver is disabled. The output counts
@@ -176,6 +179,12 @@ link.
   by the server's user), never in `server.toml`.
 - Mails wait in the outbox of the account API and are sent within seconds of the change; a failed send is tried again
   each minute, five times. Check the settings with `admin mail-test you@example.com`.
+- `worker` chooses the process that sends. `in-process` (the default): the server sends, and its unit may connect out.
+  `separate`: `secrets-server [--config PATH] mail-worker` sends, in `secrets-mail.service`; the server only queues,
+  and its unit stays on localhost. The mail worker opens no listener and does no other background work. Each send
+  holds a lease row in the database, so several workers never send one mail twice.
+- With `separate`, mails wait when the worker does not run. `admin mail-status` shows it: `waiting` above 0 for more
+  than a minute means that no worker sends or that the SMTP server refuses.
 - The templates are in `crates/server-app/mail/`: a text part and an HTML part with the secretschad look, no images.
   `[brand]` changes the product name, the dot and the colors ([Branding](#branding)).
 
@@ -238,6 +247,10 @@ the limits. To charge for the service, an operator builds a binary with its own 
 `ReadWritePaths=/var/lib/secrets`, `PrivateTmp=yes`, `PrivateDevices=yes`, `IPAddressAllow=localhost`,
 `IPAddressDeny=any`, `MemoryDenyWriteExecute=yes`, `SystemCallFilter=@system-service`, `LimitCORE=0`,
 `MemoryMax=256M`. The full list is in [spec §14.6](../spec.md#146-process-hardening-recommended-systemd-settings).
+
+The IP rules depend on the mail mode. Without `[mail]`, and with `worker = "separate"`, the server unit allows only
+localhost. With `worker = "in-process"`, the server unit has no IP rules, so the server reaches the SMTP server. With
+`separate`, `secrets-mail.service` has the same sandbox without the IP rules and runs `secrets-server mail-worker`.
 
 ## Releases
 

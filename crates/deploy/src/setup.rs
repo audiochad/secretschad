@@ -39,6 +39,32 @@ impl Deployment {
     }
 }
 
+/// Which process sends the mails: `[mail] worker` of `server.toml`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MailWorker {
+    /// The server process: its unit may connect out.
+    InProcess,
+    /// `secrets-server mail-worker` in `secrets-mail.service`, the only unit that may connect out.
+    Separate,
+}
+
+impl MailWorker {
+    pub fn parse(name: &str) -> Option<Self> {
+        match name {
+            "in-process" => Some(Self::InProcess),
+            "separate" => Some(Self::Separate),
+            _ => None,
+        }
+    }
+
+    const fn name(self) -> &'static str {
+        match self {
+            Self::InProcess => "in-process",
+            Self::Separate => "separate",
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Options<'a> {
     pub deployment: Deployment,
@@ -47,6 +73,8 @@ pub struct Options<'a> {
     pub database: &'a str,
     pub listen: &'a str,
     pub brand: BrandOptions<'a>,
+    /// With it, `server.toml` has a commented `[mail]` block and the units let the sending process connect out.
+    pub mail_worker: Option<MailWorker>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -100,7 +128,14 @@ pub fn setup(o: &Options<'_>, out: &str) -> Result<Setup, SetupError> {
     let web = format!("https://{}", o.domain);
     let site = Site { issuer: &issuer, web: &web, auth_path: AUTH_PATH };
     let toml = server_toml(o, &issuer, &web, &brand::toml_section(&checked));
-    let mut files = vec![("server.toml", toml.into_bytes()), ("secrets-server.service", unit(store).into_bytes())];
+    let server_out = o.mail_worker == Some(MailWorker::InProcess);
+    let mut files = vec![
+        ("server.toml", toml.into_bytes()),
+        ("secrets-server.service", unit(store, Unit::Server { connects_out: server_out }).into_bytes()),
+    ];
+    if o.mail_worker == Some(MailWorker::Separate) {
+        files.push(("secrets-mail.service", unit(store, Unit::Mail).into_bytes()));
+    }
     for (name, text) in web_files(&site, &brand::web_brand(&checked)) {
         files.push((web_path(name), text.into_bytes()));
     }
@@ -146,8 +181,9 @@ fn server_toml(o: &Options<'_>, issuer: &str, web: &str, brand: &str) -> String 
         Deployment::Server => "# Set by the Caddyfile from the client address.\n",
     };
     format!(
-        "# Written by secrets-server setup for the {name} deployment. The keys are in spec section 14.1.\npublic_listen = \"{listen}\"\ndatabase = \"{database}\"\nissuer = \"{issuer}\"\nweb_origins = [\"{web}\"]\nrp_id = \"{domain}\"\nauth_path = \"{AUTH_PATH}\"\n{header_note}client_ip_header = \"{header}\"\n{bundle}\n[rate_limits]\nauth_per_minute = 20\nwrites_per_minute = 600\n\n[audit]\ndays = 365\nip_days = 30\n\n[request_log]\nenabled = false\n\n{brand}\n# Who creates projects, and how many of each an account or a project has (0: no limit). See spec section 14.3.\n# [limits]\n# create_projects = \"everyone\"   # or \"admins\"\n# projects_per_account = 0\n# envs_per_project = 0\n# members_per_project = 0\n# machines_per_project = 0\n",
+        "# Written by secrets-server setup for the {name} deployment. The keys are in spec section 14.1.\npublic_listen = \"{listen}\"\ndatabase = \"{database}\"\nissuer = \"{issuer}\"\nweb_origins = [\"{web}\"]\nrp_id = \"{domain}\"\nauth_path = \"{AUTH_PATH}\"\n{header_note}client_ip_header = \"{header}\"\n{bundle}\n[rate_limits]\nauth_per_minute = 20\nwrites_per_minute = 600\n\n[audit]\ndays = 365\nip_days = 30\n\n[request_log]\nenabled = false\n\n{brand}\n{mail}# Who creates projects, and how many of each an account or a project has (0: no limit). See spec section 14.3.\n# [limits]\n# create_projects = \"everyone\"   # or \"admins\"\n# projects_per_account = 0\n# envs_per_project = 0\n# members_per_project = 0\n# machines_per_project = 0\n",
         name = o.deployment.name(),
+        mail = o.mail_worker.map_or_else(String::new, mail_block),
         listen = o.listen,
         database = o.database,
         domain = o.domain,
@@ -159,7 +195,39 @@ fn server_toml(o: &Options<'_>, issuer: &str, web: &str, brand: &str) -> String 
     )
 }
 
-fn unit(store: Store<'_>) -> String {
+/// A commented `[mail]` block with the mail worker of the units.
+fn mail_block(worker: MailWorker) -> String {
+    let note = match worker {
+        MailWorker::InProcess => "the server sends the mails; secrets-server.service may connect out",
+        MailWorker::Separate => "secrets-mail.service sends the mails; secrets-server.service stays on localhost",
+    };
+    format!(
+        "# Mail, see spec section 14.8. Uncomment and fill in. The user name and password files are mode 0600, owner secrets.\n# [mail]\n# worker = \"{name}\"   # {note}\n# host = \"smtp.example.com\"\n# port = 587\n# tls = \"starttls\"   # or \"implicit\", usually port 465\n# username_file = \"/etc/secrets/smtp-username\"\n# password_file = \"/etc/secrets/smtp-password\"\n# from = \"secretschad <secrets@example.com>\"\n\n",
+        name = worker.name(),
+    )
+}
+
+/// The systemd units of a deployment.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Unit {
+    /// The server. `connects_out`: it sends mail, so it may connect to hosts other than localhost.
+    Server { connects_out: bool },
+    /// The mail worker: no listener, connects out.
+    Mail,
+}
+
+fn unit(store: Store<'_>, unit: Unit) -> String {
+    let (description, after, command) = match unit {
+        Unit::Server { .. } => ("secretschad server", "network-online.target", String::new()),
+        Unit::Mail => {
+            ("secretschad mail worker", "network-online.target secrets-server.service", " mail-worker".into())
+        }
+    };
+    let network = match unit {
+        Unit::Server { connects_out: false } => "IPAddressAllow=localhost\nIPAddressDeny=any\n",
+        Unit::Server { connects_out: true } => "",
+        Unit::Mail => "PrivateNetwork=no\n",
+    };
     let state = match store {
         Store::Sqlite(STATE_DIR) => {
             format!("StateDirectory=secrets\nStateDirectoryMode=0700\nReadWritePaths={STATE_DIR}\n")
@@ -168,7 +236,7 @@ fn unit(store: Store<'_>) -> String {
         Store::Postgres => String::new(),
     };
     format!(
-        "[Unit]\nDescription=secretschad server\nAfter=network-online.target\nWants=network-online.target\n\n[Service]\nUser=secrets\nGroup=secrets\nExecStart={BINARY_PATH} --config {CONFIG_PATH}\nRestart=on-failure\n{state}NoNewPrivileges=yes\nProtectSystem=strict\nProtectHome=yes\nPrivateTmp=yes\nPrivateDevices=yes\nProtectKernelTunables=yes\nProtectKernelModules=yes\nProtectControlGroups=yes\nRestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX\nIPAddressAllow=localhost\nIPAddressDeny=any\nMemoryDenyWriteExecute=yes\nLockPersonality=yes\nSystemCallFilter=@system-service\nLimitCORE=0\nMemoryMax=256M\n\n[Install]\nWantedBy=multi-user.target\n"
+        "[Unit]\nDescription={description}\nAfter={after}\nWants=network-online.target\n\n[Service]\nUser=secrets\nGroup=secrets\nExecStart={BINARY_PATH} --config {CONFIG_PATH}{command}\nRestart=on-failure\n{state}NoNewPrivileges=yes\nProtectSystem=strict\nProtectHome=yes\nPrivateTmp=yes\nPrivateDevices=yes\nProtectKernelTunables=yes\nProtectKernelModules=yes\nProtectControlGroups=yes\nRestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX\n{network}MemoryDenyWriteExecute=yes\nLockPersonality=yes\nSystemCallFilter=@system-service\nLimitCORE=0\nMemoryMax=256M\n\n[Install]\nWantedBy=multi-user.target\n"
     )
 }
 
@@ -210,8 +278,23 @@ fn next_steps(o: &Options<'_>, out: &str, api: &str) -> String {
         }
         Deployment::Separate | Deployment::Edge => String::new(),
     };
+    let mail_unit = match o.mail_worker {
+        Some(MailWorker::Separate) => {
+            format!("  sudo install -m 0644 {out}/secrets-mail.service /etc/systemd/system/secrets-mail.service\n")
+        }
+        Some(MailWorker::InProcess) | None => String::new(),
+    };
+    let mail = o.mail_worker.map_or_else(String::new, |worker| {
+        let start = match worker {
+            MailWorker::Separate => "  sudo systemctl enable --now secrets-mail\n",
+            MailWorker::InProcess => "",
+        };
+        format!(
+            "\n5. Mail: uncomment [mail] in {CONFIG_PATH} and write its user name and password files (mode 0600, owner secrets). Then:\n  sudo systemctl restart secrets-server\n{start}  sudo -u secrets {BINARY_PATH} --config {CONFIG_PATH} admin mail-test you@example.com\n  sudo -u secrets {BINARY_PATH} --config {CONFIG_PATH} admin mail-status\n"
+        )
+    });
     format!(
-        "Wrote {out}. Next:\n\n1. Add the generic web bundle of the release:\n  tar -xzf secrets-web.tar.gz -C {out}/web\n\n2. Install and start the server:\n  {user}\n  sudo install -m 0755 secrets-server {BINARY_PATH}\n{bundle}  sudo install -d -m 0755 /etc/secrets\n  sudo install -m 0644 {out}/server.toml {CONFIG_PATH}\n  sudo install -m 0644 {out}/secrets-server.service /etc/systemd/system/secrets-server.service\n  sudo systemctl daemon-reload\n  sudo systemctl enable --now secrets-server\n\n3. {front}\n4. Create the first account with your email address, then open the printed link:\n  sudo -u secrets {BINARY_PATH} --config {CONFIG_PATH} admin invite you@example.com --admin\n"
+        "Wrote {out}. Next:\n\n1. Add the generic web bundle of the release:\n  tar -xzf secrets-web.tar.gz -C {out}/web\n\n2. Install and start the server:\n  {user}\n  sudo install -m 0755 secrets-server {BINARY_PATH}\n{bundle}  sudo install -d -m 0755 /etc/secrets\n  sudo install -m 0644 {out}/server.toml {CONFIG_PATH}\n  sudo install -m 0644 {out}/secrets-server.service /etc/systemd/system/secrets-server.service\n{mail_unit}  sudo systemctl daemon-reload\n  sudo systemctl enable --now secrets-server\n\n3. {front}\n4. Create the first account with your email address, then open the printed link:\n  sudo -u secrets {BINARY_PATH} --config {CONFIG_PATH} admin invite you@example.com --admin\n{mail}"
     )
 }
 
@@ -264,6 +347,7 @@ mod tests {
             database: DEFAULT_DATABASE,
             listen: DEFAULT_LISTEN,
             brand: BrandOptions::default(),
+            mail_worker: None,
         }
     }
 
@@ -329,6 +413,83 @@ mod tests {
         assert!(file(&f, "server.toml").contains("serve_web_bundle = \"/srv/secrets-web\"\n"));
         let next = setup(&options(Deployment::Server, None), OUT).unwrap().next;
         assert!(next.contains("sudo cp -R /tmp/out/web/. /srv/secrets-web/"));
+    }
+
+    /// The settings of every unit, besides the network.
+    const HARDENED: [&str; 18] = [
+        "User=secrets",
+        "StateDirectory=secrets",
+        "ReadWritePaths=/var/lib/secrets",
+        "NoNewPrivileges=yes",
+        "ProtectSystem=strict",
+        "ProtectHome=yes",
+        "PrivateTmp=yes",
+        "PrivateDevices=yes",
+        "ProtectKernelTunables=yes",
+        "ProtectKernelModules=yes",
+        "ProtectControlGroups=yes",
+        "RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX",
+        "MemoryDenyWriteExecute=yes",
+        "LockPersonality=yes",
+        "SystemCallFilter=@system-service",
+        "LimitCORE=0",
+        "MemoryMax=256M",
+        "Restart=on-failure",
+    ];
+    const LOCALHOST: [&str; 2] = ["IPAddressAllow=localhost", "IPAddressDeny=any"];
+
+    fn has(unit: &str, line: &str) -> bool {
+        unit.lines().any(|l| l == line)
+    }
+
+    fn with_mail(worker: Option<MailWorker>) -> Setup {
+        setup(&Options { mail_worker: worker, ..options(Deployment::Separate, Some("secrets-api.example.com")) }, OUT)
+            .unwrap()
+    }
+
+    #[test]
+    fn without_mail_the_server_stays_on_localhost() {
+        let s = with_mail(None);
+        assert_eq!(names(&s.files), COMMON);
+        let unit = file(&s.files, "secrets-server.service");
+        assert!(HARDENED.iter().chain(&LOCALHOST).all(|l| has(unit, l)), "{unit}");
+        assert!(!file(&s.files, "server.toml").contains("[mail]"));
+        assert!(!s.next.contains("5. Mail") && !s.next.contains("secrets-mail"));
+    }
+
+    #[test]
+    fn an_in_process_mail_worker_lets_the_server_connect_out() {
+        let s = with_mail(Some(MailWorker::InProcess));
+        assert_eq!(names(&s.files), COMMON);
+        let unit = file(&s.files, "secrets-server.service");
+        assert!(HARDENED.iter().all(|l| has(unit, l)), "{unit}");
+        assert!(!unit.contains("IPAddress"), "{unit}");
+        assert!(file(&s.files, "server.toml").contains("\n# [mail]\n# worker = \"in-process\"   # the server sends"));
+        assert!(s.next.contains("5. Mail: uncomment [mail] in /etc/secrets/server.toml"));
+        assert!(s.next.contains("admin mail-test you@example.com\n") && s.next.contains("admin mail-status\n"));
+        assert!(!s.next.contains("secrets-mail"));
+    }
+
+    #[test]
+    fn a_separate_mail_worker_has_its_own_unit() {
+        let s = with_mail(Some(MailWorker::Separate));
+        let mut expect = COMMON.to_vec();
+        expect.insert(2, "secrets-mail.service");
+        assert_eq!(names(&s.files), expect);
+        let server = file(&s.files, "secrets-server.service");
+        assert!(HARDENED.iter().chain(&LOCALHOST).all(|l| has(server, l)), "{server}");
+        let mail = file(&s.files, "secrets-mail.service");
+        assert!(HARDENED.iter().all(|l| has(mail, l)), "{mail}");
+        assert!(has(mail, "ExecStart=/usr/local/bin/secrets-server --config /etc/secrets/server.toml mail-worker"));
+        assert!(has(mail, "PrivateNetwork=no") && !mail.contains("IPAddress"), "{mail}");
+        assert!(has(mail, "After=network-online.target secrets-server.service"));
+        assert!(file(&s.files, "server.toml").contains("\n# [mail]\n# worker = \"separate\"   # secrets-mail.service"));
+        assert!(
+            s.next.contains(
+                "sudo install -m 0644 /tmp/out/secrets-mail.service /etc/systemd/system/secrets-mail.service\n"
+            )
+        );
+        assert!(s.next.contains("sudo systemctl enable --now secrets-mail\n"));
     }
 
     #[test]

@@ -1,6 +1,6 @@
 use secrets_core::ports::UnixTime;
 use secrets_core::time::rfc3339;
-use secrets_server_app::{AccessPlan, Activity, EmailChange, MachinePlan, NewInvite, UserSummary};
+use secrets_server_app::{AccessPlan, Activity, EmailChange, MachinePlan, MailStatus, NewInvite, UserSummary};
 use serde_json::{Value, json};
 
 pub const DEFAULT_LIMIT: u32 = 50;
@@ -33,6 +33,9 @@ pub enum Admin<'a> {
     MailTest {
         email: &'a str,
     },
+    MailStatus {
+        json: bool,
+    },
 }
 
 fn word(w: &str) -> bool {
@@ -48,6 +51,8 @@ pub fn parse<'a>(words: &[&'a str]) -> Option<Admin<'a>> {
         }
         ["set-email", who, email] if word(who) && word(email) => Some(Admin::SetEmail { who, email }),
         ["mail-test", email] if word(email) => Some(Admin::MailTest { email }),
+        ["mail-status"] => Some(Admin::MailStatus { json: false }),
+        ["mail-status", "--json"] => Some(Admin::MailStatus { json: true }),
         ["users"] => Some(Admin::Users { json: false }),
         ["users", "--json"] => Some(Admin::Users { json: true }),
         [verb @ ("disable" | "enable"), rest @ ..] => access(*verb == "disable", rest),
@@ -181,6 +186,20 @@ pub fn activity(rows: &[Activity], as_json: bool, ips: bool) -> String {
     }))
 }
 
+/// The outbox: `mode` is who sends (`off`, `in-process` or `separate`). No address and no content.
+pub fn mail_status(status: &MailStatus, mode: &str, as_json: bool) -> String {
+    if as_json {
+        return json_lines(&json!({
+            "mail": mode,
+            "waiting": status.waiting,
+            "oldest_age_seconds": status.oldest_age,
+            "retried": status.retried,
+        }));
+    }
+    let oldest = status.oldest_age.map_or_else(|| "-".into(), |a| a.to_string());
+    format!("mail\t{mode}\nwaiting\t{}\noldest_age_seconds\t{oldest}\nretried\t{}\n", status.waiting, status.retried)
+}
+
 fn machine(m: &MachinePlan) -> String {
     let projects: Vec<String> =
         m.projects.iter().map(|p| format!("project {}: {}", p.name, p.environments.join(", "))).collect();
@@ -238,6 +257,8 @@ mod tests {
         assert_eq!(parse(&["set-email", "alice", jane]), Some(Admin::SetEmail { who: "alice", email: jane }));
         assert_eq!(parse(&["mail-test", jane]), Some(Admin::MailTest { email: jane }));
         assert_eq!(parse(&["users", "--json"]), Some(Admin::Users { json: true }));
+        assert_eq!(parse(&["mail-status"]), Some(Admin::MailStatus { json: false }));
+        assert_eq!(parse(&["mail-status", "--json"]), Some(Admin::MailStatus { json: true }));
         assert_eq!(
             parse(&["disable", "@alice"]),
             Some(Admin::Access { who: "alice", disable: true, dry_run: false, revoke_machines: false })
@@ -260,6 +281,8 @@ mod tests {
             &["set-email", "alice"],
             &["mail-test"],
             &["mail-test", "--x"],
+            &["mail-status", "--all"],
+            &["mail-status", "--json", "--json"],
             &["disable"],
             &["disable", "--dry-run"],
             &["disable", "a", "b"],
@@ -301,6 +324,21 @@ mod tests {
         let parsed: Value = serde_json::from_str(&users(&[summary()], true)).unwrap();
         assert_eq!(parsed[0]["last_seen"], Value::Null);
         assert_eq!(parsed[0]["projects"], 2);
+    }
+
+    #[test]
+    fn formats_the_mail_status() {
+        let status = MailStatus { waiting: 3, oldest_age: Some(125), retried: 1 };
+        assert_eq!(
+            mail_status(&status, "separate", false),
+            "mail\tseparate\nwaiting\t3\noldest_age_seconds\t125\nretried\t1\n"
+        );
+        assert_eq!(
+            mail_status(&MailStatus::default(), "off", false),
+            "mail\toff\nwaiting\t0\noldest_age_seconds\t-\nretried\t0\n"
+        );
+        let parsed: Value = serde_json::from_str(&mail_status(&status, "in-process", true)).unwrap();
+        assert_eq!(parsed, json!({ "mail": "in-process", "waiting": 3, "oldest_age_seconds": 125, "retried": 1 }));
     }
 
     #[test]

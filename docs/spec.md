@@ -1813,6 +1813,7 @@ name = "secretschad"
 dot  = true
 
 [mail]                                  # optional; without it, the server sends nothing. See §14.8
+worker        = "in-process"            # who sends: "in-process" (default, the server) or "separate" (secrets-server mail-worker)
 host          = "smtp.example.com"
 port          = 465                     # default 587
 tls           = "implicit"              # "implicit" (TLS from the first byte) or "starttls" (default); never plaintext
@@ -1959,15 +1960,27 @@ credentials: some providers use an access key as the user name.
 `IPAddressDeny=any`, `MemoryDenyWriteExecute=yes`, `LockPersonality=yes`, `SystemCallFilter=@system-service`,
 `LimitCORE=0`, `MemoryMax=256M`. `secrets-server setup` writes a unit with these settings ([§14.7](#147-setup)).
 
+The IP rules depend on the mail mode ([§14.8](#148-mail)), because the SMTP connection leaves the machine:
+
+| Mail | `secrets-server.service` | `secrets-mail.service` |
+|---|---|---|
+| No `[mail]` | `IPAddressAllow=localhost`, `IPAddressDeny=any` | None |
+| `worker = "in-process"` | No `IPAddressAllow` or `IPAddressDeny`: the server connects to the SMTP server | None |
+| `worker = "separate"` | `IPAddressAllow=localhost`, `IPAddressDeny=any` | The same settings without `IPAddressAllow` and `IPAddressDeny`, with `PrivateNetwork=no`; runs `secrets-server mail-worker` as the same user |
+
+`separate` keeps the process that answers requests on localhost. Only the mail worker, which opens no listener,
+connects out.
+
 ### 14.7 Setup
 
 `secrets-server setup --deployment separate|edge|server --domain NAME [--api-domain NAME] --out DIR [--database URL]
-[--listen ADDR] [--brand-name NAME] [--logo FILE] [--accent #RRGGBB] [--dry-run]` writes the files of a deployment ([§4.3](#43-deployments)) into `DIR` and prints the next commands:
+[--listen ADDR] [--brand-name NAME] [--logo FILE] [--accent #RRGGBB] [--mail-worker in-process|separate] [--dry-run]` writes the files of a deployment ([§4.3](#43-deployments)) into `DIR` and prints the next commands:
 
 | File | Contents |
 |---|---|
 | `server.toml` | `issuer` (`https://<api-domain>` for `separate`, `https://<domain>` otherwise), `web_origins = ["https://<domain>"]`, `rp_id = "<domain>"`, `client_ip_header` (`CF-Connecting-IP` for `edge`, `X-Real-IP` otherwise), `serve_web_bundle = "/srv/secrets-web"` for `server` |
-| `secrets-server.service` | A systemd unit with the settings of [§14.6](#146-process-hardening-recommended-systemd-settings); `ReadWritePaths` is the SQLite database's directory |
+| `secrets-server.service` | A systemd unit with the settings of [§14.6](#146-process-hardening-recommended-systemd-settings); `ReadWritePaths` is the SQLite database's directory. Without `--mail-worker` and with `--mail-worker separate` it has `IPAddressAllow=localhost` and `IPAddressDeny=any`; with `--mail-worker in-process` it has neither |
+| `secrets-mail.service` | `--mail-worker separate` only: the unit of `secrets-server mail-worker`, with the settings of §14.6 without the IP rules, `PrivateNetwork=no`, ordered after `secrets-server.service` |
 | `web/config.json`, `web/_headers`, `web/.well-known/secrets-server` | The per-domain files of [§12.3](#123-runtime-configuration) |
 | `worker/worker.js`, `worker/wrangler.jsonc` | `edge` only: a Worker that applies the edge proxy rules, on the route `<domain>/*` with `run_worker_first` for `/v1/*`, `/oauth/*` and `/.well-known/*`, and no `workers.dev` or preview origin |
 | `Caddyfile` | `server` only: a site for `<domain>` that sets `X-Real-IP` and passes every path to the server |
@@ -1988,6 +2001,11 @@ signature. An SVG file must be UTF-8 with an `<svg` element and must not contain
 `<object`, `<?xml-stylesheet`, `@import`, `javascript:`, `data:` or a numeric character reference. Setup refuses such a
 file and never changes it. Without brand options, `server.toml` has a commented `[brand]` example.
 
+`--mail-worker in-process|separate` writes a commented `[mail]` block with that `worker` value into `server.toml`, and
+the units of that mode. The next commands then include the steps for mail: fill in `[mail]`, restart the server, start
+`secrets-mail` (`separate` only), and check with `admin mail-test` and `admin mail-status`. Without `--mail-worker`,
+`server.toml` has no `[mail]` block and the server unit allows only localhost.
+
 With `--dry-run`, setup makes every check of a real run and writes nothing. It prints one line `write DIR/FILE` per
 file instead of the next commands, and fails with the same message and exit code as the real run.
 
@@ -2005,11 +2023,34 @@ that does not offer TLS. Each socket operation has a timeout of 20 seconds, and 
 start, a `[mail]` that is not valid stops the server (exit `1`).
 
 **Delivery.** A mail is an entry in the outbox of the account API, written in the commit of the change it tells about
-(kind `secrets.<mail>`, the recipient, and JSON data with the time). The worker of the account API sends waiting
-entries every few seconds; a failed send waits a minute, at most five attempts. The invite link and the code are kept
+(kind `secrets.<mail>`, the recipient, and JSON data with the time). A mail worker sends waiting entries every 5
+seconds; a failed send waits a minute, at most five attempts. The invite link and the code are kept
 only in the outbox entry until it is sent, and then removed (also after the last failed attempt). Until then, a reader
 of the database could use an unsent invite link, as with the recovery links of the account API. A send holds a lease of
-a minute, longer than its whole timeout, so an entry is not sent twice. `admin mail-test` sends at once, without the outbox.
+a minute, longer than its whole timeout, so an entry is not sent twice. The lease is a row in the database: any number
+of processes can send from the same outbox, and one entry goes to one of them. `admin mail-test` sends at once, from
+the admin process, without the outbox.
+
+**Mail worker.** `[mail] worker` chooses the process that sends:
+
+| Work | `in-process` (default) | `separate` |
+|---|---|---|
+| Queue mails (in the commit of each change) | Server | Server |
+| Send waiting mails | Server | `secrets-server mail-worker` |
+| Remove expired rows of the account API, run its other background work | Server | Server |
+| Store and prune audit rows | Server | Server |
+
+With `separate`, the server process never sends mail and does not read the SMTP credential files.
+`secrets-server [--config PATH] mail-worker` reads the same `server.toml`, opens the database, and reads `[mail]` and
+the credential files. It opens no listener. It sends waiting mails every 5 seconds until `SIGTERM` or `SIGINT`, and
+finishes a send that started before it stops. It exits `1` without `[mail]` or with `worker = "in-process"`. SQLite
+(WAL) and PostgreSQL both serve the server and the mail worker at once. Several mail workers can run; the leases keep
+each mail to one send.
+
+**Status.** With `separate`, mails wait when no mail worker runs. `secrets-server admin mail-status [--json]` reports
+the outbox: the mode (`off`, `in-process` or `separate`), the count of waiting mails, the age of the oldest in seconds,
+and the count of waiting mails that failed at least once. It prints no address and no content. A count that stays
+above 0 for more than a minute means that no worker sends or that the SMTP server refuses.
 
 | Mail | To | When | Can be turned off |
 |---|---|---|---|
