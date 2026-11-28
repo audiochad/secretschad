@@ -231,6 +231,17 @@ impl Login {
         }
     }
 
+    /// Deletes a project, with a fresh passkey check.
+    pub async fn delete_project(&mut self, ctx: Ctx, project: &Id<Project>, confirm: &str) -> Result<(), Error> {
+        match self.api.delete_project(project, confirm).await {
+            Err(Error::StepUp) => {
+                self.step_up(ctx, "delete project").await?;
+                self.api.delete_project(project, confirm).await
+            }
+            other => other,
+        }
+    }
+
     /// The account's data as JSON, as `secrets-chad account export` writes it.
     pub async fn export(&mut self) -> Result<String, Error> {
         let export = self.api.account_export(&self.identity, &mut self.pins).await?;

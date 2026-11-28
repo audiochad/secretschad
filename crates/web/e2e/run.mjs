@@ -253,6 +253,13 @@ async function screens(page, admin) {
   assert.ok(exported.projects.some((p) => p.name === "renamed" && p.role === "owner"), data);
   for (const absent of ["hidden-from-server", "WEB_TOKEN", "public_key", "sealed"]) assert.ok(!data.includes(absent), absent);
   assert.ok((await page.text("#delete-blocked")).includes("renamed"), "the only owner of a project cannot delete the account");
+  const dry = cliLive(["project", "delete", "renamed", "--dry-run"]); await until("dry run", () => dry.code !== null); assert.equal(dry.code, 0, dry.err); assert.ok(dry.out.trim().endsWith(`${base}settings`), dry.out);
+  await page.go(`${WEB}/${base}settings`); await page.enter(); await page.idle(); await page.type("#delete-project-name", "renamed"); await page.click("#delete-project-panel .coral");
+  await until("armed", () => page.js(`document.querySelector("#delete-project-panel .coral").textContent.endsWith("?")`)); await page.click("#delete-project-panel .coral");
+  await until("project deleted or asked", () => page.js(`location.hash === "#/" || !!document.querySelector("#tap")`)); if (await page.js(`!!document.querySelector("#tap")`)) await page.click("#tap");
+  await until("project list", () => page.js(`location.hash === "#/" && !!document.querySelector(".tile")`)); await page.idle();
+  assert.ok(!(await page.text("main")).includes("renamed"), "the deleted project is gone from the list");
+  await page.go(WEB + "/#/account"); await page.enter(); await page.idle(); await until("only shop blocks", async () => { const t = await page.text("#delete-blocked"); return t.includes("shop") && !t.includes("renamed"); });
   const blocked = cli(["account", "delete"], "jane@example.com\n"); assert.equal(blocked.code, 1, blocked.err); assert.ok(blocked.err.includes("only owner of these projects"), blocked.err);
   await bob.go(WEB + "/#/account"); await bob.enter(); await bob.has("#delete-confirm"); await bob.idle(); assert.equal(await bob.text("#delete-projects"), "0");
   await bob.type("#delete-confirm", "BOB@example.com"); await bob.click("#delete-card .coral");
@@ -435,7 +442,8 @@ try {
   const activity = (await page.js("[...document.querySelectorAll('#events .row span:first-child')].map((e) => e.textContent)")).reverse();
   const sameSecond = (list) => { const s = list.findIndex((t) => t.startsWith("Invite ")); let e = s; while (e < list.length && list[e].startsWith("Invite ")) e++; return s < 0 ? list : [...list.slice(0, s), ...list.slice(s, e).sort(), ...list.slice(e)]; };
   const login2 = "Login with a passkey", pair = ["Device approved", "Device logged in"];
-  const out = "Log out"; assert.deepEqual(sameSecond(activity), sameSecond(["You created the account", out, login2, out, login2, ...pair, ...pair, ...pair, ...pair, ...pair, "Device denied", "Invite created", "Invite created", "Invite cancelled", ...pair, "New recovery key", "Passkey added", "Passkey removed", "Device revoked"]));
+  const lastTwo = (list) => [...list.slice(0, -2), ...list.slice(-2).sort()];
+  const out = "Log out"; assert.deepEqual(lastTwo(sameSecond(activity)), lastTwo(sameSecond(["You created the account", out, login2, out, login2, ...pair, ...pair, ...pair, ...pair, ...pair, "Device denied", "Invite created", "Invite created", "Invite cancelled", ...pair, "New recovery key", "Passkey added", "Passkey removed", "Project deleted", "Device revoked"])), "the last two can share a second");
   console.log("activity ok");
 
   const before = machine(["get", "API_KEY"]).stdout;

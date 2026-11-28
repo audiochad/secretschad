@@ -105,7 +105,7 @@ fn DeleteCard() -> impl IntoView {
             <Show
                 when=move || blocking.get().is_empty()
                 fallback=move || view! {
-                    <p class="warn" id="delete-blocked">"You are the only owner of: " {move || blocking.get().join(", ")} ". Make another member an owner of each one first."</p>
+                    <p class="warn" id="delete-blocked">"You are the only owner of: " {move || blocking.get().join(", ")} ". Delete each one in its settings, or make another member an owner of it, first."</p>
                     <Act class="plain" label="Check again" on=check />
                 }
             >
@@ -527,6 +527,7 @@ fn describe(e: &Event) -> String {
         "device_login" => "Device logged in",
         "device_revoke" => "Device revoked",
         "invite_create" => "Invite created",
+        "project_delete" => "Project deleted",
         "invite_cancel" => "Invite cancelled",
         "email_code" => "Code sent to a new email address",
         "email_change" => "Email address changed",

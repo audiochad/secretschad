@@ -37,6 +37,15 @@ pub fn Settings(page: Page) -> impl IntoView {
         sign(EntryBody::ProjectRename { project_name: project_name.get_untracked().trim().to_owned() });
         project_name.set(String::new());
     };
+    let ctx = expect_context::<crate::ctx::Ctx>();
+    let typed = RwSignal::new(String::new());
+    let delete = move || {
+        let (id, confirm) = (page.id, typed.get_untracked());
+        ctx.run(
+            async move |l: &mut Login| l.delete_project(ctx, &id, &confirm).await,
+            move |()| crate::browser::go("#/"),
+        );
+    };
     view! {
         <dl class="facts">
             <dt>"Project ID"</dt>
@@ -74,6 +83,12 @@ pub fn Settings(page: Page) -> impl IntoView {
                 <p class="soft">"The server sees project and environment names."</p>
                 <Field label="New name" id="rename-project" value=project_name />
                 <Act id="rename" label="Rename" on=rename />
+            </div>
+            <div class="panel" id="delete-project-panel">
+                <h3>"Delete the project"</h3>
+                <p class="soft">"This deletes every environment, secret, version and machine grant of this project, for every member. Members lose access at once; copies and exports that they made stay theirs. This cannot be undone."</p>
+                <Field label="Type the project name" id="delete-project-name" value=typed />
+                <Confirm class="coral" label="Delete project" sure="Really delete?" on=delete />
             </div>
         </Show>
     }
