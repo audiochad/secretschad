@@ -16,8 +16,6 @@ pub enum Failure {
     UnsupportedMediaType,
     PreconditionRequired,
     RateLimited,
-    /// `client_ip_header` is set and the request lacks it.
-    NoClientIp,
 }
 
 impl From<AppError> for Failure {
@@ -106,7 +104,6 @@ fn describe(f: Failure) -> Shape {
         Failure::PayloadTooLarge => shape(StatusCode::PAYLOAD_TOO_LARGE, "payload_too_large"),
         Failure::UnsupportedMediaType => shape(StatusCode::UNSUPPORTED_MEDIA_TYPE, "unsupported_media_type"),
         Failure::RateLimited => shape(StatusCode::TOO_MANY_REQUESTS, "rate_limited"),
-        Failure::NoClientIp => shape(StatusCode::BAD_REQUEST, "client_ip_missing"),
         Failure::PreconditionRequired => shape(StatusCode::PRECONDITION_REQUIRED, "precondition_required"),
     }
 }

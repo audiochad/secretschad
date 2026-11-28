@@ -1,4 +1,5 @@
-//! Open signup, before there is a session: the server mails a code to an address, and the code gives an invite for it.
+//! Open signup, before there is a session: the account API mails a code to an address (`signup/code/start`), and the
+//! code gives an invite for it (`signup/code`). `mount` is the path of the account API, from the discovery document.
 
 use std::borrow::Cow;
 
@@ -40,9 +41,14 @@ pub async fn signup_info<H: Http>(http: &H, issuer: &str) -> Result<SignupInfo, 
 
 /// Asks the server to mail a signup code to `email`. The answer is the same for an address that has an account: its
 /// mail says so, and no code is right for it.
-pub async fn signup_code<H: Http>(http: &H, issuer: &str, email: &str) -> Result<EmailStartResponse, Error> {
-    let body = EmailStartRequest { email: email.trim().into() };
-    call(http, issuer, "POST", "/v1/signup/code/start", Some(&body)).await
+pub async fn signup_code<H: Http>(
+    http: &H,
+    issuer: &str,
+    mount: &str,
+    email: &str,
+) -> Result<EmailStartResponse, Error> {
+    let body = EmailStartRequest { address: email.trim().into() };
+    call(http, issuer, "POST", &format!("{mount}/signup/code/start"), Some(&body)).await
 }
 
 /// The code from the mail gives the token of an invite for the address. It logs nobody in: the person creates a
@@ -50,9 +56,10 @@ pub async fn signup_code<H: Http>(http: &H, issuer: &str, email: &str) -> Result
 pub async fn signup_invite<H: Http>(
     http: &H,
     issuer: &str,
+    mount: &str,
     state: &str,
     code: &str,
 ) -> Result<SignupInviteResponse, Error> {
     let body = EmailFinishRequest { state: state.into(), code: code.trim().into() };
-    call(http, issuer, "POST", "/v1/signup/code", Some(&body)).await
+    call(http, issuer, "POST", &format!("{mount}/signup/code"), Some(&body)).await
 }

@@ -360,13 +360,13 @@ pub async fn signup_open() -> bool {
 /// Asks the server to mail a signup code to the address.
 pub async fn signup_code(email: &str) -> Result<secrets_api::EmailStartResponse, Error> {
     let c = config().await?;
-    secrets_client::signup::signup_code(&Fetch, &c.issuer, email).await
+    secrets_client::signup::signup_code(&Fetch, &c.issuer, &c.auth_path, email).await
 }
 
 /// The mailed code gives the token of an invite for the address.
 pub async fn signup_invite(state: &str, code: &str) -> Result<String, Error> {
     let c = config().await?;
-    Ok(secrets_client::signup::signup_invite(&Fetch, &c.issuer, state, code).await?.invite)
+    Ok(secrets_client::signup::signup_invite(&Fetch, &c.issuer, &c.auth_path, state, code).await?.invite)
 }
 
 pub async fn recover(ctx: Ctx, email: &str, key: &str) -> Result<Login, Error> {

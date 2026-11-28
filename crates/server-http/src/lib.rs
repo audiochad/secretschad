@@ -82,6 +82,19 @@ fn cors(origins: &[Box<str>]) -> CorsLayer {
         .max_age(Duration::from_secs(600))
 }
 
+/// The deletion of an account carries a signed leave of every project, so it gets the bulk limit of this application's
+/// own routes. The other routes of the account API keep the small one.
+async fn delete_body(
+    axum::extract::State(path): axum::extract::State<Arc<str>>,
+    mut req: axum::extract::Request,
+    next: axum::middleware::Next,
+) -> axum::response::Response {
+    if req.uri().path() == &*path {
+        DefaultBodyLimit::max(BULK_BODY).apply(&mut req);
+    }
+    next.run(req).await
+}
+
 /// The routes of this application, authenticated by the account API, and the account API itself.
 pub fn router_with<P: Ports, W: LogSink>(
     app: Arc<App<P>>,
@@ -92,6 +105,7 @@ pub fn router_with<P: Ports, W: LogSink>(
     let web = options.web_bundle.clone();
     let ops = Arc::new(ops::Ops::new(Arc::clone(&app), options, sink));
     let cors = cors(&app.settings().web_origins);
+    let delete: Arc<str> = format!("{}/me/delete", app.settings().auth_path).into();
     let bulk = DefaultBodyLimit::max(BULK_BODY);
     let own = Router::new()
         .route("/.well-known/secrets-server", get(routes::discovery::<P>))
@@ -102,12 +116,8 @@ pub fn router_with<P: Ports, W: LogSink>(
         .route("/v1/me/identity", post(accounts::replace_identity::<P>).layer(DefaultBodyLimit::max(IDENTITY_BODY)))
         .route("/v1/users/{email}", get(accounts::user_by_email::<P>))
         .route("/v1/invites", post(accounts::invite::<P>))
-        .route("/v1/me/email/start", post(accounts::email_start::<P>))
-        .route("/v1/me/email", post(accounts::email_finish::<P>))
-        .route("/v1/me/delete", get(accounts::delete_plan::<P>).post(accounts::delete_account::<P>).layer(bulk))
+        .route("/v1/me/delete", get(accounts::delete_plan::<P>))
         .route("/v1/signup", get(signup::info::<P>))
-        .route("/v1/signup/code/start", post(signup::start::<P>))
-        .route("/v1/signup/code", post(signup::finish::<P>))
         .route("/v1/projects", get(routes::projects::<P>).post(routes::create_project::<P>).layer(bulk))
         .route("/v1/projects/{p}", axum::routing::delete(routes::delete_project::<P>))
         .route("/v1/projects/{p}/log", get(routes::log::<P>).post(routes::append_log::<P>).layer(bulk))
@@ -132,7 +142,7 @@ pub fn router_with<P: Ports, W: LogSink>(
         .with_state(app);
     let routes = Router::new()
         .merge(own)
-        .merge(accounts.router())
+        .merge(accounts.router().layer(axum::middleware::from_fn_with_state(delete, delete_body)))
         .merge(accounts.oauth_router())
         .layer(DefaultBodyLimit::max(SMALL_BODY))
         .layer(axum::middleware::from_fn_with_state(ops, ops::middleware::<P, W>))

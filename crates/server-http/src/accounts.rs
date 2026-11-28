@@ -5,12 +5,11 @@ use axum::Json;
 use axum::extract::{Path, State};
 use axum::http::StatusCode;
 use secrets_api::{
-    DeleteAccountRequest, DeletePlanResponse, EmailFinishRequest, EmailStartRequest, EmailStartResponse, InviteRequest,
-    InviteResponse, LimitsDto, MeResponse, PeopleResponse, ProjectNameDto, PublicKeysDto, ReplaceIdentityRequest,
-    UserDto, UserKeysResponse,
+    DeletePlanResponse, InviteRequest, InviteResponse, LimitsDto, MeResponse, PeopleResponse, ProjectNameDto,
+    PublicKeysDto, ReplaceIdentityRequest, UserDto, UserKeysResponse,
 };
 use secrets_core::keys::PublicKeys;
-use secrets_server_app::{App, AppError, CODE_MINUTES, NewIdentity, Ports, ProjectLeave, ProjectRekey, UserRecord};
+use secrets_server_app::{App, AppError, NewIdentity, Ports, ProjectRekey, UserRecord};
 
 use crate::Fail;
 use crate::error::ApiError;
@@ -54,17 +53,6 @@ pub async fn delete_plan<P: Ports>(State(s): St<P>, Authed(caller): Authed) -> R
     let sole_owner =
         plan.sole_owner.into_iter().map(|(project_id, name)| ProjectNameDto { project_id, name }).collect();
     Ok(Json(DeletePlanResponse { sole_owner, projects: plan.projects }))
-}
-
-pub async fn delete_account<P: Ports>(
-    State(s): St<P>,
-    Authed(caller): Authed,
-    Body(req): Body<DeleteAccountRequest>,
-) -> Result<StatusCode> {
-    let leaves: Vec<ProjectLeave> =
-        req.projects.into_iter().map(|p| ProjectLeave { project: p.project_id, entries: p.change.entries }).collect();
-    s.delete_account(&caller, &req.confirm, &leaves).await.map_err(|e| s.fail(e))?;
-    Ok(StatusCode::NO_CONTENT)
 }
 
 pub async fn replace_identity_start<P: Ports>(State(s): St<P>, Authed(caller): Authed) -> Result<Json<RequestOptions>> {
@@ -119,22 +107,4 @@ pub async fn invite<P: Ports>(
 ) -> Result<Json<InviteResponse>> {
     let made = s.invite(&caller, &req.email).await.map_err(|e| s.fail(e))?;
     Ok(Json(InviteResponse { email: made.address, link: made.link, expires: made.expires.0, mailed: made.mailed }))
-}
-
-pub async fn email_start<P: Ports>(
-    State(s): St<P>,
-    Authed(caller): Authed,
-    Body(req): Body<EmailStartRequest>,
-) -> Result<Json<EmailStartResponse>> {
-    let state = s.email_start(&caller, &req.email).await.map_err(|e| s.fail(e))?;
-    Ok(Json(EmailStartResponse { state, minutes: CODE_MINUTES }))
-}
-
-pub async fn email_finish<P: Ports>(
-    State(s): St<P>,
-    Authed(caller): Authed,
-    Body(req): Body<EmailFinishRequest>,
-) -> Result<StatusCode> {
-    s.email_finish(&caller, &req.state, &req.code).await.map_err(|e| s.fail(e))?;
-    Ok(StatusCode::NO_CONTENT)
 }

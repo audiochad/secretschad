@@ -287,6 +287,12 @@ async fn malformed_and_oversized_bodies() {
     assert_eq!((r.status, r.body["error"].as_str()), (StatusCode::PAYLOAD_TOO_LARGE, Some("payload_too_large")));
     let r = w.call(&w.as_owner, Method::PUT, &secrets_path(), Some(json!({ "records": [] })), None).await;
     assert_eq!(r.status, StatusCode::NO_CONTENT);
+    let leaves =
+        json!({ "confirm": "x", "app": { "projects": [] }, "pad": "x".repeat(secrets_server_http::SMALL_BODY) });
+    let r = w.call(&w.as_owner, Method::POST, "/v1/auth/me/delete", Some(leaves.clone()), None).await;
+    assert_eq!(r.body["error"], "unconfirmed", "the leaves of a deletion get the bulk limit");
+    let r = w.call(&w.as_owner, Method::POST, "/v1/auth/me/identifier/start", Some(leaves), None).await;
+    assert_eq!(r.status, StatusCode::PAYLOAD_TOO_LARGE, "the other routes of the account API keep the small one");
 }
 
 async fn form(w: &World, path: &str, key: &SigningKey, body: &str, nonce: Option<&str>) -> Reply {

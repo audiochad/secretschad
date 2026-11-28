@@ -37,6 +37,18 @@ const web = createServer((req, res) => {
   res.end(readFileSync(p));
 }).listen(18300, "localhost");
 
+// The proxy in front of the server, as the edge Worker and the tunnel are: it sets the client address in X-Real-IP and
+// replaces a value that the client sent. The server is reachable only through it. It is a process of its own, because
+// spawnSync blocks this one.
+const UPSTREAM = 18471;
+const PROXY = `import { createServer, request } from "node:http";
+createServer((req, res) => {
+  const headers = { ...req.headers, "x-real-ip": req.socket.remoteAddress };
+  const up = request({ host: "127.0.0.1", port: ${UPSTREAM}, method: req.method, path: req.url, headers }, (r) => { res.writeHead(r.statusCode, r.headers); r.pipe(res); });
+  up.on("error", () => { res.writeHead(502); res.end(); });
+  req.pipe(up);
+}).listen(18470, "127.0.0.1");`;
+
 class Page {
   constructor(ws) {
     this.ws = ws; this.id = 0; this.waiting = new Map(); this.problems = [];
@@ -249,7 +261,7 @@ async function screens(page, admin) {
   await page.click("#export"); await page.has("#download-data"); await page.idle();
   const data = decodeURIComponent(await page.js(`document.querySelector("#download-data").href`));
   const exported = JSON.parse(data.slice(data.indexOf(",") + 1));
-  assert.equal(exported.profile.email, "jane@example.com"); assert.equal(exported.format, "secretschad-account-export/1");
+  assert.equal(exported.profile.email, "jane@example.com"); assert.equal(exported.format, "secretschad-account-export/2");
   assert.ok(exported.projects.some((p) => p.name === "renamed" && p.role === "owner"), data);
   for (const absent of ["hidden-from-server", "WEB_TOKEN", "public_key", "sealed"]) assert.ok(!data.includes(absent), absent);
   assert.ok((await page.text("#delete-blocked")).includes("renamed"), "the only owner of a project cannot delete the account");
@@ -272,8 +284,9 @@ async function screens(page, admin) {
 
 try {
   const config = join(dir, "server.toml");
-  writeFileSync(config, `public_listen = "127.0.0.1:18470"\ndatabase = "sqlite://${join(dir, "s.db")}"\nissuer = "${API}"\nweb_origins = ["${WEB}"]\n[rate_limits]\nauth_per_minute = 1000\n[limits]\ncreate_projects = "admins"\n`);
+  writeFileSync(config, `public_listen = "127.0.0.1:${UPSTREAM}"\nclient_ip_header = "X-Real-IP"\ndatabase = "sqlite://${join(dir, "s.db")}"\nissuer = "${API}"\nweb_origins = ["${WEB}"]\n[rate_limits]\nauth_per_minute = 1000\n[limits]\ncreate_projects = "admins"\n`);
   children.push(spawn(bin("secrets-server"), ["--config", config], { stdio: "inherit" }));
+  children.push(spawn(process.execPath, ["--input-type=module", "-e", PROXY], { stdio: "inherit" }));
   await until("server", async () => (await fetch(API + "/healthz")).ok);
   const admin = (...args) => spawnSync(bin("secrets-server"), ["--config", config, "admin", ...args], { encoding: "utf8" });
   const printed = admin("invite", "jane@example.com", "--admin").stdout;
@@ -281,6 +294,8 @@ try {
   assert.ok(invite.startsWith(WEB + "/signup?invite=") && printed.includes("for jane@example.com: send it"), printed);
   assert.equal(admin("invite", "nope").status, 2, "not an address");
   const test = admin("mail-test", "jane@example.com"); assert.equal(test.status, 1); assert.ok(test.stderr.includes("sends no mail"), test.stderr);
+  const direct = await fetch(`http://127.0.0.1:${UPSTREAM}/v1/auth/login/start`, { method: "POST", headers: { "content-type": "application/json" }, body: "{}" });
+  assert.deepEqual([direct.status, await direct.json()], [400, { error: "client_ip_missing" }], "a request that passed no proxy");
   const served = await (await fetch(API + "/.well-known/secrets-server")).json();
   assert.deepEqual(await (await fetch(WEB + "/.well-known/secrets-server")).json(), served, "same discovery document at both origins");
 

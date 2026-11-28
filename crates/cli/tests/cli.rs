@@ -1508,7 +1508,7 @@ fn account_export_writes_the_account_without_keys_or_values() {
     assert_eq!(mode(&out), 0o600);
     let text = std::fs::read_to_string(&out).unwrap();
     let json: serde_json::Value = serde_json::from_str(&text).unwrap();
-    assert_eq!(json["format"], "secretschad-account-export/1");
+    assert_eq!(json["format"], "secretschad-account-export/2");
     assert_eq!(json["profile"]["email"], "jane@example.com");
     assert_eq!(json["projects"][0]["name"], "shop");
     assert_eq!(json["projects"][0]["role"], "owner");

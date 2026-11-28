@@ -1,13 +1,7 @@
-//! Open signup: a person proves an address with a mailed code, and the proved address gets a short invite for itself.
-//! The code never logs anyone in. An address that has an account gets the same answer, and a mail that says so.
+//! The settings of open signup. authchad's routes (`signup/code/start`, `signup/code`) run it: a person proves an
+//! address with a mailed code, and the proved address gets a short invite for itself.
 
-use auth_chad_core::Code;
-use auth_chad_email::{self as codes, Checked, OpenSignup};
-
-use crate::app::App;
-use crate::error::AppError;
-use crate::identity::{AppMails, open_invite_data};
-use crate::ports::{AuthStore, Batch, Ports, ProjectStore};
+use auth_chad_email::OpenSignup;
 
 pub use auth_chad_email::{MAX_DOMAINS, MAX_PER_HOUR, SIGNUP_INVITE_MINUTES, valid_domain};
 
@@ -69,42 +63,6 @@ impl SignupSettings {
 /// May an address of this lower-case domain sign up? A blocked domain never; with an allow list, only its domains.
 pub fn domain_allowed(settings: &SignupSettings, domain: &str) -> bool {
     settings.open().allows(domain)
-}
-
-impl<P: Ports> App<P> {
-    fn open_signup(&self) -> Result<(), AppError> {
-        match self.settings.signup.mode {
-            SignupMode::Open if self.settings.mail.is_some() => Ok(()),
-            _ => Err(AppError::Auth(Code::SignupClosed)),
-        }
-    }
-
-    /// Mails a signup code to `email`, or, if an account has this address, a mail that says so. Both answer the same
-    /// state, so the answer tells nobody whether the address has an account. `ip` is the client's address.
-    pub async fn signup_start(&self, ip: Option<&str>, email: &str) -> Result<String, AppError> {
-        self.open_signup()?;
-        let ctx = self.ctx(None);
-        let store = AuthStore(self.store.clone());
-        let settings = self.settings.signup.open();
-        let made = codes::signup_start(&ctx, &store, &mut self.dice(), &AppMails, &settings, ip, email).await?;
-        self.store.commit(Batch::auth(made.writes)).await?;
-        Ok(made.out)
-    }
-
-    /// Takes the mailed code back and answers the token of an invite for the proved address, valid for
-    /// [`SIGNUP_INVITE_MINUTES`]. A state works once: a wrong code uses it up. An address that has an account has no
-    /// right code, so every code for it is wrong.
-    pub async fn signup_finish(&self, ip: Option<&str>, token: &str, code: &str) -> Result<String, AppError> {
-        self.open_signup()?;
-        let ctx = self.ctx(None);
-        let store = AuthStore(self.store.clone());
-        let done = codes::signup_finish(&ctx, &store, &mut self.dice(), ip, token, code, open_invite_data).await?;
-        self.store.commit(Batch::auth(done.writes)).await?;
-        match done.out {
-            Checked::Right(invite) => Ok(invite),
-            Checked::Wrong => Err(AppError::WrongCode),
-        }
-    }
 }
 
 #[cfg(test)]

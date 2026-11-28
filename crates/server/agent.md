@@ -170,6 +170,9 @@ In the separate deployment, check the discovery document on both host names. Its
   `IPAddressDeny` by hand.
 - Never make the server listen beyond the loopback address. Publish it through the proxy, the tunnel or the Worker. In
   a container, publish the port on the loopback address of the host only (`-p 127.0.0.1:8470:8470`).
+- Keep `client_ip_header` in `server.toml` equal to the header that the proxy sets (`CF-Connecting-IP` for the edge and
+  a Cloudflare Tunnel, `X-Real-IP` for Caddy or nginx). If logins fail with `client_ip_missing`, the proxy does not set
+  it: fix the proxy, and do not remove the setting.
 - Never delete the database. To start again with an empty server, ask the person.
 - Never delete an account or a project. A person deletes their own account on the account page, and an owner deletes
   a project in its settings.
