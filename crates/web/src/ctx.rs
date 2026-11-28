@@ -165,6 +165,11 @@ impl Ctx {
         self.who.set(None);
     }
 
+    /// The account is gone: the page forgets the session.
+    pub fn gone(self) {
+        spawn_local(self.leave());
+    }
+
     pub fn log_out(self) {
         self.run(
             async |login: &mut Login| {

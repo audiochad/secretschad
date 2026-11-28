@@ -38,6 +38,82 @@ pub fn Account() -> impl IntoView {
         <Invites />
         <Activity />
         <ReplaceKey />
+        <DataCard />
+        <DeleteCard />
+    }
+}
+
+const DATA_FILE: &str = "secretschad-account.json";
+
+#[component]
+fn DataCard() -> impl IntoView {
+    let ctx = expect_context::<Ctx>();
+    let file = RwSignal::new(None::<String>);
+    let make = move || {
+        ctx.run(
+            async |l: &mut Login| l.export().await,
+            move |json| {
+                let encoded = String::from(js_sys::encode_uri_component(&json));
+                file.set(Some(format!("data:application/json;charset=utf-8,{encoded}")));
+            },
+        );
+    };
+    view! {
+        <section class="card wide" id="data-card">
+            <p class="eyebrow">"Your data"</p>
+            <h2>"Download my data"</h2>
+            <p class="soft">"A JSON file with your profile, your devices and passkeys (names and times, no keys), your projects with your role, and your account activity. Secret values are not in it: export the values of an environment with "<code>"secrets-chad export"</code>"."</p>
+            <Act id="export" label="Download my data" on=make />
+            {move || file.get().map(|href| view! {
+                <p><a class="button" id="download-data" download=DATA_FILE href=href>"Save " {DATA_FILE}</a></p>
+            })}
+        </section>
+    }
+}
+
+#[component]
+fn DeleteCard() -> impl IntoView {
+    let ctx = expect_context::<Ctx>();
+    let blocking = RwSignal::new(Vec::<String>::new());
+    let projects = RwSignal::new(0_usize);
+    let typed = RwSignal::new(String::new());
+    let check = move || {
+        ctx.run(
+            async |l: &mut Login| l.api.delete_plan().await,
+            move |plan| {
+                blocking.set(plan.sole_owner.into_iter().map(|p| p.name).collect());
+                projects.set(plan.projects.len());
+            },
+        );
+    };
+    check();
+    let delete = move || {
+        let confirm = typed.get_untracked();
+        ctx.run(
+            async move |l: &mut Login| l.delete_account(ctx, &confirm).await,
+            move |()| {
+                ctx.gone();
+                ctx.message.set("Your account is deleted.".into());
+            },
+        );
+    };
+    view! {
+        <section class="card wide" id="delete-card">
+            <p class="eyebrow">"Delete account"</p>
+            <h2>"Delete your account"</h2>
+            <p class="soft">"This deletes your account, your sessions, devices, passkeys and recovery key, and frees your email address. You leave every project: its other members must rotate the keys, and should change the values that you could read. This cannot be undone."</p>
+            <Show
+                when=move || blocking.get().is_empty()
+                fallback=move || view! {
+                    <p class="warn" id="delete-blocked">"You are the only owner of: " {move || blocking.get().join(", ")} ". Make another member an owner of each one first."</p>
+                    <Act class="plain" label="Check again" on=check />
+                }
+            >
+                <p class="soft">"You leave " <span id="delete-projects">{move || projects.get()}</span> " project(s). Type your email address, then confirm with your passkey."</p>
+                <Field label="Your email address" id="delete-confirm" value=typed hint="you@example.com" />
+                <Confirm class="coral" label="Delete my account" sure="Really delete?" on=delete />
+            </Show>
+        </section>
     }
 }
 
@@ -366,9 +442,9 @@ fn Invites() -> impl IntoView {
                 let admin = l.api.me().await?.admin;
                 Ok((admin, if admin { l.api.invites().await? } else { Vec::new() }))
             },
-            move |(is_admin, found)| {
+            move |(is_admin, found): (bool, Vec<Invite>)| {
                 admin.try_set(is_admin);
-                list.try_set(found);
+                list.try_set(found.into_iter().filter(|i| !invite_is_open(&i.data)).collect());
             },
         );
     };
@@ -416,6 +492,14 @@ fn Invites() -> impl IntoView {
             </section>
         </Show>
     }
+}
+
+/// Is this the invite of an open signup? The server makes it for an address that a mailed code proved.
+fn invite_is_open(data: &str) -> bool {
+    serde_json::from_str::<serde_json::Value>(data)
+        .ok()
+        .and_then(|v| v.get("open").and_then(serde_json::Value::as_bool))
+        .unwrap_or(false)
 }
 
 /// Does this server invite give the admin flag? Only the host makes such an invite.

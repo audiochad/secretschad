@@ -77,7 +77,7 @@ function cliLive(args, cwd = dir, env = {}) {
 let recoveryKey = "", newPage;
 const AUTHENTICATOR = { protocol: "ctap2", ctap2Version: "ctap2_1", transport: "internal", hasResidentKey: true, hasUserVerification: true, hasPrf: true, isUserVerified: true, automaticPresenceSimulation: true };
 const SPY = `for (const n of ["create","get"]) { const f = CredentialsContainer.prototype[n]; CredentialsContainer.prototype[n] = function (o) { if (n === "get") window.__gets = (window.__gets ?? 0) + 1; return f.call(this, o).then((r) => { window.__last = n + " ok prf=" + !!r?.getClientExtensionResults()?.prf?.results; return r; }, (e) => { window.__last = n + " " + e.name + ": " + e.message; throw e; }); }; }`;
-async function screens(page) {
+async function screens(page, admin) {
   const texts = (sel) => page.js(`[...document.querySelectorAll(${JSON.stringify(sel)})].map((e) => e.textContent)`);
   const bob = await newPage();
   await page.go(WEB + "/#/account"); await page.enter(); assert.ok((await page.text("#invites-card h2")).includes("Invite people to this server")); await page.type("#invite-email", "Bob@Example.com"); await page.click("#invite"); const link = await page.text("#invite-link code"); await page.mark("#invites", "bob@example.com"); await page.idle();
@@ -245,6 +245,22 @@ async function screens(page) {
   await page.has("#sessions li"); assert.ok((await page.text("#sessions")).includes("this browser"), "the session list");
   assert.ok((await page.text("#passkeys")).includes("this login"), "the passkey of this session");
   console.log("account screens ok");
+
+  await page.click("#export"); await page.has("#download-data"); await page.idle();
+  const data = decodeURIComponent(await page.js(`document.querySelector("#download-data").href`));
+  const exported = JSON.parse(data.slice(data.indexOf(",") + 1));
+  assert.equal(exported.profile.email, "jane@example.com"); assert.equal(exported.format, "secretschad-account-export/1");
+  assert.ok(exported.projects.some((p) => p.name === "renamed" && p.role === "owner"), data);
+  for (const absent of ["hidden-from-server", "WEB_TOKEN", "public_key", "sealed"]) assert.ok(!data.includes(absent), absent);
+  assert.ok((await page.text("#delete-blocked")).includes("renamed"), "the only owner of a project cannot delete the account");
+  const blocked = cli(["account", "delete"], "jane@example.com\n"); assert.equal(blocked.code, 1, blocked.err); assert.ok(blocked.err.includes("only owner of these projects"), blocked.err);
+  await bob.go(WEB + "/#/account"); await bob.enter(); await bob.has("#delete-confirm"); await bob.idle(); assert.equal(await bob.text("#delete-projects"), "0");
+  await bob.type("#delete-confirm", "BOB@example.com"); await bob.click("#delete-card .coral");
+  await until("armed", () => bob.js(`document.querySelector("#delete-card .coral").textContent.endsWith("?")`)); await bob.click("#delete-card .coral");
+  await until("deleted or asked", () => bob.js(`!!document.querySelector("#login, #tap")`)); if (await bob.js(`!!document.querySelector("#tap")`)) await bob.click("#tap");
+  await bob.has("#login"); assert.ok((await bob.text("#message")).includes("deleted"));
+  const users = JSON.parse(admin("users", "--json").stdout); assert.ok(!users.some((u) => (u.email ?? "").toLowerCase() === "bob@example.com") && users.length > 0, "the address is free");
+  console.log("export and deletion ok");
 }
 
 try {
@@ -288,6 +304,8 @@ try {
   brand = null;
   assert.deepEqual([...plain.problems, ...own.problems], [], "no missing file, CSP violation or exception");
   console.log("brand ok");
+  await plain.go(WEB + "/signup"); await plain.has("#signup-closed");
+  assert.ok((await plain.text("#signup-closed")).includes("invite only"), "an invite-only server says so on the signup page");
   const page = (globalThis.page = await newPage()), auth = page.auth;
   await page.go(invite);
   await page.type("#new-name", "Jane Doe"); await page.click("#signup");
@@ -394,7 +412,7 @@ try {
   await page.go(`${WEB}/device?user_code=${code9}`); await page.enter(); await page.click("#show"); await page.click("#deny"); await page.has("#denied");
   await until("denied", () => denied.code !== null); assert.notEqual(denied.code, 0);
 
-  await screens(page);
+  await screens(page, admin);
 
   await page.go(WEB + "/#/account"); await page.enter();
   await until("device list", async () => (await page.js("document.querySelectorAll('#devices li').length")) === 2);
