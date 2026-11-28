@@ -291,6 +291,7 @@ fn codes_have_a_daily_cap_per_account_and_per_address() {
     let other = caller(w.admin.principal());
     assert!(block_on(w.m.app.email_start(&other, "one-more@example.com")).is_ok(), "another account");
     w.m.clock.advance(24 * 60 * 60);
+    let me = fresh(&w, &w.alice);
     assert!(block_on(w.m.app.email_start(&me, "one-more@example.com")).is_ok(), "a day later");
 
     let w = world();
@@ -322,5 +323,24 @@ fn five_wrong_codes_close_an_address_for_a_day() {
     assert_eq!(block_on(w.m.app.email_start(&caller(w.admin.principal()), target)), Err(AppError::TooManyCodes));
     assert!(block_on(w.m.app.email_start(&me, "other@example.com")).is_ok(), "only that address");
     w.m.clock.advance(24 * 60 * 60);
-    assert!(block_on(w.m.app.email_start(&me, target)).is_ok(), "a day later");
+    assert!(block_on(w.m.app.email_start(&fresh(&w, &w.alice), target)).is_ok(), "a day later");
+}
+
+/// A caller whose passkey use is now.
+fn fresh(w: &World, p: &Person) -> secrets_server_app::Caller {
+    secrets_store_tests::fixtures::caller_at(p.principal(), Some(secrets_core::ports::Clock::now(&*w.m.clock).0))
+}
+
+#[test]
+fn a_new_address_needs_a_recent_passkey_and_the_old_address_hears_of_it() {
+    let w = world();
+    let old_login = caller(w.alice.principal());
+    w.m.clock.advance(16 * 60);
+    assert_eq!(block_on(w.m.app.email_start(&old_login, "alice.new@example.com")), Err(AppError::Auth(Code::StepUp)));
+    assert_eq!(block_on(w.m.app.email_finish(&old_login, "x.y", "123456")), Err(AppError::Auth(Code::StepUp)));
+    let me = fresh(&w, &w.alice);
+    let state = block_on(w.m.app.email_start(&me, "Alice.New@example.com")).unwrap();
+    block_on(w.m.app.email_finish(&me, &state, &last_code(&w))).unwrap();
+    let notice = Mail::AddressChanged { new: "A\u{2026}@example.com".into() };
+    assert_eq!(queued(&w.m.store).last().cloned(), Some(("alice@example.com".into(), notice)));
 }

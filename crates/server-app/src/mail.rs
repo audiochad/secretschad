@@ -1,5 +1,5 @@
-//! The mails of the server: what is queued, and how a queued mail becomes a message. Rendering is pure: a template
-//! file, placeholders, and HTML escaping.
+//! The mails of the server: what is queued, and how a queued mail becomes a message. authchad's mail crate renders
+//! this application's templates with its brand.
 
 use std::borrow::Cow;
 use std::sync::Mutex;
@@ -9,6 +9,11 @@ use auth_chad_core::{Ctx, Draws, Write};
 use secrets_core::brand::Color;
 use secrets_core::ports::UnixTime;
 use serde::{Deserialize, Serialize};
+
+use auth_chad_mail::{Action, Content, Layout};
+
+pub use auth_chad_mail::Message;
+use auth_chad_mail::when;
 
 use crate::ports::{MailError, MailTransport};
 
@@ -156,6 +161,10 @@ pub enum Mail {
     AddressTaken {
         address: String,
     },
+    /// To the old address of an account: the account now has the address `new`, shortened. No link.
+    AddressChanged {
+        new: String,
+    },
     Device {
         name: String,
         machine: bool,
@@ -178,6 +187,7 @@ impl Mail {
             Self::SignupCode { .. } => "secrets.signup_code",
             Self::AccountExists { .. } => "secrets.account_exists",
             Self::AddressTaken { .. } => "secrets.address_taken",
+            Self::AddressChanged { .. } => "secrets.address_changed",
             Self::Device { .. } => "secrets.device",
             Self::Recovery => "secrets.recovery",
             Self::Disabled => "secrets.disabled",
@@ -207,15 +217,6 @@ pub fn unqueue(kind: &str, data: &str) -> Option<(UnixTime, Mail)> {
     (kind.starts_with(KIND_PREFIX) && queued.mail.kind() == kind).then_some((UnixTime(queued.time), queued.mail))
 }
 
-/// A message to send: one recipient, a plain-text part and an HTML part.
-#[derive(Clone, PartialEq, Eq, Debug)]
-pub struct Message {
-    pub to: String,
-    pub subject: String,
-    pub text: String,
-    pub html: String,
-}
-
 /// Where the mail comes from: the web app that people know, for example `https://secrets.example.com`.
 #[derive(Clone, Copy, Debug)]
 pub struct Sender<'a> {
@@ -223,12 +224,8 @@ pub struct Sender<'a> {
     pub brand: &'a Brand,
 }
 
-impl Sender<'_> {
-    fn host(&self) -> &str {
-        let rest = self.origin.split_once("://").map_or(self.origin, |(_, r)| r);
-        rest.split('/').next().unwrap_or(rest)
-    }
-}
+const LAYOUT: Layout<'static> =
+    Layout { html: LAYOUT_HTML, text: LAYOUT_TEXT, paragraph: PARAGRAPH, button: BUTTON, code: CODE };
 
 const LAYOUT_HTML: &str = include_str!("../mail/layout.html");
 const LAYOUT_TEXT: &str = include_str!("../mail/layout.txt");
@@ -243,6 +240,7 @@ fn content(mail: &Mail) -> &'static str {
         Mail::SignupCode { .. } => include_str!("../mail/signup.txt"),
         Mail::AccountExists { .. } => include_str!("../mail/exists.txt"),
         Mail::AddressTaken { .. } => include_str!("../mail/taken.txt"),
+        Mail::AddressChanged { .. } => include_str!("../mail/changed.txt"),
         Mail::Device { .. } => include_str!("../mail/device.txt"),
         Mail::Recovery => include_str!("../mail/recovery.txt"),
         Mail::Disabled => include_str!("../mail/disabled.txt"),
@@ -251,90 +249,12 @@ fn content(mail: &Mail) -> &'static str {
     }
 }
 
-/// The parts of a content template, between lines of `---`: subject, title, body, action label, "not you" text.
-struct Parts<'a> {
-    subject: &'a str,
-    title: &'a str,
-    body: &'a str,
-    label: &'a str,
-    not_you: &'a str,
-}
-
-fn parts(template: &str) -> Parts<'_> {
-    let mut found = [""; 5];
-    let (mut start, mut at, mut slot) = (0, 0, 0);
-    let mut close = |slot: usize, from: usize, to: usize| {
-        if let Some(part) = found.get_mut(slot) {
-            *part = template.get(from..to).unwrap_or_default().trim();
-        }
-    };
-    for line in template.split_inclusive('\n') {
-        if line.trim_end() == "---" {
-            close(slot, start, at);
-            slot += 1;
-            start = at + line.len();
-        }
-        at += line.len();
-    }
-    close(slot, start, template.len());
-    let [subject, title, body, label, not_you] = found;
-    Parts { subject, title, body, label, not_you }
-}
-
-/// HTML for text: `&`, `<`, `>`, `"` and `'` escaped.
-pub fn escape(text: &str) -> String {
-    let mut out = String::with_capacity(text.len());
-    for c in text.chars() {
-        match c {
-            '&' => out.push_str("&amp;"),
-            '<' => out.push_str("&lt;"),
-            '>' => out.push_str("&gt;"),
-            '"' => out.push_str("&quot;"),
-            '\'' => out.push_str("&#39;"),
-            c => out.push(c),
-        }
-    }
-    out
-}
-
-/// Replaces each `{{name}}` of `template` in one pass: from `text`, HTML-escaped if `html`, or from `raw` as it is. A
-/// value is never scanned again. An unknown name stays.
-pub fn fill(template: &str, text: &[(&str, &str)], raw: &[(&str, &str)], html: bool) -> String {
-    let mut out = String::with_capacity(template.len());
-    let mut rest = template;
-    while let Some(start) = rest.find("{{") {
-        let (before, after) = rest.split_at(start);
-        out.push_str(before);
-        let Some(end) = after.find("}}") else {
-            out.push_str(after);
-            return out;
-        };
-        let name = after.get(2..end).unwrap_or_default();
-        let whole = after.get(..end + 2).unwrap_or_default();
-        match (text.iter().find(|(k, _)| *k == name), raw.iter().find(|(k, _)| *k == name)) {
-            (Some((_, v)), _) if html => out.push_str(&escape(v)),
-            (Some((_, v)), _) | (None, Some((_, v))) => out.push_str(v),
-            (None, None) => out.push_str(whole),
-        }
-        rest = after.get(end + 2..).unwrap_or_default();
-    }
-    out.push_str(rest);
-    out
-}
-
-/// `2026-11-27 14:03 UTC`.
-pub fn when(time: UnixTime) -> String {
-    let full = secrets_core::time::rfc3339(time);
-    let s = full.as_str();
-    format!("{} {} UTC", s.get(..10).unwrap_or_default(), s.get(11..16).unwrap_or_default())
-}
-
 fn values(mail: &Mail, host: &str) -> Vec<(&'static str, String)> {
     match mail {
         Mail::Invite { address, by, expires, .. } => vec![
             ("by", by.clone().unwrap_or_else(|| format!("An admin of {host}"))),
             ("address", address.clone()),
-            ("expires", when(UnixTime(*expires))),
+            ("expires", when(auth_chad_core::UnixTime(*expires))),
         ],
         Mail::Code { code, address, minutes } | Mail::SignupCode { code, address, minutes } => {
             vec![("code", code.clone()), ("address", address.clone()), ("minutes", minutes.to_string())]
@@ -346,63 +266,27 @@ fn values(mail: &Mail, host: &str) -> Vec<(&'static str, String)> {
             vec![("by", by.clone()), ("project", project.clone()), ("role", role.clone())]
         }
         Mail::AccountExists { address } | Mail::AddressTaken { address } => vec![("address", address.clone())],
+        Mail::AddressChanged { new } => vec![("new", new.clone())],
         Mail::Recovery | Mail::Disabled | Mail::Test => Vec::new(),
     }
-}
-
-fn with<'a>(vars: &[(&'a str, &'a str)], extra: &[(&'a str, &'a str)]) -> Vec<(&'a str, &'a str)> {
-    vars.iter().chain(extra).copied().collect()
 }
 
 /// The message of a queued mail to `to`, sent about something at `time`.
 pub fn render(sender: &Sender<'_>, to: &str, time: UnixTime, mail: &Mail) -> Message {
     let b = sender.brand;
-    let host = sender.host();
-    let at = when(time);
-    let own = values(mail, host);
     let colors = b.colors.all().map(|c| c.to_string());
-    let mut vars: Vec<(&str, &str)> = vec![
-        ("product", &b.name),
-        ("wordmark", &b.name),
-        ("dot", if b.dot { "." } else { "" }),
-        ("font", FONT),
-        ("host", host),
-        ("origin", sender.origin),
-        ("time", &at),
-    ];
-    vars.extend(Colors::NAMES.into_iter().zip(colors.iter().map(String::as_str)));
-    vars.extend(own.iter().map(|(k, v)| (*k, v.as_str())));
-    let p = parts(content(mail));
-    let plain = |t: &str| fill(t, &vars, &[], false);
-    let subject = plain(p.subject);
-    let (title, body, label, not_you) = (plain(p.title), plain(p.body), plain(p.label), plain(p.not_you));
-    let link = match mail {
-        Mail::Invite { link, .. } => Some(link.as_str()),
-        _ => None,
+    let named: Vec<(&str, &str)> = Colors::NAMES.into_iter().zip(colors.iter().map(String::as_str)).collect();
+    let brand = auth_chad_mail::Brand { name: &b.name, dot: b.dot, font: FONT, colors: &named };
+    let frame = auth_chad_mail::Sender { origin: sender.origin, brand: &brand, layout: &LAYOUT };
+    let own = values(mail, frame.host());
+    let values: Vec<(&str, &str)> = own.iter().map(|(k, v)| (*k, v.as_str())).collect();
+    let action = match mail {
+        Mail::Invite { link, .. } => Action::Link(link),
+        Mail::Code { code, .. } | Mail::SignupCode { code, .. } => Action::Code(code),
+        _ => Action::None,
     };
-    let code = match mail {
-        Mail::Code { code, .. } | Mail::SignupCode { code, .. } => Some(code.as_str()),
-        _ => None,
-    };
-    let text_action = match (link, code) {
-        (Some(link), _) => format!("\n{label}: {link}\n"),
-        (None, Some(code)) => format!("\nCode: {code}\n"),
-        (None, None) => String::new(),
-    };
-    let mut page = vars.clone();
-    page.extend([("subject", subject.as_str()), ("title", title.as_str()), ("not_you", not_you.as_str())]);
-    let paragraphs: String =
-        body.split("\n\n").map(|t| fill(PARAGRAPH, &with(&vars, &[("text", t.trim())]), &[], true)).collect();
-    let html_action = match (link, code) {
-        (Some(link), _) => fill(BUTTON, &with(&vars, &[("link", link), ("label", &label)]), &[], true),
-        (None, Some(code)) => fill(CODE, &with(&vars, &[("code", code)]), &[], true),
-        (None, None) => String::new(),
-    };
-    let html = fill(LAYOUT_HTML, &page, &[("paragraphs", &paragraphs), ("action", &html_action)], true);
-    let mut text_vars = page.clone();
-    text_vars.extend([("body", body.as_str()), ("action", text_action.as_str())]);
-    let text = fill(LAYOUT_TEXT, &text_vars, &[], false);
-    Message { to: to.into(), subject, text, html }
+    let content = Content { template: content(mail), values: &values, action };
+    auth_chad_mail::render(&frame, to, auth_chad_core::UnixTime(time.0), &content)
 }
 
 /// Keeps the messages instead of sending them, for tests. While `failing`, it refuses them.
@@ -462,15 +346,8 @@ mod tests {
             Mail::Disabled,
             Mail::Member { by: "Bob".into(), project: "api & <web>".into(), role: "writer".into() },
             Mail::Test,
+            Mail::AddressChanged { new: "a\u{2026}@example.org".into() },
         ]
-    }
-
-    #[test]
-    fn fills_once_and_escapes_html() {
-        let t = "{{a}} {{b}} {{c}} {{";
-        assert_eq!(fill(t, &[("a", "<{{b}}>")], &[("b", "<i>")], true), "&lt;{{b}}&gt; <i> {{c}} {{");
-        assert_eq!(fill(t, &[("a", "<x>")], &[], false), "<x> {{b}} {{c}} {{");
-        assert_eq!(escape("a&'\""), "a&amp;&#39;&quot;");
     }
 
     #[test]

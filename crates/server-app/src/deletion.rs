@@ -2,11 +2,8 @@
 //! of every project. The only owner of a project must give it another owner first.
 
 use auth_chad_core::row::Field;
-use auth_chad_core::rows::{
-    ApiKey, AuthCode, Device, DeviceKind, DeviceRequest, Envelope, Event, ExternalIdentity, Grant, Invite, Passkey,
-    Recovery, RecoveryKey, RequestState, Session, Token, User as Account,
-};
-use auth_chad_core::{Code, Reader, Stored, Write};
+use auth_chad_core::rows::{DeviceRequest, RequestState, User as Account};
+use auth_chad_core::{Code, Reader, Write};
 use secrets_core::id::{Device as DeviceKindId, Id, Project};
 use secrets_core::log::{EntryBody, Role, SignedEntry};
 
@@ -16,8 +13,7 @@ use crate::devices::parse_scope;
 use crate::error::AppError;
 use crate::ports::{Batch, Commit, Conflict, Ports, Principal, ProfileStore, ProjectStore, Scope};
 
-/// How recent the passkey check of a deletion must be, in seconds.
-pub const DELETE_FRESH: u64 = 900;
+pub use auth_chad_account::DELETE_FRESH;
 
 /// The projects of an account, for its deletion.
 #[derive(Clone, PartialEq, Eq, Debug, Default)]
@@ -35,9 +31,14 @@ pub struct ProjectLeave {
     pub entries: Vec<SignedEntry>,
 }
 
-/// Is `confirm` the account's identifier, as the person typed it?
+/// Is `confirm` the account's identifier, as the person typed it? An account from before addresses types its handle,
+/// with or without `@`.
 pub fn confirmed(identifier: Option<&str>, confirm: &str) -> bool {
-    identifier.is_some_and(|i| i == confirm.trim().trim_start_matches('@').to_ascii_lowercase())
+    identifier.is_some() && auth_chad_account::confirmed(identifier, typed(confirm))
+}
+
+fn typed(confirm: &str) -> &str {
+    confirm.trim().trim_start_matches('@')
 }
 
 /// Is this change exactly a leave of `user`: one `member_remove` of the user, without rotations or devices?
@@ -89,8 +90,9 @@ impl<P: Ports> App<P> {
         Ok(plan)
     }
 
-    /// Deletes the caller's account: its sessions, tokens, user devices, passkeys, recovery key, envelopes, events,
-    /// open invites and profile, and leaves every project in the same transaction. The address is free afterwards.
+    /// Deletes the caller's account: authchad's rows of it (sessions, tokens, user devices, passkeys, recovery key,
+    /// envelopes, events, open invites), its profile and device envelopes, and leaves every project in the same
+    /// transaction. The address is free afterwards.
     pub async fn delete_account(
         &self,
         caller: &Caller,
@@ -99,11 +101,14 @@ impl<P: Ports> App<P> {
     ) -> Result<(), AppError> {
         let id = caller.who.in_person()?;
         let user = from_user(id);
-        caller.who.fresh::<DELETE_FRESH>(self.ctx(None).now).map_err(|_| AppError::Auth(Code::StepUp))?;
+        let fresh = caller.who.fresh::<DELETE_FRESH>(self.ctx(None).now).map_err(|_| AppError::Auth(Code::StepUp))?;
         let stored = self.store.get::<Account>(&[id.store()]).await?.ok_or(AppError::NotFound)?;
-        if !confirmed(stored.row.identifier.as_deref(), confirm) {
+        if stored.row.identifier.is_none() {
             return Err(AppError::Unconfirmed);
         }
+        let ctx = self.ctx(None);
+        let store = crate::ports::AuthStore(self.store.clone());
+        let deleted = auth_chad_account::delete(&ctx, &store, &mut self.dice(), fresh, typed(confirm)).await?;
         let admin = self.store.profile(&user).await?.is_some_and(|p| p.admin);
         let other_admin =
             if admin { Some(self.other_admin(id).await?.ok_or(AppError::LastAdmin)?.require()) } else { None };
@@ -126,31 +131,9 @@ impl<P: Ports> App<P> {
             prepared.push((self.prepare(&actor, None, change, &[]).await?, change));
         }
         let commits: Vec<Commit<'_>> = prepared.iter().map(|(p, change)| p.commit(*change)).collect();
-        let devices = self.store.find_by::<Device>("user", id.store()).await?;
-        let (mine, machines): (Vec<_>, Vec<_>) = devices.into_iter().partition(|d| d.row.kind == DeviceKind::User);
-        let envelopes: Vec<Id<DeviceKindId>> = mine.iter().map(|d| from_device(d.row.id)).collect();
-        let mut writes: Vec<Write> = machines.iter().map(Stored::require).chain(other_admin).collect();
-        for d in mine {
-            writes.push(Write::delete_where::<Token>("device", d.row.id.store()));
-            writes.push(d.delete());
-        }
-        writes.push(Write::delete_where::<Token>("user", Some(id).store()));
-        writes.push(Write::delete_where::<Session>("user", id.store()));
-        writes.push(Write::delete_where::<Passkey>("user", id.store()));
-        writes.push(Write::delete_where::<Envelope>("user", id.store()));
-        writes.push(Write::delete_where::<Recovery>("user", id.store()));
-        writes.push(Write::delete_where::<Grant>("user", id.store()));
-        writes.push(Write::delete_where::<ApiKey>("user", id.store()));
-        writes.push(Write::delete_where::<AuthCode>("user", Some(id).store()));
-        writes.push(Write::delete_where::<ExternalIdentity>("user", id.store()));
-        writes.push(Write::delete_where::<Invite>("creator", Some(id).store()));
-        writes.push(Write::delete_where::<Event>("user", Some(id).store()));
-        if let Some(key) = self.store.get::<RecoveryKey>(&[id.store()]).await? {
-            writes.push(key.delete());
-        }
-        writes.push(stored.delete());
-        let ctx = self.ctx(None);
-        writes.push(Write::insert(ctx.event(&mut self.dice(), Some(id), "account_delete")));
+        let envelopes: Vec<Id<DeviceKindId>> = deleted.out.devices.iter().map(|d| from_device(*d)).collect();
+        let mut writes = deleted.writes;
+        writes.extend(other_admin);
         let batch = Batch {
             projects: &commits,
             delete_profile: Some(&user),

@@ -174,14 +174,10 @@ fn is_write(method: &Method, route: &str, auth_path: &str) -> bool {
 }
 
 fn client_ip(req: &Request, header: Option<&HeaderName>) -> Option<IpAddr> {
-    if let Some(name) = header {
-        let mut values = req.headers().get_all(name).iter();
-        return match (values.next(), values.next()) {
-            (Some(v), None) => v.to_str().ok().and_then(|v| v.trim().parse().ok()),
-            _ => None,
-        };
+    match header {
+        Some(name) => auth_chad_axum::header_ip(req.headers(), name),
+        None => req.extensions().get::<ConnectInfo<SocketAddr>>().map(|c| c.0.ip()),
     }
-    req.extensions().get::<ConnectInfo<SocketAddr>>().map(|c| c.0.ip())
 }
 
 fn content_length(headers: &axum::http::HeaderMap) -> u64 {

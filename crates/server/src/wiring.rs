@@ -14,7 +14,8 @@ use tokio::net::TcpListener;
 
 use crate::admin::{self, Admin};
 use crate::config::{Audit, Config, ConfigError, Database, Worker};
-use crate::smtp::{Bounded, SEND_TIMEOUT, ServerMail, Smtp};
+use crate::smtp::ServerMail;
+use auth_chad_mail::smtp::{FileError, Login, secret_file};
 
 const AUDIT_FLUSH: std::time::Duration = std::time::Duration::from_secs(1);
 const AUDIT_PRUNE: std::time::Duration = std::time::Duration::from_secs(3600);
@@ -201,11 +202,10 @@ fn app<S: Store + Clone + 'static>(
             let login = if m.password_file.is_empty() {
                 None
             } else {
-                Some((text(&m.username_file)?, text(&m.password_file)?))
+                Some(Login { username: text(&m.username_file)?, password: text(&m.password_file)? })
             };
             let hello = config.issuer.split_once("://").map_or("localhost", |(_, h)| h.split(':').next().unwrap_or(h));
-            let smtp = Smtp::new(m, login, hello).ok_or(StartError::Mail)?;
-            ServerMail::Smtp(Box::new(Bounded::new(smtp, SEND_TIMEOUT)))
+            ServerMail::smtp(m, login, hello).ok_or(StartError::Mail)?
         }
     };
     let settings = Settings {
@@ -221,7 +221,8 @@ fn app<S: Store + Clone + 'static>(
     };
     let audit = MemoryAuditBuffer::default();
     let limits = config.limits.limits();
-    Ok(Arc::new(App::new(settings, master, store, SystemClock, OsRandom, audit, limits, mail)?))
+    let app = App::new(settings, master, store, SystemClock, OsRandom, audit, limits, mail)?;
+    Ok(Arc::new(app.with_policy(config.policy.settings())))
 }
 
 /// Stores the audit rows of reads, removes old audit rows and runs the background work of the account API. `mail`:
@@ -297,19 +298,10 @@ async fn serve<S: Store + Clone + 'static>(
 }
 
 fn read_secret_file(path: &str) -> Result<Vec<u8>, StartError> {
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let meta = std::fs::metadata(path).map_err(|_| StartError::Read(path.into()))?;
-        if meta.permissions().mode() & 0o077 != 0 {
-            return Err(StartError::Permissions(path.into()));
-        }
-    }
-    let mut bytes = std::fs::read(path).map_err(|_| StartError::Read(path.into()))?;
-    while bytes.last().is_some_and(|b| *b == b'\n' || *b == b'\r') {
-        bytes.pop();
-    }
-    Ok(bytes)
+    secret_file(path).map_err(|e| match e {
+        FileError::Permissions => StartError::Permissions(path.into()),
+        FileError::Read | FileError::Text => StartError::Read(path.into()),
+    })
 }
 
 pub enum Task<'a> {

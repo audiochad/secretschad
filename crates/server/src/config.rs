@@ -47,6 +47,8 @@ pub struct Config {
     /// Who may create an account. Without it, only server invites.
     #[serde(default)]
     pub signup: SignupConfig,
+    #[serde(default)]
+    pub policy: PolicyConfig,
 }
 
 /// `[signup]`: invite only by default. `mode = "open"` needs `[mail]`.
@@ -105,6 +107,48 @@ const fn default_per_domain_per_hour() -> u32 {
 
 const fn default_lookups_per_day() -> u32 {
     50
+}
+
+/// `[policy]`: requirements of authchad for every login and signup.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PolicyConfig {
+    #[serde(default)]
+    pub device_bound_passkeys: bool,
+    #[serde(default = "default_true")]
+    pub recovery_key_required: bool,
+    #[serde(default)]
+    pub max_proof_age_seconds: Option<u64>,
+}
+
+impl Default for PolicyConfig {
+    fn default() -> Self {
+        Self { device_bound_passkeys: false, recovery_key_required: true, max_proof_age_seconds: None }
+    }
+}
+
+const fn default_true() -> bool {
+    true
+}
+
+/// The shortest and the longest `max_proof_age_seconds`: a minute, and 90 days.
+const PROOF_AGE: core::ops::RangeInclusive<u64> = 60..=90 * 24 * 60 * 60;
+
+impl PolicyConfig {
+    pub const fn settings(&self) -> secrets_server_app::PolicySettings {
+        secrets_server_app::PolicySettings {
+            device_bound_passkeys: self.device_bound_passkeys,
+            recovery_key_required: self.recovery_key_required,
+            max_proof_age: self.max_proof_age_seconds,
+        }
+    }
+
+    fn check(&self) -> Result<(), ConfigError> {
+        match self.max_proof_age_seconds {
+            Some(age) if !PROOF_AGE.contains(&age) => Err(ConfigError::Policy),
+            _ => Ok(()),
+        }
+    }
 }
 
 impl SignupConfig {
@@ -238,28 +282,7 @@ pub struct Mail {
 }
 
 /// A mailbox from the configuration: an optional display name and an address.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct Mailbox {
-    pub name: Option<String>,
-    pub address: String,
-}
-
-impl Mailbox {
-    pub fn parse(text: &str) -> Option<Self> {
-        let text = text.trim();
-        let (name, address) = match text.strip_suffix('>').and_then(|t| t.rsplit_once('<')) {
-            Some((name, address)) => {
-                (Some(name.trim().trim_matches('"').to_owned()).filter(|n| !n.is_empty()), address)
-            }
-            None => (None, text),
-        };
-        if name.as_deref().is_some_and(|n| n.chars().any(|c| c.is_control() || c == '"' || c == '<' || c == '>')) {
-            return None;
-        }
-        let address = secrets_server_app::email::parse(address)?.display;
-        Some(Self { name, address })
-    }
-}
+pub use auth_chad_mail::Mailbox;
 
 const fn default_smtp_port() -> u16 {
     587
@@ -458,6 +481,8 @@ pub enum ConfigError {
         "signup.blocked_domains and signup.allowed_domains must hold lower-case domains such as example.com, each once, at most 1000, and no domain in both"
     )]
     SignupDomains,
+    #[error("policy.max_proof_age_seconds must be 60 to 7776000 (90 days)")]
+    Policy,
     #[error("this build has no {0} support")]
     NotBuilt(&'static str),
 }
@@ -536,6 +561,7 @@ pub fn load(text: &str, env: impl Fn(&str) -> Option<String>) -> Result<Config, 
     }
     config.brand.brand()?;
     config.signup.check(config.mail.is_some())?;
+    config.policy.check()?;
     Ok(config)
 }
 
@@ -785,6 +811,27 @@ mod tests {
             Some(Mailbox { name: Some("secrets chad".into()), address: "S@example.com".into() })
         );
         assert_eq!(Mailbox::parse("s@example.com").map(|m| m.name), Some(None));
+    }
+
+    #[test]
+    fn the_policy_is_strict_by_default_and_parses_strictly() {
+        let p = load(MINIMAL, no_env).unwrap().policy;
+        assert_eq!(p, PolicyConfig::default());
+        assert_eq!(p.settings(), secrets_server_app::PolicySettings::default());
+        assert!(p.recovery_key_required && !p.device_bound_passkeys && p.max_proof_age_seconds.is_none());
+        let with = |policy: &str| load(&format!("{MINIMAL}\n[policy]\n{policy}"), no_env);
+        let set = with("device_bound_passkeys = true\nrecovery_key_required = false\nmax_proof_age_seconds = 3600");
+        let settings = set.unwrap().policy.settings();
+        assert_eq!((settings.device_bound_passkeys, settings.recovery_key_required), (true, false));
+        assert_eq!(settings.max_proof_age, Some(3600));
+        let policy = secrets_server_app::policy(settings);
+        assert!(policy.key_bound && policy.device_bound_passkeys && !policy.recovery_key_required);
+        assert_eq!((policy.max_proof_age, policy.signup.as_slice()), (3600, &[auth_chad_core::SignupMode::Invite][..]));
+        assert_eq!(with("max_proof_age_seconds = 59").err(), Some(ConfigError::Policy));
+        assert_eq!(with("max_proof_age_seconds = 7776001").err(), Some(ConfigError::Policy));
+        for bad in ["recovery_key = true", "device_bound_passkeys = \"yes\"", "max_proof_age_seconds = -1"] {
+            assert!(matches!(with(bad), Err(ConfigError::Parse(_))), "{bad}");
+        }
     }
 
     #[test]

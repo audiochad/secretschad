@@ -21,6 +21,9 @@ auth-chad-signup.workspace = true
 auth-chad-session.workspace = true
 auth-chad-device.workspace = true
 auth-chad-recovery.workspace = true
+auth-chad-email.workspace = true
+auth-chad-account.workspace = true
+auth-chad-mail.workspace = true
 serde_json = { workspace = true, features = ["std"] }
 serde.workspace = true
 thiserror.workspace = true

@@ -1,6 +1,6 @@
 use auth_chad_client::browser::{Fetch, Passkey, WebClock, WebDraws};
 use auth_chad_client::{Created, CreationOptions, Passkeys, Prf, RequestOptions, Used};
-use secrets_api::ScopeDto;
+use secrets_api::{EmailStartResponse, ScopeDto};
 use secrets_client::accounts::{NewIdentity, RecoveryKey, prf_input};
 use secrets_client::plan::{self, Owner};
 use secrets_client::{Api, Clock, DeviceRequest, Error, Http, Identity, Pins, Request, Workspace};
@@ -215,6 +215,28 @@ impl Login {
                 self.step_up(ctx, "add passkey").await?;
                 ctx.tap("Create the new passkey.").await?;
                 self.api.add_passkey(&keys, &self.identity, &email, &me.display_name).await
+            }
+            other => other,
+        }
+    }
+
+    /// Mails a code to a new address, with a fresh passkey check.
+    pub async fn email_start(&mut self, ctx: Ctx, email: &str) -> Result<EmailStartResponse, Error> {
+        match self.api.email_start(email).await {
+            Err(Error::StepUp) => {
+                self.step_up(ctx, "change address").await?;
+                self.api.email_start(email).await
+            }
+            other => other,
+        }
+    }
+
+    /// Gives the account the new address, with a fresh passkey check.
+    pub async fn email_finish(&mut self, ctx: Ctx, state: &str, code: &str) -> Result<(), Error> {
+        match self.api.email_finish(state, code).await {
+            Err(Error::StepUp) => {
+                self.step_up(ctx, "change address").await?;
+                self.api.email_finish(state, code).await
             }
             other => other,
         }

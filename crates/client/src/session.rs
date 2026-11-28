@@ -193,14 +193,11 @@ impl<H: Http, C: Clock, D: Draws + Clone> Api<H, C, D> {
         Ok((api, PendingLogin { authorization, code, keys }))
     }
 
-    /// A rate limit while polling means slow down (RFC 8628 §3.5): the person's browser shares the limit when it is on
-    /// the same address, and the request stays valid.
+    /// A rate limit while polling means slow down (RFC 8628 §3.5): authchad's client answers it as `SlowDown`.
     pub async fn poll_login(&mut self, pending: &PendingLogin) -> Result<Poll, Error> {
         match self.client.poll(&pending.code).await {
             Ok(auth_chad_client::Poll::Pending) => Ok(Poll::Wait { slow_down: false }),
-            Ok(auth_chad_client::Poll::SlowDown) | Err(auth_chad_client::Error::Refused { status: 429, .. }) => {
-                Ok(Poll::Wait { slow_down: true })
-            }
+            Ok(auth_chad_client::Poll::SlowDown) => Ok(Poll::Wait { slow_down: true }),
             Ok(auth_chad_client::Poll::Approved) => Ok(Poll::Done(Id::from_bytes(pending.code.device_id.0))),
             Err(e) => Err(oauth(e)),
         }
