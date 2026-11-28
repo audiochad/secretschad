@@ -90,6 +90,13 @@ With `serve_web_bundle`, the server reads the bundle into memory at startup and 
 outside the API paths, with the headers of its `_headers` file. It never lists a directory and refuses dot,
 underscore, encoded and `..` paths. Restart the server after a change to the bundle.
 
+The proxy sets the header of `client_ip_header` to the client address and replaces a value that the client sent. The
+edge Worker passes the request headers on, so the `CF-Connecting-IP` that Cloudflare sets reaches the server through
+the tunnel. The server uses the header for its own write limit, the audit log and the request log; authchad uses it for
+the limits of the account API and its events. A request without a session that lacks the header gets `400
+client_ip_missing`, so that one client cannot use up the limit of everyone. Make the server reachable only through the
+proxy.
+
 ## Configuration
 
 `/etc/secrets/server.toml`; every key can be overridden with `SECRETS_SERVER_<KEY>`.
@@ -191,7 +198,8 @@ working. The server refuses to start with `mode = "open"` and no `[mail]`.
   limits per address apply too, with a `+tag` counted as the address.
 - `lookups_per_day` (default 50, also in invite mode) limits how many addresses one account looks up a day when it
   adds members. That lookup is the one place that says whether an address has an account.
-- With `client_ip_header` set, the proxy must set it: a signup start without it gets `400 client_ip_missing`.
+- With `client_ip_header` set, the proxy must set it: a request without a session that lacks it (a login, a signup
+  code, a token request) gets `400 client_ip_missing`.
 - `blocked_domains` refuses addresses of these domains. `allowed_domains`, if not empty, takes only addresses of its
   domains, for a company's own server. Both hold exact lower-case domains, each once, and no domain is in both.
 - An address that has an account gets the same answer and an "account exists" mail without a code, so the answer

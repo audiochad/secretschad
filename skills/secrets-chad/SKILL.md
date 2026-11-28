@@ -137,8 +137,8 @@ and never into the repository or your context.
 
 ## Your account
 
-- `secrets-chad account export --out FILE` writes the data of the person's account as JSON: profile, devices,
-  passkeys, projects with roles, and account events. It holds no secret value and no key, but it holds personal data:
+- `secrets-chad account export --out FILE` writes the data of the person's account as JSON: profile, devices and the
+  machines the person approved, passkeys, projects with roles, and account events. It holds no secret value and no key, but it holds personal data:
   do not read the file into your context, and do not copy it anywhere.
 - Never run `secrets-chad account delete` or `secrets-chad project delete`. Only a person deletes an account or a
   project. In your shell they exit 9.

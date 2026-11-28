@@ -99,7 +99,8 @@ sudo systemctl enable --now secrets-server
    `web/_headers`. Many static hosts read that file directly.
 2. Publish `127.0.0.1:8470` at `secrets-api.example.com` through a reverse proxy or an outbound tunnel. The proxy must
    set the header named by `client_ip_header` and replace a value that the client sent. `server.toml` uses `X-Real-IP`;
-   change it to `CF-Connecting-IP` for a Cloudflare Tunnel.
+   change it to `CF-Connecting-IP` for a Cloudflare Tunnel. A login, signup or token request without the header gets
+   `400 client_ip_missing`.
 
 Both origins serve `/.well-known/secrets-server`: the static host from `web/`, the server from its own route.
 
@@ -116,7 +117,9 @@ Both origins serve `/.well-known/secrets-server`: the static host from `web/`, t
 The Worker runs on the route `secrets.example.com/*` with `run_worker_first` set to `/v1/*`, `/oauth/*` and
 `/.well-known/*`. It serves the web app from its own storage, passes the API paths to the server, and applies the
 [edge proxy rules](../spec.md#43-deployments). `workers_dev` and `preview_urls` are off, so the web app has no second
-origin. The tunnel token on the server machine cannot change the Worker, its route or the DNS record.
+origin. The tunnel token on the server machine cannot change the Worker, its route or the DNS record. The Worker passes
+the request headers on, so the server gets the `CF-Connecting-IP` header that Cloudflare sets (`client_ip_header` in
+`server.toml`).
 
 ## Publish the server single origin
 
