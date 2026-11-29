@@ -332,8 +332,12 @@ impl<H: Http, C: Clock, D: Draws + Clone> Api<H, C, D> {
         let (keys, data) =
             device_keys(&row.public_key, &row.data).ok_or(Error::Integrity("the device sent no keys"))?;
         let scope = parse_scope(&row.scope).ok_or(Error::Response)?;
-        if scope == ScopeDto::User && row.enc_key != Some(keys.enc.0) {
-            return Err(Error::Integrity("the device sent two encryption keys"));
+        if scope == ScopeDto::User {
+            match row.enc_key {
+                None => return Err(Error::Integrity("the device sent no encryption key")),
+                Some(k) if k != keys.enc.0 => return Err(Error::Integrity("the device sent two encryption keys")),
+                Some(_) => {}
+            }
         }
         let view = DeviceRequest {
             device_id: Id::from_bytes(row.device.0),
