@@ -354,9 +354,12 @@ Unlock methods:
    the key, then 4 for a checksum (the first 2 bytes of SHA-256 of the key). Each part is encoded most significant bit
    first and padded with zero bits. A client that reads a recovery key ignores case, `-` and white space, reads `O` as
    `0` and `I`/`L` as `1`, and rejects a wrong length, non-zero padding bits or a wrong checksum. The user can replace it later from the web app (new envelope, old one deleted).
-3. **User device.** When a user device is approved, the approving browser seals the identity private key to the
-   device's X25519 public key with HPKE (`info = AAD("secrets/v1/identity-to-device", user_id, device_id)`). One
-   envelope per user device.
+3. **User device.** When a user device is approved, the approving client seals the identity secret (the 64 bytes of
+   the identity key pair, the same secret that the passkey and recovery envelopes hold) to the device's X25519 public
+   key with authchad's device envelope (authchad spec 12, "User devices"): HPKE base mode with DHKEM(X25519,
+   HKDF-SHA256), HKDF-SHA256 and ChaCha20-Poly1305, `info` binding the namespace `secrets/v1`, the user (its text form,
+   `usr_…`) and the device ID. authchad stores one envelope per user device in the approval's commit, and deletes it
+   when the device is revoked.
 
 If a user loses all passkeys, the recovery key and all user devices, the identity key is lost. See
 [§9.6](#96-account-reset).
@@ -722,6 +725,7 @@ and machine devices.
 | `scope` | `user` for a user device. `env:<project_id>/<env_id>:read` / `:read-write` (space-separated, all in one project, at most 20) for a machine device. `machine` for a machine device whose approver chooses the project, the environments and the access |
 | `device_name` | A label chosen by the user, for example `alice-laptop` or `shop-prod-web` (1–64 chars) |
 | `data` | JSON: `{"enc_key": <X25519 public key, base64url>, "client_info": <CLI name, version, OS and architecture, at most 128 characters, for example "secrets-chad/0.1.0 linux-aarch64">}` |
+| `enc_key` | A user device only: the same X25519 public key, for authchad's device envelope. An approval refuses a user device whose two keys differ |
 
 The request MUST carry a DPoP proof made with the device's Ed25519 signing key: that key is the device key. A request
 with another scope or data is refused with `invalid_scope`. An approval of a device whose key is not Ed25519 is refused.
@@ -753,15 +757,15 @@ remote (SSH) or there is no desktop. It does both only if that link is `<web_app
 **Step 2: user interaction** (in the web app at `verification_uri`):
 
 1. The user logs in with a passkey (if not already logged in) and enters or confirms the user code.
-2. The web app fetches the pending request (`GET {auth}/device/{user_code}`: `device`, `name`, `public_key`, `scope`,
-   `data`, `ip`, `created`) and shows: device name, device fingerprint (from `public_key` and `enc_key`), requested scope
+2. The web app fetches the pending request (`GET {auth}/device/{user_code}`: `device`, `name`, `public_key`,
+   `enc_key`, `scope`, `data`, `ip`, `created`) and shows: device name, device fingerprint (from `public_key` and `enc_key`), requested scope
    (project and environment names, access level), the requester's IP address, `client_info`, and the time of the
    request.
 3. The page shows a warning: *"Approve only if you started this on a device you control, just now."*
 4. The user clicks **Approve** or **Deny**.
-   - **User device (`scope=user`):** any logged-in user may approve, for their own account. The web app seals the
-     identity private key to `device_enc_key` (see [§5.4](#54-identity-key-protection)) and uploads the envelope with
-     the approval.
+   - **User device (`scope=user`):** any logged-in user may approve, for their own account. The client checks that
+     `enc_key` is the `enc_key` of the data, seals the identity secret to it (see
+     [§5.4](#54-identity-key-protection)), and sends the envelope with the approval.
    - **Machine device (`scope=machine`):** the approver first chooses one project that they own, at least one of its
      environments, and the access. Anyone who is logged in and has the user code can see or deny the request, as for a
      user device. The rest is the same as below.
@@ -786,21 +790,25 @@ On success:
   "token_type": "DPoP",
   "expires_in": 900,
   "scope": "user",                 // the requested scope
-  "device_id": "…"                 // base64url
+  "device_id": "…",                // base64url
+  "user": "…",                     // user devices: the user, base64url
+  "envelope": { "enc": "…", "ciphertext": "…", "tag": "…" }   // user devices: the identity secret, sealed to enc_key
 }
 ```
 
-The device then fetches its key material (`GET /v1/me/keys`) and verifies it. The envelope that holds the identity key is
-not authenticated: the server could seal an identity of its own. A client MUST therefore make the user enter the
-identity fingerprint that the approving browser shows, and compare it, before it stores anything. No flag skips this. The response has `device_id`,
-`device_name`, `user_id` (user devices) and `envelope` (the identity key sealed to the device, user devices only).
+A user device opens `envelope` with its X25519 private key. Each later token answer (§7.5) has it again, so a device
+that runs again opens it from its new token. The envelope that holds the identity key is not authenticated: the server
+could seal an identity of its own. A client MUST therefore make the user enter the identity fingerprint that the
+approving browser shows, and compare it, before it stores anything. No flag skips this. The device then fetches
+`GET /v1/me/keys`: `device_id`, `device_name` and `user_id` (user devices). A user device without an envelope, for
+example one approved before store version 102, is told to log in again.
 A machine device lists its projects with `GET /v1/projects` and fetches its EK wraps per project.
 
 The approval API used by the web app is authchad's, with this application's rules in its hooks:
 
 - `GET {auth}/device/{user_code}`, as above. For a machine scope with a project, only an owner of the project sees it;
   anyone else gets `403`.
-- `POST {auth}/device/{user_code}/approve` with `{"app": {"kind":"user","envelope":…}}` or
+- `POST {auth}/device/{user_code}/approve` with `{"app": {"kind":"user"}, "envelope": {…}}` (authchad's field) or
   `{"app": {"kind":"machine","entries":[…],"wraps":[…]}}`. The scope decides the kind of the device. The machine
   entries MUST be exactly one `device_grant` per requested environment, in scope order, with the request's `device_id`,
   fingerprint and access. For an unassigned request they MUST be 1 to 20 `device_grant` entries of one project, with the
@@ -1950,7 +1958,7 @@ username_file = "/etc/secrets/smtp-username"   # with password_file, or neither;
 password_file = "/etc/secrets/smtp-password"   # mode 0600; never the password here
 from          = "secretschad <secrets@example.com>"
 reply_to      = ""                      # optional mailbox
-notices       = ["device", "recovery", "disabled", "member"]   # default: all
+notices       = ["device", "recovery", "disabled", "member", "passkey"]   # default: all
 ```
 
 `[policy]` maps onto authchad's `Policy`. Its keys are strict: an unknown key or a wrong type refuses to start, and

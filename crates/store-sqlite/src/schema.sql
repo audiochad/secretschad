@@ -68,14 +68,6 @@ CREATE TABLE profiles (
     email TEXT
 ) STRICT, WITHOUT ROWID;
 
-CREATE TABLE device_envelopes (
-    device BLOB PRIMARY KEY,
-    owner BLOB NOT NULL,
-    sealed BLOB NOT NULL
-) STRICT, WITHOUT ROWID;
-
-CREATE INDEX device_envelopes_by_owner ON device_envelopes (owner);
-
 CREATE TABLE audit (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     time INTEGER NOT NULL,

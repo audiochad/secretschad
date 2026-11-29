@@ -12,7 +12,7 @@ inputs = ["docs/test-vectors"]
 
 [dependencies]
 auth-chad-core.workspace = true
-auth-chad-e2ee.workspace = true
+auth-chad-e2ee = { workspace = true, features = ["hpke"] }
 rand_core.workspace = true
 secrets-core = { workspace = true, features = ["testing"] }
 serde_json = { workspace = true, features = ["std"] }

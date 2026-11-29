@@ -8,7 +8,6 @@ use axum::body::Body;
 use axum::http::{HeaderMap, Method, Request, StatusCode};
 use http_body_util::BodyExt;
 use secrets_api::{CreateProjectRequest, WrapDto};
-use secrets_core::envelope::seal_identity_to_device;
 use secrets_core::keys::KeyPair;
 use secrets_core::keys::SigningKey;
 use secrets_core::log::{EntryBody, SignedEntry};
@@ -325,7 +324,8 @@ async fn device_login_over_http() {
     let device = KeyPair::generate(&mut SeqRng(160));
     let public = device.public();
     let data = device_data(&device);
-    let body = form_body(&[("scope", "user"), ("device_name", "laptop"), ("data", &data)]);
+    let enc = secrets_core::encoding::b64_encode(&public.enc.0);
+    let body = form_body(&[("scope", "user"), ("device_name", "laptop"), ("data", &data), ("enc_key", &enc)]);
     let r = form(&w, "/oauth/device_authorization", &device.sig, &body, None).await;
     assert_eq!((r.status, r.body["error"].as_str()), (StatusCode::BAD_REQUEST, Some("use_dpop_nonce")));
     let nonce = r.headers["dpop-nonce"].to_str().unwrap().to_owned();
@@ -353,22 +353,27 @@ async fn device_login_over_http() {
     assert_eq!((r.body["scope"].as_str(), r.body["data"].as_str()), (Some("user"), Some(data.as_str())));
     let key = auth_chad_keys::from_canonical(r.body["public_key"].as_str().unwrap()).unwrap();
     assert_eq!(key.jwk().x.unwrap(), secrets_core::encoding::b64_encode(public.sig.as_bytes()));
+    assert_eq!(r.body["enc_key"], enc, "authchad seals to the key of the data");
     let device_id = auth_chad_core::DeviceId::parse(r.body["device"].as_str().unwrap()).unwrap();
-    let device_id = secrets_core::id::Id::from_bytes(device_id.0);
-    let envelope =
-        seal_identity_to_device(&mut SeqRng(1), &public.enc, &w.owner.id, &device_id, &w.owner.keys).unwrap();
+    let label = w.owner.id.encode();
+    let to = auth_chad_e2ee::DeviceContext { namespace: "secrets/v1", user: label.as_str(), device: device_id };
+    let mut draws = auth_chad_testing::SeqDraws::default();
+    let secret = w.owner.keys.secret_bytes();
+    let envelope = auth_chad_e2ee::seal_to_device(&mut draws, &public.enc.0, to, &secret).unwrap();
     let path = format!("/v1/auth/device/{user_code}/approve");
     let r = w
         .call(
             &w.as_owner,
             Method::POST,
             &path,
-            Some(json!({ "app": { "kind": "machine", "entries": [], "wraps": [] } })),
+            Some(json!({ "app": { "kind": "machine", "entries": [], "wraps": [] }, "envelope": envelope })),
             None,
         )
         .await;
     assert_eq!(r.status, StatusCode::FORBIDDEN, "a user device is no machine: {}", r.body);
-    let approve = json!({ "app": { "kind": "user", "envelope": envelope } });
+    let bare = w.call(&w.as_owner, Method::POST, &path, Some(json!({ "app": { "kind": "user" } })), None).await;
+    assert_eq!(bare.body["error"], "invalid_request", "a user device gets its envelope");
+    let approve = json!({ "app": { "kind": "user" }, "envelope": envelope });
     assert_eq!(
         w.call(&w.as_owner, Method::POST, &path, Some(approve.clone()), None).await.status,
         StatusCode::NO_CONTENT
@@ -378,10 +383,16 @@ async fn device_login_over_http() {
     let r = form(&w, "/oauth/token", &device.sig, &poll, Some(&nonce)).await;
     assert_eq!(r.status, StatusCode::OK);
     assert_eq!(r.body["token_type"], "DPoP");
+    assert_eq!(
+        (&r.body["envelope"], &r.body["user"]),
+        (&json!(envelope), &json!(auth_chad_core::UserId(*w.owner.id.as_bytes())))
+    );
+    let opened = auth_chad_e2ee::open_on_device(device.enc.as_bytes(), to, &envelope).unwrap();
+    assert_eq!(*opened, *secret, "the device opens it");
     let as_device = Client { token: r.body["access_token"].as_str().unwrap().to_owned(), key: device.sig };
     let r = w.call(&as_device, Method::GET, "/v1/me/keys", None, None).await;
     assert_eq!(r.status, StatusCode::OK);
-    assert_eq!((&r.body["envelope"], &r.body["user_id"]), (&json!(envelope), &json!(w.owner.id)));
+    assert_eq!((r.body.get("envelope"), &r.body["user_id"]), (None, &json!(w.owner.id)));
     w.create().await;
     let r = w.call(&as_device, Method::GET, "/v1/projects", None, None).await;
     assert_eq!(r.body["projects"], json!([PROJECT]));

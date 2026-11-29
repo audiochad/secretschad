@@ -4,6 +4,20 @@
 
 ### Breaking
 
+**User device envelopes are authchad's.** The approving client seals the identity key to a user device with
+authchad's device envelope (HPKE, authchad spec 12), and authchad stores it, returns it in each token answer, and
+deletes it when the device is revoked. secretschad's own `device_envelopes` table, `seal_identity_to_device`,
+`open_identity_on_device` and the `envelope` of `GET /v1/me/keys` are gone. A user device request sends its X25519
+key twice: in its data, as before, and to authchad (`enc_key`); an approval refuses two different keys. The store moves
+to version 102 and drops the old table: **user devices approved before must log in again** (`secrets-chad logout`, then
+`secrets-chad login`; see [Operation](docs/wiki/operation.md#user-devices-from-before-store-version-102)). Machines are
+not affected. An older `secrets-chad` cannot open its identity key with this server: update it first.
+
+- authchad is pinned to the head of authchad's PR for device sealing (`rev`), with its `e2ee` feature, until that
+  commit is tagged.
+- A new notice, `passkey`: authchad queues it when a passkey is added or removed, to the profile's address
+  (`notices` default: all five).
+
 The address change, open signup, account deletion and account export moved to the built-in routes of authchad's
 account API, below `auth_path` (default `/v1/auth`). The old routes are gone:
 

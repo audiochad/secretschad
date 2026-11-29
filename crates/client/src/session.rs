@@ -1,4 +1,4 @@
-use auth_chad_client::DeviceCode;
+use auth_chad_client::{DeviceCode, DeviceKey, WaitingDevice};
 use auth_chad_core::encoding::{b64, unb64_array};
 use secrets_api::auth::Device as AuthDevice;
 use secrets_api::{
@@ -7,7 +7,6 @@ use secrets_api::{
     RotationsResponse, ScopeDto, UserDto, UserKeysResponse, WriteRecordsRequest,
 };
 use secrets_core::encoding::{b64_decode, b64_encode};
-use secrets_core::envelope::{open_identity_on_device, seal_identity_to_device};
 use secrets_core::id::{Device, Env, Id, Project as ProjectKind};
 use secrets_core::keys::{EncryptionPublic, EncryptionSecret, KeyPair, PublicKeys, SigningKey, VerifyingKey};
 use secrets_core::log::Access;
@@ -20,6 +19,10 @@ use crate::api::{Api, Call};
 use crate::plan::{self, NewProject, Owner};
 use crate::ports::{Clock, Draws, Http, Rng};
 use crate::{Error, Identity, Project};
+
+/// What a user device without an envelope of the identity key says: it was approved before the envelopes were
+/// authchad's, or without its encryption key.
+pub const NOT_SEALED: &str = "this device has no identity key from its approval: log in again";
 
 /// The most environments that one machine request asks for.
 const MAX_SCOPE_ENVS: usize = 20;
@@ -181,7 +184,13 @@ impl<H: Http, C: Clock, D: Draws + Clone> Api<H, C, D> {
         let mut api = Self::new(http, clock, draws, issuer, &keys.sig);
         let data = DeviceData { enc_key: keys.public().enc.0, client_info: params.client_info.into() };
         let data = serde_json::to_string(&data).map_err(|_| Error::Response)?;
-        let code = api.client.request_device(params.name, params.scope, &data).await.map_err(oauth)?;
+        let code = if params.scope == "user" {
+            let enc = DeviceKey::from_bytes(*keys.enc.as_bytes());
+            api.client.request_device_sealed(params.name, params.scope, &data, &enc).await
+        } else {
+            api.client.request_device(params.name, params.scope, &data).await
+        };
+        let code = code.map_err(oauth)?;
         let authorization = DeviceAuthorizationResponse {
             device_code: code.device_code.clone(),
             user_code: code.user_code.clone(),
@@ -213,17 +222,20 @@ impl<H: Http, C: Clock, D: Draws + Clone> Api<H, C, D> {
         if me.device_id != credential.device {
             return Err(Error::Integrity("the server answered for another device"));
         }
-        let identity = match (me.user_id, &me.envelope) {
-            (Some(user), Some(sealed)) => {
-                let keys = open_identity_on_device(&credential.keys.enc, &user, &credential.device, sealed)
-                    .map_err(|_| Error::Integrity("the identity key does not open"))?;
-                Identity::User { id: user, keys }
+        let identity = match me.user_id {
+            Some(user) => {
+                let enc = DeviceKey::from_bytes(*credential.keys.enc.as_bytes());
+                let secret = self.client.device_secret(&enc).await.map_err(|e| match e {
+                    auth_chad_client::Error::Key => Error::Integrity("the identity key does not open"),
+                    e => e.into(),
+                })?;
+                let secret = secret.ok_or(Error::Invalid(NOT_SEALED))?;
+                Identity::User { id: user, keys: KeyPair::from_secret_bytes(&secret) }
             }
-            (None, None) => Identity::Machine {
+            None => Identity::Machine {
                 id: credential.device,
                 keys: KeyPair::from_secret_bytes(&credential.keys.secret_bytes()),
             },
-            _ => return Err(Error::Response),
         };
         Ok(Session { device: me.device_id, device_name: me.device_name, identity })
     }
@@ -320,6 +332,9 @@ impl<H: Http, C: Clock, D: Draws + Clone> Api<H, C, D> {
         let (keys, data) =
             device_keys(&row.public_key, &row.data).ok_or(Error::Integrity("the device sent no keys"))?;
         let scope = parse_scope(&row.scope).ok_or(Error::Response)?;
+        if scope == ScopeDto::User && row.enc_key != Some(keys.enc.0) {
+            return Err(Error::Integrity("the device sent two encryption keys"));
+        }
         let view = DeviceRequest {
             device_id: Id::from_bytes(row.device.0),
             device_name: row.name,
@@ -347,8 +362,22 @@ impl<H: Http, C: Clock, D: Draws + Clone> Api<H, C, D> {
         let Identity::User { id, keys: mine } = identity else {
             return Err(Error::Forbidden("a machine device cannot approve devices"));
         };
-        let envelope = seal_identity_to_device(&mut self.rng(), &keys.enc, id, &view.device_id, mine)?;
-        self.approve(user_code, &ApproveRequest::User { envelope }).await
+        let waiting = WaitingDevice {
+            device: auth_chad_core::DeviceId(*view.device_id.as_bytes()),
+            name: view.device_name.clone(),
+            public_key: String::new(),
+            enc_key: Some(keys.enc.0),
+            scope: String::new(),
+            data: String::new(),
+            ip: None,
+            created: auth_chad_core::UnixTime(view.created),
+            fingerprint: view.fingerprint.clone(),
+        };
+        let user = auth_chad_core::UserId(*id.as_bytes());
+        let app = serde_json::to_value(ApproveRequest::User).map_err(|_| Error::Response)?;
+        let code = segment(user_code)?;
+        let secret = mine.secret_bytes();
+        self.client.approve_user_device(code, &waiting, user, &secret, &app).await.map_err(Into::into)
     }
 
     pub async fn deny_device(&mut self, user_code: &str) -> Result<(), Error> {

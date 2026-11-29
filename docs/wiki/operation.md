@@ -225,8 +225,8 @@ working. The server refuses to start with `mode = "open"` and no `[mail]`.
 Mail is optional. Without `[mail]`, nothing is sent: an admin sends invite links, and only `admin set-email` changes an
 address. With it, the server sends the invite link, the code for a new address, the signup code or "account exists" mail of
 an open signup, and notices to the account's address: a
-new device or machine approved, the recovery key used, the account disabled, added to a project. `notices = [...]` in
-`[mail]` turns notices off one by one (default: all four). A mail never holds a secret value, a login link or a recovery
+new device or machine approved, a passkey added or removed, the recovery key used, the account disabled, added to a
+project. `notices = [...]` in `[mail]` turns notices off one by one (default: all five). A mail never holds a secret value, a login link or a recovery
 link.
 
 - SMTP over TLS only: `tls = "implicit"` (port 465) or `"starttls"` (port 587, the default). No plaintext. The sender
@@ -309,6 +309,14 @@ the limits. For other rules, an operator builds a binary with its own `Entitleme
 The IP rules depend on the mail mode. Without `[mail]`, and with `worker = "separate"`, the server unit allows only
 localhost. With `worker = "in-process"`, the server unit has no IP rules, so the server reaches the SMTP server. With
 `separate`, `secrets-mail.service` has the same sandbox without the IP rules and runs `secrets-server mail-worker`.
+
+### User devices from before store version 102
+
+The identity key of a user device is sealed by authchad since store version 102. The update drops the old table
+`device_envelopes`. An approved user device keeps its key and its device row, but has no envelope: on its next command
+the CLI says "this device has no identity key from its approval: log in again". Run `secrets-chad logout` and
+`secrets-chad login`, approve it in the web app, and revoke the old entry on the account page. Machines are not
+affected: they never held the identity key, and their keys and grants stay.
 
 ## Releases
 

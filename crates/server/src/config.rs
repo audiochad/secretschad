@@ -464,7 +464,7 @@ pub enum ConfigError {
     #[error("database must start with sqlite:// or postgres://")]
     DatabaseScheme,
     #[error(
-        "[mail] needs host, from (\"name <address>\" or an address), absolute username_file and password_file or neither, a valid reply_to, tls = \"implicit\" or \"starttls\", and notices from device, recovery, disabled, member"
+        "[mail] needs host, from (\"name <address>\" or an address), absolute username_file and password_file or neither, a valid reply_to, tls = \"implicit\" or \"starttls\", and notices from device, recovery, disabled, member, passkey"
     )]
     Mail,
     #[error(

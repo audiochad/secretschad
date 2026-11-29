@@ -23,6 +23,7 @@ tower-http = { workspace = true, features = ["cors", "set-header", "timeout"] }
 [dev-dependencies]
 rand_core.workspace = true
 auth-chad-dpop.workspace = true
+auth-chad-e2ee = { workspace = true, features = ["hpke"] }
 auth-chad-keys.workspace = true
 auth-chad-recovery.workspace = true
 auth-chad-testing.workspace = true

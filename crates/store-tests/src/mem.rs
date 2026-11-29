@@ -8,12 +8,11 @@ use auth_chad_core::row::Table;
 use auth_chad_core::store::{Query, RawRow};
 use auth_chad_core::{Reader, Store as _, Value};
 use secrets_core::fingerprint::Fingerprint;
-use secrets_core::id::{Device, Env, Id, Project, Secret, User};
+use secrets_core::id::{Env, Id, Project, Secret, User};
 use secrets_core::keys::PublicKeys;
 use secrets_core::log::SignedEntry;
 use secrets_core::ports::UnixTime;
 use secrets_core::record::{HASH_LEN, Record};
-use secrets_core::wrap::Sealed;
 use secrets_server_app::{
     AuditEvent, AuditStore, Batch, Commit, Conflict, Health, KeyStore, Principal, Profile, ProfileStore, ProjectStore,
     StoreError, Wrap,
@@ -30,7 +29,6 @@ struct Inner {
     records: HashMap<SecretKey, Vec<Record>>,
     names: HashMap<NameKey, Id<Secret>>,
     profiles: HashMap<Id<User>, Profile>,
-    envelopes: HashMap<Id<Device>, (Id<User>, Sealed<64>)>,
     access: HashSet<(Id<Project>, Principal)>,
     flags: HashSet<(Id<Project>, Id<Env>)>,
     audit: Vec<(u64, AuditEvent)>,
@@ -251,17 +249,10 @@ impl ProjectStore for MemStore {
             }
             let profile = next.profiles.get_mut(user).ok_or(StoreError::Conflict(Conflict::State))?;
             profile.fpr = *fpr;
-            next.envelopes.retain(|_, (owner, _)| owner != user);
         }
         if let Some((user, email)) = batch.new_email {
             let profile = next.profiles.get_mut(user).ok_or(StoreError::Conflict(Conflict::State))?;
             profile.email = Some(email.into());
-        }
-        if let Some((device, user, sealed)) = batch.device_envelope {
-            next.envelopes.insert(*device, (*user, *sealed));
-        }
-        for device in batch.drop_device_envelopes {
-            next.envelopes.remove(device);
         }
         next.flags.extend(batch.rotation_flags.iter().copied());
         if let Some((project, expected)) = batch.delete_project {
@@ -282,7 +273,6 @@ impl ProjectStore for MemStore {
                 return Err(StoreError::Conflict(Conflict::Projects));
             }
             next.profiles.remove(user).ok_or(StoreError::Conflict(Conflict::State))?;
-            next.envelopes.retain(|_, (owner, _)| owner != user);
         }
         crate::block_on(self.auth.commit(batch.auth))?;
         *g = next;
@@ -315,10 +305,6 @@ impl Health for MemStore {
 impl ProfileStore for MemStore {
     async fn profile(&self, user: &Id<User>) -> Result<Option<Profile>, StoreError> {
         self.read(|i| i.profiles.get(user).cloned())
-    }
-
-    async fn device_envelope(&self, device: &Id<Device>) -> Result<Option<Sealed<64>>, StoreError> {
-        self.read(|i| i.envelopes.get(device).map(|(_, sealed)| *sealed))
     }
 
     async fn prune_expired(&self, now: UnixTime) -> Result<u64, StoreError> {

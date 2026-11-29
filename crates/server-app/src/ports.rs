@@ -192,12 +192,9 @@ pub struct Batch<'a> {
     pub projects: &'a [Commit<'a>],
     pub auth: Writes,
     pub new_profile: Option<&'a Profile>,
-    /// A new identity key of a user. Their device envelopes go, and the projects of this batch must be all that they
-    /// see.
+    /// A new identity key of a user. The projects of this batch must be all that they see. (authchad's writes in
+    /// `auth` delete the envelopes of the old key, those of user devices too.)
     pub new_fingerprint: Option<(&'a Id<User>, &'a Fingerprint)>,
-    /// The identity key of a user, sealed to their new device.
-    pub device_envelope: Option<(&'a Id<Device>, &'a Id<User>, &'a Sealed<64>)>,
-    pub drop_device_envelopes: &'a [Id<Device>],
     pub rotation_flags: &'a [(Id<Project>, Id<Env>)],
     /// A new address of a user, with the write of its key in `auth`.
     pub new_email: Option<(&'a Id<User>, &'a str)>,
@@ -281,11 +278,6 @@ pub trait ProjectStore: Send + Sync {
 
 pub trait ProfileStore: Send + Sync {
     fn profile(&self, user: &Id<User>) -> impl Future<Output = Result<Option<Profile>, StoreError>> + Send;
-
-    fn device_envelope(
-        &self,
-        device: &Id<Device>,
-    ) -> impl Future<Output = Result<Option<Sealed<64>>, StoreError>> + Send;
 
     /// Removes expired tokens, invites, requests and marks. Returns how many.
     fn prune_expired(&self, now: UnixTime) -> impl Future<Output = Result<u64, StoreError>> + Send;

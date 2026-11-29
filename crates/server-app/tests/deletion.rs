@@ -2,7 +2,7 @@
 
 use auth_chad_core::row::Field;
 use auth_chad_core::rows::{Event, Session, User as Account};
-use auth_chad_core::{Code, Reader, UserId};
+use auth_chad_core::{Code, DeviceId, Reader, UserId};
 use secrets_core::id::{Id, Project};
 use secrets_core::log::{EntryBody, EnvStatus, Role, SignedEntry, replay};
 use secrets_server_app::{
@@ -100,7 +100,12 @@ fn a_deletion_leaves_every_project_and_frees_the_address() {
 
     assert_eq!(w.account(&w.alice), None);
     assert_eq!(block_on(w.m.store.profile(&w.alice.id)).unwrap(), None);
-    assert_eq!(block_on(w.m.store.device_envelope(&DEVICE)).unwrap(), None);
+    let sealed = block_on(auth_chad_e2ee::device_envelope(
+        &w.m.store,
+        UserId(*w.alice.id.as_bytes()),
+        DeviceId(*DEVICE.as_bytes()),
+    ));
+    assert_eq!(sealed, Ok(None), "authchad's envelope of the device goes with the account");
     let id = UserId(*w.alice.id.as_bytes());
     assert_eq!(block_on(w.m.store.find_by::<Session>("user", id.store())).unwrap().len(), 0);
     let events = block_on(w.m.store.find_by::<Event>("user", Some(id).store())).unwrap();

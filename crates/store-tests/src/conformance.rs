@@ -4,7 +4,6 @@ use secrets_core::id::{Id, Project, User};
 use secrets_core::log::{EntryBody, RotateReason};
 use secrets_core::ports::UnixTime;
 use secrets_core::record::{Record, Writer};
-use secrets_core::wrap::Sealed;
 use secrets_server_app::{
     AccessChange, AuditAction, AuditEvent, Batch, Commit, Conflict, Principal, Profile, Store, StoreError,
 };
@@ -435,13 +434,11 @@ pub async fn batches_are_atomic<S: Store>(store: S) {
     let (entries, wraps) = new_project(&owner, &PROJECT);
     let create = [Commit { entries: &entries, wraps: &wraps, ..Commit::new(&PROJECT, 0) }];
     let jane = profile(1);
-    let sealed = Sealed { enc: [5; 32], ciphertext: [6; 64], tag: [7; 16] };
     let flags = [(PROJECT, ENV)];
     let batch = || Batch {
         projects: &create,
         auth: vec![Write::insert(mark(1))],
         new_profile: Some(&jane),
-        device_envelope: Some((&DEVICE, &jane.user, &sealed)),
         rotation_flags: &flags,
         ..Batch::default()
     };
@@ -454,7 +451,6 @@ pub async fn batches_are_atomic<S: Store>(store: S) {
     store.commit(batch()).await.unwrap();
     assert_eq!(store.log_entries(&PROJECT).await.unwrap(), entries);
     assert_eq!(store.profile(&jane.user).await.unwrap(), Some(jane.clone()));
-    assert_eq!(store.device_envelope(&DEVICE).await.unwrap(), Some(sealed));
     assert_eq!(store.rotation_required(&PROJECT).await.unwrap(), vec![ENV]);
     assert!(marked(&store, 1).await);
 
@@ -464,8 +460,6 @@ pub async fn batches_are_atomic<S: Store>(store: S) {
     let row = store.get::<Used>(&mark(1).key()).await.unwrap().unwrap();
     store.commit(Batch::auth(vec![row.delete()])).await.unwrap();
     assert_eq!(store.commit(Batch::auth(vec![row.delete()])).await, Err(StoreError::Conflict(Conflict::State)));
-    store.commit(Batch { drop_device_envelopes: &[DEVICE], ..Batch::default() }).await.unwrap();
-    assert_eq!(store.device_envelope(&DEVICE).await.unwrap(), None);
     store.commit(Batch::auth(vec![Write::insert(mark(3))])).await.unwrap();
     assert_eq!(store.prune_expired(UnixTime(999)).await, Ok(0));
     assert_eq!(store.prune_expired(UnixTime(1000)).await, Ok(1));
@@ -497,11 +491,8 @@ pub async fn identity_replacement<S: Store>(store: S) {
     seeded(&store, &owner, &PROJECT).await;
     seeded(&store, &owner, &OTHER).await;
     let (jane, bob) = (profile(1), profile(2));
-    let sealed = Sealed { enc: [5; 32], ciphertext: [6; 64], tag: [7; 16] };
-    let (hers, his) = (Id::from_bytes([40; 16]), Id::from_bytes([41; 16]));
-    for (p, d) in [(&jane, &hers), (&bob, &his)] {
-        let envelope = Some((d, &p.user, &sealed));
-        store.commit(Batch { new_profile: Some(p), device_envelope: envelope, ..Batch::default() }).await.unwrap();
+    for p in [&jane, &bob] {
+        store.commit(Batch { new_profile: Some(p), ..Batch::default() }).await.unwrap();
     }
     let access = [AccessChange { principal: owner.principal(), visible: true }];
     for id in [PROJECT, OTHER] {
@@ -540,8 +531,6 @@ pub async fn identity_replacement<S: Store>(store: S) {
     }
     assert_eq!(store.profile(&jane.user).await.unwrap(), Some(Profile { fpr, ..jane }));
     assert_eq!(store.profile(&bob.user).await.unwrap(), Some(bob));
-    assert_eq!(store.device_envelope(&hers).await.unwrap(), None);
-    assert_eq!(store.device_envelope(&his).await.unwrap(), Some(sealed));
 }
 
 pub async fn addresses_change_with_their_key<S: Store>(store: S) {
@@ -570,11 +559,8 @@ pub async fn profiles_go_with_their_account<S: Store>(store: S) {
     let owner = Person::new(1);
     seeded(&store, &owner, &PROJECT).await;
     let (jane, bob) = (profile(1), profile(2));
-    let sealed = Sealed { enc: [5; 32], ciphertext: [6; 64], tag: [7; 16] };
-    let (hers, his) = (Id::from_bytes([40; 16]), Id::from_bytes([41; 16]));
-    for (p, d) in [(&jane, &hers), (&bob, &his)] {
-        let envelope = Some((d, &p.user, &sealed));
-        store.commit(Batch { new_profile: Some(p), device_envelope: envelope, ..Batch::default() }).await.unwrap();
+    for p in [&jane, &bob] {
+        store.commit(Batch { new_profile: Some(p), ..Batch::default() }).await.unwrap();
     }
     let shown = [AccessChange { principal: owner.principal(), visible: true }];
     one(&store, Commit { access: &shown, ..Commit::new(&PROJECT, 3) }).await.unwrap();
@@ -587,9 +573,7 @@ pub async fn profiles_go_with_their_account<S: Store>(store: S) {
     let leave = [Commit { access: &hidden, ..Commit::new(&PROJECT, 3) }];
     store.commit(delete(&leave)).await.unwrap();
     assert_eq!(store.profile(&jane.user).await.unwrap(), None);
-    assert_eq!(store.device_envelope(&hers).await.unwrap(), None);
     assert_eq!(store.profile(&bob.user).await.unwrap(), Some(bob));
-    assert_eq!(store.device_envelope(&his).await.unwrap(), Some(sealed));
     assert_eq!(store.projects_for(&owner.principal()).await.unwrap(), vec![]);
     assert_eq!(store.commit(delete(&[])).await, Err(StoreError::Conflict(Conflict::State)), "deleted already");
 }

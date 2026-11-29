@@ -1,7 +1,7 @@
 use auth_chad_core::Draws;
-use auth_chad_e2ee::{Context, Method, RecoveryKey, seal};
+use auth_chad_e2ee::{Context, DeviceContext, Method, RecoveryKey, seal, seal_to_device};
 use secrets_core::encoding::{aad, b64_encode};
-use secrets_core::envelope::{EnvKey, EnvKeyRef, seal_identity_to_device, wrap_env_key};
+use secrets_core::envelope::{EnvKey, EnvKeyRef, wrap_env_key};
 use secrets_core::fingerprint::Fingerprint;
 use secrets_core::id::{Device, Env, Id, Project, Secret, User};
 use secrets_core::keys::{KeyPair, PublicKeys, Purpose};
@@ -136,18 +136,29 @@ pub fn envelopes() -> Value {
             })
         })
         .collect();
-    let to_device = seal_identity_to_device(&mut SeqRng(0x20), &device.public().enc, &user, &dev, &identity);
+    let encoded = user.encode();
+    let to = DeviceContext {
+        namespace: "secrets/v1",
+        user: encoded.as_str(),
+        device: auth_chad_core::DeviceId(*dev.as_bytes()),
+    };
+    let to_device = seal_to_device(&mut Dice(SeqRng(0x20)), &device.public().enc.0, to, &identity.secret_bytes());
     let ek = EnvKey::from_bytes(seq::<32>(0xc0));
     let at = EnvKeyRef { project: &project, env: &env, epoch: 2 };
     let ek_wrap = wrap_env_key(&mut SeqRng(0x30), &ek, at, &dev, &device.public().enc);
     json!({
         "identity_envelopes": envelopes,
         "identity_to_device": {
+            "format": "authchad's device envelope (spec 12, User devices): HPKE base mode, DHKEM(X25519, HKDF-SHA256), HKDF-SHA256, ChaCha20-Poly1305, info binding namespace, user and device",
+            "namespace": "secrets/v1",
             "user_id": user.encode().as_str(),
             "device_id": dev.encode().as_str(),
-            "device_secret_b64": b64_encode(device.secret_bytes().as_ref()),
+            "device_enc_secret_b64": b64_encode(device.enc.as_bytes()),
             "identity_secret_b64": secret,
-            "sealed_b64": to_device.map_or_default(|s| b64_encode(&s.to_vec())),
+            "info_b64": b64_encode(&to.info()),
+            "enc_b64": to_device.as_ref().map_or_default(|s| b64_encode(&s.enc)),
+            "ciphertext_b64": to_device.as_ref().map_or_default(|s| b64_encode(&s.ciphertext)),
+            "tag_b64": to_device.as_ref().map_or_default(|s| b64_encode(&s.tag)),
         },
         "env_key_wrap": {
             "project_id": project.encode().as_str(),
