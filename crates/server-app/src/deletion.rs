@@ -4,11 +4,11 @@
 use auth_chad_core::row::Field;
 use auth_chad_core::rows::{DeviceRequest, RequestState, User as Account};
 use auth_chad_core::{Code, Reader, Write, Writes};
-use secrets_core::id::{Device as DeviceKindId, Id, Project};
+use secrets_core::id::{Id, Project};
 use secrets_core::log::{EntryBody, Role, SignedEntry};
 
 use crate::app::{App, Change};
-use crate::auth::{Caller, from_device, from_user};
+use crate::auth::{Caller, from_user};
 use crate::devices::parse_scope;
 use crate::error::AppError;
 use crate::ports::{Batch, Commit, Conflict, Ports, Principal, ProfileStore, ProjectStore, Scope};
@@ -119,15 +119,9 @@ impl<P: Ports> App<P> {
             prepared.push((self.prepare(&actor, None, change, &[]).await?, change));
         }
         let commits: Vec<Commit<'_>> = prepared.iter().map(|(p, change)| p.commit(*change)).collect();
-        let envelopes: Vec<Id<DeviceKindId>> = deleted.devices.iter().map(|d| from_device(*d)).collect();
         let mut writes = writes;
         writes.extend(other_admin);
-        let batch = Batch {
-            projects: &commits,
-            delete_profile: Some(&user),
-            drop_device_envelopes: &envelopes,
-            ..Batch::auth(writes)
-        };
+        let batch = Batch { projects: &commits, delete_profile: Some(&user), ..Batch::auth(writes) };
         Ok(self.store.commit(batch).await?)
     }
 }

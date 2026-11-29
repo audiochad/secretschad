@@ -22,9 +22,11 @@ use secrets_server_app::{
 
 const SCHEMA: &str = include_str!("schema.sql");
 /// Versions 1 to 8 were drafts with their own account tables.
-const VERSION: i64 = 101;
+const VERSION: i64 = 102;
 /// From version 100: the address of a profile.
 const TO_101: &str = "ALTER TABLE profiles ADD COLUMN email TEXT;";
+/// From version 101: the envelopes of user devices are authchad's. Those devices are approved again.
+const TO_102: &str = "DROP TABLE device_envelopes;";
 const KIND_USER: i64 = 0;
 const KIND_DEVICE: i64 = 1;
 
@@ -63,6 +65,11 @@ fn migrate(conn: &mut Connection, sql: &Sql) -> Result<(), StoreError> {
         }
         100 => {
             tx.execute_batch(TO_101).map_err(backend)?;
+            tx.execute_batch(TO_102).map_err(backend)?;
+            tx.pragma_update(None, "user_version", VERSION).map_err(backend)?;
+        }
+        101 => {
+            tx.execute_batch(TO_102).map_err(backend)?;
             tx.pragma_update(None, "user_version", VERSION).map_err(backend)?;
         }
         VERSION => {}
@@ -598,8 +605,6 @@ struct OwnedBatch {
     profile: Option<Profile>,
     fingerprint: Option<([u8; 16], [u8; 20])>,
     email: Option<([u8; 16], String)>,
-    envelope: Option<([u8; 16], [u8; 16], Vec<u8>)>,
-    drop_envelopes: Vec<[u8; 16]>,
     flags: Vec<([u8; 16], [u8; 16])>,
     seen: Vec<([u8; 16], usize)>,
     deleted: Option<[u8; 16]>,
@@ -614,8 +619,6 @@ impl OwnedBatch {
             profile: batch.new_profile.cloned(),
             fingerprint: batch.new_fingerprint.map(|(u, f)| (blob(u), *f.as_bytes())),
             email: batch.new_email.map(|(u, e)| (blob(u), e.to_owned())),
-            envelope: batch.device_envelope.map(|(d, u, sealed)| (blob(d), blob(u), sealed.to_vec())),
-            drop_envelopes: batch.drop_device_envelopes.iter().map(blob).collect(),
             flags: batch.rotation_flags.iter().map(|(p, e)| (blob(p), blob(e))).collect(),
             seen: batch.projects_seen.iter().map(|(u, n)| (blob(u), *n)).collect(),
             deleted: batch.delete_profile.map(blob),
@@ -652,23 +655,12 @@ impl OwnedBatch {
             if run("UPDATE profiles SET fpr = ?1 WHERE owner = ?2", &[fpr, user])? != 1 {
                 return Err(StoreError::Conflict(Conflict::State));
             }
-            run("DELETE FROM device_envelopes WHERE owner = ?1", &[user])?;
         }
         if let Some((user, email)) = &self.email
             && tx.execute("UPDATE profiles SET email = ?1 WHERE owner = ?2", params![email, user]).map_err(backend)?
                 != 1
         {
             return Err(StoreError::Conflict(Conflict::State));
-        }
-        if let Some((device, owner, sealed)) = &self.envelope {
-            let sql = "INSERT INTO device_envelopes (device, owner, sealed) VALUES (?1, ?2, ?3)";
-            match tx.execute(sql, params![device, owner, sealed]) {
-                Err(e) if is_constraint(&e) => return Err(StoreError::Conflict(Conflict::Duplicate)),
-                other => other.map_err(backend)?,
-            };
-        }
-        for device in &self.drop_envelopes {
-            run("DELETE FROM device_envelopes WHERE device = ?1", &[device])?;
         }
         for (project, env) in &self.flags {
             run("INSERT OR IGNORE INTO rotation_required (project, env) VALUES (?1, ?2)", &[project, env])?;
@@ -696,7 +688,6 @@ impl OwnedBatch {
             if run("DELETE FROM profiles WHERE owner = ?1", &[user])? != 1 {
                 return Err(StoreError::Conflict(Conflict::State));
             }
-            run("DELETE FROM device_envelopes WHERE owner = ?1", &[user])?;
         }
         Ok(())
     }
@@ -746,17 +737,6 @@ impl ProfileStore for SqliteStore {
                 email,
             };
             Ok(row.map(profile))
-        })
-        .await
-    }
-
-    async fn device_envelope(&self, device: &Id<Device>) -> Result<Option<Sealed<64>>, StoreError> {
-        let id = blob(device);
-        self.read(move |c| {
-            let mut stmt =
-                c.prepare_cached("SELECT sealed FROM device_envelopes WHERE device = ?1").map_err(backend)?;
-            let row: Option<Vec<u8>> = stmt.query_row([id], |r| r.get(0)).optional().map_err(backend)?;
-            row.map(|b| Sealed::from_slice(&b).map_err(backend)).transpose()
         })
         .await
     }
@@ -889,7 +869,7 @@ mod tests {
         let conn = rusqlite::Connection::open(&path).unwrap();
         let mode: String = conn.pragma_query_value(None, "journal_mode", |r| r.get(0)).unwrap();
         let version: i64 = conn.pragma_query_value(None, "user_version", |r| r.get(0)).unwrap();
-        assert_eq!((mode.as_str(), version), ("wal", 101));
+        assert_eq!((mode.as_str(), version), ("wal", 102));
         drop((store, conn));
         std::fs::remove_dir_all(&dir).unwrap();
     }
@@ -918,9 +898,35 @@ mod tests {
         drop(store);
         let conn = rusqlite::Connection::open(&path).unwrap();
         let version: i64 = conn.pragma_query_value(None, "user_version", |r| r.get(0)).unwrap();
-        assert_eq!(version, 101);
+        assert_eq!(version, 102);
+        let old: bool =
+            conn.prepare("SELECT 1 FROM sqlite_master WHERE name = 'device_envelopes'").unwrap().exists([]).unwrap();
+        assert!(!old, "the envelopes of user devices are authchad's");
         drop(conn);
         assert!(super::SqliteStore::open(&path, 1).is_ok(), "migrates once");
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_version_101_database_drops_the_old_device_envelopes() {
+        let dir = std::env::temp_dir().join(format!("secrets-store-sqlite-v101-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("test.db");
+        drop(super::SqliteStore::open(&path, 1).unwrap());
+        let conn = rusqlite::Connection::open(&path).unwrap();
+        conn.execute_batch(
+            "CREATE TABLE device_envelopes (device BLOB PRIMARY KEY, owner BLOB NOT NULL, sealed BLOB NOT NULL) STRICT, WITHOUT ROWID;
+             INSERT INTO device_envelopes VALUES (x'01', x'02', x'03');
+             PRAGMA user_version = 101;",
+        )
+        .unwrap();
+        drop(conn);
+        drop(super::SqliteStore::open(&path, 1).unwrap());
+        let conn = rusqlite::Connection::open(&path).unwrap();
+        let version: i64 = conn.pragma_query_value(None, "user_version", |r| r.get(0)).unwrap();
+        let old = conn.prepare("SELECT 1 FROM sqlite_master WHERE name = 'device_envelopes'").unwrap().exists([]);
+        assert_eq!((version, old.unwrap()), (102, false), "a user device approved before is approved again");
+        drop(conn);
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
@@ -937,7 +943,8 @@ mod tests {
         }
         let conn = rusqlite::Connection::open(&path).unwrap();
         conn.execute_batch(
-            "DROP TABLE auth_limits; DROP TABLE auth_leases; DROP TABLE auth_features; UPDATE auth_meta SET version = 4;",
+            "DROP TABLE auth_limits; DROP TABLE auth_leases; DROP TABLE auth_features;
+             ALTER TABLE auth_device_requests DROP COLUMN enc_key; UPDATE auth_meta SET version = 4;",
         )
         .unwrap();
         drop(conn);
@@ -952,7 +959,7 @@ mod tests {
             .unwrap()
             .collect::<Result<_, _>>()
             .unwrap();
-        assert_eq!(version, 6);
+        assert_eq!(version, 7);
         assert!(tables.iter().any(|t| t == "auth_leases") && tables.iter().any(|t| t == "auth_limits"));
         assert!(!tables.iter().any(|t| t == "auth_tenants" || t == "auth_memberships" || t == "auth_places"));
         drop((store, conn));

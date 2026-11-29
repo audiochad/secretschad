@@ -9,7 +9,6 @@ use secrets_core::id::{Device, Env, Id, Project, User};
 use secrets_core::keys::{EncryptionPublic, PublicKeys, VerifyingKey};
 use secrets_core::log::{Access, EntryBody, Head, ProjectState, Role, SignedEntry};
 use secrets_core::ports::UnixTime;
-use secrets_core::wrap::Sealed;
 use serde::{Deserialize, Serialize};
 
 use crate::app::App;
@@ -18,7 +17,7 @@ use crate::auth::{Caller, from_device, from_user};
 use crate::error::AppError;
 use crate::mail::{Mail, Notice};
 use crate::ports::{
-    Batch, DeviceOwner, DeviceRecord, EnvAccess, KeyStore, Ports, Principal, ProfileStore, ProjectStore, Scope, Wrap,
+    Batch, DeviceOwner, DeviceRecord, EnvAccess, KeyStore, Ports, Principal, ProjectStore, Scope, Wrap,
 };
 
 pub const MAX_SCOPE_ENVS: usize = 20;
@@ -32,19 +31,21 @@ pub struct DeviceData {
     pub client_info: String,
 }
 
-/// What the person who approves a device adds to the approval.
+/// What the person who approves a device adds to the approval. A user device's envelope of the identity key is
+/// authchad's: its write is in the approval's writes.
 #[derive(Clone, Copy, Debug)]
 pub enum Approval<'a> {
-    /// The identity key of the person, sealed to the device.
-    User(&'a Sealed<64>),
+    User,
     /// The grants of a machine, with the environment keys sealed to it.
-    Machine { entries: &'a [SignedEntry], wraps: &'a [Wrap] },
+    Machine {
+        entries: &'a [SignedEntry],
+        wraps: &'a [Wrap],
+    },
 }
 
 #[derive(Clone, PartialEq, Eq, Debug)]
 pub struct MeKeys {
     pub device: DeviceRecord,
-    pub envelope: Option<Sealed<64>>,
 }
 
 pub fn parse_scope(scope: &str) -> Option<Scope> {
@@ -174,8 +175,9 @@ impl<P: Ports> App<P> {
         }
     }
 
-    /// Commits the approval of a device with what the approving client adds: the identity envelope of a user device,
-    /// or the signed grants and the key wraps of a machine.
+    /// Commits the approval of a device with what the approving client adds: the signed grants and the key wraps of a
+    /// machine. A user device sent its encryption key twice, in its data and to authchad, which seals to the second:
+    /// both are the same.
     pub async fn commit_approve(
         &self,
         caller: &Caller,
@@ -193,12 +195,14 @@ impl<P: Ports> App<P> {
         let mut writes = writes;
         writes.extend(self.notice(&ctx, &mut dice, &user, Notice::Device, mail).await?);
         match approval {
-            Approval::User(envelope) if scope == Scope::User => {
-                let envelope = Some((&device, &user, envelope));
-                self.store.commit(Batch { device_envelope: envelope, ..Batch::auth(writes) }).await?;
+            Approval::User if scope == Scope::User => {
+                if request.enc_key != Some(keys.enc.0) {
+                    return Err(AppError::Invalid(secrets_core::Error::InvalidKey));
+                }
+                self.store.commit(Batch::auth(writes)).await?;
                 Ok(None)
             }
-            Approval::User(_) => Err(AppError::Forbidden),
+            Approval::User => Err(AppError::Forbidden),
             Approval::Machine { entries, wraps } => {
                 let project = chosen(&scope, device, keys.fingerprint(), entries)?;
                 let actor = Actor::from(caller);
@@ -207,26 +211,24 @@ impl<P: Ports> App<P> {
         }
     }
 
-    /// Commits the revocation of one of the person's user devices. Its envelope goes, and every environment of every
-    /// project of the person waits for a rotation. Machines end through their projects.
+    /// Commits the revocation of one of the person's user devices. Its envelope goes (authchad's writes), and every
+    /// environment of every project of the person waits for a rotation. Machines end through their projects.
     pub async fn commit_revoke(&self, caller: &Caller, device: &Row, writes: Writes) -> Result<(), AppError> {
         let user: Id<User> = caller.user()?;
         if device.kind != DeviceKind::User || from_user(device.user) != user {
             return Err(AppError::Forbidden);
         }
-        self.commit_revoked(user, &[from_device(device.id)], writes).await
+        self.commit_revoked(user, writes).await
     }
 
-    /// The undo of a recovery revoked these devices: every environment that the user sees needs a rotation, and the
-    /// envelopes of the user devices go, in the same commit.
+    /// The undo of a recovery revoked these devices: every environment that the user sees needs a rotation, in the
+    /// same commit. authchad's writes delete the envelopes sealed since the recovery.
     pub async fn commit_undo(&self, caller: &Caller, revoked: &[Row], writes: Writes) -> Result<(), AppError> {
         if revoked.is_empty() {
             return Ok(self.store.commit(Batch::auth(writes)).await?);
         }
         let user: Id<User> = caller.user()?;
-        let users: Vec<Id<Device>> =
-            revoked.iter().filter(|d| d.kind == DeviceKind::User).map(|d| from_device(d.id)).collect();
-        self.commit_revoked(user, &users, writes).await
+        self.commit_revoked(user, writes).await
     }
 
     /// Every environment of every project of the user, by project.
@@ -239,21 +241,16 @@ impl<P: Ports> App<P> {
         Ok(flags)
     }
 
-    async fn commit_revoked(&self, user: Id<User>, envelopes: &[Id<Device>], writes: Writes) -> Result<(), AppError> {
+    async fn commit_revoked(&self, user: Id<User>, writes: Writes) -> Result<(), AppError> {
         let flags = self.rotation_flags(user).await?;
-        let batch = Batch { rotation_flags: &flags, drop_device_envelopes: envelopes, ..Batch::auth(writes) };
+        let batch = Batch { rotation_flags: &flags, ..Batch::auth(writes) };
         Ok(self.store.commit(batch).await?)
     }
 
     pub async fn me_keys(&self, caller: &Caller) -> Result<MeKeys, AppError> {
         let id = caller.device().ok_or(AppError::NotFound)?;
         let row = self.device_row(&id).await?.filter(|d| !d.revoked).ok_or(AppError::NotFound)?;
-        let device = record(row)?;
-        let envelope = match device.owner {
-            DeviceOwner::User(_) => self.store.device_envelope(&id).await?,
-            DeviceOwner::Machine(_) => None,
-        };
-        Ok(MeKeys { device, envelope })
+        Ok(MeKeys { device: record(row)? })
     }
 
     /// The machines with a grant in this project, for its owners.

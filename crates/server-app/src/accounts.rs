@@ -209,8 +209,9 @@ impl<P: Ports> App<P> {
         self.not_on_hold(&user).await?;
         let mut dice = self.dice();
         let challenge = passkey::step_up_challenge(&ctx, ceremony)?;
+        let store = crate::ports::AuthStore(self.store.clone());
         let proved =
-            passkey::step_up_finish(&ctx, &self.store, &mut dice, who, REPLACE_IDENTITY, ceremony, assertion).await?;
+            passkey::step_up_finish(&ctx, &store, &mut dice, who, REPLACE_IDENTITY, ceremony, assertion).await?;
         let record = self.me(caller).await?;
         let fpr = new.keys.fingerprint();
         if record.profile.fpr == fpr {

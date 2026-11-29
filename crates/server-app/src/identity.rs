@@ -106,6 +106,16 @@ impl<P: Ports> App<P> {
         }
     }
 
+    /// The address that gets authchad's notice of a passkey change, if the server mails, sends this notice, and the
+    /// user has an address.
+    pub async fn passkey_notice_address(&self, user: auth_chad_core::UserId) -> Option<String> {
+        let on = self.settings.mail.is_some_and(|m| m.notices.has(Notice::Passkey));
+        if !on {
+            return None;
+        }
+        self.store.profile(&crate::auth::from_user(user)).await.ok()?.and_then(|p| p.email)
+    }
+
     /// The outbox entry of a notice to the address of `user`, if the server mails, sends this notice, and the user has
     /// an address.
     pub(crate) async fn notice(

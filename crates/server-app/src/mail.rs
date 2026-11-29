@@ -83,10 +83,11 @@ pub enum Notice {
     Recovery,
     Disabled,
     Member,
+    Passkey,
 }
 
 impl Notice {
-    pub const ALL: [Self; 4] = [Self::Device, Self::Recovery, Self::Disabled, Self::Member];
+    pub const ALL: [Self; 5] = [Self::Device, Self::Recovery, Self::Disabled, Self::Member, Self::Passkey];
 
     pub const fn name(self) -> &'static str {
         match self {
@@ -94,6 +95,7 @@ impl Notice {
             Self::Recovery => "recovery",
             Self::Disabled => "disabled",
             Self::Member => "member",
+            Self::Passkey => "passkey",
         }
     }
 
@@ -111,7 +113,7 @@ impl Notice {
 pub struct Notices(u8);
 
 impl Notices {
-    pub const ALL: Self = Self(0b1111);
+    pub const ALL: Self = Self(0b1_1111);
     pub const NONE: Self = Self(0);
 
     #[must_use]
@@ -169,6 +171,10 @@ pub enum Mail {
         name: String,
         machine: bool,
     },
+    /// A passkey was added to the account, or removed from it. authchad queues it.
+    Passkey {
+        added: bool,
+    },
     Recovery,
     Disabled,
     Member {
@@ -189,6 +195,7 @@ impl Mail {
             Self::AddressTaken { .. } => "secrets.address_taken",
             Self::AddressChanged { .. } => "secrets.address_changed",
             Self::Device { .. } => "secrets.device",
+            Self::Passkey { .. } => "secrets.passkey",
             Self::Recovery => "secrets.recovery",
             Self::Disabled => "secrets.disabled",
             Self::Member { .. } => "secrets.member",
@@ -248,13 +255,14 @@ pub fn library(mail: &auth_chad_recovery::Mail<'_>) -> Option<(String, Mail)> {
             Some((to.into(), made))
         }
         Library::Changed { to, new } => Some((to.into(), Mail::AddressChanged { new: new.into() })),
+        Library::Passkey { to, added } => Some((to.into(), Mail::Passkey { added })),
         Library::Link { .. } | Library::Notice { .. } | Library::App { .. } => None,
     }
 }
 
 /// The mail of an outbox entry: of this application, or of authchad's email flows. `None` for another entry.
 pub fn read(kind: &str, to: &str, data: &str) -> Option<Mail> {
-    use auth_chad_recovery::{EMAIL_CHANGED, EMAIL_CODE, EMAIL_KNOWN, Mail as Library};
+    use auth_chad_recovery::{EMAIL_CHANGED, EMAIL_CODE, EMAIL_KNOWN, Mail as Library, PASSKEY_CHANGED};
     let mail = match kind {
         EMAIL_CODE => {
             let mut parts = data.splitn(3, ' ');
@@ -263,6 +271,7 @@ pub fn read(kind: &str, to: &str, data: &str) -> Option<Mail> {
         }
         EMAIL_KNOWN => Library::Known { to, purpose: data },
         EMAIL_CHANGED => Library::Changed { to, new: data },
+        PASSKEY_CHANGED => Library::Passkey { to, added: data == "added" },
         _ => return unqueue(kind, data).map(|(_, m)| m),
     };
     library(&mail).map(|(_, m)| m)
@@ -293,6 +302,7 @@ fn content(mail: &Mail) -> &'static str {
         Mail::AddressTaken { .. } => include_str!("../mail/taken.txt"),
         Mail::AddressChanged { .. } => include_str!("../mail/changed.txt"),
         Mail::Device { .. } => include_str!("../mail/device.txt"),
+        Mail::Passkey { .. } => include_str!("../mail/passkey.txt"),
         Mail::Recovery => include_str!("../mail/recovery.txt"),
         Mail::Disabled => include_str!("../mail/disabled.txt"),
         Mail::Member { .. } => include_str!("../mail/member.txt"),
@@ -318,6 +328,10 @@ fn values(mail: &Mail, host: &str) -> Vec<(&'static str, String)> {
         }
         Mail::AccountExists { address } | Mail::AddressTaken { address } => vec![("address", address.clone())],
         Mail::AddressChanged { new } => vec![("new", new.clone())],
+        Mail::Passkey { added } => {
+            let (change, way) = if *added { ("added", "added to") } else { ("removed", "removed from") };
+            vec![("change", change.into()), ("way", way.into())]
+        }
         Mail::Recovery | Mail::Disabled | Mail::Test => Vec::new(),
     }
 }

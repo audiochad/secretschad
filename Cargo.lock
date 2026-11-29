@@ -109,8 +109,8 @@ dependencies = [
 
 [[package]]
 name = "auth-chad-account"
-version = "0.2.0"
-source = "git+https://github.com/audiochad/auth-chad?tag=v0.2.0#1c0f5c99e1e90a8bb22690bfd8837e262be6f24a"
+version = "0.3.0"
+source = "git+https://github.com/audiochad/auth-chad?tag=v0.3.0#1225b4ac2c79229a3d8e017fa7bf5ca41a458be1"
 dependencies = [
  "auth-chad-core",
  "auth-chad-device",
@@ -121,8 +121,8 @@ dependencies = [
 
 [[package]]
 name = "auth-chad-api-key"
-version = "0.2.0"
-source = "git+https://github.com/audiochad/auth-chad?tag=v0.2.0#1c0f5c99e1e90a8bb22690bfd8837e262be6f24a"
+version = "0.3.0"
+source = "git+https://github.com/audiochad/auth-chad?tag=v0.3.0#1225b4ac2c79229a3d8e017fa7bf5ca41a458be1"
 dependencies = [
  "auth-chad-core",
  "serde",
@@ -130,8 +130,8 @@ dependencies = [
 
 [[package]]
 name = "auth-chad-axum"
-version = "0.2.0"
-source = "git+https://github.com/audiochad/auth-chad?tag=v0.2.0#1c0f5c99e1e90a8bb22690bfd8837e262be6f24a"
+version = "0.3.0"
+source = "git+https://github.com/audiochad/auth-chad?tag=v0.3.0#1225b4ac2c79229a3d8e017fa7bf5ca41a458be1"
 dependencies = [
  "auth-chad-account",
  "auth-chad-api-key",
@@ -158,10 +158,11 @@ dependencies = [
 
 [[package]]
 name = "auth-chad-client"
-version = "0.2.0"
-source = "git+https://github.com/audiochad/auth-chad?tag=v0.2.0#1c0f5c99e1e90a8bb22690bfd8837e262be6f24a"
+version = "0.3.0"
+source = "git+https://github.com/audiochad/auth-chad?tag=v0.3.0#1225b4ac2c79229a3d8e017fa7bf5ca41a458be1"
 dependencies = [
  "auth-chad-core",
+ "auth-chad-device",
  "auth-chad-dpop",
  "auth-chad-e2ee",
  "auth-chad-keys",
@@ -180,8 +181,8 @@ dependencies = [
 
 [[package]]
 name = "auth-chad-core"
-version = "0.2.0"
-source = "git+https://github.com/audiochad/auth-chad?tag=v0.2.0#1c0f5c99e1e90a8bb22690bfd8837e262be6f24a"
+version = "0.3.0"
+source = "git+https://github.com/audiochad/auth-chad?tag=v0.3.0#1225b4ac2c79229a3d8e017fa7bf5ca41a458be1"
 dependencies = [
  "base64 0.23.1",
  "hkdf",
@@ -195,8 +196,8 @@ dependencies = [
 
 [[package]]
 name = "auth-chad-device"
-version = "0.2.0"
-source = "git+https://github.com/audiochad/auth-chad?tag=v0.2.0#1c0f5c99e1e90a8bb22690bfd8837e262be6f24a"
+version = "0.3.0"
+source = "git+https://github.com/audiochad/auth-chad?tag=v0.3.0#1225b4ac2c79229a3d8e017fa7bf5ca41a458be1"
 dependencies = [
  "auth-chad-core",
  "auth-chad-dpop",
@@ -206,8 +207,8 @@ dependencies = [
 
 [[package]]
 name = "auth-chad-dpop"
-version = "0.2.0"
-source = "git+https://github.com/audiochad/auth-chad?tag=v0.2.0#1c0f5c99e1e90a8bb22690bfd8837e262be6f24a"
+version = "0.3.0"
+source = "git+https://github.com/audiochad/auth-chad?tag=v0.3.0#1225b4ac2c79229a3d8e017fa7bf5ca41a458be1"
 dependencies = [
  "auth-chad-core",
  "auth-chad-jose",
@@ -217,11 +218,13 @@ dependencies = [
 
 [[package]]
 name = "auth-chad-e2ee"
-version = "0.2.0"
-source = "git+https://github.com/audiochad/auth-chad?tag=v0.2.0#1c0f5c99e1e90a8bb22690bfd8837e262be6f24a"
+version = "0.3.0"
+source = "git+https://github.com/audiochad/auth-chad?tag=v0.3.0#1225b4ac2c79229a3d8e017fa7bf5ca41a458be1"
 dependencies = [
  "auth-chad-core",
  "chacha20poly1305",
+ "hpke",
+ "rand_core",
  "serde",
  "sha2 0.11.1",
  "thiserror 2.0.21",
@@ -230,8 +233,8 @@ dependencies = [
 
 [[package]]
 name = "auth-chad-email"
-version = "0.2.0"
-source = "git+https://github.com/audiochad/auth-chad?tag=v0.2.0#1c0f5c99e1e90a8bb22690bfd8837e262be6f24a"
+version = "0.3.0"
+source = "git+https://github.com/audiochad/auth-chad?tag=v0.3.0#1225b4ac2c79229a3d8e017fa7bf5ca41a458be1"
 dependencies = [
  "auth-chad-core",
  "auth-chad-recovery",
@@ -241,8 +244,8 @@ dependencies = [
 
 [[package]]
 name = "auth-chad-jose"
-version = "0.2.0"
-source = "git+https://github.com/audiochad/auth-chad?tag=v0.2.0#1c0f5c99e1e90a8bb22690bfd8837e262be6f24a"
+version = "0.3.0"
+source = "git+https://github.com/audiochad/auth-chad?tag=v0.3.0#1225b4ac2c79229a3d8e017fa7bf5ca41a458be1"
 dependencies = [
  "auth-chad-core",
  "auth-chad-keys",
@@ -253,8 +256,8 @@ dependencies = [
 
 [[package]]
 name = "auth-chad-keys"
-version = "0.2.0"
-source = "git+https://github.com/audiochad/auth-chad?tag=v0.2.0#1c0f5c99e1e90a8bb22690bfd8837e262be6f24a"
+version = "0.3.0"
+source = "git+https://github.com/audiochad/auth-chad?tag=v0.3.0#1225b4ac2c79229a3d8e017fa7bf5ca41a458be1"
 dependencies = [
  "auth-chad-core",
  "ed25519-dalek",
@@ -269,8 +272,8 @@ dependencies = [
 
 [[package]]
 name = "auth-chad-mail"
-version = "0.2.0"
-source = "git+https://github.com/audiochad/auth-chad?tag=v0.2.0#1c0f5c99e1e90a8bb22690bfd8837e262be6f24a"
+version = "0.3.0"
+source = "git+https://github.com/audiochad/auth-chad?tag=v0.3.0#1225b4ac2c79229a3d8e017fa7bf5ca41a458be1"
 dependencies = [
  "auth-chad-core",
  "lettre",
@@ -280,8 +283,8 @@ dependencies = [
 
 [[package]]
 name = "auth-chad-oidc"
-version = "0.2.0"
-source = "git+https://github.com/audiochad/auth-chad?tag=v0.2.0#1c0f5c99e1e90a8bb22690bfd8837e262be6f24a"
+version = "0.3.0"
+source = "git+https://github.com/audiochad/auth-chad?tag=v0.3.0#1225b4ac2c79229a3d8e017fa7bf5ca41a458be1"
 dependencies = [
  "auth-chad-core",
  "auth-chad-jose",
@@ -291,8 +294,8 @@ dependencies = [
 
 [[package]]
 name = "auth-chad-passkey"
-version = "0.2.0"
-source = "git+https://github.com/audiochad/auth-chad?tag=v0.2.0#1c0f5c99e1e90a8bb22690bfd8837e262be6f24a"
+version = "0.3.0"
+source = "git+https://github.com/audiochad/auth-chad?tag=v0.3.0#1225b4ac2c79229a3d8e017fa7bf5ca41a458be1"
 dependencies = [
  "auth-chad-core",
  "auth-chad-webauthn",
@@ -301,16 +304,16 @@ dependencies = [
 
 [[package]]
 name = "auth-chad-place"
-version = "0.2.0"
-source = "git+https://github.com/audiochad/auth-chad?tag=v0.2.0#1c0f5c99e1e90a8bb22690bfd8837e262be6f24a"
+version = "0.3.0"
+source = "git+https://github.com/audiochad/auth-chad?tag=v0.3.0#1225b4ac2c79229a3d8e017fa7bf5ca41a458be1"
 dependencies = [
  "auth-chad-core",
 ]
 
 [[package]]
 name = "auth-chad-postgres"
-version = "0.2.0"
-source = "git+https://github.com/audiochad/auth-chad?tag=v0.2.0#1c0f5c99e1e90a8bb22690bfd8837e262be6f24a"
+version = "0.3.0"
+source = "git+https://github.com/audiochad/auth-chad?tag=v0.3.0#1225b4ac2c79229a3d8e017fa7bf5ca41a458be1"
 dependencies = [
  "auth-chad-core",
  "thiserror 2.0.21",
@@ -320,8 +323,8 @@ dependencies = [
 
 [[package]]
 name = "auth-chad-provider"
-version = "0.2.0"
-source = "git+https://github.com/audiochad/auth-chad?tag=v0.2.0#1c0f5c99e1e90a8bb22690bfd8837e262be6f24a"
+version = "0.3.0"
+source = "git+https://github.com/audiochad/auth-chad?tag=v0.3.0#1225b4ac2c79229a3d8e017fa7bf5ca41a458be1"
 dependencies = [
  "auth-chad-core",
  "auth-chad-dpop",
@@ -333,8 +336,8 @@ dependencies = [
 
 [[package]]
 name = "auth-chad-recovery"
-version = "0.2.0"
-source = "git+https://github.com/audiochad/auth-chad?tag=v0.2.0#1c0f5c99e1e90a8bb22690bfd8837e262be6f24a"
+version = "0.3.0"
+source = "git+https://github.com/audiochad/auth-chad?tag=v0.3.0#1225b4ac2c79229a3d8e017fa7bf5ca41a458be1"
 dependencies = [
  "auth-chad-core",
  "auth-chad-keys",
@@ -345,8 +348,8 @@ dependencies = [
 
 [[package]]
 name = "auth-chad-session"
-version = "0.2.0"
-source = "git+https://github.com/audiochad/auth-chad?tag=v0.2.0#1c0f5c99e1e90a8bb22690bfd8837e262be6f24a"
+version = "0.3.0"
+source = "git+https://github.com/audiochad/auth-chad?tag=v0.3.0#1225b4ac2c79229a3d8e017fa7bf5ca41a458be1"
 dependencies = [
  "auth-chad-core",
  "auth-chad-dpop",
@@ -356,8 +359,8 @@ dependencies = [
 
 [[package]]
 name = "auth-chad-signup"
-version = "0.2.0"
-source = "git+https://github.com/audiochad/auth-chad?tag=v0.2.0#1c0f5c99e1e90a8bb22690bfd8837e262be6f24a"
+version = "0.3.0"
+source = "git+https://github.com/audiochad/auth-chad?tag=v0.3.0#1225b4ac2c79229a3d8e017fa7bf5ca41a458be1"
 dependencies = [
  "auth-chad-core",
  "auth-chad-keys",
@@ -367,8 +370,8 @@ dependencies = [
 
 [[package]]
 name = "auth-chad-sqlite"
-version = "0.2.0"
-source = "git+https://github.com/audiochad/auth-chad?tag=v0.2.0#1c0f5c99e1e90a8bb22690bfd8837e262be6f24a"
+version = "0.3.0"
+source = "git+https://github.com/audiochad/auth-chad?tag=v0.3.0#1225b4ac2c79229a3d8e017fa7bf5ca41a458be1"
 dependencies = [
  "auth-chad-core",
  "rusqlite",
@@ -378,8 +381,8 @@ dependencies = [
 
 [[package]]
 name = "auth-chad-tenant"
-version = "0.2.0"
-source = "git+https://github.com/audiochad/auth-chad?tag=v0.2.0#1c0f5c99e1e90a8bb22690bfd8837e262be6f24a"
+version = "0.3.0"
+source = "git+https://github.com/audiochad/auth-chad?tag=v0.3.0#1225b4ac2c79229a3d8e017fa7bf5ca41a458be1"
 dependencies = [
  "auth-chad-core",
  "auth-chad-session",
@@ -387,8 +390,8 @@ dependencies = [
 
 [[package]]
 name = "auth-chad-testing"
-version = "0.2.0"
-source = "git+https://github.com/audiochad/auth-chad?tag=v0.2.0#1c0f5c99e1e90a8bb22690bfd8837e262be6f24a"
+version = "0.3.0"
+source = "git+https://github.com/audiochad/auth-chad?tag=v0.3.0#1225b4ac2c79229a3d8e017fa7bf5ca41a458be1"
 dependencies = [
  "auth-chad-core",
  "auth-chad-webauthn",
@@ -396,8 +399,8 @@ dependencies = [
 
 [[package]]
 name = "auth-chad-webauthn"
-version = "0.2.0"
-source = "git+https://github.com/audiochad/auth-chad?tag=v0.2.0#1c0f5c99e1e90a8bb22690bfd8837e262be6f24a"
+version = "0.3.0"
+source = "git+https://github.com/audiochad/auth-chad?tag=v0.3.0#1225b4ac2c79229a3d8e017fa7bf5ca41a458be1"
 dependencies = [
  "auth-chad-core",
  "auth-chad-keys",
@@ -2743,6 +2746,7 @@ dependencies = [
  "auth-chad-axum",
  "auth-chad-core",
  "auth-chad-dpop",
+ "auth-chad-e2ee",
  "auth-chad-keys",
  "auth-chad-passkey",
  "auth-chad-recovery",
@@ -2798,6 +2802,7 @@ name = "secrets-store-tests"
 version = "0.1.0-alpha.5"
 dependencies = [
  "auth-chad-core",
+ "auth-chad-e2ee",
  "auth-chad-keys",
  "auth-chad-testing",
  "secrets-core",

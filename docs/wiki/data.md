@@ -5,7 +5,7 @@
 > **Related:** [Flows](flows.md) · [Interfaces](interfaces.md) · [Spec §14.2](../spec.md#142-storage)
 
 The server stores three kinds of data. Signed objects (log entries and secret records) are stored as JSON text, exactly
-as the client sent them, so every reader can verify the signatures. Encrypted keys (wraps and device envelopes) are
+as the client sent them, so every reader can verify the signatures. Encrypted keys (wraps) are
 opaque bytes that only their recipient can open. Index tables (project access, latest versions, rotation marks) let the
 server answer and enforce rules without reading any secret. Account tables come from authchad, with the prefix `auth_`,
 in the same database.
@@ -18,7 +18,6 @@ erDiagram
     projects ||--o{ secrets : "latest version per secret"
     projects ||--o{ project_access : "who can see it"
     projects ||--o{ rotation_required : "envs waiting"
-    profiles ||--o{ device_envelopes : "user devices"
     public_keys ||--o{ log_entries : "pinned by fingerprint"
 ```
 
@@ -42,7 +41,6 @@ erDiagram
 | Table | One row is | Notes |
 |---|---|---|
 | `profiles` | What this application knows about a user | Display name, identity fingerprint, admin flag, email address as written (`email`, null for an account from before addresses; schema version 101). Deleted with the account (`Batch::delete_profile`), which the store refuses while the user can still see a project |
-| `device_envelopes` | A user's identity key sealed to one user device | 112 bytes; deleted when the device is revoked |
 | `audit` | An audit event | Time, actor, device, IP address, action, project, environment, secret, number. No names or values |
 | `auth_*` | Accounts, passkeys, sessions, tokens, devices, invites, events, the outbox of mails | authchad's tables. `auth_users.identifier` is the lookup key of the account's address (an old handle until the account has one); `auth_invites.identifier` the invited address; see authchad's [data page](https://github.com/audiochad/auth-chad/blob/main/docs/wiki/data.md) |
 
@@ -98,7 +96,7 @@ client that opens the value learns it. A `string` record has the same form as ev
 | `Caller` | authchad's `Authenticated` proof and the client address | `secrets-server-http`, per request |
 | `Actor` | The principal, its device and its address, for the audit log | `App`, from a `Caller` |
 | `Commit` | One project's change: entries, wraps, records, access changes, rotations, audit rows | A use case in `App` |
-| `Batch` | One transaction: project commits, authchad writes (outbox mails among them), a profile, a new address, device envelopes, rotation marks | A use case, or an authchad hook |
+| `Batch` | One transaction: project commits, authchad writes (outbox mails and envelopes among them), a profile, a new address, rotation marks | A use case, or an authchad hook |
 | `Wrap` | An environment key sealed to one principal | Clients; checked by `policy` |
 | `Profile` | Display name, fingerprint, admin flag | Signup |
 | `AuditEvent` | One audit row | `App` |

@@ -245,7 +245,7 @@ provider). Encryption cannot take back what B already read.
 
 | Case | What happens |
 |---|---|
-| A user revokes a user device | The server ends its tokens, deletes its identity envelope, and marks every environment of the user's projects `rotation_required`. Reads continue; writes wait for an owner's rotation |
+| A user revokes a user device | The server ends its tokens, deletes its identity envelope (authchad's), and marks every environment of the user's projects `rotation_required`. Reads continue; writes wait for an owner's rotation |
 | An owner revokes a machine | One request removes the grant and rotates that environment |
 | A laptop is stolen | It held the identity key, so the user also replaces the identity key with a passkey. This re-keys every project log and ends all other passkeys, sessions and user devices |
 
@@ -340,5 +340,5 @@ None of these lets the server read a secret.
 - Every route and code: [spec §10](../spec.md#10-http-api).
 - authchad's account flows: authchad's [flows page](https://github.com/audiochad/auth-chad/blob/main/docs/wiki/flows.md).
   The emailed codes (a new address, open signup), account deletion and the disable of `admin disable` are authchad's
-  flows; this application adds its mails, its batch (profile, device envelopes, project leaves, rotation marks) and its
+  flows; this application adds its mails, its batch (profile, project leaves, rotation marks) and its
   refusals (last admin, only owner).

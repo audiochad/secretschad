@@ -363,20 +363,22 @@ fn device_row(person: &Person, id: &Id<Device>, keys: &KeyPair, kind: rows::Devi
     }
 }
 
-/// An approved device of a user, with the identity key sealed to it.
+/// An approved device of a user, with the identity key sealed to it as an approving client seals it.
 pub async fn seed_device(store: &impl Store, person: &Person, id: &Id<Device>, keys: &KeyPair) {
     store.put_keys(&keys.public()).await.unwrap();
     let device = device_row(person, id, keys, rows::DeviceKind::User, "laptop");
-    let sealed = secrets_core::envelope::seal_identity_to_device(
-        &mut SeqRng(9),
-        &keys.public().enc,
-        &person.id,
-        id,
-        &person.keys,
-    )
-    .unwrap();
-    let batch = Batch { device_envelope: Some((id, &person.id, &sealed)), ..Batch::auth(vec![Write::insert(device)]) };
-    store.commit(batch).await.unwrap();
+    let label = person.id.encode();
+    let to = auth_chad_e2ee::DeviceContext {
+        namespace: secrets_server_app::NAMESPACE,
+        user: label.as_str(),
+        device: DeviceId(*id.as_bytes()),
+    };
+    let mut draws = auth_chad_testing::SeqDraws::default();
+    let sealed = auth_chad_e2ee::seal_to_device(&mut draws, &keys.public().enc.0, to, &person.keys.secret_bytes());
+    let world = auth_chad_testing::World::default();
+    let user = UserId(*person.id.as_bytes());
+    let envelope = auth_chad_e2ee::attach_device(&world.ctx(), user, device.id, &sealed.unwrap());
+    store.commit(Batch::auth(vec![Write::insert(device), envelope])).await.unwrap();
 }
 
 /// A machine device that `approver` approved, without grants.

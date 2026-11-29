@@ -178,6 +178,9 @@ pub struct DeviceRequestRow {
     pub device: DeviceId,
     pub name: String,
     pub public_key: String,
+    /// The X25519 key that a user device sent to authchad. It is the `enc_key` of its data.
+    #[serde(default, with = "auth_chad_core::encoding::serde_b64::option_array")]
+    pub enc_key: Option<[u8; 32]>,
     pub scope: String,
     pub data: String,
     #[serde(default)]
@@ -189,8 +192,12 @@ pub struct DeviceRequestRow {
 #[derive(Clone, PartialEq, Eq, Debug, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "lowercase")]
 pub enum ApproveRequest {
-    User { envelope: Sealed<64> },
-    Machine { entries: Vec<SignedEntry>, wraps: Vec<WrapDto> },
+    /// The identity key, sealed to the device, is authchad's `envelope` field next to `app`.
+    User,
+    Machine {
+        entries: Vec<SignedEntry>,
+        wraps: Vec<WrapDto>,
+    },
 }
 
 /// The `app` field of a signup: the public part of the new identity key.
@@ -204,8 +211,6 @@ pub struct MeKeysResponse {
     pub device_id: Id<Device>,
     pub device_name: String,
     pub user_id: Option<Id<User>>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub envelope: Option<Sealed<64>>,
 }
 
 #[derive(Clone, PartialEq, Eq, Debug, Serialize, Deserialize)]

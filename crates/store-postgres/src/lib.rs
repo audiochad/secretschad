@@ -27,9 +27,11 @@ pub use tokio_postgres::Config as PostgresConfig;
 
 const SCHEMA: &str = include_str!("schema.sql");
 /// Versions 1 to 8 were drafts with their own account tables.
-const VERSION: i32 = 101;
+const VERSION: i32 = 102;
 /// From version 100: the address of a profile.
 const TO_101: &str = "ALTER TABLE profiles ADD COLUMN email TEXT;";
+/// From version 101: the envelopes of user devices are authchad's. Those devices are approved again.
+const TO_102: &str = "DROP TABLE device_envelopes;";
 const MIGRATION_LOCK: i64 = 0x7365_6372_6574_7301;
 const KIND_USER: i16 = 0;
 const KIND_DEVICE: i16 = 1;
@@ -113,6 +115,11 @@ async fn migrate(client: &mut Client, schema: &str) -> Result<(), StoreError> {
         }
         100 => {
             tx.batch_execute(TO_101).await.map_err(backend)?;
+            tx.batch_execute(TO_102).await.map_err(backend)?;
+            tx.execute("UPDATE schema_version SET version = $1", &[&VERSION]).await.map_err(backend)?;
+        }
+        101 => {
+            tx.batch_execute(TO_102).await.map_err(backend)?;
             tx.execute("UPDATE schema_version SET version = $1", &[&VERSION]).await.map_err(backend)?;
         }
         VERSION => {}
@@ -545,22 +552,12 @@ impl ProjectStore for PostgresStore {
             if usize::try_from(projects).ok() != Some(batch.projects.len()) {
                 return Err(StoreError::Conflict(Conflict::Projects));
             }
-            tx.execute("DELETE FROM device_envelopes WHERE owner = $1", &[&user]).await.map_err(backend)?;
         }
         if let Some((user, email)) = batch.new_email {
             let sql = "UPDATE profiles SET email = $1 WHERE owner = $2";
             if tx.execute(sql, &[&email, &user.as_bytes().as_slice()]).await.map_err(backend)? != 1 {
                 return Err(StoreError::Conflict(Conflict::State));
             }
-        }
-        if let Some((device, owner, sealed)) = batch.device_envelope {
-            let sql = "INSERT INTO device_envelopes (device, owner, sealed) VALUES ($1, $2, $3)";
-            let (device, owner) = (device.as_bytes().as_slice(), owner.as_bytes().as_slice());
-            tx.execute(sql, &[&device, &owner, &sealed.to_vec()]).await.map_err(on_unique(Conflict::Duplicate))?;
-        }
-        for device in batch.drop_device_envelopes {
-            let device = device.as_bytes().as_slice();
-            tx.execute("DELETE FROM device_envelopes WHERE device = $1", &[&device]).await.map_err(backend)?;
         }
         for (project, env) in batch.rotation_flags {
             let sql = "INSERT INTO rotation_required (project, env) VALUES ($1, $2) ON CONFLICT DO NOTHING";
@@ -595,7 +592,6 @@ impl ProjectStore for PostgresStore {
             if tx.execute("DELETE FROM profiles WHERE owner = $1", &[&user]).await.map_err(backend)? != 1 {
                 return Err(StoreError::Conflict(Conflict::State));
             }
-            tx.execute("DELETE FROM device_envelopes WHERE owner = $1", &[&user]).await.map_err(backend)?;
         }
         tx.commit().await.map_err(on_unique(Conflict::Head))
     }
@@ -668,13 +664,6 @@ impl ProfileStore for PostgresStore {
             })
         })
         .transpose()
-    }
-
-    async fn device_envelope(&self, device: &Id<Device>) -> Result<Option<Sealed<64>>, StoreError> {
-        let client = self.client().await?;
-        let sql = "SELECT sealed FROM device_envelopes WHERE device = $1";
-        let row = client.query_opt(sql, &[&device.as_bytes().as_slice()]).await.map_err(backend)?;
-        row.map(|r| Sealed::from_slice(r.try_get::<_, &[u8]>(0).map_err(backend)?).map_err(backend)).transpose()
     }
 
     async fn prune_expired(&self, now: UnixTime) -> Result<u64, StoreError> {
@@ -795,6 +784,9 @@ mod tests {
             store.commit(batch).await.unwrap();
             let email = Some("Jane@example.com".into());
             assert_eq!(store.profile(&jane.id).await.unwrap(), Some(Profile { email, ..before }));
+            let client = super::open(&config).await.unwrap();
+            let old = format!("SELECT to_regclass('{schema}.device_envelopes') IS NULL");
+            assert!(client.query_one(&old, &[]).await.unwrap().get::<_, bool>(0), "the envelopes are authchad's");
             assert!(super::PostgresStore::connect(&config, &schema, 1).await.is_ok(), "migrates once");
         });
     }

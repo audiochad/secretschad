@@ -4,35 +4,11 @@ use zeroize::{Zeroize, ZeroizeOnDrop};
 use crate::Error;
 use crate::aead::hkdf_sha256;
 use crate::encoding::aad;
-use crate::id::{Device, Env, Id, IdKind, Project, User};
-use crate::keys::{EncryptionPublic, EncryptionSecret, KeyPair, SECRET_LEN};
+use crate::id::{Env, Id, IdKind, Project};
+use crate::keys::{EncryptionPublic, EncryptionSecret};
 use crate::wrap::{self, Sealed};
 
 pub const COMMITMENT_LEN: usize = 32;
-
-fn identity_to_device_info(user: &Id<User>, device: &Id<Device>) -> Result<alloc::vec::Vec<u8>, Error> {
-    aad(b"secrets/v1/identity-to-device", &[user.encode().as_str().as_bytes(), device.encode().as_str().as_bytes()])
-}
-
-pub fn seal_identity_to_device<R: CryptoRng>(
-    rng: &mut R,
-    device_key: &EncryptionPublic,
-    user: &Id<User>,
-    device: &Id<Device>,
-    keys: &KeyPair,
-) -> Result<Sealed<SECRET_LEN>, Error> {
-    wrap::seal(rng, device_key, &identity_to_device_info(user, device)?, &keys.secret_bytes())
-}
-
-pub fn open_identity_on_device(
-    device_secret: &EncryptionSecret,
-    user: &Id<User>,
-    device: &Id<Device>,
-    sealed: &Sealed<SECRET_LEN>,
-) -> Result<KeyPair, Error> {
-    let bytes = wrap::open(device_secret, &identity_to_device_info(user, device)?, sealed)?;
-    Ok(KeyPair::from_secret_bytes(&bytes))
-}
 
 #[derive(Clone, Zeroize, ZeroizeOnDrop)]
 pub struct EnvKey([u8; 32]);
@@ -110,22 +86,12 @@ pub fn unwrap_env_key<K: IdKind>(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::id::{Device, User};
+    use crate::keys::KeyPair;
     use crate::testing::SeqRng;
 
     fn user() -> Id<User> {
         Id::from_bytes([1; 16])
-    }
-
-    #[test]
-    fn identity_to_device_round_trip_and_binding() {
-        let keys = KeyPair::generate(&mut SeqRng(3));
-        let device = KeyPair::generate(&mut SeqRng(90));
-        let dev_id: Id<Device> = Id::from_bytes([4; 16]);
-        let sealed = seal_identity_to_device(&mut SeqRng(7), &device.public().enc, &user(), &dev_id, &keys).unwrap();
-        let opened = open_identity_on_device(&device.enc, &user(), &dev_id, &sealed).unwrap();
-        assert_eq!(opened.public(), keys.public());
-        assert!(open_identity_on_device(&device.enc, &user(), &Id::from_bytes([5; 16]), &sealed).is_err());
-        assert!(open_identity_on_device(&keys.enc, &user(), &dev_id, &sealed).is_err());
     }
 
     #[test]

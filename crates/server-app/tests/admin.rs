@@ -7,8 +7,7 @@ use secrets_core::id::{Device as DeviceKind, Id};
 use secrets_core::log::{Access, EntryBody};
 use secrets_server_app::Batch;
 use secrets_server_app::{
-    AccessOptions, AccessPlan, AdminError, MachinePlan, MachineProject, MailStatus, Principal, ProfileStore,
-    ProjectStore,
+    AccessOptions, AccessPlan, AdminError, MachinePlan, MachineProject, MailStatus, Principal, ProjectStore,
 };
 use secrets_store_tests::block_on;
 use secrets_store_tests::fixtures::{
@@ -144,7 +143,7 @@ fn disable_revokes_devices_ends_sessions_and_marks_environments() {
     assert!(account(&w, &w.alice).disabled);
     assert!(device(&w, &DEVICE).revoked);
     assert_eq!((sessions(&w, &w.alice), tokens(&w, &w.alice)), (0, 0));
-    assert_eq!(block_on(w.m.store.device_envelope(&DEVICE)).unwrap(), None);
+    assert_eq!(sealed(&w, &w.alice, &DEVICE), None, "authchad's revocation deletes the envelope");
     assert_eq!(block_on(w.m.store.rotation_required(&PROJECT)).unwrap(), vec![ENV]);
     assert!(block_on(w.m.app.user_by_email(&caller(w.admin.principal()), "alice@example.com")).is_err());
     let again = block_on(w.m.app.set_access("alice@example.com", opts(true, true))).unwrap();
@@ -243,7 +242,12 @@ fn the_second_pass_revokes_a_device_that_escaped_the_first() {
     block_on(seed_device(&w.m.store, &w.alice, &late, &machine_keys()));
     block_on(w.m.app.cut_leftovers(w.alice.id, false, &[(PROJECT, ENV)])).unwrap();
     assert!(device(&w, &late).revoked);
-    assert_eq!(block_on(w.m.store.device_envelope(&late)).unwrap(), None);
+    assert_eq!(sealed(&w, &w.alice, &late), None);
+}
+
+fn sealed(w: &World, p: &Person, device: &Id<secrets_core::id::Device>) -> Option<auth_chad_e2ee::DeviceEnvelope> {
+    let (user, device) = (UserId(*p.id.as_bytes()), DeviceId(*device.as_bytes()));
+    block_on(auth_chad_e2ee::device_envelope(&w.m.store, user, device)).unwrap()
 }
 
 #[test]

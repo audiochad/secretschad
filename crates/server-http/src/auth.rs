@@ -130,6 +130,10 @@ impl<P: Ports> Hooks<AuthStore<P::Store>> for Rules<P> {
         core::future::ready(None)
     }
 
+    async fn notice_address(&self, _: &AuthStore<P::Store>, user: UserId, _: Option<&str>) -> Option<String> {
+        self.0.passkey_notice_address(user).await
+    }
+
     async fn find_account(&self, _: &AuthStore<P::Store>, name: &str) -> Option<UserId> {
         self.0.find_account(name).await
     }
@@ -204,7 +208,7 @@ impl<P: Ports> Hooks<AuthStore<P::Store>> for Rules<P> {
         let asked = ApproveRequest::deserialize(app).map_err(|_| Code::InvalidRequest)?;
         let wraps: Vec<Wrap>;
         let approval = match &asked {
-            ApproveRequest::User { envelope } => Approval::User(envelope),
+            ApproveRequest::User => Approval::User,
             ApproveRequest::Machine { entries, wraps: given } => {
                 wraps = given.iter().map(to_wrap).collect();
                 Approval::Machine { entries, wraps: &wraps }

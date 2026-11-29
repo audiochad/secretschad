@@ -33,10 +33,15 @@
     }
   ],
   "identity_to_device": {
+    "ciphertext_b64": "pmnF4dZ2SHBd9Bg9MJwxwKxOnIUELC5gtlE2SL_VgGjkyxPhp-5XKQYUd9Y-JEJvszDXCmlHbz7kHHols-ppqQ",
+    "device_enc_secret_b64": "oKGio6SlpqeoqaqrrK2ur7CxsrO0tba3uLm6u7y9vr8",
     "device_id": "dev_020c20a1g7104gm2rc1m70y40h",
-    "device_secret_b64": "gIGCg4SFhoeIiYqLjI2Oj5CRkpOUlZaXmJmam5ydnp-goaKjpKWmp6ipqqusra6vsLGys7S1tre4ubq7vL2-vw",
+    "enc_b64": "aTZYJUYw9zrY2nj7Mxv5ds1C-Q4OnJ6D9AxRBypvdBc",
+    "format": "authchad's device envelope (spec 12, User devices): HPKE base mode, DHKEM(X25519, HKDF-SHA256), HKDF-SHA256, ChaCha20-Poly1305, info binding namespace, user and device",
     "identity_secret_b64": "QEFCQ0RFRkdISUpLTE1OT1BRUlNUVVZXWFlaW1xdXl9gYWJjZGVmZ2hpamtsbW5vcHFyc3R1dnd4eXp7fH1-fw",
-    "sealed_b64": "aTZYJUYw9zrY2nj7Mxv5ds1C-Q4OnJ6D9AxRBypvdBfp_3wtHzBILFKvtvKPnRUBsM-wcUYuoPc7_qMeW5huCfcOXDRpAKJAZYtMCfW9bjxtQiEkCAjdQ9Gybq8eQ9Re8HgEpQxFi0JPgJtUl9_bUQ",
+    "info_b64": "c2VjcmV0cy92MS9pZGVudGl0eS10by1kZXZpY2UAAAAedXNyXzAxMDgxZzgxODYwdzQwajJnYjFnNmd3M3JnAAAAEAIDBAUGBwgJCgsMDQ4PEBE",
+    "namespace": "secrets/v1",
+    "tag_b64": "LCGcelrtBnhyge-s4kvIpw",
     "user_id": "usr_01081g81860w40j2gb1g6gw3rg"
   }
 }

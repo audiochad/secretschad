@@ -58,6 +58,7 @@ impl From<auth_chad_client::Error> for Error {
             E::Passkey(why) => Self::Passkey(why),
             E::NoPrf => Self::Invalid(NO_PRF),
             E::Key => Self::Integrity("the key does not open"),
+            E::Unsupported => Self::Invalid("this client has no end-to-end encryption"),
         }
     }
 }

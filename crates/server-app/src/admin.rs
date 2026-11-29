@@ -383,8 +383,7 @@ impl<P: Ports> App<P> {
         if cuts {
             writes.extend(self.notice(&ctx, &mut dice, &user, Notice::Disabled, Mail::Disabled).await?);
         }
-        let envelopes: Vec<_> = decided.out.devices.iter().map(|d| from_device(d.row.id)).collect();
-        let batch = Batch { rotation_flags: &flags, drop_device_envelopes: &envelopes, ..Batch::auth(writes) };
+        let batch = Batch { rotation_flags: &flags, ..Batch::auth(writes) };
         self.store.commit(batch).await?;
         if cuts {
             self.cut_leftovers(user, revoke_machines, &flags).await?;
@@ -415,9 +414,7 @@ impl<P: Ports> App<P> {
         if left.writes.is_empty() && flags.is_empty() {
             return Ok(());
         }
-        let users = left.out.iter().filter(|d| d.row.kind == DeviceKind::User);
-        let envelopes: Vec<_> = users.map(|d| from_device(d.row.id)).collect();
-        let batch = Batch { rotation_flags: &flags, drop_device_envelopes: &envelopes, ..Batch::auth(left.writes) };
+        let batch = Batch { rotation_flags: &flags, ..Batch::auth(left.writes) };
         Ok(self.store.commit(batch).await?)
     }
 }

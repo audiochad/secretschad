@@ -68,14 +68,6 @@ CREATE TABLE profiles (
     email TEXT
 );
 
-CREATE TABLE device_envelopes (
-    device BYTEA PRIMARY KEY,
-    owner BYTEA NOT NULL,
-    sealed BYTEA NOT NULL
-);
-
-CREATE INDEX device_envelopes_by_owner ON device_envelopes (owner);
-
 CREATE TABLE audit (
     id BIGINT GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
     time BIGINT NOT NULL,

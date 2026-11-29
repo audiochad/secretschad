@@ -18,7 +18,7 @@ pub async fn me_keys<P: Ports>(State(s): St<P>, Authed(caller): Authed) -> Resul
         DeviceOwner::User(u) => Some(u),
         DeviceOwner::Machine(_) => None,
     };
-    Ok(Json(MeKeysResponse { device_id: me.device.id, device_name: me.device.name, user_id, envelope: me.envelope }))
+    Ok(Json(MeKeysResponse { device_id: me.device.id, device_name: me.device.name, user_id }))
 }
 
 fn device(d: DeviceRecord) -> DeviceDto {
