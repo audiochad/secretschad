@@ -24,6 +24,7 @@
     - [Self-host](docs/recipes/self-host.md)
     - [Brand your server](docs/recipes/branding.md)
     - [Migrate from AWS Secrets Manager](docs/recipes/migrate.md)
+    - [Use with a Loco and authchad app](docs/recipes/loco-authchad.md)
 
 # Reference
 

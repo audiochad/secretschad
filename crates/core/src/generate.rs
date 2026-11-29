@@ -447,6 +447,8 @@ mod tests {
         assert_eq!(len(Kind::Token), 43);
         assert_eq!(len(Kind::Signing), 86);
         assert_eq!(len(Kind::Key), 44);
+        let url = run(Kind::Key, &Options { encoding: Some(Encoding::Base64url), ..Options::default() }).value;
+        assert_eq!((url.len(), URL_SAFE_NO_PAD.decode(url.as_bytes()).unwrap().len()), (43, 32));
         assert_eq!(len(Kind::Totp), 32);
         assert_eq!(len(Kind::RailsMasterKey), 32);
         assert_eq!(len(Kind::RailsSecretKeyBase), 128);

@@ -21,6 +21,7 @@ Each recipe shows the commands for one task. Find the task in the table, copy th
 | Your own server | [self-host](../recipes/self-host.md) |
 | Your own product name, logo and colors on your server | [branding](../recipes/branding.md) |
 | Secrets that are in AWS Secrets Manager now | [migrate](../recipes/migrate.md) |
+| A Loco application with authchad: the master key, the database URL, SMTP, production, operator tasks | [loco-authchad](../recipes/loco-authchad.md) |
 
 ## Common commands
 
