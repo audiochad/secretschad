@@ -22,6 +22,10 @@ secrets-chad request DATABASE_URL STRIPE_KEY     # prints a link; a person enter
 secrets-chad run -- npm test
 ```
 
+When a provider's CLI creates the credential (an API token, S3 keys), pipe its output into `set`:
+[store a credential from a CLI](cli-credentials.md), with [Cloudflare R2 keys](cloudflare-r2.md) as an example.
+Then [verify](verify.md) that it works, still without reading it.
+
 Before a change, the agent runs it with `--dry-run` and shows a large plan to the person:
 
 ```sh

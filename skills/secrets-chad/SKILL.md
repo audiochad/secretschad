@@ -61,13 +61,18 @@ required = ["DATABASE_URL", "STRIPE_KEY", "SESSION_KEY"]
 | Comes from a person | `secrets-chad request DATABASE_URL STRIPE_KEY`: give the person the link, it waits |
 | Is in a `.env` file | `secrets-chad import .env` without reading it, then ask before you delete the file |
 | Is in AWS Secrets Manager | `secrets-chad import --from aws:NAME`: see "Move from AWS Secrets Manager" |
-| Comes from a command | `some-command \| secrets-chad set NAME`, and nothing else reads the output |
+| Comes from a command (a provider's CLI creates a token or key) | `some-command \| secrets-chad set NAME`, and nothing else reads the output: read `secrets-chad docs cli-credentials` first |
 
 For example:
 
 ```sh
 secrets-chad generate SESSION_KEY                    # stores a random value, prints no value
 ```
+
+Never ask a person to paste a value that a command can create. To create a credential with another CLI, keep its
+output in a shell variable in one command, check its shape with `jq -e`, and pipe each field into `set`; on failure print
+only `jq -c keys`. To check that a stored credential works, run a request in `secrets-chad run` that prints only the
+HTTP status (`secrets-chad docs verify`). Cloudflare R2 keys: `secrets-chad docs cloudflare-r2`.
 
 ## Dry runs
 
