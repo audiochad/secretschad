@@ -13,7 +13,8 @@ CREATE TABLE log_entries (
 CREATE TABLE public_keys (
     fpr BLOB PRIMARY KEY,
     sig BLOB NOT NULL,
-    enc BLOB NOT NULL
+    enc BLOB NOT NULL,
+    xwing BLOB
 ) STRICT, WITHOUT ROWID;
 
 CREATE TABLE wraps (
@@ -23,6 +24,7 @@ CREATE TABLE wraps (
     kind INTEGER NOT NULL,
     recipient BLOB NOT NULL,
     sealed BLOB NOT NULL,
+    suite TEXT NOT NULL DEFAULT 'x25519',
     PRIMARY KEY (project, env, epoch, kind, recipient)
 ) STRICT, WITHOUT ROWID;
 

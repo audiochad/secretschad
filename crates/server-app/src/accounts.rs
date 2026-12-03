@@ -44,7 +44,7 @@ pub struct ProjectRekey {
     pub records: Vec<Record>,
 }
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Debug)]
 pub struct NewIdentity<'a> {
     pub keys: PublicKeys,
     pub signature: [u8; 64],

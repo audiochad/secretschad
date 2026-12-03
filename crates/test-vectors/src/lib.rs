@@ -1,7 +1,7 @@
 use auth_chad_core::Draws;
 use auth_chad_e2ee::{Context, DeviceContext, Method, RecoveryKey, seal, seal_to_device};
 use secrets_core::encoding::{aad, b64_encode};
-use secrets_core::envelope::{EnvKey, EnvKeyRef, wrap_env_key};
+use secrets_core::envelope::{EnvKey, EnvKeyRef, EnvKeyWrap, wrap_env_key, wrap_env_key_x25519};
 use secrets_core::fingerprint::Fingerprint;
 use secrets_core::id::{Device, Env, Id, Project, Secret, User};
 use secrets_core::keys::{KeyPair, PublicKeys, Purpose};
@@ -66,7 +66,7 @@ pub fn encoding() -> Value {
 }
 
 pub fn signing() -> Value {
-    let pair = KeyPair::from_secret_bytes(&seq::<64>(0x40));
+    let Ok(pair) = KeyPair::from_secret_bytes(&seq::<64>(0x40)) else { return Value::Null };
     let public = pair.public();
     let jcs_cases: Vec<Value> = [
         json!({ "b": [1, "two", null, true], "a": { "y": -1, "x": "\u{e9}\n" } }),
@@ -109,8 +109,8 @@ impl Draws for Dice {
 }
 
 pub fn envelopes() -> Value {
-    let identity = KeyPair::from_secret_bytes(&seq::<64>(0x40));
-    let device = KeyPair::from_secret_bytes(&seq::<64>(0x80));
+    let Ok(identity) = KeyPair::from_secret_bytes(&seq::<64>(0x40)) else { return Value::Null };
+    let Ok(device) = KeyPair::from_secret_bytes(&seq::<64>(0x80)) else { return Value::Null };
     let user: Id<User> = Id::from_bytes(seq::<16>(1));
     let dev: Id<Device> = Id::from_bytes(seq::<16>(2));
     let project: Id<Project> = Id::from_bytes(seq::<16>(3));
@@ -145,7 +145,21 @@ pub fn envelopes() -> Value {
     let to_device = seal_to_device(&mut Dice(SeqRng(0x20)), &device.public().enc.0, to, &identity.secret_bytes());
     let ek = EnvKey::from_bytes(seq::<32>(0xc0));
     let at = EnvKeyRef { project: &project, env: &env, epoch: 2 };
-    let ek_wrap = wrap_env_key(&mut SeqRng(0x30), &ek, at, &dev, &device.public().enc);
+    let ek_wrap = wrap_env_key_x25519(&mut SeqRng(0x30), &ek, at, &dev, &device.public().enc);
+    let xwing_wrap = wrap_env_key(&mut SeqRng(0x30), &ek, at, &dev, device.public_ref());
+    let Some(xwing) = device.public().xwing else { return Value::Null };
+    let binding_body = json!({ "enc_key": b64_encode(xwing.key()), "suite": "xwing" });
+    let binding_input = secrets_core::keys::signing_input(Purpose::EncKey, &binding_body).unwrap_or_default();
+    let info = aad(
+        b"secrets/v1/ek-wrap",
+        &[
+            project.encode().as_str().as_bytes(),
+            env.encode().as_str().as_bytes(),
+            &2u32.to_be_bytes(),
+            dev.encode().as_str().as_bytes(),
+        ],
+    )
+    .unwrap_or_default();
     json!({
         "identity_envelopes": envelopes,
         "identity_to_device": {
@@ -169,11 +183,34 @@ pub fn envelopes() -> Value {
             "env_key_b64": b64_encode(ek.as_bytes()),
             "sealed_b64": ek_wrap.map_or_default(|s| b64_encode(&s.to_vec())),
         },
+        "xwing_key": {
+            "format": "seed = HKDF-SHA256(ikm = key pair secret (64 bytes), salt = none, info = \"secrets/v1/xwing-seed\"); the X-Wing key pair of the seed (draft-connolly-cfrg-xwing-kem-10); binding = Ed25519 signature, purpose enc-key",
+            "pair_secret_b64": b64_encode(device.secret_bytes().as_ref()),
+            "seed_b64": b64_encode(device.xwing.as_bytes()),
+            "xwing_pub_b64": b64_encode(xwing.key()),
+            "sig_pub_b64": b64_encode(device.public().sig.as_bytes()),
+            "binding_body": binding_body,
+            "binding_input_b64": b64_encode(&binding_input),
+            "binding_b64": b64_encode(&xwing.binding().0),
+        },
+        "env_key_wrap_xwing": {
+            "format": "HPKE base mode, X-Wing (KEM 0x647a, non-contributory X25519 results refused), HKDF-SHA256, ChaCha20-Poly1305, empty AAD; sealed = enc (1120 bytes) || ciphertext || tag",
+            "project_id": project.encode().as_str(),
+            "env_id": env.encode().as_str(),
+            "epoch": 2,
+            "recipient_id": dev.encode().as_str(),
+            "recipient_secret_b64": b64_encode(device.secret_bytes().as_ref()),
+            "env_key_b64": b64_encode(ek.as_bytes()),
+            "info_b64": b64_encode(&info),
+            "encap_randomness_b64": b64_encode(&seq::<64>(0x30)),
+            "sealed_b64": xwing_wrap.as_ref().map_or_default(|s| b64_encode(&s.to_vec())),
+            "json": xwing_wrap.ok().map(|w: EnvKeyWrap| serde_json::to_value(w).unwrap_or_default()),
+        },
     })
 }
 
 pub fn records() -> Value {
-    let writer = KeyPair::from_secret_bytes(&seq::<64>(0x40));
+    let Ok(writer) = KeyPair::from_secret_bytes(&seq::<64>(0x40)) else { return Value::Null };
     let project: Id<Project> = Id::from_bytes(seq::<16>(3));
     let env: Id<Env> = Id::from_bytes(seq::<16>(4));
     let secret: Id<Secret> = Id::from_bytes(seq::<16>(5));
@@ -287,11 +324,11 @@ pub fn log() -> Value {
 }
 
 fn build_log() -> Option<Value> {
-    let owner = KeyPair::from_secret_bytes(&seq::<64>(0x40));
-    let writer = KeyPair::from_secret_bytes(&seq::<64>(0x80));
-    let device = KeyPair::from_secret_bytes(&seq::<64>(0xa0)).public();
+    let owner = KeyPair::from_secret_bytes(&seq::<64>(0x40)).ok()?;
+    let writer = KeyPair::from_secret_bytes(&seq::<64>(0x80)).ok()?;
+    let device = KeyPair::from_secret_bytes(&seq::<64>(0xa0)).ok()?.public();
     let (a, b): (Id<User>, Id<User>) = (Id::from_bytes(seq::<16>(1)), Id::from_bytes(seq::<16>(2)));
-    let kept = KeyPair::from_secret_bytes(&seq::<64>(0xc0)).public();
+    let kept = KeyPair::from_secret_bytes(&seq::<64>(0xc0)).ok()?.public();
     let (dev, kept_dev): (Id<Device>, Id<Device>) = (Id::from_bytes(seq::<16>(6)), Id::from_bytes(seq::<16>(8)));
     let (prod, staging): (Id<Env>, Id<Env>) = (Id::from_bytes(seq::<16>(4)), Id::from_bytes(seq::<16>(7)));
     let nonce = seq::<32>(0xe0);

@@ -160,9 +160,10 @@ impl Login {
         let mut api = Api::new(Fetch, WebClock, WebDraws, stored.issuer.clone(), &key).with_mount(&stored.mount);
         api.resume(stored.token.clone(), UnixTime(stored.expires));
         let pins: Pins = browser::read_local(&pins_key(&stored.issuer, &stored.user)).unwrap_or_default();
+        let keys = KeyPair::from_secret_bytes(&stored.identity).ok()?;
         Some(Self {
             api,
-            identity: Identity::User { id: stored.user, keys: KeyPair::from_secret_bytes(&stored.identity) },
+            identity: Identity::User { id: stored.user, keys },
             kept: pins.clone(),
             pins,
             email: stored.email.clone(),

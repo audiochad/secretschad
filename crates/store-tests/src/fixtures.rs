@@ -33,7 +33,7 @@ pub struct Person {
 
 impl Person {
     pub fn new(n: u8) -> Self {
-        Self { id: Id::from_bytes([n; 16]), keys: KeyPair::generate(&mut SeqRng(n.wrapping_mul(41))) }
+        Self { id: Id::from_bytes([n; 16]), keys: KeyPair::generate(&mut SeqRng(n.wrapping_mul(41))).unwrap() }
     }
 
     pub fn public(&self) -> PublicKeys {
@@ -46,7 +46,7 @@ impl Person {
 }
 
 pub fn device_keys() -> KeyPair {
-    KeyPair::generate(&mut SeqRng(200))
+    KeyPair::generate(&mut SeqRng(200)).unwrap()
 }
 
 pub fn env_key(env: &Id<Env>, epoch: u32) -> EnvKey {
@@ -64,8 +64,8 @@ pub fn wrap(project: &Id<Project>, env: &Id<Env>, epoch: u32, recipient: Princip
     let at = EnvKeyRef { project, env, epoch };
     let key = env_key(env, epoch);
     let sealed = match &recipient {
-        Principal::User(u) => wrap_env_key(&mut SeqRng(7), &key, at, u, &keys.enc),
-        Principal::Device(d) => wrap_env_key(&mut SeqRng(7), &key, at, d, &keys.enc),
+        Principal::User(u) => wrap_env_key(&mut SeqRng(7), &key, at, u, keys),
+        Principal::Device(d) => wrap_env_key(&mut SeqRng(7), &key, at, d, keys),
     }
     .unwrap();
     Wrap { env: *env, epoch, recipient, sealed }
@@ -390,7 +390,7 @@ pub async fn seed_machine(store: &impl Store, approver: &Person, id: &Id<Device>
 
 /// The keys of a second device.
 pub fn machine_keys() -> KeyPair {
-    KeyPair::generate(&mut SeqRng(201))
+    KeyPair::generate(&mut SeqRng(201)).unwrap()
 }
 
 /// The mails in the outbox, oldest first: recipient and mail.

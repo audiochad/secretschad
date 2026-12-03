@@ -32,11 +32,11 @@ const fn principal(w: Writer) -> Principal {
 }
 
 pub(crate) fn to_wrap(w: &WrapDto) -> Wrap {
-    Wrap { env: w.env_id, epoch: w.epoch, recipient: principal(w.recipient), sealed: w.sealed }
+    Wrap { env: w.env_id, epoch: w.epoch, recipient: principal(w.recipient), sealed: w.sealed.clone() }
 }
 
 fn to_dto(w: &Wrap) -> WrapDto {
-    WrapDto { env_id: w.env, epoch: w.epoch, recipient: w.recipient.as_writer(), sealed: w.sealed }
+    WrapDto { env_id: w.env, epoch: w.epoch, recipient: w.recipient.as_writer(), sealed: w.sealed.clone() }
 }
 
 fn head(h: Head) -> Json<HeadResponse> {

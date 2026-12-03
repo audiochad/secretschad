@@ -4,6 +4,13 @@
 
 ### Breaking
 
+**Environment keys are sealed with X-Wing** ([decision 005](docs/decisions/005-xwing-wraps.md)). Every key pair has an
+X-Wing key (ML-KEM-768 and X25519), derived from its secret and signed by its Ed25519 key. New identities and new
+devices publish it (`xwing` in public keys and device data), and every wrap to such a key uses suite `xwing` (1,168
+bytes). Wraps name their suite (`suite`, `x25519` when absent); existing wraps and keys keep working. The store moves to
+version 103 (`public_keys.xwing`, `wraps.suite`). **Update every client before the server:** a client from before this
+change cannot open an `xwing` wrap and fails closed. `hpke` is pinned to `=0.15.2` with its `mlkem` feature.
+
 **User device envelopes are authchad's.** The approving client seals the identity key to a user device with
 authchad's device envelope (HPKE, authchad spec 12), and authchad stores it, returns it in each token answer, and
 deletes it when the device is revoked. secretschad's own `device_envelopes` table, `seal_identity_to_device`,

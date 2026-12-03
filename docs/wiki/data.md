@@ -29,8 +29,8 @@ erDiagram
 |---|---|---|
 | `projects` | A project | The ID and the current log head (`head`), which serializes appends |
 | `log_entries` | One signed log entry | Primary key `(project, seq)`; the entry JSON with its signature |
-| `public_keys` | A public key pair | Keyed by fingerprint, so a client can verify entries of past members |
-| `wraps` | An environment key sealed to one member or machine | `(project, env, epoch, kind, recipient)`; 80 bytes of HPKE output |
+| `public_keys` | A public key set | Keyed by fingerprint, so a client can verify entries of past members. `xwing`: the X-Wing key and its binding (1,280 bytes), or null for a key set from before X-Wing; set once, never replaced |
+| `wraps` | An environment key sealed to one member or machine | `(project, env, epoch, kind, recipient)`; `suite` (`x25519` or `xwing`) and the HPKE output: 80 bytes (`x25519`) or 1,168 bytes (`xwing`) |
 | `records` | One signed version of one secret | `(project, env, secret, version)`; the record JSON |
 | `secrets` | The latest version of a secret | With `name_hmac`, unique per environment, deleted secrets included |
 | `project_access` | A user or machine that can see a project | Derived from the log; answers `404` for everyone else |

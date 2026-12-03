@@ -103,7 +103,7 @@ fn create_project_checks_author_keys_and_wraps() {
     let create = |who: &Principal, e: &[SignedEntry], wr: &[Wrap]| block_on(w.app.create_project(who, e, wr));
     assert_eq!(create(&w.owner.principal(), &entries, &[]), Err(AppError::Wraps));
     let extra = wrap(&PROJECT, &ENV, 1, w.bob.principal(), &w.bob.public());
-    assert_eq!(create(&w.owner.principal(), &entries, &[wraps[0], extra]), Err(AppError::Wraps));
+    assert_eq!(create(&w.owner.principal(), &entries, &[wraps[0].clone(), extra]), Err(AppError::Wraps));
     assert_eq!(create(&w.bob.principal(), &entries, &wraps), Err(AppError::Forbidden));
     assert_eq!(create(&Principal::Device(DEVICE), &entries, &wraps), Err(AppError::Forbidden));
     assert_eq!(
@@ -149,8 +149,8 @@ fn appends_need_wraps_for_every_new_recipient() {
     assert_eq!(w.append(&w.owner, vec![add.clone()], &[wrong_epoch], &[]), Err(AppError::Wraps));
     let again = wrap(&PROJECT, &ENV, 1, w.owner.principal(), &w.owner.public());
     let good = wrap(&PROJECT, &ENV, 1, w.bob.principal(), &w.bob.public());
-    assert_eq!(w.append(&w.owner, vec![add.clone()], &[good, again], &[]), Err(AppError::Wraps));
-    assert_eq!(w.append(&w.bob, vec![add.clone()], &[good], &[]), Err(AppError::NotFound));
+    assert_eq!(w.append(&w.owner, vec![add.clone()], &[good.clone(), again], &[]), Err(AppError::Wraps));
+    assert_eq!(w.append(&w.bob, vec![add.clone()], std::slice::from_ref(&good), &[]), Err(AppError::NotFound));
     let unknown = Person::new(9);
     let add_unknown =
         EntryBody::MemberAdd { user_id: unknown.id, identity_fpr: unknown.public().fingerprint(), role: Role::Reader };

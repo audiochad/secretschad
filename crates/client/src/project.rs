@@ -35,8 +35,8 @@ impl Identity {
 
     fn unwrap(&self, at: EnvKeyRef<'_>, wrap: &WrapDto) -> Result<EnvKey, Error> {
         let key = match self {
-            Self::User { id, keys } => unwrap_env_key(&keys.enc, at, id, &wrap.sealed),
-            Self::Machine { id, keys } => unwrap_env_key(&keys.enc, at, id, &wrap.sealed),
+            Self::User { id, keys } => unwrap_env_key(keys, at, id, &wrap.sealed),
+            Self::Machine { id, keys } => unwrap_env_key(keys, at, id, &wrap.sealed),
         };
         key.map_err(|_| Error::Integrity("a key wrap does not open"))
     }

@@ -136,7 +136,7 @@ impl World {
 }
 
 fn dto(w: &Wrap) -> WrapDto {
-    WrapDto { env_id: w.env, epoch: w.epoch, recipient: w.recipient.as_writer(), sealed: w.sealed }
+    WrapDto { env_id: w.env, epoch: w.epoch, recipient: w.recipient.as_writer(), sealed: w.sealed.clone() }
 }
 
 fn base() -> String {
@@ -321,7 +321,7 @@ fn form_body(pairs: &[(&str, &str)]) -> String {
 #[tokio::test]
 async fn device_login_over_http() {
     let w = world().await;
-    let device = KeyPair::generate(&mut SeqRng(160));
+    let device = KeyPair::generate(&mut SeqRng(160)).unwrap();
     let public = device.public();
     let data = device_data(&device);
     let enc = secrets_core::encoding::b64_encode(&public.enc.0);
@@ -412,7 +412,7 @@ async fn device_login_over_http() {
 async fn only_owners_see_and_approve_a_machine_of_their_project() {
     let w = world().await;
     w.create().await;
-    let device = KeyPair::generate(&mut SeqRng(161));
+    let device = KeyPair::generate(&mut SeqRng(161)).unwrap();
     let scope = format!("env:{PROJECT}/{ENV}:read");
     let body = form_body(&[("scope", &scope), ("device_name", "ci"), ("data", &device_data(&device))]);
     let r = form(&w, "/oauth/device_authorization", &device.sig, &body, Some(&w.app.nonce())).await;
@@ -430,7 +430,7 @@ async fn only_owners_see_and_approve_a_machine_of_their_project() {
 async fn a_machine_approval_gets_the_codes_of_the_project_routes() {
     let w = world().await;
     w.create().await;
-    let device = KeyPair::generate(&mut SeqRng(162));
+    let device = KeyPair::generate(&mut SeqRng(162)).unwrap();
     let scope = format!("env:{PROJECT}/{ENV}:read");
     let body = form_body(&[("scope", &scope), ("device_name", "ci"), ("data", &device_data(&device))]);
     let r = form(&w, "/oauth/device_authorization", &device.sig, &body, Some(&w.app.nonce())).await;
@@ -491,7 +491,7 @@ async fn refusals_of_the_limits() {
     let first = chain(&w.owner, &PROJECT, Some(head), vec![grant]);
     let ci_wrap = wrap(&PROJECT, &ENV, 1, Principal::Device(DEVICE), &ci);
     w.app.append_log(&w.owner.principal(), &PROJECT, head.seq, &first, &[ci_wrap], &[]).await.unwrap();
-    let device = KeyPair::generate(&mut SeqRng(163));
+    let device = KeyPair::generate(&mut SeqRng(163)).unwrap();
     let scope = format!("env:{PROJECT}/{ENV}:read");
     let body = form_body(&[("scope", &scope), ("device_name", "ci"), ("data", &device_data(&device))]);
     let r = form(&w, "/oauth/device_authorization", &device.sig, &body, Some(&w.app.nonce())).await;

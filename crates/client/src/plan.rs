@@ -81,8 +81,8 @@ fn wrap_for<R: CryptoRng>(
     keys: &PublicKeys,
 ) -> Result<WrapDto, Error> {
     let sealed = match &recipient {
-        Writer::User(id) => wrap_env_key(rng, key, at, id, &keys.enc),
-        Writer::Device(id) => wrap_env_key(rng, key, at, id, &keys.enc),
+        Writer::User(id) => wrap_env_key(rng, key, at, id, keys),
+        Writer::Device(id) => wrap_env_key(rng, key, at, id, keys),
     }?;
     Ok(WrapDto { env_id: *at.env, epoch: at.epoch, recipient, sealed })
 }
@@ -135,8 +135,9 @@ pub fn create_project<R: CryptoRng, C: Clock>(
         rotate_body(&id, &f, RotateReason::Create)?,
     ];
     let entries = chain(clock, owner, &id, None, bodies)?;
-    let state = replay(&entries, &[public][..])?;
-    let wraps = wrap_all(rng, &state, &[public], &f)?;
+    let keys = [public];
+    let state = replay(&entries, &keys[..])?;
+    let wraps = wrap_all(rng, &state, &keys, &f)?;
     Ok(NewProject { id, env, request: CreateProjectRequest { entries, wraps } })
 }
 
@@ -335,7 +336,7 @@ pub fn rekey<R: CryptoRng, C: Clock>(
     let bodies = fresh_keys.iter().map(|f| rotate_body(id, f, RotateReason::Removal)).collect::<Result<Vec<_>, _>>()?;
     entries.extend(chain(clock, owner, id, head, bodies)?);
     let mut keys = project.keys.clone();
-    keys.push(public);
+    keys.push(public.clone());
     let mut state = project.state.clone();
     state.extend(&entries, keys.as_slice())?;
     let (mut wraps, records) = reseal(rng, clock, owner, &state, &keys, &fresh_keys, latest)?;

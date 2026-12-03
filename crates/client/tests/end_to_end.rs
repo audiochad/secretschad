@@ -122,7 +122,7 @@ struct User {
 }
 
 fn identity(p: &Person) -> Identity {
-    Identity::User { id: p.id, keys: secrets_core::keys::KeyPair::from_secret_bytes(&p.keys.secret_bytes()) }
+    Identity::User { id: p.id, keys: secrets_core::keys::KeyPair::from_secret_bytes(&p.keys.secret_bytes()).unwrap() }
 }
 
 fn world() -> World {
@@ -280,6 +280,40 @@ fn two_users_share_and_remove_with_rotation() {
         let after = a.read(&id, &env).await.unwrap();
         assert!(after.iter().all(|s| s.record.body.epoch == 2));
         assert!(after.iter().all(|s| before.open(&old_keys, &s.record).is_err()));
+    });
+}
+
+#[test]
+fn a_key_from_before_xwing_gets_x25519_and_a_rotation_moves_it_to_xwing() {
+    use secrets_core::wrap::Suite;
+    use secrets_server_app::{Principal, ProjectStore};
+    run(async {
+        let w = world();
+        let (pa, pb) = (Person::new(1), Person::new(2));
+        let (mut a, mut b) = (w.user(&pa).await, w.user(&pb).await);
+        let (id, env) = a.new_project().await;
+        a.set(&id, &env, &[("DB", Some("one"))]).await.unwrap();
+        let (project, env_keys) = a.open(&id).await.unwrap();
+        let opened = Opened { project: &project, env_keys: &env_keys };
+        let old = PublicKeys { xwing: None, ..pb.public() };
+        let owner = Owner::of(&a.identity).unwrap();
+        let req =
+            plan::add_member(&mut a.api.rng(), &a.api.clock(), owner, opened, &pb.id, &old, Role::Reader).unwrap();
+        a.api.append(&project, &req).await.unwrap();
+        let pid: Id<ProjectKind> = id;
+        let suites = |who: Principal| {
+            let store = w.app.store();
+            async move {
+                let wraps = store.wraps(&pid, &who, None).await.unwrap();
+                wraps.iter().map(|w| (w.epoch, w.sealed.suite())).collect::<Vec<_>>()
+            }
+        };
+        assert_eq!(suites(Principal::User(pa.id)).await, vec![(1, Suite::XWing)]);
+        assert_eq!(suites(Principal::User(pb.id)).await, vec![(1, Suite::X25519)]);
+        assert_eq!(b.pairs(&id, &env).await.unwrap(), vec![pair("DB", "one")], "an x25519 wrap opens");
+        a.rotate(&id, Trigger::Manual(&env)).await.unwrap();
+        assert_eq!(suites(Principal::User(pb.id)).await, vec![(1, Suite::X25519), (2, Suite::XWing)]);
+        assert_eq!(b.pairs(&id, &env).await.unwrap(), vec![pair("DB", "one")], "an xwing wrap opens");
     });
 }
 
@@ -726,12 +760,13 @@ fn a_malicious_server_is_caught() {
         let Identity::User { id: me, .. } = &a.identity else { unreachable!() };
         let mut rng = secrets_core::testing::SeqRng(9);
         let at = EnvKeyRef { project: &id, env: &env, epoch: 2 };
-        let evil = wrap_env_key(&mut rng, &EnvKey::from_bytes([0x66; 32]), at, me, &mine.enc).unwrap();
+        let evil = json!(wrap_env_key(&mut rng, &EnvKey::from_bytes([0x66; 32]), at, me, &mine).unwrap());
         w.tamper(move |p, v| {
             if p.ends_with("/wraps") {
                 for wrap in v["wraps"].as_array_mut().unwrap() {
                     if wrap["epoch"] == 2 {
-                        wrap["sealed"] = json!(evil);
+                        wrap["suite"] = evil["suite"].clone();
+                        wrap["sealed"] = evil["sealed"].clone();
                     }
                 }
             }
@@ -892,9 +927,10 @@ fn a_new_client_rejects_a_project_the_server_invented() {
                 })
                 .collect();
             let mut rng = secrets_core::testing::SeqRng(3);
-            let sealed = wrap_env_key(&mut rng, &ek, at, &victim.id, &victim.public().enc).unwrap();
+            let sealed = json!(wrap_env_key(&mut rng, &ek, at, &victim.id, &victim.public()).unwrap());
             let keys = [&victim, &fake].map(|p| json!(secrets_api::PublicKeysDto::from(&p.public())));
-            let wrap = json!({ "env_id": env, "epoch": 1, "recipient": { "kind": "user", "id": victim.id }, "sealed": sealed });
+            let wrap = json!({ "env_id": env, "epoch": 1, "recipient": { "kind": "user", "id": victim.id },
+                "suite": sealed["suite"], "sealed": sealed["sealed"] });
             (json!({ "entries": entries }), json!({ "keys": keys }), json!({ "wraps": [wrap] }))
         };
         let serve = |log: Value, keys: Value, wraps: Value| {
@@ -1027,7 +1063,7 @@ impl Account {
 
     fn person(&self) -> Person {
         let Identity::User { id, keys } = &self.user.identity else { unreachable!() };
-        Person { id: *id, keys: secrets_core::keys::KeyPair::from_secret_bytes(&keys.secret_bytes()) }
+        Person { id: *id, keys: secrets_core::keys::KeyPair::from_secret_bytes(&keys.secret_bytes()).unwrap() }
     }
 
     async fn log_in(&self, w: &World, n: u8) -> Result<User, Error> {
@@ -1041,7 +1077,7 @@ impl Account {
         &mut self,
         edit: impl FnOnce(&mut Vec<secrets_api::ProjectRekeyDto>),
     ) -> Result<secrets_client::accounts::NewIdentity, Error> {
-        let new = secrets_client::accounts::NewIdentity::generate(self.user.api.client.draws.clone());
+        let new = secrets_client::accounts::NewIdentity::generate(self.user.api.client.draws.clone())?;
         let u = &mut self.user;
         let mut projects = u.api.rekey_projects(&u.identity, &new, &mut u.pins).await?;
         edit(&mut projects);
@@ -1150,7 +1186,7 @@ fn an_incomplete_identity_replacement_changes_nothing() {
         assert_eq!(no_rewrap, (400, "wraps_mismatch".into()));
         let double = status(
             jane.replace(|l| {
-                let last = *l[0].change.wraps.last().unwrap();
+                let last = l[0].change.wraps.last().unwrap().clone();
                 l[0].change.wraps.push(last);
             })
             .await,
@@ -1191,7 +1227,7 @@ fn an_incomplete_identity_replacement_changes_nothing() {
         }
         *w.wire.outgoing.borrow_mut() = None;
 
-        let new = secrets_client::accounts::NewIdentity::generate(jane.user.api.client.draws.clone());
+        let new = secrets_client::accounts::NewIdentity::generate(jane.user.api.client.draws.clone()).unwrap();
         let u = &mut jane.user;
         let projects = u.api.rekey_projects(&u.identity, &new, &mut u.pins).await.unwrap();
         let (project, _) = u.open(&shop).await.unwrap();

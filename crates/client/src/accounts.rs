@@ -84,8 +84,8 @@ fn verifier(key: &RecoveryKey) -> Result<[u8; 32], Error> {
     unb64_array(&x).map_err(|_| Error::Response)
 }
 
-fn identity(user: UserId, secret: &[u8; 64]) -> Identity {
-    Identity::User { id: Id::from_bytes(user.0), keys: KeyPair::from_secret_bytes(secret) }
+fn identity(user: UserId, secret: &[u8; 64]) -> Result<Identity, Error> {
+    Ok(Identity::User { id: Id::from_bytes(user.0), keys: KeyPair::from_secret_bytes(secret)? })
 }
 
 #[derive(Serialize)]
@@ -149,9 +149,9 @@ pub struct NewIdentity {
 }
 
 impl NewIdentity {
-    pub fn generate<D: Draws>(draws: D) -> Self {
+    pub fn generate<D: Draws>(draws: D) -> Result<Self, Error> {
         let mut rng = Rng(draws);
-        Self { keys: KeyPair::generate(&mut rng), recovery: RecoveryKey::generate(&mut rng) }
+        Ok(Self { keys: KeyPair::generate(&mut rng)?, recovery: RecoveryKey::generate(&mut rng) })
     }
 
     pub fn fingerprint(&self) -> Fingerprint {
@@ -172,7 +172,7 @@ impl<H: Http, C: Clock, D: Draws + Clone> Api<H, C, D> {
         invite: &str,
         display_name: &str,
     ) -> Result<(Identity, RecoveryKey), Error> {
-        let keys = KeyPair::generate(&mut self.rng());
+        let keys = KeyPair::generate(&mut self.rng())?;
         let secret = keys.secret_bytes();
         let app = json!(SignupApp { identity: PublicKeysDto::from(&keys.public()) });
         let ask = Signup { invite: Some(invite), identifier: None, display_name, app, secret: Some(&secret) };
@@ -187,7 +187,7 @@ impl<H: Http, C: Clock, D: Draws + Clone> Api<H, C, D> {
         let secret = back
             .secret
             .ok_or(Error::Integrity("this passkey has no key of this account: add it again when logged in"))?;
-        Ok(identity(back.session.user, &secret))
+        identity(back.session.user, &secret)
     }
 
     /// Logs in with the recovery key and a new passkey. `account` is the email address of the account. The account is
@@ -206,7 +206,7 @@ impl<H: Http, C: Clock, D: Draws + Clone> Api<H, C, D> {
             e => e.into(),
         })?;
         let secret = back.secret.ok_or(Error::Response)?;
-        Ok(identity(back.session.user, &secret))
+        identity(back.session.user, &secret)
     }
 
     /// Uses the passkey again, for a change that needs a recent one.

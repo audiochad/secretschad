@@ -89,6 +89,40 @@ pub async fn keys_round_trip<S: Store>(store: S) {
     assert_eq!(got, want);
 }
 
+pub async fn keys_gain_an_xwing_key_once<S: Store>(store: S) {
+    let a = Person::new(1);
+    let old = secrets_core::keys::PublicKeys { xwing: None, ..a.public() };
+    store.put_keys(&old).await.unwrap();
+    assert_eq!(store.keys(&[old.fingerprint()]).await.unwrap(), vec![old.clone()]);
+    store.put_keys(&a.public()).await.unwrap();
+    assert_eq!(store.keys(&[old.fingerprint()]).await.unwrap(), vec![a.public()]);
+    store.put_keys(&old).await.unwrap();
+    assert_eq!(store.keys(&[old.fingerprint()]).await.unwrap(), vec![a.public()], "an X-Wing key stays");
+}
+
+pub async fn wraps_keep_their_suite<S: Store>(store: S) {
+    use secrets_core::envelope::{EnvKeyRef, wrap_env_key_x25519};
+    use secrets_core::wrap::Suite;
+    let owner = Person::new(1);
+    seeded(&store, &owner, &PROJECT).await;
+    let new = wrap(&PROJECT, &ENV, 1, Principal::Device(DEVICE), &device_keys().public());
+    let at = EnvKeyRef { project: &PROJECT, env: &ENV2, epoch: 1 };
+    let key = crate::fixtures::env_key(&ENV2, 1);
+    let mut rng = crate::fixtures::SeqRng(9);
+    let sealed = wrap_env_key_x25519(&mut rng, &key, at, &DEVICE, &device_keys().public().enc).unwrap();
+    let old = secrets_server_app::Wrap { env: ENV2, epoch: 1, recipient: Principal::Device(DEVICE), sealed };
+    let head = store.log_entries(&PROJECT).await.unwrap().last().unwrap().head().unwrap();
+    let entries =
+        chain(&owner, &PROJECT, Some(head), vec![EntryBody::ProjectRename { project_name: "renamed".into() }]);
+    let wraps = [new.clone(), old.clone()];
+    let commit = Commit { entries: &entries, wraps: &wraps, ..Commit::new(&PROJECT, 3) };
+    one(&store, commit).await.unwrap();
+    let got = store.wraps(&PROJECT, &Principal::Device(DEVICE), None).await.unwrap();
+    let suites: Vec<Suite> = got.iter().map(|w| w.sealed.suite()).collect();
+    assert_eq!(suites, vec![Suite::XWing, Suite::X25519]);
+    assert_eq!(got, vec![new, old]);
+}
+
 pub async fn commit_and_read_back<S: Store>(store: S) {
     let owner = Person::new(1);
     seeded(&store, &owner, &PROJECT).await;
@@ -285,7 +319,7 @@ pub async fn wraps_filter_by_recipient_and_env<S: Store>(store: S) {
         project: &PROJECT,
         expected_seq: 3,
         entries: &entries,
-        wraps: &[device_wrap],
+        wraps: std::slice::from_ref(&device_wrap),
         records: &[],
     };
     one(&store, commit).await.unwrap();
@@ -498,7 +532,8 @@ pub async fn identity_replacement<S: Store>(store: S) {
     for id in [PROJECT, OTHER] {
         one(&store, Commit { access: &access, ..Commit::new(&id, 3) }).await.unwrap();
     }
-    let new = Person { id: owner.id, keys: secrets_core::keys::KeyPair::generate(&mut crate::fixtures::SeqRng(99)) };
+    let new =
+        Person { id: owner.id, keys: secrets_core::keys::KeyPair::generate(&mut crate::fixtures::SeqRng(99)).unwrap() };
     let fpr = new.public().fingerprint();
     let mut logs = Vec::new();
     for id in [PROJECT, OTHER] {
@@ -527,7 +562,7 @@ pub async fn identity_replacement<S: Store>(store: S) {
     store.commit(batch(&some)).await.unwrap();
     for (id, _, w) in &logs {
         assert_eq!(store.log_entries(id).await.unwrap().len(), 4);
-        assert_eq!(store.wraps(id, &owner.principal(), None).await.unwrap(), vec![*w]);
+        assert_eq!(store.wraps(id, &owner.principal(), None).await.unwrap(), vec![w.clone()]);
     }
     assert_eq!(store.profile(&jane.user).await.unwrap(), Some(Profile { fpr, ..jane }));
     assert_eq!(store.profile(&bob.user).await.unwrap(), Some(bob));
@@ -686,6 +721,8 @@ macro_rules! conformance {
         $crate::conformance!(@each $make, $block_on;
             empty_store,
             keys_round_trip,
+            keys_gain_an_xwing_key_once,
+            wraps_keep_their_suite,
             commit_and_read_back,
             stale_head_conflicts,
             failed_commit_changes_nothing,

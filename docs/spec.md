@@ -124,6 +124,10 @@ server to read a secret does not belong here.
 ### Explicit limitations
 
 - **Endpoints are trusted.** A compromised laptop, CI runner or app host reveals what it can decrypt.
+- **Quantum computers ("harvest now, decrypt later").** An `xwing` wrap ([§5.5](#55-environment-keys)) stays closed
+  to a future quantum computer. An `x25519` wrap, a key set without an X-Wing key, and authchad's device envelope (which
+  carries the identity secret, and with it the X-Wing seed) do not. A server can also omit the X-Wing key of a key set,
+  so that a writer makes an `x25519` wrap. Signatures are Ed25519. See [decision 005](decisions/005-xwing-wraps.md).
 - **Public key substitution at first contact.** When an owner shares a project with a user for the first time, the
   server supplies that user's public keys. A malicious server could supply its own. Clients pin a user's keys after
   first use (TOFU) and show the fingerprint; owners who care compare fingerprints out of band. Device approval is not
@@ -290,7 +294,7 @@ All cryptography lives in `secrets-core`. No other crate may call a cryptographi
 | Purpose | Primitive | Rust crate (planned) |
 |---|---|---|
 | Signatures | Ed25519 (RFC 8032), strict verification (reject non-canonical and small-order keys) | `ed25519-dalek` |
-| Public-key encryption ("wrapping") | HPKE (RFC 9180), mode `base`, `DHKEM(X25519, HKDF-SHA256)`, `HKDF-SHA256`, `ChaCha20Poly1305` | `hpke` |
+| Public-key encryption ("wrapping") | HPKE (RFC 9180), mode `base`, `HKDF-SHA256`, `ChaCha20Poly1305`, with one of two KEMs, named by a **suite**: `xwing` = X-Wing (ML-KEM-768 + X25519, KEM ID `0x647a`, draft-connolly-cfrg-xwing-kem-10 and draft-ietf-hpke-pq; an all-zero X25519 shared secret is refused), `x25519` = `DHKEM(X25519, HKDF-SHA256)` | `hpke` `=0.15.2`, feature `mlkem` (`XWingRejectNonContrib`) |
 | Symmetric encryption | XChaCha20-Poly1305, 24-byte random nonce | `chacha20poly1305` |
 | Key derivation | HKDF-SHA256 (RFC 5869) | `hkdf`, `sha2` |
 | Keyed hash (name lookup) | HMAC-SHA256 (RFC 2104) | `hmac`, `sha2` |
@@ -299,7 +303,10 @@ All cryptography lives in `secrets-core`. No other crate may call a cryptographi
 | Randomness | OS CSPRNG (`getrandom`; WebCrypto `getRandomValues` in WASM) | `getrandom`, `rand_core` |
 | Memory hygiene | Zero secrets on drop | `zeroize`, `secrecy` |
 
-No other algorithms are allowed in protocol version 1. A new algorithm needs a new protocol version.
+No other algorithms are allowed in protocol version 1. A new algorithm needs a new protocol version, or a new suite
+name that a client which does not know it refuses (fails closed), as `xwing` ([decision 005](decisions/005-xwing-wraps.md)).
+The X-Wing drafts can still change: the version of `hpke` is pinned, and the vectors are checked again against the RFC
+when it is published.
 
 ### 5.2 Encodings
 
@@ -315,15 +322,24 @@ No other algorithms are allowed in protocol version 1. A new algorithm needs a n
 
 | Key | Material | Where the private part lives |
 |---|---|---|
-| **Identity key** (per user) | Ed25519 signing key + X25519 encryption key | Wrapped on the server (see [§5.4](#54-identity-key-protection)); unwrapped in the web app memory and in user devices. |
-| **Device key** (per device) | Ed25519 signing key (also the DPoP key) + X25519 encryption key | On the device only: a `0600` file, a CI secret, or the OS keyring (**planned**). Never sent anywhere. |
+| **Identity key** (per user) | Ed25519 signing key + X25519 encryption key + X-Wing encryption key | Wrapped on the server (see [§5.4](#54-identity-key-protection)); unwrapped in the web app memory and in user devices. |
+| **Device key** (per device) | Ed25519 signing key (also the DPoP key) + X25519 encryption key + X-Wing encryption key | On the device only: a `0600` file, a CI secret, or the OS keyring (**planned**). Never sent anywhere. |
 | **Browser DPoP key** (per browser session) | Ed25519 | WASM memory, and encrypted in IndexedDB ([§7.3](#73-people-passkeys-webauthn)), deleted at logout or expiry. |
 | **Environment key (EK)** | 32 random bytes, one per (environment, epoch) | Wrapped to each recipient with HPKE. |
 | **Recovery key** (per user) | 32 random bytes | Shown once to the user (to store in a password manager or on paper). |
 
+**X-Wing key.** The X-Wing key pair of a key set is derived from its 64-byte secret (`ed25519_seed || x25519_priv`,
+the identity secret of [§5.4](#54-identity-key-protection), or the two private keys of a device key):
+`xwing_seed = HKDF-SHA256(ikm = secret, salt = none, info = "secrets/v1/xwing-seed")`, 32 bytes, the X-Wing private
+key (its seed form). The public key is 1,216 bytes. The key set's Ed25519 key signs it (the **binding**): purpose
+`enc-key`, body `{"enc_key": <X-Wing public key, base64url>, "suite": "xwing"}`. A client or server accepts an X-Wing
+key only with a valid binding by the Ed25519 key of the same key set. A public key set in JSON is
+`{"sig_pub", "enc_pub", "xwing": {"key", "binding"}}`; a key set made before X-Wing has no `xwing` member.
+
 **Fingerprint** of a public key set: `SHA-256("secrets/v1/fpr" || ed25519_pub || x25519_pub)`, first 20 bytes,
 shown as 8 groups of 4 upper-case Crockford base32 characters (`7KQ2-M9XA-…`), most significant bits first. Clients MUST show fingerprints in exactly this form so
-people can compare them across clients.
+people can compare them across clients. The fingerprint does not cover the X-Wing key; the binding ties it to the
+Ed25519 key that the fingerprint covers.
 
 ### 5.4 Identity key protection
 
@@ -368,12 +384,17 @@ If a user loses all passkeys, the recovery key and all user devices, the identit
 
 - An owner's client creates EK epoch 1 when it creates an environment, and a new epoch on every rotation.
 - The EK is sealed with HPKE to every recipient:
-  - each project member (to the member's identity X25519 key), and
-  - each machine device with a grant on that environment (to the device's X25519 key).
+  - each project member (to the member's identity key), and
+  - each machine device with a grant on that environment (to the device key).
+- **Suite.** A writer seals with suite `xwing` to a key set that has an X-Wing key, and with `x25519` (to the X25519
+  key) only to a key set without one. A reader opens both suites. A wrap in JSON is `{"suite": "x25519" | "xwing",
+  "sealed": <base64url>}` next to its `env_id`, `epoch` and `recipient`; a wrap without `suite` is `x25519`. A client
+  that does not know a suite refuses the wrap.
 - `info = AAD("secrets/v1/ek-wrap", project_id, env_id, u32_be(epoch), recipient_id)`.
 - Every HPKE wrap in this spec uses single-shot base mode with empty AAD (the context is in `info`) and is encoded as
-  `enc (32 B) || ciphertext || tag (16 B)`, the RFC 9180 single-shot output. An EK wrap is 80 bytes; an identity
-  key sealed to a device is 112 bytes.
+  `enc || ciphertext || tag (16 B)`, the RFC 9180 single-shot output. `enc` is 32 bytes in suite `x25519` and 1,120
+  bytes in suite `xwing`. An EK wrap is 80 bytes (`x25519`) or 1,168 bytes (`xwing`); an identity key sealed to a
+  device (authchad's envelope, `x25519` only) is 112 bytes.
 - **Key commitment.** HPKE base mode does not authenticate the sender, so a wrap alone proves nothing about who made
   the key: the server could seal a key of its own to a member. Every `rotate` entry therefore carries
   `key_commitment = HKDF-SHA256(ikm = EK, salt = none, info = AAD("secrets/v1/ek-commit", project_id, env_id,
@@ -650,7 +671,8 @@ The server implements RFC 9449 with these choices:
      gesture: some browsers refuse a second passkey prompt without one.
   3. The web app generates the identity key and the recovery key, builds two envelopes (passkey PRF, recovery key), and
      sends them with the recovery verifier and the attestation (`POST {auth}/signup/finish`, field `e2ee`). The public
-     keys of the identity key are in the signup's `app` field: `{"identity": {"sig_pub", "enc_pub"}}`. The server stores
+     keys of the identity key are in the signup's `app` field: `{"identity": {"sig_pub", "enc_pub", "xwing"}}`
+     ([§5.3](#53-key-types)). The server stores
      the profile (display name, email address, fingerprint, and the admin flag of a host's admin invite) in the same
      commit. A signup with an invite that names no address (an invite from before addresses) is refused at
      `signup/start` (`400 invalid_request`), before the passkey step; the web app says to ask an admin for a new invite.
@@ -724,7 +746,7 @@ and machine devices.
 |---|---|
 | `scope` | `user` for a user device. `env:<project_id>/<env_id>:read` / `:read-write` (space-separated, all in one project, at most 20) for a machine device. `machine` for a machine device whose approver chooses the project, the environments and the access |
 | `device_name` | A label chosen by the user, for example `alice-laptop` or `shop-prod-web` (1–64 chars) |
-| `data` | JSON: `{"enc_key": <X25519 public key, base64url>, "client_info": <CLI name, version, OS and architecture, at most 128 characters, for example "secrets-chad/0.1.0 linux-aarch64">}` |
+| `data` | JSON: `{"enc_key": <X25519 public key, base64url>, "client_info": <CLI name, version, OS and architecture, at most 128 characters, for example "secrets-chad/0.1.0 linux-aarch64">, "xwing": {"key", "binding"}}` ([§5.3](#53-key-types); absent from devices made before X-Wing). It stays below authchad's limit of 2,048 bytes. An approval refuses a device whose binding is not valid for its Ed25519 key |
 | `enc_key` | A user device only: the same X25519 public key, for authchad's device envelope. An approval refuses a user device whose two keys differ |
 
 The request MUST carry a DPoP proof made with the device's Ed25519 signing key: that key is the device key. A request
@@ -770,7 +792,8 @@ remote (SSH) or there is no desktop. It does both only if that link is `<web_app
      environments, and the access. Anyone who is logged in and has the user code can see or deny the request, as for a
      user device. The rest is the same as below.
    - **Machine device (`scope=env:…`):** the approver MUST be an owner of the project. The web app appends one signed
-     `device_grant` log entry per environment, and seals the current EK of each environment to `device_enc_key`.
+     `device_grant` log entry per environment, and seals the current EK of each environment to the device key
+     (suite `xwing` when the data has a valid X-Wing key, [§5.5](#55-environment-keys)).
      The server checks the approver's role and the log entries.
 
 **Step 3: device access token request** (`POST /oauth/token`, polled every `interval` seconds):
@@ -1111,7 +1134,7 @@ An owner can rotate an environment at any time (`secrets-chad rotate`, or the we
    - if the user is an owner: a `rotate` entry with reason `removal` for every live environment, signed with the
      **new** key, with the new wraps and the re-encrypted records. `rotations` lists them, as for `member_remove`;
    - if the user is not an owner: no rotations. The entry makes every live environment `rotation_required`;
-   - a new wrap, sealed to the new key, for every EK wrap that the user holds, old epochs included.
+   - a new wrap, sealed to the new key (suite `xwing`), for every EK wrap that the user holds, old epochs included.
 4. The request carries the passkey assertion (`ceremony`, `credential`), the new public keys, a signature with the
    **new** key over `{"challenge": <base64url challenge>, "user_id": …}` (purpose `identity-proof`), the two new
    envelopes, the new recovery verifier, and the changes.
@@ -2325,8 +2348,8 @@ test vector check, and an end-to-end test (server + CLI + headless browser for t
 
 ## 16. Conformance and testing
 
-- **Test vectors** in `docs/test-vectors/` for: fingerprints, AAD encoding, identity envelopes, EK subkeys, name hashes and name encryption, EK wraps (with fixed
-  HPKE ephemeral keys), secret records (one of each type), log entries and chains (valid and each kind of invalid), DPoP proofs, JWT
+- **Test vectors** in `docs/test-vectors/` for: fingerprints, AAD encoding, identity envelopes, EK subkeys, name hashes and name encryption, EK wraps in both suites (with fixed
+  HPKE ephemeral keys and X-Wing encapsulation randomness), the X-Wing seed, public key and binding, secret records (one of each type), log entries and chains (valid and each kind of invalid), DPoP proofs, JWT
   assertions, and `env` format escaping and merge cases. A compatible implementation passes all of them.
 - **Property tests** (`proptest`) for the dotenv parser and writer (round trip) and for log validation.
 - **Adversarial server tests:** a test harness that plays a malicious server (swaps keys, reorders or drops log

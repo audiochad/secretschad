@@ -4,7 +4,7 @@ use secrets_api::auth::Device as AuthDevice;
 use secrets_api::{
     AppendLogRequest, ApproveRequest, AuditResponse, DeviceAuthorizationResponse, DeviceData, DeviceDto,
     DeviceRequestRow, DevicesResponse, EnvAccessDto, EnvRefDto, MeKeysResponse, PeopleResponse, ProjectsResponse,
-    RotationsResponse, ScopeDto, UserDto, UserKeysResponse, WriteRecordsRequest,
+    RotationsResponse, ScopeDto, UserDto, UserKeysResponse, WriteRecordsRequest, XWingKeyDto,
 };
 use secrets_core::encoding::{b64_decode, b64_encode};
 use secrets_core::id::{Device, Env, Id, Project as ProjectKind};
@@ -110,7 +110,7 @@ impl DeviceCredential {
         let body = text.trim().strip_prefix("sdc1_").ok_or(invalid.clone())?;
         let bytes = Zeroizing::new(b64_decode(body).map_err(|_| invalid.clone())?);
         let json: CredentialJson = serde_json::from_slice(&bytes).map_err(|_| invalid)?;
-        let keys = KeyPair::new(SigningKey::from_seed(&json.sig_priv), EncryptionSecret::from_bytes(json.enc_priv));
+        let keys = KeyPair::new(SigningKey::from_seed(&json.sig_priv), EncryptionSecret::from_bytes(json.enc_priv))?;
         Ok(Self { issuer: json.issuer.clone(), device: json.device_id, keys })
     }
 
@@ -153,10 +153,12 @@ fn device_keys(public_key: &str, data: &str) -> Option<(PublicKeys, DeviceData)>
     let jwk = auth_chad_keys::from_canonical(public_key).ok()?.jwk();
     let sig = jwk.x.filter(|_| jwk.kty == "OKP" && jwk.crv.as_deref() == Some("Ed25519"))?;
     let data: DeviceData = serde_json::from_str(data).ok()?;
-    let keys = PublicKeys {
-        sig: VerifyingKey::from_bytes(&unb64_array(&sig).ok()?).ok()?,
-        enc: EncryptionPublic(data.enc_key),
+    let sig = VerifyingKey::from_bytes(&unb64_array(&sig).ok()?).ok()?;
+    let xwing = match &data.xwing {
+        Some(x) => Some(x.verified(&sig).ok()?),
+        None => None,
     };
+    let keys = PublicKeys { sig, enc: EncryptionPublic(data.enc_key), xwing };
     Some((keys, data))
 }
 
@@ -180,9 +182,14 @@ impl<H: Http, C: Clock, D: Draws + Clone> Api<H, C, D> {
         issuer: String,
         params: DeviceParams<'_>,
     ) -> Result<(Self, PendingLogin), Error> {
-        let keys = KeyPair::generate(&mut Rng(draws.clone()));
+        let keys = KeyPair::generate(&mut Rng(draws.clone()))?;
         let mut api = Self::new(http, clock, draws, issuer, &keys.sig);
-        let data = DeviceData { enc_key: keys.public().enc.0, client_info: params.client_info.into() };
+        let public = keys.public_ref();
+        let data = DeviceData {
+            enc_key: public.enc.0,
+            client_info: params.client_info.into(),
+            xwing: public.xwing.as_ref().map(XWingKeyDto::from),
+        };
         let data = serde_json::to_string(&data).map_err(|_| Error::Response)?;
         let code = if params.scope == "user" {
             let enc = DeviceKey::from_bytes(*keys.enc.as_bytes());
@@ -230,11 +237,11 @@ impl<H: Http, C: Clock, D: Draws + Clone> Api<H, C, D> {
                     e => e.into(),
                 })?;
                 let secret = secret.ok_or(Error::Invalid(NOT_SEALED))?;
-                Identity::User { id: user, keys: KeyPair::from_secret_bytes(&secret) }
+                Identity::User { id: user, keys: KeyPair::from_secret_bytes(&secret)? }
             }
             None => Identity::Machine {
                 id: credential.device,
-                keys: KeyPair::from_secret_bytes(&credential.keys.secret_bytes()),
+                keys: KeyPair::from_secret_bytes(&credential.keys.secret_bytes())?,
             },
         };
         Ok(Session { device: me.device_id, device_name: me.device_name, identity })

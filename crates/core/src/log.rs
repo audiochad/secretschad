@@ -202,7 +202,7 @@ impl<D: KeyDirectory + ?Sized> KeyDirectory for &D {
 
 impl KeyDirectory for [PublicKeys] {
     fn keys(&self, fpr: &Fingerprint) -> Option<PublicKeys> {
-        self.iter().find(|k| k.fingerprint() == *fpr).copied()
+        self.iter().find(|k| k.fingerprint() == *fpr).cloned()
     }
 }
 

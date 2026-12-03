@@ -106,7 +106,7 @@ impl World {
 
     fn second_device(&self, user: u8, n: u8) -> String {
         let person = Person::new(user);
-        let keys = KeyPair::generate(&mut SeqRng(n.wrapping_mul(31)));
+        let keys = KeyPair::generate(&mut SeqRng(n.wrapping_mul(31))).unwrap();
         let id: Id<Device> = Id::from_bytes([n + 100; 16]);
         secrets_store_tests::block_on(seed_device(&self.store, &person, &id, &keys));
         DeviceCredential { issuer: self.issuer.clone(), device: id, keys }.encode().unwrap().to_string()
@@ -329,7 +329,7 @@ fn a_replaced_identity_key_is_reported_once() {
     assert!(!warned(&jane).contains("WARNING"));
     w.ok(&bob, &list, "");
     let old = Person::new(2);
-    let new = KeyPair::generate(&mut SeqRng(77)).public();
+    let new = KeyPair::generate(&mut SeqRng(77)).unwrap().public();
     secrets_store_tests::block_on(async {
         let project = w.store.projects_for(&old.principal()).await.unwrap()[0];
         let head = w.store.log_entries(&project).await.unwrap().last().unwrap().head().unwrap();
@@ -726,7 +726,7 @@ const MACHINE: u8 = 201;
 
 /// The credential of the machine of `granted_machine`.
 fn machine_key(w: &World) -> String {
-    let keys = KeyPair::generate(&mut SeqRng(MACHINE));
+    let keys = KeyPair::generate(&mut SeqRng(MACHINE)).unwrap();
     DeviceCredential { issuer: w.issuer.clone(), device: Id::from_bytes([MACHINE; 16]), keys }
         .encode()
         .unwrap()
@@ -741,7 +741,7 @@ fn granted_machine(w: &World, owner: &str, project: &str, env: &str) -> String {
     let agent: ureq::Agent = ureq::Agent::config_builder().http_status_as_error(false).build().into();
     let key = credential.copy_signing_key();
     let mut api = secrets_client::Api::new(TestNet(agent), Real, TestDraws, credential.issuer.clone(), &key);
-    let machine = KeyPair::generate(&mut SeqRng(MACHINE));
+    let machine = KeyPair::generate(&mut SeqRng(MACHINE)).unwrap();
     let device: Id<Device> = Id::from_bytes([MACHINE; 16]);
     let project = Id::parse(project).unwrap();
     secrets_store_tests::block_on(async {
@@ -758,7 +758,7 @@ fn granted_machine(w: &World, owner: &str, project: &str, env: &str) -> String {
                 env: w.env_id,
                 epoch: w.epoch,
                 recipient: secrets_server_app::Principal::Device(device),
-                sealed: w.sealed,
+                sealed: w.sealed.clone(),
             })
             .collect();
         w.store.put_keys(&machine.public()).await.unwrap();
@@ -1301,7 +1301,7 @@ impl World {
         self.ok(&jane, &["set", "HOSTS", "--type", "list"], "a.example.com\nb.example.com\n");
         self.ok(&jane, &["set", "CONF", "--type", "json"], "{\"retries\": [1, 2]}");
         let machine = granted_machine(self, &jane, project, env);
-        let keys = KeyPair::generate(&mut SeqRng(MACHINE));
+        let keys = KeyPair::generate(&mut SeqRng(MACHINE)).unwrap();
         secrets_store_tests::block_on(seed_machine(
             &self.store,
             &Person::new(1),

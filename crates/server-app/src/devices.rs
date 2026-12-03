@@ -4,11 +4,13 @@ use auth_chad_core::encoding::unb64_array;
 use auth_chad_core::rows::{Device as Row, DeviceKind, DeviceRequest};
 use auth_chad_core::{Authenticated, Writes};
 use auth_chad_keys::PublicKey;
+use secrets_core::encoding::{b64_decode, b64_decode_array};
 use secrets_core::fingerprint::Fingerprint;
 use secrets_core::id::{Device, Env, Id, Project, User};
-use secrets_core::keys::{EncryptionPublic, PublicKeys, VerifyingKey};
+use secrets_core::keys::{EncryptionPublic, PublicKeys, Signature, VerifyingKey, XWingKey};
 use secrets_core::log::{Access, EntryBody, Head, ProjectState, Role, SignedEntry};
 use secrets_core::ports::UnixTime;
+use secrets_core::wrap::XWING_PUBLIC_LEN;
 use serde::{Deserialize, Serialize};
 
 use crate::app::App;
@@ -29,6 +31,27 @@ pub struct DeviceData {
     pub enc_key: String,
     #[serde(default)]
     pub client_info: String,
+    /// The device's X-Wing key and its binding. Absent from a device made before X-Wing.
+    #[serde(default)]
+    pub xwing: Option<XWingData>,
+}
+
+#[derive(Serialize, Deserialize)]
+pub struct XWingData {
+    pub key: String,
+    pub binding: String,
+}
+
+impl XWingData {
+    fn shape_ok(&self) -> bool {
+        b64_decode(&self.key).is_ok_and(|k| k.len() == XWING_PUBLIC_LEN)
+            && b64_decode_array::<64>(&self.binding).is_ok()
+    }
+
+    fn verified(&self, sig: &VerifyingKey) -> Option<XWingKey> {
+        let key = b64_decode(&self.key).ok()?;
+        XWingKey::verified(sig, &key, &Signature(b64_decode_array(&self.binding).ok()?)).ok()
+    }
 }
 
 /// What the person who approves a device adds to the approval. A user device's envelope of the identity key is
@@ -80,7 +103,8 @@ pub fn parse_scope(scope: &str) -> Option<Scope> {
 pub fn valid_request(scope: &str, data: &str) -> bool {
     let Ok(data) = serde_json::from_str::<DeviceData>(data) else { return false };
     let info_ok = data.client_info.len() <= MAX_CLIENT_INFO && !data.client_info.chars().any(char::is_control);
-    parse_scope(scope).is_some() && info_ok && unb64_array::<32>(&data.enc_key).is_ok()
+    let xwing_ok = data.xwing.as_ref().is_none_or(XWingData::shape_ok);
+    parse_scope(scope).is_some() && info_ok && unb64_array::<32>(&data.enc_key).is_ok() && xwing_ok
 }
 
 /// The kind of device that a scope gives.
@@ -91,15 +115,18 @@ pub fn device_kind(scope: &str) -> Option<DeviceKind> {
     }
 }
 
-/// The keys of a device: its signing key is the key of its `DPoP` proofs, and must be Ed25519.
+/// The keys of a device: its signing key is the key of its `DPoP` proofs, and must be Ed25519. An X-Wing key must be
+/// signed by it.
 pub fn device_keys(key: &str, data: &str) -> Option<PublicKeys> {
     let data: DeviceData = serde_json::from_str(data).ok()?;
     let jwk = auth_chad_keys::from_canonical(key).ok().map(|k: PublicKey| k.jwk())?;
     let sig = jwk.x.filter(|_| jwk.kty == "OKP" && jwk.crv.as_deref() == Some("Ed25519"))?;
-    Some(PublicKeys {
-        sig: VerifyingKey::from_bytes(&unb64_array(&sig).ok()?).ok()?,
-        enc: EncryptionPublic(unb64_array(&data.enc_key).ok()?),
-    })
+    let sig = VerifyingKey::from_bytes(&unb64_array(&sig).ok()?).ok()?;
+    let xwing = match &data.xwing {
+        Some(x) => Some(x.verified(&sig)?),
+        None => None,
+    };
+    Some(PublicKeys { sig, enc: EncryptionPublic(unb64_array(&data.enc_key).ok()?), xwing })
 }
 
 fn record(row: Row) -> Result<DeviceRecord, AppError> {
@@ -319,6 +346,13 @@ mod tests {
         assert!(!valid_request("user", &data("a\\nb")), "no control characters");
         assert!(!valid_request("user", r#"{"enc_key":"AAAA"}"#), "a whole key");
         assert!(!valid_request("user", ""), "the key is needed");
+        let xwing = |k: usize, b: usize| {
+            let (k, b) = ("A".repeat(k), "A".repeat(b));
+            format!(r#"{{"enc_key":"{key}","xwing":{{"key":"{k}","binding":"{b}"}}}}"#)
+        };
+        assert!(valid_request("machine", &xwing(1622, 86)));
+        assert!(!valid_request("machine", &xwing(1620, 86)), "a whole X-Wing key");
+        assert!(!valid_request("machine", &xwing(1622, 43)), "a whole binding");
         assert_eq!(device_kind("user"), Some(DeviceKind::User));
         assert_eq!(device_kind("machine"), Some(DeviceKind::Machine));
         let p = "prj_00000000000000000000000001";
@@ -334,5 +368,26 @@ mod tests {
         assert!(device_keys(&auth_chad_keys::canonical(&ed), &data).is_some());
         assert!(device_keys(&auth_chad_keys::canonical(&p256), &data).is_none());
         assert!(device_keys(&auth_chad_keys::canonical(&ed), "{}").is_none());
+    }
+
+    #[test]
+    fn a_device_xwing_key_must_be_signed_by_its_key() {
+        use secrets_core::encoding::b64_encode;
+        let pair = secrets_core::keys::KeyPair::from_secret_bytes(&[4; 64]).unwrap();
+        let other = secrets_core::keys::KeyPair::from_secret_bytes(&[5; 64]).unwrap();
+        let ed = auth_chad_keys::SigningKey::ed25519(&[4; 32]).public();
+        let data = |x: &XWingKey| {
+            format!(
+                r#"{{"enc_key":"{}","xwing":{{"key":"{}","binding":"{}"}}}}"#,
+                b64_encode(&pair.public().enc.0),
+                b64_encode(x.key()),
+                b64_encode(&x.binding().0)
+            )
+        };
+        let own = pair.public().xwing.unwrap();
+        let keys = device_keys(&auth_chad_keys::canonical(&ed), &data(&own)).unwrap();
+        assert_eq!(keys, pair.public());
+        let foreign = other.public().xwing.unwrap();
+        assert!(device_keys(&auth_chad_keys::canonical(&ed), &data(&foreign)).is_none());
     }
 }

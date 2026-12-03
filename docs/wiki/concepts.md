@@ -139,14 +139,16 @@ fn same_person(sig_pub: &[u8; 32], enc_pub: &[u8; 32], shown_elsewhere: &str) ->
 | **Sidecar** | `secrets-chad serve`: a local process that holds a machine key and gives the values of one environment to programs on the host over a Unix socket, with a cache of one TTL | `serve.rs`, `sidecar.rs` |
 | **Project log** | The hash-chained, owner-signed entries that define a project's access | `SignedEntry`, `ProjectState` |
 | **Log head** | The sequence number and hash of the newest verified entry | `Head` |
-| **Identity key** | A user's long-term Ed25519 and X25519 key pair | `PublicKeys` |
+| **Identity key** | A user's long-term Ed25519, X25519 and X-Wing keys | `PublicKeys` |
 | **Envelope** | The identity private key, encrypted for one passkey, the recovery key or one user device | authchad's `Envelope` (passkey, recovery key); `Sealed<64>` (user device) |
-| **Device key** | A device's Ed25519 and X25519 key pair. It also signs DPoP proofs | `KeyPair` |
+| **Device key** | A device's Ed25519, X25519 and X-Wing keys. The Ed25519 key also signs DPoP proofs | `KeyPair` |
 | **Hybrid key exchange** | The TLS key exchange X25519MLKEM768: X25519 and ML-KEM-768 together. A recorded session stays secret while one of the two is unbroken. The CLI offers it first | `tls_provider` in `crates/cli/src/adapters.rs` |
+| **X-Wing key** | A hybrid encryption key (ML-KEM-768 and X25519) that keeps wraps closed to a future quantum computer. Derived from the key pair secret; the Ed25519 key signs it (the binding) | `XWingKey`, `XWingSecret` |
+| **Suite** | The HPKE KEM of a key or a wrap: `xwing` for new keys, `x25519` for keys and wraps from before X-Wing | `Suite` |
 | **Device credential** | A device key and its server in one string, `sdc1_…`, for `SECRETS_DEVICE` | `DeviceCredential` |
 | **Environment key** | The 32-byte key of one environment and epoch | `EnvKey` |
 | **Epoch** | The version number of an environment key | `epoch` |
-| **Wrap** | An environment key encrypted to one member or machine with HPKE | `Wrap`, `Sealed<32>` |
+| **Wrap** | An environment key encrypted to one member or machine with HPKE, in the suite of the recipient's key | `Wrap`, `EnvKeyWrap` |
 | **Key commitment** | A hash of the environment key in the signed `rotate` entry | `key_commitment` |
 | **Record** | One signed version of one secret: encrypted name and value, chain hash, log head | `Record` |
 | **Name lookup hash** | An HMAC of the secret name, so the server can find a name it cannot read | `name_hmac` |

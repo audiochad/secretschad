@@ -1,3 +1,4 @@
+use alloc::boxed::Box;
 use alloc::vec::Vec;
 
 use ed25519_dalek::Signer;
@@ -7,14 +8,17 @@ use zeroize::{Zeroize, ZeroizeOnDrop, Zeroizing};
 
 use crate::Error;
 use crate::fingerprint::Fingerprint;
+use crate::wrap::{Suite, XWING_PUBLIC_LEN};
 
 const SIG_DOMAIN: &[u8] = b"secrets/v1/sig/";
+const XWING_SEED_DOMAIN: &[u8] = b"secrets/v1/xwing-seed";
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Purpose {
     Record,
     Log,
     IdentityProof,
+    EncKey,
 }
 
 impl Purpose {
@@ -23,6 +27,7 @@ impl Purpose {
             Self::Record => "record",
             Self::Log => "log",
             Self::IdentityProof => "identity-proof",
+            Self::EncKey => "enc-key",
         }
     }
 }
@@ -161,16 +166,114 @@ impl core::fmt::Debug for EncryptionSecret {
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct EncryptionPublic(pub [u8; 32]);
 
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+/// The 32-byte seed of an X-Wing key pair. It is derived from the secret of its key pair.
+#[derive(Zeroize, ZeroizeOnDrop)]
+pub struct XWingSecret([u8; 32]);
+
+impl XWingSecret {
+    pub fn derive(pair_secret: &[u8; SECRET_LEN]) -> Result<Self, Error> {
+        let seed = crate::aead::hkdf_sha256(pair_secret, None, XWING_SEED_DOMAIN)?;
+        Ok(Self(*seed))
+    }
+
+    #[inline]
+    pub const fn as_bytes(&self) -> &[u8; 32] {
+        &self.0
+    }
+}
+
+impl core::fmt::Debug for XWingSecret {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.write_str("XWingSecret(..)")
+    }
+}
+
+#[derive(Serialize)]
+struct XWingBinding<'a> {
+    #[serde(serialize_with = "crate::serde_b64::serialize")]
+    enc_key: &'a [u8],
+    suite: Suite,
+}
+
+/// An X-Wing public key and the signature of its key set's signing key over it (purpose `enc-key`). Only a checked
+/// pair can be built.
+#[derive(Clone, PartialEq, Eq)]
+pub struct XWingKey {
+    key: Box<[u8; XWING_PUBLIC_LEN]>,
+    binding: Signature,
+}
+
+impl XWingKey {
+    pub fn verified(sig: &VerifyingKey, key: &[u8], binding: &Signature) -> Result<Self, Error> {
+        let key: Box<[u8; XWING_PUBLIC_LEN]> =
+            Box::try_from(Vec::from(key).into_boxed_slice()).map_err(|_| Error::InvalidLength)?;
+        let out = Self { key, binding: *binding };
+        out.check(sig)?;
+        Ok(out)
+    }
+
+    pub fn check(&self, sig: &VerifyingKey) -> Result<(), Error> {
+        if !crate::wrap::xwing_public_valid(&self.key) {
+            return Err(Error::InvalidKey);
+        }
+        sig.verify(Purpose::EncKey, &Self::body(&self.key), &self.binding)
+    }
+
+    fn body(key: &[u8; XWING_PUBLIC_LEN]) -> XWingBinding<'_> {
+        XWingBinding { enc_key: key.as_slice(), suite: Suite::XWing }
+    }
+
+    /// `key || binding`, 1,280 bytes, the stored form.
+    pub fn to_vec(&self) -> Vec<u8> {
+        let mut out = Vec::with_capacity(XWING_PUBLIC_LEN + 64);
+        out.extend_from_slice(self.key.as_slice());
+        out.extend_from_slice(&self.binding.0);
+        out
+    }
+
+    pub fn from_slice(sig: &VerifyingKey, bytes: &[u8]) -> Result<Self, Error> {
+        if bytes.len() != XWING_PUBLIC_LEN + 64 {
+            return Err(Error::InvalidLength);
+        }
+        let (key, binding) = bytes.split_at(XWING_PUBLIC_LEN);
+        Self::verified(sig, key, &Signature(binding.try_into().map_err(|_| Error::InvalidLength)?))
+    }
+
+    #[inline]
+    pub fn key(&self) -> &[u8; XWING_PUBLIC_LEN] {
+        &self.key
+    }
+
+    #[inline]
+    pub const fn binding(&self) -> &Signature {
+        &self.binding
+    }
+}
+
+impl core::fmt::Debug for XWingKey {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.write_str("XWingKey(..)")
+    }
+}
+
+#[derive(Clone, PartialEq, Eq, Debug)]
 pub struct PublicKeys {
     pub sig: VerifyingKey,
     pub enc: EncryptionPublic,
+    /// Absent from a key set made before X-Wing.
+    pub xwing: Option<XWingKey>,
 }
 
 impl PublicKeys {
     #[inline]
     pub fn fingerprint(&self) -> Fingerprint {
         Fingerprint::of(self.sig.as_bytes(), &self.enc.0)
+    }
+
+    /// The suite that a wrap to these keys uses.
+    #[inline]
+    pub const fn suite(&self) -> Suite {
+        if self.xwing.is_some() { Suite::XWing } else { Suite::X25519 }
     }
 }
 
@@ -180,20 +283,28 @@ pub const SECRET_LEN: usize = 64;
 pub struct KeyPair {
     pub sig: SigningKey,
     pub enc: EncryptionSecret,
-    enc_public: EncryptionPublic,
+    pub xwing: XWingSecret,
+    public: PublicKeys,
 }
 
 impl KeyPair {
-    pub fn new(sig: SigningKey, enc: EncryptionSecret) -> Self {
-        let enc_public = enc.public();
-        Self { sig, enc, enc_public }
+    pub fn new(sig: SigningKey, enc: EncryptionSecret) -> Result<Self, Error> {
+        let mut secret = Zeroizing::new([0u8; SECRET_LEN]);
+        let (s, e) = secret.split_at_mut(32);
+        s.copy_from_slice(sig.seed().as_ref());
+        e.copy_from_slice(enc.as_bytes());
+        let xwing = XWingSecret::derive(&secret)?;
+        let key = crate::wrap::xwing_public(&xwing)?;
+        let binding = sig.sign(Purpose::EncKey, &XWingKey::body(&key))?;
+        let public = PublicKeys { sig: sig.verifying_key(), enc: enc.public(), xwing: Some(XWingKey { key, binding }) };
+        Ok(Self { sig, enc, xwing, public })
     }
 
-    pub fn generate<R: CryptoRng + ?Sized>(rng: &mut R) -> Self {
+    pub fn generate<R: CryptoRng + ?Sized>(rng: &mut R) -> Result<Self, Error> {
         Self::new(SigningKey::generate(rng), EncryptionSecret::generate(rng))
     }
 
-    pub fn from_secret_bytes(bytes: &[u8; SECRET_LEN]) -> Self {
+    pub fn from_secret_bytes(bytes: &[u8; SECRET_LEN]) -> Result<Self, Error> {
         let mut sig = Zeroizing::new([0u8; 32]);
         let mut enc = [0u8; 32];
         let (s, e) = bytes.split_at(32);
@@ -204,7 +315,12 @@ impl KeyPair {
 
     #[inline]
     pub fn public(&self) -> PublicKeys {
-        PublicKeys { sig: self.sig.verifying_key(), enc: self.enc_public }
+        self.public.clone()
+    }
+
+    #[inline]
+    pub const fn public_ref(&self) -> &PublicKeys {
+        &self.public
     }
 
     pub fn secret_bytes(&self) -> Zeroizing<[u8; SECRET_LEN]> {
@@ -287,11 +403,11 @@ mod tests {
 
     #[test]
     fn secret_bytes_round_trip() {
-        let pair = KeyPair::new(SigningKey::from_seed(&[1; 32]), EncryptionSecret::from_bytes([2; 32]));
+        let pair = KeyPair::new(SigningKey::from_seed(&[1; 32]), EncryptionSecret::from_bytes([2; 32])).unwrap();
         let bytes = pair.secret_bytes();
         assert_eq!(&bytes[..32], &[1; 32]);
         assert_eq!(&bytes[32..], &[2; 32]);
-        assert_eq!(KeyPair::from_secret_bytes(&bytes).public(), pair.public());
+        assert_eq!(KeyPair::from_secret_bytes(&bytes).unwrap().public(), pair.public());
     }
 
     #[test]
@@ -308,6 +424,46 @@ mod tests {
         let key = SigningKey::from_seed(&[0xab; 32]);
         let text = std::format!("{key:?} {:?}", EncryptionSecret::from_bytes([0xab; 32]));
         assert!(!text.contains("171") && !text.contains("ab"));
+    }
+
+    #[test]
+    fn xwing_key_is_derived_from_the_pair_secret_and_bound_to_the_signing_key() {
+        let pair = KeyPair::from_secret_bytes(&[7; SECRET_LEN]).unwrap();
+        let again = KeyPair::from_secret_bytes(&pair.secret_bytes()).unwrap();
+        assert_eq!(pair.xwing.as_bytes(), again.xwing.as_bytes());
+        assert_eq!(pair.public(), again.public());
+        let other = KeyPair::from_secret_bytes(&[8; SECRET_LEN]).unwrap();
+        assert_ne!(pair.xwing.as_bytes(), other.xwing.as_bytes());
+        let x = pair.public().xwing.unwrap();
+        assert_eq!(x.key().len(), XWING_PUBLIC_LEN);
+        assert_eq!(XWingKey::verified(&pair.public().sig, x.key(), x.binding()).as_ref(), Ok(&x));
+        assert_eq!(XWingKey::from_slice(&pair.public().sig, &x.to_vec()).as_ref(), Ok(&x));
+        assert_eq!(XWingKey::from_slice(&pair.public().sig, &x.to_vec()[1..]), Err(Error::InvalidLength));
+        assert_eq!(XWingKey::verified(&other.public().sig, x.key(), x.binding()), Err(Error::BadSignature));
+        assert_eq!(XWingKey::verified(&pair.public().sig, &x.key()[1..], x.binding()), Err(Error::InvalidLength));
+        let mut bad = *x.binding();
+        bad.0[0] ^= 1;
+        assert_eq!(XWingKey::verified(&pair.public().sig, x.key(), &bad), Err(Error::BadSignature));
+        let mut key = *x.key();
+        key[0] ^= 1;
+        assert_eq!(XWingKey::verified(&pair.public().sig, &key, x.binding()), Err(Error::BadSignature));
+        assert_eq!(pair.public().suite(), Suite::XWing);
+        assert_eq!(PublicKeys { xwing: None, ..pair.public() }.suite(), Suite::X25519);
+    }
+
+    #[test]
+    fn xwing_key_does_not_change_the_fingerprint() {
+        let pair = KeyPair::from_secret_bytes(&[7; SECRET_LEN]).unwrap();
+        let old = PublicKeys { xwing: None, ..pair.public() };
+        assert_eq!(pair.public().fingerprint(), old.fingerprint());
+    }
+
+    #[test]
+    fn debug_never_prints_xwing_secrets() {
+        let pair = KeyPair::from_secret_bytes(&[0xab; SECRET_LEN]).unwrap();
+        let text = std::format!("{pair:?}");
+        assert!(text.contains("XWingSecret(..)"));
+        assert!(!text.contains(&std::format!("{:?}", pair.xwing.as_bytes())));
     }
 
     proptest! {
