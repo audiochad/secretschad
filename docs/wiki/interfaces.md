@@ -203,7 +203,8 @@ routes.
 | `Http` | `send(request) -> response` | authchad's `browser::Fetch` |
 | `Clock`, `Draws` | Time and random bytes | The system |
 
-The CLI's `adapters.rs` implements them with `ureq` and the OS. Tests run the real router in memory through the same
+The CLI's `adapters.rs` implements them with `ureq` and the OS. Its TLS provider is rustls with `aws-lc-rs`, which
+offers the hybrid key exchange X25519MLKEM768 first and X25519 as fallback. Tests run the real router in memory through the same
 traits.
 
 ## CLI adapters
