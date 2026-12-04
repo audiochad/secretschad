@@ -59,6 +59,12 @@ transaction. New routes `GET` and `POST /v1/projects/{p}/rewraps`, a `rewrap` au
 listed slot against the log, so a server cannot make an owner give a key from before a recipient joined. No store
 migration.
 
+**Fixed: a `secrets-deploy` test failed in `cargo test --workspace`.** `secrets-chad` turns on the `preserve_order`
+feature of `serde_json`, and Cargo unifies features across one build, so the order of the keys in `config.json` and
+`.well-known/secrets-server` depended on which crates were in the build. Structs now write these files, with one key
+order in every build: `config.json` keeps the sorted order (the fields of `WebBrand` are now in the order of their
+names), and `.well-known/secrets-server` has the order of `Discovery`. The content is the same.
+
 **An approval again sends its own notice.** A user device approved again (`secrets-chad device upgrade`) gets the mail
 "Device approved again" (`Mail::DeviceKey`, `secrets.device_key`): the device holds the identity key under a new
 encryption key now. It no longer gets the new-device mail. Both use the `device` notice setting.
