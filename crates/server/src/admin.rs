@@ -1,7 +1,7 @@
 use secrets_core::ports::UnixTime;
 use secrets_core::time::rfc3339;
 use secrets_server_app::{
-    AccessPlan, Activity, EmailChange, MachinePlan, MailStatus, NewInvite, SuiteStatus, UserSummary,
+    AccessPlan, Activity, EmailChange, Forgotten, MachinePlan, MailStatus, NewInvite, SuiteStatus, UserSummary,
 };
 use serde_json::{Value, json};
 
@@ -41,6 +41,9 @@ pub enum Admin<'a> {
     Suites {
         json: bool,
     },
+    ForgetPastWraps {
+        dry_run: bool,
+    },
 }
 
 fn word(w: &str) -> bool {
@@ -60,6 +63,8 @@ pub fn parse<'a>(words: &[&'a str]) -> Option<Admin<'a>> {
         ["mail-status", "--json"] => Some(Admin::MailStatus { json: true }),
         ["suites"] => Some(Admin::Suites { json: false }),
         ["suites", "--json"] => Some(Admin::Suites { json: true }),
+        ["forget-past-wraps"] => Some(Admin::ForgetPastWraps { dry_run: false }),
+        ["forget-past-wraps", "--dry-run"] => Some(Admin::ForgetPastWraps { dry_run: true }),
         ["users"] => Some(Admin::Users { json: false }),
         ["users", "--json"] => Some(Admin::Users { json: true }),
         [verb @ ("disable" | "enable"), rest @ ..] => access(*verb == "disable", rest),
@@ -207,6 +212,15 @@ pub fn mail_status(status: &MailStatus, mode: &str, as_json: bool) -> String {
     format!("mail\t{mode}\nwaiting\t{}\noldest_age_seconds\t{oldest}\nretried\t{}\n", status.waiting, status.retried)
 }
 
+/// What a cleanup of wraps that serve no one did, or would do (`dry_run`): counts only, no name and no ID.
+pub fn forgotten(f: &Forgotten, dry_run: bool) -> String {
+    let verb = if dry_run { "would delete" } else { "deleted" };
+    format!(
+        "{verb} {} wraps that serve no one in {} projects; skipped {} projects (log not verified or changed)\n",
+        f.wraps, f.projects, f.skipped
+    )
+}
+
 /// How far the instance moved to the post-quantum formats: counts only, no name and no ID.
 pub fn suites(s: &SuiteStatus, as_json: bool) -> String {
     if as_json {
@@ -306,6 +320,8 @@ mod tests {
         assert_eq!(parse(&["mail-status", "--json"]), Some(Admin::MailStatus { json: true }));
         assert_eq!(parse(&["suites"]), Some(Admin::Suites { json: false }));
         assert_eq!(parse(&["suites", "--json"]), Some(Admin::Suites { json: true }));
+        assert_eq!(parse(&["forget-past-wraps"]), Some(Admin::ForgetPastWraps { dry_run: false }));
+        assert_eq!(parse(&["forget-past-wraps", "--dry-run"]), Some(Admin::ForgetPastWraps { dry_run: true }));
         assert_eq!(
             parse(&["disable", "@alice"]),
             Some(Admin::Access { who: "alice", disable: true, dry_run: false, revoke_machines: false })
@@ -332,6 +348,7 @@ mod tests {
             &["mail-status", "--json", "--json"],
             &["suites", "--all"],
             &["suites", "PROJECT"],
+            &["forget-past-wraps", "--json"],
             &["disable"],
             &["disable", "--dry-run"],
             &["disable", "a", "b"],
@@ -373,6 +390,16 @@ mod tests {
         let parsed: Value = serde_json::from_str(&users(&[summary()], true)).unwrap();
         assert_eq!(parsed[0]["last_seen"], Value::Null);
         assert_eq!(parsed[0]["projects"], 2);
+    }
+
+    #[test]
+    fn formats_the_cleanup_counts() {
+        let f = Forgotten { wraps: 7, projects: 2, skipped: 1 };
+        assert_eq!(
+            forgotten(&f, true),
+            "would delete 7 wraps that serve no one in 2 projects; skipped 1 projects (log not verified or changed)\n"
+        );
+        assert!(forgotten(&f, false).starts_with("deleted 7 wraps"));
     }
 
     #[test]

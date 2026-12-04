@@ -130,8 +130,8 @@ pub(crate) struct Prepared {
     pub after: ProjectState,
     pub access: Vec<AccessChange>,
     pub rotated: Vec<Id<Env>>,
-    /// The past recipients whose wraps go in the same commit.
-    pub dropped: Vec<(Id<Env>, Principal)>,
+    /// The wraps that serve no one after the change, deleted in the same commit.
+    pub dropped: Vec<WrapSlot>,
     pub audit: Vec<AuditEvent>,
     /// For each user who becomes an owner, how many projects they saw when counted.
     pub seen: Vec<(Id<User>, usize)>,
@@ -240,6 +240,13 @@ impl<P: Ports> App<P> {
             return Err(AppError::NotFound);
         }
         Ok(Loaded { entries, state })
+    }
+
+    /// Every stored wrap slot of the project, of both suites.
+    pub(crate) async fn stored_slots(&self, project: &Id<Project>) -> Result<Vec<WrapSlot>, AppError> {
+        let mut slots = self.store.wrap_slots(project, Suite::X25519).await?;
+        slots.extend(self.store.wrap_slots(project, Suite::XWing).await?);
+        Ok(slots)
     }
 
     async fn stored_wraps(&self, project: &Id<Project>, state: &ProjectState) -> Result<Vec<StoredWraps>, AppError> {
@@ -460,7 +467,12 @@ impl<P: Ports> App<P> {
         let first = entitlements::first_owner(loaded.entries.iter().chain(entries), &after).unwrap_or(*user);
         self.entitled(&first, project, &entitlements::grown(Some(&loaded.state), &after)).await?;
         let access = policy::access_changes(Some(&loaded.state), &after);
-        let dropped = policy::ended_recipients(&loaded.state, &after, entries);
+        let dropped = if policy::ends_entitlement(entries) {
+            let all: Vec<SignedEntry> = loaded.entries.iter().chain(entries).cloned().collect();
+            policy::unentitled(&all, &after, &self.stored_slots(project).await?)
+        } else {
+            Vec::new()
+        };
         let audit = actor.changed(self.clock.now(), project, entries);
         Ok(Prepared { head, after, access, rotated, dropped, audit, seen })
     }

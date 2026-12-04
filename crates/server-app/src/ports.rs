@@ -142,9 +142,9 @@ pub struct Commit<'a> {
     /// `xwing` wraps, each in place of the `x25519` wrap of its slot. A slot without an `x25519` wrap is
     /// `Conflict::State`, and nothing is stored.
     pub replaced: &'a [Wrap],
-    /// Recipients whose wraps in an environment go, of every epoch and suite: a member who was removed, or a machine
-    /// whose grant ended. The store deletes them before it stores `wraps`.
-    pub dropped: &'a [(Id<Env>, Principal)],
+    /// Wraps that serve no one, of any suite: slots that a removal ended, or of a deleted environment. The store
+    /// deletes them before it stores `wraps`.
+    pub dropped: &'a [WrapSlot],
     pub audit: &'a [AuditEvent],
 }
 

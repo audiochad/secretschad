@@ -1200,21 +1200,24 @@ Affected environments:
 
 The server enforces this: it rejects a removal entry without the matching rotation.
 
-**Wraps of past recipients.** In the same transaction, the server deletes every wrap of each recipient that the change
-ends, of every epoch and suite: a removed member, or a member who left, in every environment; a machine in the
-`devices` of a `member_remove`, in every environment; a machine whose grant ends (`device_ungrant`, or the deletion of
-its environment), in that environment. A member removed and added again in one change keeps no wrap of its old
-membership. These wraps serve no one, because a removal ends the entitlement ([§9.8](#98-re-wrap-earlier-epochs)), and
-an `x25519` wrap stays open to a future quantum computer ([decision 005](decisions/005-xwing-wraps.md)). A copy made
-before the removal stays with whoever made it; the rotation protects the values written after it.
+**Wraps that serve no one.** A removal ends the entitlement ([§9.8](#98-re-wrap-earlier-epochs)): the log gives a
+member the epochs of its current membership only, and a machine those of its current grant. When a change removes a
+member (or a member leaves), ends a grant (`device_ungrant`, or the `devices` of a `member_remove`) or deletes an
+environment, the server deletes in the same transaction every stored wrap, of any suite, whose slot `(environment,
+epoch, recipient)` the verified log no longer gives, and every wrap of a deleted environment. A member removed and
+added again keeps no wrap of its earlier membership. A wrap that the log gives in a live environment is never deleted.
+These wraps serve no one, and an `x25519` one stays open to a future quantum computer
+([decision 005](decisions/005-xwing-wraps.md)). A copy made before the removal stays with whoever made it; the rotation
+protects the values written after it.
 
-At each start, before it opens the listener, the server deletes the wraps of past recipients that a server from before
-this rule kept. It needs no key. For each project it replays the verified log, lists every stored wrap whose
-recipient is no longer a recipient of that environment, and deletes those wraps in one transaction that carries the
-log head it read. A wrap of a current recipient is never in the list, and a log that changed in between makes the
-transaction fail: that project waits for the next start. A project whose log does not verify keeps its wraps. As with
-a re-wrap, the database can keep the old bytes for a time: free pages of SQLite and dead row versions of PostgreSQL
-until a vacuum.
+At each start, before it opens the listener, the server deletes the wraps that serve no one and that a server from
+before this rule kept. It needs no key. For each project it replays the verified log, computes the same set, and
+deletes it in one transaction that carries the log head it read. A log that changed in between makes the transaction
+fail, and a log that does not verify is not read: such a project is skipped until the next start. The server writes
+one line with counts only (wraps deleted, projects, projects skipped) to standard error when it deleted or skipped
+something. `secrets-server admin forget-past-wraps --dry-run` prints the same counts and deletes nothing
+([§13.1](#131-admin-cli)). As with a re-wrap, the database can keep the old bytes for a time: free pages of SQLite and
+dead row versions of PostgreSQL until a vacuum.
 
 **Removals the owner cannot do at once.** Three cases have no owner client at hand:
 
@@ -1307,7 +1310,7 @@ changes no key, no record and no log entry.
 
 1. An owner's client asks for the slots (`GET /v1/projects/{p}/rewraps`). The server lists each `(env_id, epoch,
    recipient)` whose wrap is `x25519`, for a current recipient (a member, or a machine with a grant on that
-   environment) in a live environment. The server deletes the wraps of past recipients
+   environment) in a live environment. The server deletes the wraps that the log no longer gives
    ([§9.4](#94-removal-and-mandatory-rotation)), so it stores none to list.
 2. The client checks each slot against the verified log. The log must give that recipient the key of that epoch: a
    member gets the current epoch of every environment when it is added and every later epoch while it is a member; a
@@ -2057,7 +2060,8 @@ The server has no admin listener and no admin web page. Instance admin has two t
 | `admin activity [--limit N] [--json]` | Instance-level account events (logins, invites, disables, device approvals and revocations), newest first, default 50, at most 1,000: time, the account's address (or `@handle`), action, and the IP address only when `[audit] ip_days` is not `0`. No project, environment or secret appears. |
 | `admin set-email WHO EMAIL` | Gives the account `WHO` (its address, or its old handle while it has none) the address `EMAIL`, in one transaction with an `email_set` event. For a server without `[mail]` and for the migration of accounts from before addresses. An address of another account is refused (exit `1`); an invalid address exits `2`. |
 | `admin mail-test EMAIL` | Sends one test mail now, without the outbox, and says whether the SMTP server took it. Without `[mail]` it exits `1`. |
-| `admin suites [--json]` | Counts of the old and the post-quantum formats, so that the operator knows when an end date of `[policy]` is safe ([§14.1](#141-configuration)): user devices that are not revoked by the suite of their device envelope (`xwing`, `x25519`, none), recovery key verifiers (composite, Ed25519 only), wraps of current recipients by suite, the `x25519` wraps that `secrets-chad rewrap` can replace now (a live environment, a recipient with an X-Wing key), the key sets of current recipients without an X-Wing key, and the projects whose log does not verify. Counts only: no name, address, project or ID. |
+| `admin forget-past-wraps [--dry-run]` | Deletes the wraps that serve no one ([§9.4](#94-removal-and-mandatory-rotation)), as the server does at each start, and prints the counts: wraps, projects, projects skipped. With `--dry-run` it deletes nothing. Run the dry run before the first start of a version with this rule. Counts only. |
+| `admin suites [--json]` | Counts of the old and the post-quantum formats, so that the operator knows when an end date of `[policy]` is safe ([§14.1](#141-configuration)): user devices that are not revoked by the suite of their device envelope (`xwing`, `x25519`, none), recovery key verifiers (composite, Ed25519 only), the wraps that the verified log gives now by suite, the `x25519` wraps that `secrets-chad rewrap` can replace now (a recipient with an X-Wing key), the key sets of current recipients without an X-Wing key, and the projects whose log does not verify. Counts only: no name, address, project or ID. |
 
 An account (`WHO`, `EMAIL` of `disable` and `enable`) is named by its address in any case. While an account has no
 address yet, its old handle also names it (with or without `@`); once it has an address, the handle names nothing.
@@ -2185,7 +2189,8 @@ to start. From that time on:
 | `x25519_wraps_until` | A new `x25519` wrap to a recipient whose key set has an X-Wing key (`400 x25519_ended`), in every request that stores wraps | this server ([decision 005](decisions/005-xwing-wraps.md)) | `key_sets_without_xwing` is 0: every recipient ran a current client |
 
 A key set without an X-Wing key still gets `x25519` wraps after `x25519_wraps_until`. Existing wraps stay; owners
-replace them with `secrets-chad rewrap` (`wraps_x25519_rewrappable`). The environment variables do not set these keys.
+replace them with `secrets-chad rewrap` (`wraps_x25519_rewrappable`). The environment variables do not set these keys: as for every key of a `[section]`, only
+the top-level keys have a `SECRETS_SERVER_*` variable.
 
 `client_ip_header` names the header in which the proxy in front of the server puts the client address: `X-Real-IP`
 for Caddy or nginx, `CF-Connecting-IP` behind Cloudflare (a Tunnel, or the edge Worker, which passes the request
@@ -2257,8 +2262,8 @@ A release binary includes both. The server refuses to start if the URL scheme na
 - Account tables are those of authchad, with the prefix `auth_`, in the same database. A change that needs both, such as
   a signup, a device approval or a new identity key, is one transaction. The server runs authchad's background work
   every 5 seconds: it removes expired tokens, challenges, invites, marks and limits.
-- At startup, before the listener opens, the server deletes the wraps of past recipients that it kept before
-  ([§9.4](#94-removal-and-mandatory-rotation)). The admin CLI and the mail worker do not.
+- At startup, before the listener opens, the server deletes the wraps that serve no one and that it kept before
+  ([§9.4](#94-removal-and-mandatory-rotation)). The mail worker does not; `admin forget-past-wraps` does it on demand.
 - Migrations are embedded per backend and run at startup in a transaction. The schema version is stored in the
   database (`PRAGMA user_version` for SQLite, a `schema_version` table for PostgreSQL).
 - Backups and dumps contain no plaintext secrets and no credentials (see [§3](#3-threat-model)).

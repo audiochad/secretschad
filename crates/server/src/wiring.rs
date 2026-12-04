@@ -283,7 +283,11 @@ async fn serve<S: Store + Clone + 'static>(
     let master = master()?;
     let separate = separate_worker(config);
     let app = app(store, config, &master, !separate)?;
-    app.forget_past_wraps().await.map_err(|_| StartError::Database)?;
+    let forgotten = app.forget_past_wraps(true).await.map_err(|_| StartError::Database)?;
+    if forgotten.wraps > 0 || forgotten.skipped > 0 {
+        use std::io::Write as _;
+        write!(std::io::stderr(), "secrets-server: {}", admin::forgotten(&forgotten, false)).ok();
+    }
     let options = HttpOptions { web_bundle: web_bundle(config)?, ..http_options(config) };
     let accounts = accounts(&app, &master, &options).map_err(|_| StartError::Accounts)?;
     let (stop, stopped) = tokio::sync::oneshot::channel();
@@ -397,6 +401,10 @@ async fn run_task<S: Store + Clone + 'static>(store: S, config: &Config, task: T
         Admin::MailStatus { json } => {
             let status = app.mail_status().await.map_err(|_| StartError::Database)?;
             Ok(admin::mail_status(&status, mail_mode(config), json))
+        }
+        Admin::ForgetPastWraps { dry_run } => {
+            let done = app.forget_past_wraps(!dry_run).await.map_err(|_| StartError::Database)?;
+            Ok(admin::forgotten(&done, dry_run))
         }
         Admin::Suites { json } => {
             let status = app.suite_status().await.map_err(|_| StartError::Database)?;
@@ -548,6 +556,11 @@ mod tests {
         assert!(matches!(mail, Err(StartError::MailOff)));
         let status = run(Admin::MailStatus { json: false }).await.unwrap();
         assert_eq!(status, "mail\toff\nwaiting\t0\noldest_age_seconds\t-\nretried\t0\n");
+        let dry = run(Admin::ForgetPastWraps { dry_run: true }).await.unwrap();
+        assert_eq!(
+            dry,
+            "would delete 0 wraps that serve no one in 0 projects; skipped 0 projects (log not verified or changed)\n"
+        );
         let suites = run(Admin::Suites { json: false }).await.unwrap();
         assert!(suites.starts_with("device_envelopes_xwing\t0\ndevice_envelopes_x25519\t1\n"), "{suites}");
         assert!(suites.contains("\nwraps_xwing\t1\nwraps_x25519\t0\n"), "{suites}");

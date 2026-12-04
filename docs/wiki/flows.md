@@ -279,7 +279,7 @@ provider). Encryption cannot take back what B already read.
 |---|---|
 | A user revokes a user device | The server ends its tokens, deletes its identity envelope (authchad's), and marks every environment of the user's projects `rotation_required`. Reads continue; writes wait for an owner's rotation |
 | An owner revokes a machine | One request removes the grant and rotates that environment |
-| A member is removed, or a grant ends | The same transaction deletes that recipient's wraps of every epoch and suite in the environments it leaves: a removal ends the entitlement |
+| A member is removed, a grant ends, or an environment is deleted | The same transaction deletes every wrap that the log no longer gives, of any suite: a removal ends the entitlement |
 | A laptop is stolen | It held the identity key, so the user also replaces the identity key with a passkey. This re-keys every project log and ends all other passkeys, sessions and user devices |
 
 ## Re-wrap earlier epochs

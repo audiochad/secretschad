@@ -3,7 +3,7 @@ use std::collections::BTreeSet;
 use secrets_core::fingerprint::Fingerprint;
 use secrets_core::id::{Env, Id, Project, User};
 use secrets_core::keys::{PublicKeys, Purpose, Signature};
-use secrets_core::log::{Access, EntryBody, EnvStatus, ProjectState, SignedEntry};
+use secrets_core::log::{Access, EntryBody, EnvStatus, ProjectState, SignedEntry, entitled_slots};
 use secrets_core::ports::UnixTime;
 use secrets_core::record::{MAX_NAME_LEN, MAX_VALUE_LEN, Record, Writer, check_successor};
 use secrets_core::wrap::Suite;
@@ -82,46 +82,36 @@ pub fn recipients<'a>(state: &'a ProjectState, env: &'a Id<Env>) -> impl Iterato
     users.chain(devices)
 }
 
-/// Whether one of these entries ends `who` as a recipient of `env`: a removal of the member, the end of the machine's
-/// grants in a member removal, or the end of its grant on `env`.
-fn ended_by(entries: &[SignedEntry], env: &Id<Env>, who: &Principal) -> bool {
-    entries.iter().any(|e| match (&e.entry.body, who) {
-        (EntryBody::MemberRemove { user_id, .. }, Principal::User(u)) => user_id == u,
-        (EntryBody::MemberRemove { devices, .. }, Principal::Device(d)) => devices.contains(d),
-        (EntryBody::DeviceUngrant { device_id, env_id, .. }, Principal::Device(d)) => device_id == d && env_id == env,
-        _ => false,
+/// Whether these entries can end a recipient's entitlement: a member removal, the end of a grant, or the deletion of an
+/// environment.
+pub fn ends_entitlement(entries: &[SignedEntry]) -> bool {
+    entries.iter().any(|e| {
+        matches!(
+            e.entry.body,
+            EntryBody::MemberRemove { .. } | EntryBody::DeviceUngrant { .. } | EntryBody::EnvDelete { .. }
+        )
     })
 }
 
-/// The recipients whose wraps go with a change: each `(environment, recipient)` of `before` that `after` no longer
-/// has, or that an entry of the change ends (a member removed and added again in one change keeps no wrap of its old
-/// membership). A removal ends the entitlement, so these wraps serve no one.
-pub fn ended_recipients(
-    before: &ProjectState,
-    after: &ProjectState,
-    entries: &[SignedEntry],
-) -> Vec<(Id<Env>, Principal)> {
-    let mut out = Vec::new();
-    for env in before.envs() {
-        for who in recipients(before, &env.id) {
-            if !recipients(after, &env.id).any(|r| r == who) || ended_by(entries, &env.id, &who) {
-                out.push((env.id, who));
-            }
-        }
+const fn principal(writer: Writer) -> Principal {
+    match writer {
+        Writer::User(u) => Principal::User(u),
+        Writer::Device(d) => Principal::Device(d),
     }
-    out.sort_unstable();
-    out.dedup();
-    out
 }
 
-/// The `(environment, recipient)` of stored wraps whose recipient is no longer a recipient of that environment in the
-/// verified state. A current recipient is never in it.
-pub fn past_recipients(state: &ProjectState, stored: &[WrapSlot]) -> Vec<(Id<Env>, Principal)> {
-    let mut out: Vec<(Id<Env>, Principal)> = stored
-        .iter()
-        .filter(|s| !recipients(state, &s.env).any(|r| r == s.recipient))
-        .map(|s| (s.env, s.recipient))
+/// The stored slots that serve no one: those that the verified log (`entries`, ending in `state`) does not give now, or
+/// that are in a deleted environment. A removal ends the entitlement, so a member removed and added again keeps only
+/// the slots of its new membership. A slot that the log gives in a live environment is never in it.
+pub fn unentitled(entries: &[SignedEntry], state: &ProjectState, stored: &[WrapSlot]) -> Vec<WrapSlot> {
+    let mut entitled: Vec<WrapSlot> = entitled_slots(entries)
+        .into_iter()
+        .map(|s| WrapSlot { env: s.env, epoch: s.epoch, recipient: principal(s.recipient) })
         .collect();
+    entitled.sort_unstable();
+    let live = |s: &WrapSlot| state.env(&s.env).is_some_and(|e| e.status != EnvStatus::Deleted);
+    let mut out: Vec<WrapSlot> =
+        stored.iter().copied().filter(|s| !live(s) || entitled.binary_search(s).is_err()).collect();
     out.sort_unstable();
     out.dedup();
     out

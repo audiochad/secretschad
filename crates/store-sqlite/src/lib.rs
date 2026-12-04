@@ -216,7 +216,7 @@ struct OwnedCommit {
     rotated: Vec<[u8; 16]>,
     rewrapped: Option<Principal>,
     replaced: Vec<(Wrap, Vec<u8>)>,
-    dropped: Vec<(Id<Env>, Principal)>,
+    dropped: Vec<WrapSlot>,
     audit: Vec<AuditEvent>,
 }
 
@@ -377,11 +377,11 @@ fn apply(tx: &Transaction<'_>, c: &OwnedCommit) -> Result<(), StoreError> {
         )
         .map_err(backend)?;
     }
-    for (env, who) in &c.dropped {
-        let (kind, recipient) = principal_parts(who);
+    for slot in &c.dropped {
+        let (kind, recipient) = principal_parts(&slot.recipient);
         tx.execute(
-            "DELETE FROM wraps WHERE project = ?1 AND env = ?2 AND kind = ?3 AND recipient = ?4",
-            params![&c.project, blob(env), kind, recipient],
+            "DELETE FROM wraps WHERE project = ?1 AND env = ?2 AND epoch = ?3 AND kind = ?4 AND recipient = ?5",
+            params![&c.project, blob(&slot.env), slot.epoch, kind, recipient],
         )
         .map_err(backend)?;
     }

@@ -9,7 +9,7 @@
 > authchad decision 006 (hybrid device envelope)
 
 **Date:** 2026-12-03. **State:** in force for new keys and for re-wrapped earlier epochs; the server deletes the wraps
-of past recipients; the end date of new `x25519` wraps is a setting (`[policy] x25519_wraps_until`, spec §14.1) that
+that serve no one; the end date of new `x25519` wraps is a setting (`[policy] x25519_wraps_until`, spec §14.1) that
 is not set by default.
 
 ## Decided
@@ -95,10 +95,12 @@ the X-Wing key of that key set: the first contact, as for the fingerprint.
    default. `secrets-server admin suites` counts the key sets of current recipients without an X-Wing key; at 0, every
    recipient ran a current client, and the date is safe. A later decision refuses `x25519` wraps and key sets without
    an X-Wing key.
-6. **Wraps of past recipients go.** A removal ends the entitlement, so the wraps of a removed member or of a machine
-   whose grant ended serve no one, and an `x25519` one stays open to the attack. The server deletes them in the
+6. **Wraps that serve no one go.** A removal ends the entitlement, so a wrap of a slot that the log no longer gives (a
+   removed member, a machine whose grant ended, an earlier membership of a member added again) or of a deleted
+   environment serves no one, and an `x25519` one stays open to the attack. The server deletes them in the
    transaction of the removal, and at each start for the wraps that an older server kept, from the verified log
-   ([spec §9.4](../spec.md#94-removal-and-mandatory-rotation)).
+   ([spec §9.4](../spec.md#94-removal-and-mandatory-rotation)). `secrets-server admin forget-past-wraps --dry-run`
+   counts them first.
 
 ## What it does not cover
 

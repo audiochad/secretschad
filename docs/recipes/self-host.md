@@ -212,6 +212,7 @@ sudo -u secrets /usr/local/bin/secrets-server --config /etc/secrets/server.toml 
 sudo -u secrets /usr/local/bin/secrets-server --config /etc/secrets/server.toml admin set-email alex@example.com alex@example.org
 sudo -u secrets /usr/local/bin/secrets-server --config /etc/secrets/server.toml admin activity --limit 20
 sudo -u secrets /usr/local/bin/secrets-server --config /etc/secrets/server.toml admin suites   # before an end date in [policy]
+sudo -u secrets /usr/local/bin/secrets-server --config /etc/secrets/server.toml admin forget-past-wraps --dry-run
 ```
 
 `disable` ends the account's sessions and tokens, revokes its user devices, and marks every environment of its projects

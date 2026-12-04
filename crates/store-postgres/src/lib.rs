@@ -285,7 +285,7 @@ async fn apply_access(tx: &Transaction<'_>, c: &Commit<'_>, project: &[u8]) -> R
     Ok(())
 }
 
-/// A new identity key deletes the user's wraps (`rewrapped`), and a removal those of its past recipients (`dropped`). Each re-wrap replaces the `x25519` wrap of its slot; a
+/// A new identity key deletes the user's wraps (`rewrapped`), and a removal the slots that serve no one (`dropped`). Each re-wrap replaces the `x25519` wrap of its slot; a
 /// slot without one fails the whole commit.
 async fn replace_wraps(tx: &Transaction<'_>, c: &Commit<'_>) -> Result<(), StoreError> {
     let project = c.project.as_bytes().as_slice();
@@ -294,11 +294,11 @@ async fn replace_wraps(tx: &Transaction<'_>, c: &Commit<'_>) -> Result<(), Store
         let sql = "DELETE FROM wraps WHERE project = $1 AND kind = $2 AND recipient = $3";
         tx.execute(sql, &[&project, &kind, &recipient]).await.map_err(backend)?;
     }
-    for (env, who) in c.dropped {
-        let (kind, recipient) = principal_parts(who);
-        let env = env.as_bytes().as_slice();
-        let sql = "DELETE FROM wraps WHERE project = $1 AND env = $2 AND kind = $3 AND recipient = $4";
-        tx.execute(sql, &[&project, &env, &kind, &recipient]).await.map_err(backend)?;
+    for slot in c.dropped {
+        let (kind, recipient) = principal_parts(&slot.recipient);
+        let (env, epoch) = (slot.env.as_bytes().as_slice(), i64::from(slot.epoch));
+        let sql = "DELETE FROM wraps WHERE project = $1 AND env = $2 AND epoch = $3 AND kind = $4 AND recipient = $5";
+        tx.execute(sql, &[&project, &env, &epoch, &kind, &recipient]).await.map_err(backend)?;
     }
     let replace_wrap = tx
         .prepare(

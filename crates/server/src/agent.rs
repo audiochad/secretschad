@@ -38,7 +38,7 @@ mod tests {
     #[test]
     fn every_command_in_the_guide_parses() {
         let commands = server_commands();
-        assert_eq!(commands.len(), 14);
+        assert_eq!(commands.len(), 15);
         for line in commands {
             assert!(!line.contains('<') && !line.contains('>'), "{line}");
             let args: Vec<String> = line.split_whitespace().skip(1).map(str::to_owned).collect();
@@ -56,6 +56,7 @@ mod tests {
             "admin mail-test",
             "admin mail-status",
             "admin suites",
+            "admin forget-past-wraps --dry-run",
             "x25519_wraps_until",
             "--mail-worker separate",
             "admin disable",

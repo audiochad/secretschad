@@ -9,7 +9,8 @@ use secrets_core::log::{Access, EntryBody, Role, RotateReason, Rotation, SignedE
 use secrets_core::ports::UnixTime;
 use secrets_core::wrap::Suite;
 use secrets_server_app::{
-    App, AppError, Batch, Commit, KeyStore, PolicySettings, Principal, ProjectStore, SuiteStatus, Wrap, WrapSlot,
+    App, AppError, Batch, Commit, Forgotten, KeyStore, PolicySettings, Principal, ProjectStore, SuiteStatus, Wrap,
+    WrapSlot,
 };
 use secrets_store_tests::block_on;
 use secrets_store_tests::fixtures::{
@@ -165,10 +166,20 @@ fn a_member_who_leaves_loses_the_wraps_at_once() {
     assert_eq!(w.slots_of(w.owner.principal()), vec![(ENV, 1)]);
 }
 
+/// Stores wraps as a server from before this change kept them, without a log change.
+fn keep_as_before(w: &World, kept: &[Wrap]) {
+    let legacy = Commit { wraps: kept, ..Commit::new(&PROJECT, w.entries().len() as u64) };
+    block_on(w.app.store().commit(Batch { projects: &[legacy], ..Batch::default() })).unwrap();
+}
+
+fn forget(w: &World, apply: bool) -> Forgotten {
+    block_on(w.app.forget_past_wraps(apply)).unwrap()
+}
+
 #[test]
 fn the_cleanup_forgets_past_recipients_only() {
     let w = world();
-    assert_eq!(block_on(w.app.forget_past_wraps()), Ok(0));
+    assert_eq!(forget(&w, true), Forgotten::default());
     w.add(&w.bob, &[wrap(&PROJECT, &ENV, 1, w.bob.principal(), &w.bob.public())]).unwrap();
     w.add(&w.carol, &[old_wrap(&ENV, 1, &w.carol)]).unwrap();
     let remove = EntryBody::MemberRemove {
@@ -181,18 +192,71 @@ fn the_cleanup_forgets_past_recipients_only() {
         wrap(&PROJECT, &ENV, 2, w.carol.principal(), &w.carol.public()),
     ];
     w.append(vec![remove, rotate(ENV, 2, RotateReason::Removal)], &wraps).unwrap();
-    // A server from before this change kept the wraps of a removed member.
-    let kept = [wrap(&PROJECT, &ENV, 1, w.bob.principal(), &w.bob.public()), old_wrap(&ENV2, 1, &w.bob)];
-    let head = w.entries().len() as u64;
-    let legacy = Commit { wraps: &kept, ..Commit::new(&PROJECT, head) };
-    block_on(w.app.store().commit(Batch { projects: &[legacy], ..Batch::default() })).unwrap();
+    keep_as_before(&w, &[wrap(&PROJECT, &ENV, 1, w.bob.principal(), &w.bob.public()), old_wrap(&ENV2, 1, &w.bob)]);
     let current = w.slots().into_iter().filter(|s| s.recipient != w.bob.principal()).collect::<Vec<_>>();
+    let head = w.entries().len();
 
-    assert_eq!(block_on(w.app.forget_past_wraps()), Ok(2));
-    assert_eq!(w.slots(), current, "the wraps of current recipients stay, of every suite");
+    let planned = Forgotten { wraps: 2, projects: 1, skipped: 0 };
+    assert_eq!(forget(&w, false), planned, "a dry run counts");
+    assert_eq!(w.slots_of(w.bob.principal()).len(), 2, "a dry run deletes nothing");
+    assert_eq!(forget(&w, true), planned);
+    assert_eq!(w.slots(), current, "the entitled wraps of current recipients stay, of every suite");
     assert_eq!(w.slots_of(w.carol.principal()), vec![(ENV, 1), (ENV, 2)]);
-    assert_eq!(block_on(w.app.forget_past_wraps()), Ok(0));
-    assert_eq!(w.entries().len() as u64, head, "the cleanup appends nothing to the log");
+    assert_eq!(forget(&w, true), Forgotten::default());
+    assert_eq!(w.entries().len(), head, "the cleanup appends nothing to the log");
+}
+
+#[test]
+fn a_member_added_again_keeps_only_the_new_membership() {
+    let w = world();
+    w.add(&w.bob, &[old_wrap(&ENV, 1, &w.bob)]).unwrap();
+    let remove = EntryBody::MemberRemove {
+        user_id: w.bob.id,
+        devices: vec![],
+        rotations: vec![Rotation { env_id: ENV, epoch: 2 }],
+    };
+    let owners = [wrap(&PROJECT, &ENV, 2, w.owner.principal(), &w.owner.public())];
+    w.append(vec![remove, rotate(ENV, 2, RotateReason::Removal)], &owners).unwrap();
+    w.add(&w.bob, &[wrap(&PROJECT, &ENV, 2, w.bob.principal(), &w.bob.public())]).unwrap();
+    w.append(
+        vec![rotate(ENV, 3, RotateReason::Manual)],
+        &[
+            wrap(&PROJECT, &ENV, 3, w.owner.principal(), &w.owner.public()),
+            wrap(&PROJECT, &ENV, 3, w.bob.principal(), &w.bob.public()),
+        ],
+    )
+    .unwrap();
+    keep_as_before(&w, &[old_wrap(&ENV, 1, &w.bob)]);
+    assert_eq!(w.slots_of(w.bob.principal()), vec![(ENV, 1), (ENV, 2), (ENV, 3)]);
+
+    assert_eq!(forget(&w, true), Forgotten { wraps: 1, projects: 1, skipped: 0 });
+    assert_eq!(
+        w.slots_of(w.bob.principal()),
+        vec![(ENV, 2), (ENV, 3)],
+        "the earlier membership goes, the current stays"
+    );
+    assert_eq!(w.slots_of(w.owner.principal()), vec![(ENV, 1), (ENV, 2), (ENV, 3)]);
+}
+
+#[test]
+fn a_deleted_environment_loses_every_wrap() {
+    let w = world();
+    let owner = w.owner.principal();
+    w.add(&w.bob, &[wrap(&PROJECT, &ENV, 1, w.bob.principal(), &w.bob.public())]).unwrap();
+    let env2 =
+        vec![EntryBody::EnvCreate { env_id: ENV2, env_name: "staging".into() }, rotate(ENV2, 1, RotateReason::Create)];
+    let wraps = [
+        wrap(&PROJECT, &ENV2, 1, owner, &w.owner.public()),
+        wrap(&PROJECT, &ENV2, 1, w.bob.principal(), &w.bob.public()),
+    ];
+    w.append(env2, &wraps).unwrap();
+    w.append(vec![EntryBody::EnvDelete { env_id: ENV2 }], &[]).unwrap();
+    assert!(w.slots().iter().all(|s| s.env == ENV), "the deletion takes the wraps of its environment");
+    assert_eq!(w.slots().len(), 2);
+
+    keep_as_before(&w, &[old_wrap(&ENV2, 1, &w.owner)]);
+    assert_eq!(forget(&w, true), Forgotten { wraps: 1, projects: 1, skipped: 0 });
+    assert!(w.slots().iter().all(|s| s.env == ENV));
 }
 
 #[test]

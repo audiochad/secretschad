@@ -219,22 +219,21 @@ pub async fn past_recipients_lose_their_wraps<S: Store>(store: S) {
     let before = slots().await;
     assert_eq!(before.len(), 6);
 
-    let dropped = [(ENV, device), (ENV, bob.principal()), (ENV2, bob.principal())];
+    let slot = |env, epoch, recipient| WrapSlot { env, epoch, recipient };
+    let dropped = [slot(ENV, 1, device), slot(ENV, 1, bob.principal()), slot(ENV2, 1, bob.principal())];
     let stale = Commit { dropped: &dropped, ..Commit::new(&PROJECT, 3) };
     assert_eq!(one(&store, stale).await, Err(StoreError::Conflict(Conflict::Head)));
     assert_eq!(slots().await, before, "a refused commit deletes nothing");
 
-    let again = [wrap(&PROJECT, &ENV, 3, device, &device_keys().public())];
+    let again = [wrap(&PROJECT, &ENV, 1, device, &device_keys().public())];
     let commit = Commit { dropped: &dropped, wraps: &again, ..Commit::new(&PROJECT, 4) };
     one(&store, commit).await.unwrap();
-    let want = vec![
-        WrapSlot { env: ENV, epoch: 1, recipient: owner.principal() },
-        WrapSlot { env: ENV, epoch: 3, recipient: device },
-        WrapSlot { env: ENV2, epoch: 1, recipient: device },
-    ];
-    let mut want = want;
+    let mut want =
+        vec![slot(ENV, 1, owner.principal()), slot(ENV, 1, device), slot(ENV, 2, device), slot(ENV2, 1, device)];
     want.sort_unstable();
-    assert_eq!(slots().await, want, "every epoch and suite of a dropped recipient goes, before the new wraps");
+    assert_eq!(slots().await, want, "exactly the dropped slots go, of any suite, before the new wraps");
+    let got = store.wraps(&PROJECT, &device, Some(&ENV)).await.unwrap();
+    assert!(got.contains(&again[0]), "the new wrap of a dropped slot is stored");
     assert_eq!(store.wraps(&OTHER, &device, None).await.unwrap(), elsewhere.to_vec(), "other projects keep theirs");
     assert_eq!(store.log_entries(&PROJECT).await.unwrap().len(), 4, "dropping appends nothing to the log");
 }

@@ -4,7 +4,7 @@ use auth_chad_core::rows::{DeviceSuite, Envelope, RecoveryKey};
 use secrets_core::fingerprint::Fingerprint;
 use secrets_core::id::{Id, Project};
 use secrets_core::keys::PublicKeys;
-use secrets_core::log::{EnvStatus, ProjectState, replay};
+use secrets_core::log::{ProjectState, SignedEntry, replay};
 use secrets_core::wrap::Suite;
 
 use crate::app::App;
@@ -24,11 +24,11 @@ pub struct SuiteStatus {
     pub recovery_composite: usize,
     /// Recovery key verifiers of Ed25519 only.
     pub recovery_ed25519_only: usize,
-    /// Wraps of current recipients, by suite.
+    /// Wraps that the verified log gives now (current recipients, live environments), by suite.
     pub wraps_xwing: usize,
     pub wraps_x25519: usize,
-    /// The `x25519` wraps that `secrets-chad rewrap` can replace now: in a live environment, for a recipient whose key
-    /// set has an X-Wing key.
+    /// Of those, the `x25519` wraps that `secrets-chad rewrap` can replace now: the recipient's key set has an X-Wing
+    /// key.
     pub wraps_x25519_rewrappable: usize,
     /// Key sets of current recipients (members and machines) without an X-Wing key.
     pub key_sets_without_xwing: usize,
@@ -36,8 +36,20 @@ pub struct SuiteStatus {
     pub projects_unverified: usize,
 }
 
-/// A project's state from its verified log, with the key sets that the log names.
+/// What a cleanup of wraps that serve no one did, or would do: counts only.
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+pub struct Forgotten {
+    /// Wraps deleted (or, in a dry run, to delete).
+    pub wraps: usize,
+    /// Projects that had such wraps.
+    pub projects: usize,
+    /// Projects left as they are: the log does not verify, or it changed during the cleanup.
+    pub skipped: usize,
+}
+
+/// A project's state from its verified log, with the key sets that the log names and its stored wrap slots.
 struct Verified {
+    entries: Vec<SignedEntry>,
     state: ProjectState,
     keys: Vec<PublicKeys>,
     slots: Vec<(WrapSlot, Suite)>,
@@ -56,31 +68,41 @@ impl<P: Ports> App<P> {
         for suite in [Suite::X25519, Suite::XWing] {
             slots.extend(self.store.wrap_slots(project, suite).await?.into_iter().map(|s| (s, suite)));
         }
-        Ok(Some(Verified { state, keys, slots }))
+        Ok(Some(Verified { entries, state, keys, slots }))
     }
 
-    /// Deletes the wraps of past recipients: members who were removed and machines whose grant ended, before the
-    /// server deleted them with the removal. Each project's set comes from its verified log, and the commit holds the
-    /// log head that it read, so a wrap of a current recipient never goes. A project whose log changed in between,
-    /// or does not verify, keeps its wraps until the next start. Returns how many wraps went.
-    pub async fn forget_past_wraps(&self) -> Result<usize, AppError> {
-        let mut forgotten = 0;
+    /// Deletes the wraps that serve no one: of slots that a removal ended (a past member or machine, or an earlier
+    /// membership of a member added again) and of deleted environments, which an older server kept. Each project's
+    /// set comes from its verified log, and the commit holds the log head that it read, so a wrap that the log gives
+    /// now never goes. A project whose log changed in between, or does not verify, is skipped until the next run.
+    /// `apply` false: a dry run that counts and deletes nothing.
+    pub async fn forget_past_wraps(&self, apply: bool) -> Result<Forgotten, AppError> {
+        let mut done = Forgotten::default();
         for project in self.store.projects().await? {
-            let Some(v) = self.verified(&project).await? else { continue };
+            let Some(v) = self.verified(&project).await? else {
+                done.skipped += 1;
+                continue;
+            };
             let slots: Vec<WrapSlot> = v.slots.iter().map(|(s, _)| *s).collect();
-            let past = policy::past_recipients(&v.state, &slots);
-            if past.is_empty() {
+            let dropped = policy::unentitled(&v.entries, &v.state, &slots);
+            if dropped.is_empty() {
                 continue;
             }
-            let count = slots.iter().filter(|s| past.binary_search(&(s.env, s.recipient)).is_ok()).count();
-            let commit = Commit { dropped: &past, ..Commit::new(&project, v.state.head().seq) };
-            match self.store.commit(Batch { projects: &[commit], ..Batch::default() }).await {
-                Ok(()) => forgotten += count,
-                Err(StoreError::Conflict(_)) => {}
-                Err(e) => return Err(e.into()),
+            if apply {
+                let commit = Commit { dropped: &dropped, ..Commit::new(&project, v.state.head().seq) };
+                match self.store.commit(Batch { projects: &[commit], ..Batch::default() }).await {
+                    Ok(()) => {}
+                    Err(StoreError::Conflict(_)) => {
+                        done.skipped += 1;
+                        continue;
+                    }
+                    Err(e) => return Err(e.into()),
+                }
             }
+            done.wraps += dropped.len();
+            done.projects += 1;
         }
-        Ok(forgotten)
+        Ok(done)
     }
 
     /// The counts of `admin suites`.
@@ -109,16 +131,17 @@ impl<P: Ports> App<P> {
                 continue;
             };
             let state = &v.state;
+            let slots: Vec<WrapSlot> = v.slots.iter().map(|(s, _)| *s).collect();
+            let unentitled = policy::unentitled(&v.entries, state, &slots);
             for (slot, suite) in &v.slots {
-                if !policy::recipients(state, &slot.env).any(|r| r == slot.recipient) {
+                if unentitled.binary_search(slot).is_ok() {
                     continue;
                 }
-                let live = state.env(&slot.env).is_some_and(|e| e.status != EnvStatus::Deleted);
                 match suite {
                     Suite::XWing => status.wraps_xwing += 1,
                     Suite::X25519 => {
                         status.wraps_x25519 += 1;
-                        if live && policy::has_xwing(state, &v.keys, &slot.recipient) {
+                        if policy::has_xwing(state, &v.keys, &slot.recipient) {
                             status.wraps_x25519_rewrappable += 1;
                         }
                     }

@@ -41,7 +41,7 @@ pub use ports::{
 pub use signup::{
     MAX_DOMAINS, MAX_PER_HOUR, SIGNUP_INVITE_MINUTES, SignupMode, SignupSettings, domain_allowed, valid_domain,
 };
-pub use suites::SuiteStatus;
+pub use suites::{Forgotten, SuiteStatus};
 
 #[cfg(doctest)]
 #[doc = include_str!("../../../docs/wiki/concepts.md")]

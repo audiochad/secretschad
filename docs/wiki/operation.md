@@ -172,6 +172,7 @@ case; an account from before addresses also by its old handle, until it has an a
 | `secrets-server [--config PATH] admin set-email WHO EMAIL` | Gives an account a new address. `WHO` is its address, or its old handle while it has none |
 | `secrets-server [--config PATH] admin mail-test EMAIL` | Sends one test mail now and says whether the SMTP server took it |
 | `secrets-server [--config PATH] admin mail-status [--json]` | Reports the outbox: the mail mode (`off`, `in-process` or `separate`), the count of waiting mails, the age of the oldest in seconds, and the count that failed at least once. No address and no content |
+| `secrets-server [--config PATH] admin forget-past-wraps [--dry-run]` | Deletes the wraps that serve no one, as the server does at each start, and prints the counts (wraps, projects, projects skipped). `--dry-run` deletes nothing. See [Wraps that serve no one](#wraps-that-serve-no-one) |
 | `secrets-server [--config PATH] admin suites [--json]` | Counts the old and the post-quantum formats: device envelopes by suite, recovery key verifiers (composite or Ed25519 only), wraps of current recipients by suite, the `x25519` wraps that `rewrap` can replace now, and the key sets of current recipients without an X-Wing key. No name and no ID. See [End dates](#end-dates) |
 
 `--dry-run` prints the plan and changes nothing. Exit codes: `0` success, `1` failure, `2` usage error or an invalid
@@ -241,11 +242,14 @@ for the people who still have it.
 A key set without an X-Wing key still gets `x25519` wraps. `wraps_x25519_rewrappable` counts the old wraps that owners
 can replace now with `secrets-chad rewrap`.
 
-### Wraps of past recipients
+### Wraps that serve no one
 
-A removal of a member, or the end of a machine's grant, deletes that recipient's wraps in the same transaction. At each
-start, the server also deletes the wraps of past recipients that an older server kept. It reads them from the
-verified log of each project, needs no key, and never deletes a wrap of a current recipient. The database can keep the
+A removal of a member, the end of a machine's grant, or the deletion of an environment deletes in the same
+transaction every wrap that the verified log no longer gives: of the past recipient, of an earlier membership of a
+member added again, and of the deleted environment. At each start, the server also deletes such wraps that an older
+server kept, and writes one line of counts to standard error. It needs no key and never deletes a wrap that the log
+gives now. Before the first start of this version, run
+`secrets-server admin forget-past-wraps --dry-run`: it prints the counts and deletes nothing. The database can keep the
 old bytes until a vacuum: free pages of SQLite, dead row versions of PostgreSQL. Run `VACUUM` (SQLite, with the server
 stopped, or with your replication tool's procedure) or let autovacuum run (PostgreSQL) to remove them.
 

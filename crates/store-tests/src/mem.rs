@@ -93,8 +93,8 @@ fn apply(inner: &mut Inner, c: &Commit<'_>) -> Result<(), StoreError> {
     if let Some(who) = c.rewrapped {
         inner.wraps.retain(|(p, w)| p != c.project || w.recipient != who);
     }
-    for (env, who) in c.dropped {
-        inner.wraps.retain(|(p, w)| p != c.project || w.env != *env || w.recipient != *who);
+    for slot in c.dropped {
+        inner.wraps.retain(|(p, w)| p != c.project || w.slot() != *slot);
     }
     for w in c.replaced {
         let slot = w.slot();

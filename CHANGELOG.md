@@ -2,13 +2,16 @@
 
 ## Unreleased
 
-**Wraps of past recipients are deleted** (spec §9.4, decision 005 point 6). A removal of a member (or a member who
-leaves), and the end of a machine's grant, delete that recipient's wraps of every epoch and suite in the same
-transaction (`Commit::dropped`, `policy::ended_recipients`). At each start, before the listener opens, the server
-deletes the wraps of past recipients that an older server kept (`App::forget_past_wraps`): it replays each verified
-log, never lists a current recipient, and commits on the log head that it read. It needs no key. SQLite keeps the old
-bytes in free pages and PostgreSQL in dead row versions until a vacuum. New `ProjectStore::projects`. No store
-migration.
+**Wraps that serve no one are deleted** (spec §9.4, decision 005 point 6). A removal ends the entitlement
+(`log::entitled_slots`, moved from `secrets-client` into `secrets-core`). A change that removes a member (or a member
+who leaves), ends a machine's grant or deletes an environment deletes, in the same transaction, every wrap whose slot
+`(env, epoch, recipient)` the verified log no longer gives, of any suite, and every wrap of a deleted environment
+(`Commit::dropped`, `policy::unentitled`). A member added again keeps only the wraps of its new membership. At each
+start, before the listener opens, the server deletes such wraps that an older server kept (`App::forget_past_wraps`):
+it replays each verified log, commits on the log head that it read, and writes one line of counts to standard error.
+**`secrets-server admin forget-past-wraps [--dry-run]`** prints the same counts; run the dry run before the first
+start. It needs no key. SQLite keeps the old bytes in free pages and PostgreSQL in dead row versions until a vacuum.
+New `ProjectStore::projects`. No store migration.
 
 **End dates, not set by default** (spec §14.1). `[policy]` takes `x25519_requests_until`, `x25519_envelopes_until`
 and `ed25519_verifier_until` (authchad's `Policy` and `Config` end dates) and `x25519_wraps_until`: from then on, the
