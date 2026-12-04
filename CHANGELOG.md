@@ -70,6 +70,14 @@ CLI (X25519MLKEM768, X25519, P-256, P-384); `tokio-postgres-rustls` no longer en
 of draft-connolly-cfrg-xwing-kem-11 and the HPKE vector of MLKEM768-X25519, HKDF-SHA256, ChaCha20Poly1305
 (draft-ietf-hpke-pq-05, A.5). `secrets-core` checks its X-Wing keys and its `hpke` configuration against them.
 
+**HPKE conformance on official vectors.** The tests run our own `seal_with` and `open_with` (now with an `aad`
+parameter; the public functions give an empty AAD, so the API and the wire do not change) on encryption 0 of the
+HPKE-PQ vector (A.5) and of the RFC 9180 vector of the `x25519` suite (A.2.1, new file
+`docs/test-vectors/official/rfc9180-x25519.json`). `enc`, ciphertext and tag equal the vectors byte for byte. Spec
+§5.9 gives the HPKE profile; decision 005 says how to follow the drafts to their RFCs. New tests pin the bytes of
+`wrap_env_key` in both suites with a hand-written `info`, and check that `open_xwing` refuses a wrap with a low-order
+X25519 part that plain X-Wing opens.
+
 **User device envelopes are authchad's.** The approving client seals the identity key to a user device with
 authchad's device envelope (HPKE, authchad spec 12), and authchad stores it, returns it in each token answer, and
 deletes it when the device is revoked. secretschad's own `device_envelopes` table, `seal_identity_to_device`,
