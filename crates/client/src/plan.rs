@@ -379,71 +379,12 @@ pub fn write<R: CryptoRng, C: Clock>(
     Ok(WriteRecordsRequest { records })
 }
 
-/// The slots that the log gives a key to: each member gets the current epoch of every environment when added, and
-/// every epoch made while a member; each machine the same for the environments of its grants. A removal ends this: a
-/// member removed and added again, or a machine whose grant ended and was given again, gets only the epochs of its
-/// new membership or grant. History from before a recipient joined is not in it. The entries must be a verified log.
+/// The slots that the log gives a key to ([`secrets_core::log::entitled_slots`]). The entries must be a verified log.
 pub fn entitled_slots(entries: &[SignedEntry]) -> Vec<WrapSlotDto> {
-    let mut members: Vec<Id<User>> = Vec::new();
-    let mut grants: Vec<(Id<Device>, Id<Env>)> = Vec::new();
-    let mut envs: Vec<(Id<Env>, u32)> = Vec::new();
-    let mut out: Vec<WrapSlotDto> = Vec::new();
-    let give = |out: &mut Vec<WrapSlotDto>, env: Id<Env>, epoch: u32, recipient: Writer| {
-        let slot = WrapSlotDto { env_id: env, epoch, recipient };
-        if epoch > 0 && !out.contains(&slot) {
-            out.push(slot);
-        }
-    };
-    for e in entries {
-        match &e.entry.body {
-            EntryBody::Genesis { user_id, .. } => members.push(*user_id),
-            EntryBody::MemberAdd { user_id, .. } => {
-                members.push(*user_id);
-                for (env, epoch) in &envs {
-                    give(&mut out, *env, *epoch, Writer::User(*user_id));
-                }
-            }
-            EntryBody::MemberRemove { user_id, devices, .. } => {
-                members.retain(|m| m != user_id);
-                grants.retain(|(d, _)| !devices.contains(d));
-                out.retain(|s| match s.recipient {
-                    Writer::User(u) => u != *user_id,
-                    Writer::Device(d) => !devices.contains(&d),
-                });
-            }
-            EntryBody::EnvCreate { env_id, .. } => envs.push((*env_id, 0)),
-            EntryBody::EnvDelete { env_id } => {
-                envs.retain(|(env, _)| env != env_id);
-                grants.retain(|(_, env)| env != env_id);
-            }
-            EntryBody::DeviceGrant { device_id, env_id, .. } => {
-                grants.push((*device_id, *env_id));
-                if let Some((_, epoch)) = envs.iter().find(|(env, _)| env == env_id) {
-                    give(&mut out, *env_id, *epoch, Writer::Device(*device_id));
-                }
-            }
-            EntryBody::DeviceUngrant { device_id, env_id, .. } => {
-                grants.retain(|g| *g != (*device_id, *env_id));
-                out.retain(|s| s.recipient != Writer::Device(*device_id) || s.env_id != *env_id);
-            }
-            EntryBody::Rotate { env_id, epoch, .. } => {
-                if let Some((_, current)) = envs.iter_mut().find(|(env, _)| env == env_id) {
-                    *current = *epoch;
-                }
-                for m in &members {
-                    give(&mut out, *env_id, *epoch, Writer::User(*m));
-                }
-                for (d, _) in grants.iter().filter(|(_, env)| env == env_id) {
-                    give(&mut out, *env_id, *epoch, Writer::Device(*d));
-                }
-            }
-            EntryBody::MemberRole { .. }
-            | EntryBody::MemberRekey { .. }
-            | EntryBody::EnvRename { .. }
-            | EntryBody::ProjectRename { .. } => {}
-        }
-    }
-    out
+    secrets_core::log::entitled_slots(entries)
+        .into_iter()
+        .map(|s| WrapSlotDto { env_id: s.env, epoch: s.epoch, recipient: s.recipient })
+        .collect()
 }
 
 /// `xwing` wraps for `x25519` slots that the server listed.
@@ -453,12 +394,17 @@ pub struct Rewrap {
     pub left: usize,
 }
 
-/// How many listed slots `rewrap` can seal again now: the recipient is current and has an X-Wing key, and the caller
-/// holds the key of that epoch. It does not check the slots against the log; `rewrap` does.
-pub fn rewrap_ready(opened: Opened<'_>, slots: &[WrapSlotDto]) -> usize {
+/// How many listed slots `rewrap` can seal again now: the verified log (`entries`) gives the slot
+/// ([`secrets_core::log::entitled_slots`]), the recipient has an X-Wing key, and the caller holds the key of that epoch.
+pub fn rewrap_ready(opened: Opened<'_>, entries: &[SignedEntry], slots: &[WrapSlotDto]) -> usize {
     let Opened { project, env_keys } = opened;
     let state = &project.state;
+    let entitled = secrets_core::log::entitled_slots(entries);
     let ready = |slot: &&WrapSlotDto| {
+        let wanted = secrets_core::log::Slot { env: slot.env_id, epoch: slot.epoch, recipient: slot.recipient };
+        if entitled.binary_search(&wanted).is_err() {
+            return false;
+        }
         let fpr = match slot.recipient {
             Writer::User(u) => state.member(&u).map(|m| m.fpr),
             Writer::Device(d) => state.grants().iter().find(|g| g.device == d && g.env == slot.env_id).map(|g| g.fpr),
@@ -481,11 +427,12 @@ pub fn rewrap<R: CryptoRng>(
 ) -> Result<Rewrap, Error> {
     let Opened { project, env_keys } = opened;
     let state = &project.state;
-    let entitled = entitled_slots(entries);
+    let entitled = secrets_core::log::entitled_slots(entries);
     let mut wraps = Vec::new();
     let mut left = 0;
     for slot in slots {
-        if !entitled.contains(slot) || state.env(&slot.env_id).is_none() {
+        let wanted = secrets_core::log::Slot { env: slot.env_id, epoch: slot.epoch, recipient: slot.recipient };
+        if entitled.binary_search(&wanted).is_err() || state.env(&slot.env_id).is_none() {
             return Err(Error::Integrity("the server listed a key wrap that the log does not give"));
         }
         let fpr = match slot.recipient {

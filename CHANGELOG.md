@@ -2,6 +2,25 @@
 
 ## Unreleased
 
+**Wraps that serve no one are deleted** (spec §9.4, decision 005 point 6). A removal ends the entitlement
+(`log::entitled_slots`, moved from `secrets-client` into `secrets-core`). A change that removes a member (or a member
+who leaves), ends a machine's grant or deletes an environment deletes, in the same transaction, every wrap whose slot
+`(env, epoch, recipient)` the verified log no longer gives, of any suite, and every wrap of a deleted environment
+(`Commit::dropped`, `policy::unentitled`). A member added again keeps only the wraps of its new membership. At each
+start, in the background after the listener opens, the server deletes such wraps that an older server kept (`App::forget_past_wraps`):
+it replays each verified log, commits on the log head that it read, and writes one line of counts to standard error.
+**`secrets-server admin forget-past-wraps [--dry-run]`** prints the same counts; run the dry run before the first
+start. It needs no key. SQLite keeps the old bytes in free pages and PostgreSQL in dead row versions until a vacuum.
+New `ProjectStore::projects`. No store migration. `plan::rewrap_ready` takes the log entries and counts
+only the slots that the log gives; the web app calls the new `Api::rewrap_ready`.
+
+**End dates, not set by default** (spec §14.1). `[policy]` takes `x25519_requests_until`, `x25519_envelopes_until`
+and `ed25519_verifier_until` (authchad's `Policy` and `Config` end dates) and `x25519_wraps_until`: from then on, the
+server refuses a new `x25519` wrap to a key set with an X-Wing key with `400 x25519_ended` (decision 005 point 5). A
+date is `YYYY-MM-DDTHH:MM:SSZ`. **`secrets-server admin suites [--json]`** prints counts only (device envelopes by
+suite, recovery verifiers composite or Ed25519 only, wraps of current recipients by suite, re-wrappable `x25519`
+wraps, key sets without an X-Wing key), so that an operator can see when a date is safe.
+
 ### Breaking
 
 **authchad 0.5.0** (was 0.3.0): post-quantum device envelopes and recovery key verifiers (authchad decision 006).

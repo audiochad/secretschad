@@ -15,6 +15,9 @@ pub enum AppError {
     Invalid(#[from] secrets_core::Error),
     #[error("missing or unexpected key wraps")]
     Wraps,
+    /// A new `x25519` wrap to a key set with an X-Wing key, after the end date of `x25519` wraps.
+    #[error("x25519 wraps to a key set with an X-Wing key have ended on this server")]
+    X25519Ended,
     #[error("records do not match the rotation")]
     Records,
     #[error("conflict")]

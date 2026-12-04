@@ -57,7 +57,7 @@ pub fn validate_name(name: &str) -> Result<(), Error> {
     if valid_first && valid_rest && bytes.len() <= MAX_NAME_LEN { Ok(()) } else { Err(Error::InvalidName) }
 }
 
-#[derive(Clone, Copy, PartialEq, Eq, Debug, Serialize, Deserialize)]
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Debug, Serialize, Deserialize)]
 #[serde(tag = "kind", content = "id", rename_all = "lowercase")]
 pub enum Writer {
     User(Id<User>),

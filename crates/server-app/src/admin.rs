@@ -134,7 +134,7 @@ fn distinct_projects(flags: &[(Id<Project>, Id<Env>)]) -> usize {
 }
 
 impl<P: Ports> App<P> {
-    async fn all_accounts(&self) -> Result<Vec<Stored<Account>>, AppError> {
+    pub(crate) async fn all_accounts(&self) -> Result<Vec<Stored<Account>>, AppError> {
         let mut out = Vec::new();
         for disabled in [false, true] {
             let mut after = None;
@@ -160,7 +160,7 @@ impl<P: Ports> App<P> {
         Ok(out)
     }
 
-    async fn live_user_devices(&self, user: UserId) -> Result<Vec<Stored<Device>>, AppError> {
+    pub(crate) async fn live_user_devices(&self, user: UserId) -> Result<Vec<Stored<Device>>, AppError> {
         let all = self.store.find_by::<Device>("user", user.store()).await?;
         Ok(all.into_iter().filter(|d| d.row.kind == DeviceKind::User && !d.row.revoked).collect())
     }

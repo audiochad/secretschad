@@ -8,7 +8,9 @@
 > **Related:** [Spec §5](../spec.md#5-cryptography) · [Concepts](../wiki/concepts.md) · [Data](../wiki/data.md) ·
 > authchad decision 006 (hybrid device envelope)
 
-**Date:** 2026-12-03. **State:** in force for new keys and for re-wrapped earlier epochs; the end date of `x25519` is not set.
+**Date:** 2026-12-03. **State:** in force for new keys and for re-wrapped earlier epochs; the server deletes the wraps
+that serve no one; the end date of new `x25519` wraps is a setting (`[policy] x25519_wraps_until`, spec §14.1) that
+is not set by default.
 
 ## Decided
 
@@ -88,8 +90,17 @@ the X-Wing key of that key set: the first contact, as for the fingerprint.
    the environment keys of earlier epochs to recipients that have an X-Wing key (`secrets-chad rewrap`,
    [spec §9.8](../spec.md#98-re-wrap-earlier-epochs)): the server replaces each `x25519` wrap with the `xwing` wrap in
    one commit. A copy of an `x25519` wrap made before the re-wrap stays open to the attack.
-5. **An end date** (a later decision): after it, a server refuses new `x25519` wraps to a key set that has an X-Wing
-   key, and later refuses `x25519` wraps and key sets without an X-Wing key.
+5. **An end date.** `[policy] x25519_wraps_until` ([spec §14.1](../spec.md#141-configuration)): from then on, a
+   server refuses a new `x25519` wrap to a key set that has an X-Wing key (`400 x25519_ended`). It is not set by
+   default. `secrets-server admin suites` counts the key sets of current recipients without an X-Wing key; at 0, every
+   recipient ran a current client, and the date is safe. A later decision refuses `x25519` wraps and key sets without
+   an X-Wing key.
+6. **Wraps that serve no one go.** A removal ends the entitlement, so a wrap of a slot that the log no longer gives (a
+   removed member, a machine whose grant ended, an earlier membership of a member added again) or of a deleted
+   environment serves no one, and an `x25519` one stays open to the attack. The server deletes them in the
+   transaction of the removal, and at each start for the wraps that an older server kept, from the verified log
+   ([spec §9.4](../spec.md#94-removal-and-mandatory-rotation)). `secrets-server admin forget-past-wraps --dry-run`
+   counts them first.
 
 ## What it does not cover
 

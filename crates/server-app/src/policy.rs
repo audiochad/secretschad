@@ -3,7 +3,8 @@ use std::collections::BTreeSet;
 use secrets_core::fingerprint::Fingerprint;
 use secrets_core::id::{Env, Id, Project, User};
 use secrets_core::keys::{PublicKeys, Purpose, Signature};
-use secrets_core::log::{Access, EntryBody, EnvStatus, ProjectState, SignedEntry};
+use secrets_core::log::{Access, EntryBody, EnvStatus, ProjectState, SignedEntry, entitled_slots};
+use secrets_core::ports::UnixTime;
 use secrets_core::record::{MAX_NAME_LEN, MAX_VALUE_LEN, Record, Writer, check_successor};
 use secrets_core::wrap::Suite;
 
@@ -79,6 +80,62 @@ pub fn recipients<'a>(state: &'a ProjectState, env: &'a Id<Env>) -> impl Iterato
     let users = state.members().iter().map(|m| Principal::User(m.user));
     let devices = state.grants().iter().filter(move |g| g.env == *env).map(|g| Principal::Device(g.device));
     users.chain(devices)
+}
+
+/// Whether these entries can end a recipient's entitlement: a member removal, the end of a grant, or the deletion of an
+/// environment.
+pub fn ends_entitlement(entries: &[SignedEntry]) -> bool {
+    entries.iter().any(|e| {
+        matches!(
+            e.entry.body,
+            EntryBody::MemberRemove { .. } | EntryBody::DeviceUngrant { .. } | EntryBody::EnvDelete { .. }
+        )
+    })
+}
+
+const fn principal(writer: Writer) -> Principal {
+    match writer {
+        Writer::User(u) => Principal::User(u),
+        Writer::Device(d) => Principal::Device(d),
+    }
+}
+
+/// The stored slots that serve no one: those that the verified log (`entries`, ending in `state`) does not give now, or
+/// that are in a deleted environment. A removal ends the entitlement, so a member removed and added again keeps only
+/// the slots of its new membership. A slot that the log gives in a live environment is never in it.
+pub fn unentitled(entries: &[SignedEntry], state: &ProjectState, stored: &[WrapSlot]) -> Vec<WrapSlot> {
+    let mut entitled: Vec<WrapSlot> = entitled_slots(entries)
+        .into_iter()
+        .map(|s| WrapSlot { env: s.env, epoch: s.epoch, recipient: principal(s.recipient) })
+        .collect();
+    entitled.sort_unstable();
+    let live = |s: &WrapSlot| state.env(&s.env).is_some_and(|e| e.status != EnvStatus::Deleted);
+    let mut out: Vec<WrapSlot> =
+        stored.iter().copied().filter(|s| !live(s) || entitled.binary_search(s).is_err()).collect();
+    out.sort_unstable();
+    out.dedup();
+    out
+}
+
+/// Whether the current key set of `who` in the project has an X-Wing key, among `keys`.
+pub fn has_xwing(state: &ProjectState, keys: &[PublicKeys], who: &Principal) -> bool {
+    current_fingerprint(state, who).is_some_and(|f| keys.iter().any(|k| k.fingerprint() == f && k.xwing.is_some()))
+}
+
+/// From `until` on, a new `x25519` wrap to a recipient whose key set has an X-Wing key is refused (decision 005). A
+/// key set without an X-Wing key still gets `x25519` wraps.
+pub fn check_wrap_suites(
+    state: &ProjectState,
+    keys: &[PublicKeys],
+    wraps: &[Wrap],
+    now: UnixTime,
+    until: Option<UnixTime>,
+) -> Result<(), AppError> {
+    if until.is_none_or(|end| now < end) {
+        return Ok(());
+    }
+    let refused = |w: &Wrap| w.sealed.suite() == Suite::X25519 && has_xwing(state, keys, &w.recipient);
+    if wraps.iter().any(refused) { Err(AppError::X25519Ended) } else { Ok(()) }
 }
 
 #[derive(Clone, Debug)]

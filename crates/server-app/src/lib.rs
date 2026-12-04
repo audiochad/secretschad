@@ -12,6 +12,7 @@ pub mod mail;
 pub mod policy;
 pub mod ports;
 mod signup;
+mod suites;
 
 pub use accounts::{NewIdentity, ProjectRekey, UserRecord, valid_handle, valid_names};
 pub use admin::{
@@ -40,6 +41,7 @@ pub use ports::{
 pub use signup::{
     MAX_DOMAINS, MAX_PER_HOUR, SIGNUP_INVITE_MINUTES, SignupMode, SignupSettings, domain_allowed, valid_domain,
 };
+pub use suites::{Forgotten, SuiteStatus};
 
 #[cfg(doctest)]
 #[doc = include_str!("../../../docs/wiki/concepts.md")]

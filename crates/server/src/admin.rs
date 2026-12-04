@@ -1,6 +1,8 @@
 use secrets_core::ports::UnixTime;
 use secrets_core::time::rfc3339;
-use secrets_server_app::{AccessPlan, Activity, EmailChange, MachinePlan, MailStatus, NewInvite, UserSummary};
+use secrets_server_app::{
+    AccessPlan, Activity, EmailChange, Forgotten, MachinePlan, MailStatus, NewInvite, SuiteStatus, UserSummary,
+};
 use serde_json::{Value, json};
 
 pub const DEFAULT_LIMIT: u32 = 50;
@@ -36,6 +38,12 @@ pub enum Admin<'a> {
     MailStatus {
         json: bool,
     },
+    Suites {
+        json: bool,
+    },
+    ForgetPastWraps {
+        dry_run: bool,
+    },
 }
 
 fn word(w: &str) -> bool {
@@ -53,6 +61,10 @@ pub fn parse<'a>(words: &[&'a str]) -> Option<Admin<'a>> {
         ["mail-test", email] if word(email) => Some(Admin::MailTest { email }),
         ["mail-status"] => Some(Admin::MailStatus { json: false }),
         ["mail-status", "--json"] => Some(Admin::MailStatus { json: true }),
+        ["suites"] => Some(Admin::Suites { json: false }),
+        ["suites", "--json"] => Some(Admin::Suites { json: true }),
+        ["forget-past-wraps"] => Some(Admin::ForgetPastWraps { dry_run: false }),
+        ["forget-past-wraps", "--dry-run"] => Some(Admin::ForgetPastWraps { dry_run: true }),
         ["users"] => Some(Admin::Users { json: false }),
         ["users", "--json"] => Some(Admin::Users { json: true }),
         [verb @ ("disable" | "enable"), rest @ ..] => access(*verb == "disable", rest),
@@ -200,6 +212,53 @@ pub fn mail_status(status: &MailStatus, mode: &str, as_json: bool) -> String {
     format!("mail\t{mode}\nwaiting\t{}\noldest_age_seconds\t{oldest}\nretried\t{}\n", status.waiting, status.retried)
 }
 
+/// What a cleanup of wraps that serve no one did, or would do (`dry_run`): counts only, no name and no ID.
+pub fn forgotten(f: &Forgotten, dry_run: bool) -> String {
+    let verb = if dry_run { "would delete" } else { "deleted" };
+    format!(
+        "{verb} {} wraps that serve no one in {} projects; skipped {} projects (log not verified or changed)\n",
+        f.wraps, f.projects, f.skipped
+    )
+}
+
+/// How far the instance moved to the post-quantum formats: counts only, no name and no ID.
+pub fn suites(s: &SuiteStatus, as_json: bool) -> String {
+    if as_json {
+        return json_lines(&json!({
+            "device_envelopes": {
+                "xwing": s.envelopes_xwing,
+                "x25519": s.envelopes_x25519,
+                "none": s.devices_without_envelope,
+            },
+            "recovery_verifiers": { "composite": s.recovery_composite, "ed25519_only": s.recovery_ed25519_only },
+            "wraps": {
+                "xwing": s.wraps_xwing,
+                "x25519": s.wraps_x25519,
+                "x25519_rewrappable": s.wraps_x25519_rewrappable,
+            },
+            "key_sets_without_xwing": s.key_sets_without_xwing,
+            "projects_unverified": s.projects_unverified,
+        }));
+    }
+    let rows = [
+        ("device_envelopes_xwing", s.envelopes_xwing),
+        ("device_envelopes_x25519", s.envelopes_x25519),
+        ("devices_without_envelope", s.devices_without_envelope),
+        ("recovery_verifiers_composite", s.recovery_composite),
+        ("recovery_verifiers_ed25519_only", s.recovery_ed25519_only),
+        ("wraps_xwing", s.wraps_xwing),
+        ("wraps_x25519", s.wraps_x25519),
+        ("wraps_x25519_rewrappable", s.wraps_x25519_rewrappable),
+        ("key_sets_without_xwing", s.key_sets_without_xwing),
+        ("projects_unverified", s.projects_unverified),
+    ];
+    rows.iter().fold(String::new(), |mut out, (name, n)| {
+        use std::fmt::Write as _;
+        writeln!(out, "{name}\t{n}").ok();
+        out
+    })
+}
+
 fn machine(m: &MachinePlan) -> String {
     let projects: Vec<String> =
         m.projects.iter().map(|p| format!("project {}: {}", p.name, p.environments.join(", "))).collect();
@@ -259,6 +318,10 @@ mod tests {
         assert_eq!(parse(&["users", "--json"]), Some(Admin::Users { json: true }));
         assert_eq!(parse(&["mail-status"]), Some(Admin::MailStatus { json: false }));
         assert_eq!(parse(&["mail-status", "--json"]), Some(Admin::MailStatus { json: true }));
+        assert_eq!(parse(&["suites"]), Some(Admin::Suites { json: false }));
+        assert_eq!(parse(&["suites", "--json"]), Some(Admin::Suites { json: true }));
+        assert_eq!(parse(&["forget-past-wraps"]), Some(Admin::ForgetPastWraps { dry_run: false }));
+        assert_eq!(parse(&["forget-past-wraps", "--dry-run"]), Some(Admin::ForgetPastWraps { dry_run: true }));
         assert_eq!(
             parse(&["disable", "@alice"]),
             Some(Admin::Access { who: "alice", disable: true, dry_run: false, revoke_machines: false })
@@ -283,6 +346,9 @@ mod tests {
             &["mail-test", "--x"],
             &["mail-status", "--all"],
             &["mail-status", "--json", "--json"],
+            &["suites", "--all"],
+            &["suites", "PROJECT"],
+            &["forget-past-wraps", "--json"],
             &["disable"],
             &["disable", "--dry-run"],
             &["disable", "a", "b"],
@@ -324,6 +390,38 @@ mod tests {
         let parsed: Value = serde_json::from_str(&users(&[summary()], true)).unwrap();
         assert_eq!(parsed[0]["last_seen"], Value::Null);
         assert_eq!(parsed[0]["projects"], 2);
+    }
+
+    #[test]
+    fn formats_the_cleanup_counts() {
+        let f = Forgotten { wraps: 7, projects: 2, skipped: 1 };
+        assert_eq!(
+            forgotten(&f, true),
+            "would delete 7 wraps that serve no one in 2 projects; skipped 1 projects (log not verified or changed)\n"
+        );
+        assert!(forgotten(&f, false).starts_with("deleted 7 wraps"));
+    }
+
+    #[test]
+    fn formats_the_suite_counts() {
+        let s = SuiteStatus {
+            envelopes_xwing: 3,
+            envelopes_x25519: 1,
+            recovery_composite: 4,
+            recovery_ed25519_only: 2,
+            wraps_xwing: 10,
+            wraps_x25519: 5,
+            wraps_x25519_rewrappable: 4,
+            key_sets_without_xwing: 1,
+            ..SuiteStatus::default()
+        };
+        let text = suites(&s, false);
+        assert!(text.starts_with("device_envelopes_xwing\t3\ndevice_envelopes_x25519\t1\n"), "{text}");
+        assert!(text.contains("\nwraps_x25519_rewrappable\t4\nkey_sets_without_xwing\t1\n"), "{text}");
+        let parsed: Value = serde_json::from_str(&suites(&s, true)).unwrap();
+        assert_eq!(parsed["recovery_verifiers"]["ed25519_only"], 2);
+        assert_eq!(parsed["wraps"]["x25519_rewrappable"], 4);
+        assert_eq!(parsed["device_envelopes"]["none"], 0);
     }
 
     #[test]

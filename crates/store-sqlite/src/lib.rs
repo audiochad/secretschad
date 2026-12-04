@@ -216,6 +216,7 @@ struct OwnedCommit {
     rotated: Vec<[u8; 16]>,
     rewrapped: Option<Principal>,
     replaced: Vec<(Wrap, Vec<u8>)>,
+    dropped: Vec<WrapSlot>,
     audit: Vec<AuditEvent>,
 }
 
@@ -245,6 +246,7 @@ fn own(commit: &Commit<'_>) -> Result<OwnedCommit, StoreError> {
         rotated: commit.rotated.iter().map(blob).collect(),
         rewrapped: commit.rewrapped,
         replaced: commit.replaced.iter().map(|w| (w.clone(), w.sealed.to_vec())).collect(),
+        dropped: commit.dropped.to_vec(),
         audit: commit.audit.to_vec(),
     };
     Ok(owned)
@@ -372,6 +374,14 @@ fn apply(tx: &Transaction<'_>, c: &OwnedCommit) -> Result<(), StoreError> {
         tx.execute(
             "DELETE FROM wraps WHERE project = ?1 AND kind = ?2 AND recipient = ?3",
             params![&c.project, kind, recipient],
+        )
+        .map_err(backend)?;
+    }
+    for slot in &c.dropped {
+        let (kind, recipient) = principal_parts(&slot.recipient);
+        tx.execute(
+            "DELETE FROM wraps WHERE project = ?1 AND env = ?2 AND epoch = ?3 AND kind = ?4 AND recipient = ?5",
+            params![&c.project, blob(&slot.env), slot.epoch, kind, recipient],
         )
         .map_err(backend)?;
     }
@@ -633,6 +643,15 @@ impl ProjectStore for SqliteStore {
                 .prepare_cached("SELECT env FROM rotation_required WHERE project = ?1 ORDER BY env")
                 .map_err(backend)?;
             let rows = stmt.query_map([project], |r| r.get::<_, [u8; 16]>(0)).map_err(backend)?;
+            rows.map(|r| r.map(Id::from_bytes).map_err(backend)).collect()
+        })
+        .await
+    }
+
+    async fn projects(&self) -> Result<Vec<Id<Project>>, StoreError> {
+        self.read(move |c| {
+            let mut stmt = c.prepare_cached("SELECT id FROM projects ORDER BY id").map_err(backend)?;
+            let rows = stmt.query_map([], |r| r.get::<_, [u8; 16]>(0)).map_err(backend)?;
             rows.map(|r| r.map(Id::from_bytes).map_err(backend)).collect()
         })
         .await

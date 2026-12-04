@@ -108,6 +108,8 @@ sudo -u secrets /usr/local/bin/secrets-server --config /etc/secrets/server.toml 
 sudo -u secrets /usr/local/bin/secrets-server --config /etc/secrets/server.toml admin set-email <handle> <email>
 sudo -u secrets /usr/local/bin/secrets-server --config /etc/secrets/server.toml admin mail-test <email>
 sudo -u secrets /usr/local/bin/secrets-server --config /etc/secrets/server.toml admin mail-status
+sudo -u secrets /usr/local/bin/secrets-server --config /etc/secrets/server.toml admin suites
+sudo -u secrets /usr/local/bin/secrets-server --config /etc/secrets/server.toml admin forget-past-wraps --dry-run
 ```
 
 An account is named by its email address. Accounts from before addresses have only a handle: `admin users` shows them
@@ -123,6 +125,12 @@ as `@handle (no email)`, and `set-email` gives them an address. After that, the 
 | `admin set-email <email-or-handle> <new-email>` | Gives an account a new address, for example an account from before addresses. Ask the person first |
 | `admin mail-test <email>` | Sends one test mail now and says whether the SMTP server took it |
 | `admin mail-status [--json]` | Who sends the mails (`off`, `in-process` or `separate`), the count of waiting mails, the age of the oldest in seconds, and the count that failed at least once. No address and no content |
+| `admin forget-past-wraps [--dry-run]` | Deletes the wraps that serve no one (of removed members and machines, of earlier memberships, of deleted environments), as the server does at each start. With `--dry-run`, it prints the counts and deletes nothing. Counts only. Run the dry run before the first start of this version and show it to the person |
+| `admin suites [--json]` | Counts of the old and the post-quantum formats: device envelopes, recovery key verifiers, wraps of current recipients, key sets without an X-Wing key. No name and no ID. Use it before an end date in `[policy]` |
+
+The end dates in `[policy]` (`x25519_requests_until`, `x25519_envelopes_until`, `ed25519_verifier_until`,
+`x25519_wraps_until`) are not set by default. Never set one without the person: after it, old devices, old recovery
+keys or old clients stop working. Show the person the output of `admin suites` first.
 
 Run `disable` and `enable` with `--dry-run` first and show the plan to the person. Run them without `--dry-run` only
 when the person asks. The dry run names the machines that the user approved: ask the person whether to add

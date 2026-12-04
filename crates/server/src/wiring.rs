@@ -260,6 +260,21 @@ async fn housekeeping<P: Ports>(
     app.flush_audit().await.ok();
 }
 
+/// Deletes the wraps that serve no one, once, while the server already answers: a commit carries the log head that it
+/// read, so it is safe beside requests. Writes counts only, never an ID.
+async fn forget_past_wraps<P: Ports>(app: Arc<App<P>>) {
+    use std::io::Write as _;
+    let line = match app.forget_past_wraps(true).await {
+        Ok(f) if f.wraps == 0 && f.skipped == 0 => return,
+        Ok(f) => admin::forgotten(&f, false),
+        Err(_) => {
+            "the cleanup of wraps that serve no one could not list the projects; it runs again at the next start\n"
+                .into()
+        }
+    };
+    write!(std::io::stderr(), "secrets-server: {line}").ok();
+}
+
 /// Sends the waiting mails every few seconds until `stop`. A send that started ends before it stops.
 async fn mail_worker<P: Ports>(accounts: Arc<Accounts<P>>, stop: impl Future<Output = ()>) {
     let mut tick = tokio::time::interval(ACCOUNT_WORK);
@@ -287,6 +302,7 @@ async fn serve<S: Store + Clone + 'static>(
     let accounts = accounts(&app, &master, &options).map_err(|_| StartError::Accounts)?;
     let (stop, stopped) = tokio::sync::oneshot::channel();
     let work = tokio::spawn(housekeeping(Arc::clone(&app), Arc::clone(&accounts), config.audit, !separate, stopped));
+    tokio::spawn(forget_past_wraps(Arc::clone(&app)));
     let routes = router_with(app, &accounts, options, StdoutSink);
     let served = axum::serve(listener, routes.into_make_service_with_connect_info::<std::net::SocketAddr>())
         .with_graceful_shutdown(shutdown)
@@ -396,6 +412,14 @@ async fn run_task<S: Store + Clone + 'static>(store: S, config: &Config, task: T
         Admin::MailStatus { json } => {
             let status = app.mail_status().await.map_err(|_| StartError::Database)?;
             Ok(admin::mail_status(&status, mail_mode(config), json))
+        }
+        Admin::ForgetPastWraps { dry_run } => {
+            let done = app.forget_past_wraps(!dry_run).await.map_err(|_| StartError::Database)?;
+            Ok(admin::forgotten(&done, dry_run))
+        }
+        Admin::Suites { json } => {
+            let status = app.suite_status().await.map_err(|_| StartError::Database)?;
+            Ok(admin::suites(&status, json))
         }
     }
 }
@@ -543,6 +567,15 @@ mod tests {
         assert!(matches!(mail, Err(StartError::MailOff)));
         let status = run(Admin::MailStatus { json: false }).await.unwrap();
         assert_eq!(status, "mail\toff\nwaiting\t0\noldest_age_seconds\t-\nretried\t0\n");
+        let dry = run(Admin::ForgetPastWraps { dry_run: true }).await.unwrap();
+        assert_eq!(
+            dry,
+            "would delete 0 wraps that serve no one in 0 projects; skipped 0 projects (log not verified or changed)\n"
+        );
+        let suites = run(Admin::Suites { json: false }).await.unwrap();
+        assert!(suites.starts_with("device_envelopes_xwing\t0\ndevice_envelopes_x25519\t1\n"), "{suites}");
+        assert!(suites.contains("\nwraps_xwing\t1\nwraps_x25519\t0\n"), "{suites}");
+        assert!(!suites.contains("alice") && !suites.contains(PROJECT.encode().as_str()), "{suites}");
         let dry = run(Admin::Access { who: "alice@example.com", disable: true, dry_run: true, revoke_machines: false })
             .await
             .unwrap();

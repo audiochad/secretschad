@@ -142,6 +142,9 @@ pub struct Commit<'a> {
     /// `xwing` wraps, each in place of the `x25519` wrap of its slot. A slot without an `x25519` wrap is
     /// `Conflict::State`, and nothing is stored.
     pub replaced: &'a [Wrap],
+    /// Wraps that serve no one, of any suite: slots that a removal ended, or of a deleted environment. The store
+    /// deletes them before it stores `wraps`.
+    pub dropped: &'a [WrapSlot],
     pub audit: &'a [AuditEvent],
 }
 
@@ -157,6 +160,7 @@ impl<'a> Commit<'a> {
             rotated: &[],
             rewrapped: None,
             replaced: &[],
+            dropped: &[],
             audit: &[],
         }
     }
@@ -298,6 +302,9 @@ pub trait ProjectStore: Send + Sync {
     fn commit(&self, batch: Batch<'_>) -> impl Future<Output = Result<(), StoreError>> + Send;
 
     fn projects_for(&self, who: &Principal) -> impl Future<Output = Result<Vec<Id<Project>>, StoreError>> + Send;
+
+    /// Every project of the instance, sorted.
+    fn projects(&self) -> impl Future<Output = Result<Vec<Id<Project>>, StoreError>> + Send;
 
     fn rotation_required(&self, project: &Id<Project>)
     -> impl Future<Output = Result<Vec<Id<Env>>, StoreError>> + Send;

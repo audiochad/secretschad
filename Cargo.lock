@@ -2832,6 +2832,7 @@ dependencies = [
  "auth-chad-mail",
  "axum",
  "getrandom 0.4.3",
+ "proptest",
  "secrets-core",
  "secrets-deploy",
  "secrets-server-app",

@@ -2,11 +2,11 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use auth_chad_core::config::ConfigError;
 use auth_chad_core::policy::Policy;
-use auth_chad_core::{Config, Keys, Limits as AuthLimits, Writes};
+use auth_chad_core::{Config, Keys, Limits as AuthLimits, UnixTime as AuthTime, Writes};
 use secrets_core::id::{Env, Id, Project, Secret, User};
 use secrets_core::keys::PublicKeys;
 use secrets_core::log::{EntryBody, Head, ProjectState, Role, SignedEntry, replay};
-use secrets_core::ports::Clock as _;
+use secrets_core::ports::{Clock as _, UnixTime};
 use secrets_core::record::{HASH_LEN, Record};
 use secrets_core::wrap::Suite;
 
@@ -53,11 +53,27 @@ pub struct PolicySettings {
     pub recovery_key_required: bool,
     /// The oldest passkey use that a session may have, in seconds. `None`: no limit.
     pub max_proof_age: Option<u64>,
+    /// authchad's end date of device requests with an `x25519` encryption key (`Policy::x25519_requests_until`).
+    pub x25519_requests_until: Option<AuthTime>,
+    /// authchad's end date of `x25519` device envelopes in token answers (`Policy::x25519_envelopes_until`).
+    pub x25519_envelopes_until: Option<AuthTime>,
+    /// authchad's end date of recovery key verifiers of Ed25519 only (`Config::ed25519_verifier_until`).
+    pub ed25519_verifier_until: Option<AuthTime>,
+    /// From then on, a new `x25519` wrap to a key set with an X-Wing key is refused (decision 005).
+    pub x25519_wraps_until: Option<UnixTime>,
 }
 
 impl Default for PolicySettings {
     fn default() -> Self {
-        Self { device_bound_passkeys: false, recovery_key_required: true, max_proof_age: None }
+        Self {
+            device_bound_passkeys: false,
+            recovery_key_required: true,
+            max_proof_age: None,
+            x25519_requests_until: None,
+            x25519_envelopes_until: None,
+            ed25519_verifier_until: None,
+            x25519_wraps_until: None,
+        }
     }
 }
 
@@ -68,6 +84,8 @@ pub fn policy(settings: PolicySettings) -> Policy {
         device_bound_passkeys: settings.device_bound_passkeys,
         recovery_key_required: settings.recovery_key_required,
         max_proof_age: settings.max_proof_age.unwrap_or(u64::MAX),
+        x25519_requests_until: settings.x25519_requests_until,
+        x25519_envelopes_until: settings.x25519_envelopes_until,
         ..Policy::invite_only()
     }
 }
@@ -94,6 +112,8 @@ pub struct App<P: Ports> {
     pub(crate) settings: Settings,
     pub(crate) config: Config,
     pub(crate) keys: Keys,
+    /// The end date of new `x25519` wraps to key sets with an X-Wing key.
+    pub(crate) x25519_wraps_until: Option<UnixTime>,
     ticks: AtomicU64,
 }
 
@@ -110,6 +130,8 @@ pub(crate) struct Prepared {
     pub after: ProjectState,
     pub access: Vec<AccessChange>,
     pub rotated: Vec<Id<Env>>,
+    /// The wraps that serve no one after the change, deleted in the same commit.
+    pub dropped: Vec<WrapSlot>,
     pub audit: Vec<AuditEvent>,
     /// For each user who becomes an owner, how many projects they saw when counted.
     pub seen: Vec<(Id<User>, usize)>,
@@ -123,6 +145,7 @@ impl Prepared {
             records: change.records,
             access: &self.access,
             rotated: &self.rotated,
+            dropped: &self.dropped,
             audit: &self.audit,
             ..Commit::new(change.project, self.head)
         }
@@ -152,13 +175,27 @@ impl<P: Ports> App<P> {
         let config = Config::new(NAMESPACE, &settings.issuer, &settings.rp_id, &settings.rp_id, &origins)?
             .with_limits(LIMITS)
             .with_policy(policy(PolicySettings::default()));
-        Ok(Self { store, clock, random, audit, entitlements, mail, settings, config, keys, ticks: AtomicU64::new(0) })
+        Ok(Self {
+            store,
+            clock,
+            random,
+            audit,
+            entitlements,
+            mail,
+            settings,
+            config,
+            keys,
+            x25519_wraps_until: None,
+            ticks: AtomicU64::new(0),
+        })
     }
 
-    /// The requirements of `[policy]`.
+    /// The requirements of `[policy]`, with the end dates of the `x25519` and Ed25519-only formats.
     #[must_use]
     pub fn with_policy(mut self, settings: PolicySettings) -> Self {
         self.config = self.config.with_policy(policy(settings));
+        self.config.ed25519_verifier_until = settings.ed25519_verifier_until;
+        self.x25519_wraps_until = settings.x25519_wraps_until;
         self
     }
 
@@ -205,6 +242,13 @@ impl<P: Ports> App<P> {
         Ok(Loaded { entries, state })
     }
 
+    /// Every stored wrap slot of the project, of both suites.
+    pub(crate) async fn stored_slots(&self, project: &Id<Project>) -> Result<Vec<WrapSlot>, AppError> {
+        let mut slots = self.store.wrap_slots(project, Suite::X25519).await?;
+        slots.extend(self.store.wrap_slots(project, Suite::XWing).await?);
+        Ok(slots)
+    }
+
     async fn stored_wraps(&self, project: &Id<Project>, state: &ProjectState) -> Result<Vec<StoredWraps>, AppError> {
         let mut out = Vec::new();
         for (env, epoch) in policy::wrap_slots(state) {
@@ -228,6 +272,7 @@ impl<P: Ports> App<P> {
         let keys = self.store.keys(&policy::pinned_fingerprints(entries)).await?;
         let state = replay(entries, keys.as_slice())?;
         policy::check_wraps(&state, &[], wraps)?;
+        policy::check_wrap_suites(&state, &keys, wraps, self.clock.now(), self.x25519_wraps_until)?;
         let access = policy::access_changes(None, &state);
         let audit = actor.changed(self.clock.now(), state.project(), entries);
         let commit = Commit { entries, wraps, access: &access, audit: &audit, ..Commit::new(state.project(), 0) };
@@ -403,6 +448,7 @@ impl<P: Ports> App<P> {
         after.extend(entries, keys.as_slice())?;
         let new_wraps = policy::split_rewraps(who, rewrapped, wraps)?;
         policy::check_wraps(&after, &self.stored_wraps(project, &after).await?, &new_wraps)?;
+        policy::check_wrap_suites(&after, &keys, wraps, self.clock.now(), self.x25519_wraps_until)?;
         let mut latest = Vec::new();
         let rotated = policy::rotated_envs(&loaded.state, &after);
         for env in rotated.iter().copied() {
@@ -421,8 +467,14 @@ impl<P: Ports> App<P> {
         let first = entitlements::first_owner(loaded.entries.iter().chain(entries), &after).unwrap_or(*user);
         self.entitled(&first, project, &entitlements::grown(Some(&loaded.state), &after)).await?;
         let access = policy::access_changes(Some(&loaded.state), &after);
+        let dropped = if policy::ends_entitlement(entries) {
+            let all: Vec<SignedEntry> = loaded.entries.iter().chain(entries).cloned().collect();
+            policy::unentitled(&all, &after, &self.stored_slots(project).await?)
+        } else {
+            Vec::new()
+        };
         let audit = actor.changed(self.clock.now(), project, entries);
-        Ok(Prepared { head, after, access, rotated, audit, seen })
+        Ok(Prepared { head, after, access, rotated, dropped, audit, seen })
     }
 
     pub async fn write_records(

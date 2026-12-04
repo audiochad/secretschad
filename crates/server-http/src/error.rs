@@ -73,6 +73,7 @@ fn describe(f: Failure) -> Shape {
         Failure::App(AppError::Forbidden) => shape(StatusCode::FORBIDDEN, "forbidden"),
         Failure::App(AppError::Invalid(_)) => shape(StatusCode::BAD_REQUEST, "integrity_error"),
         Failure::App(AppError::Wraps) => shape(StatusCode::BAD_REQUEST, "wraps_mismatch"),
+        Failure::App(AppError::X25519Ended) => shape(StatusCode::BAD_REQUEST, "x25519_ended"),
         Failure::App(AppError::Records) => shape(StatusCode::BAD_REQUEST, "records_mismatch"),
         Failure::App(AppError::Conflict(Conflict::Head)) => shape(StatusCode::CONFLICT, "log_changed"),
         Failure::App(AppError::Conflict(Conflict::Version)) => shape(StatusCode::CONFLICT, "version_conflict"),
