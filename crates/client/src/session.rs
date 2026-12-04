@@ -244,6 +244,9 @@ impl<H: Http, C: Clock, D: Draws + Clone> Api<H, C, D> {
                 keys: KeyPair::from_secret_bytes(&credential.keys.secret_bytes())?,
             },
         };
+        if !me.xwing {
+            self.publish_xwing(&identity).await?;
+        }
         Ok(Session { device: me.device_id, device_name: me.device_name, identity })
     }
 

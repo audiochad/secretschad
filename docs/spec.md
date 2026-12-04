@@ -512,8 +512,9 @@ If any check fails, the client MUST stop and report an integrity error. It MUST 
 stores the SHA-256 of that X-Wing key with the fingerprint. It MUST refuse, with an integrity error, a later key set
 with that fingerprint that has no X-Wing key or another one, so that it never makes an `x25519` wrap to it. It takes
 its own key set from its key pair, not from the server. An approver MUST refuse a machine device request without a
-valid X-Wing key. If the server has no X-Wing key for the client's own key set, the client sends it with
-`PUT /v1/me/keys` when it opens a project.
+valid X-Wing key. A client sends the X-Wing key of its own key set with `PUT /v1/me/keys` when the server has none:
+at the start of a session (`xwing: false` in `GET /v1/me` or `GET /v1/me/keys`) and when a project's keys lack it. A
+`404` or `405` from an older server changes nothing.
 
 ### 5.8 Memory hygiene
 
@@ -831,7 +832,8 @@ A user device opens `envelope` with its X25519 private key. Each later token ans
 that runs again opens it from its new token. The envelope that holds the identity key is not authenticated: the server
 could seal an identity of its own. A client MUST therefore make the user enter the identity fingerprint that the
 approving browser shows, and compare it, before it stores anything. No flag skips this. The device then fetches
-`GET /v1/me/keys`: `device_id`, `device_name` and `user_id` (user devices). A user device without an envelope, for
+`GET /v1/me/keys`: `device_id`, `device_name`, `user_id` (user devices) and `xwing` (whether the server has the X-Wing
+key of the caller's key set, [§5.7](#57-verification-rules-for-clients)). A user device without an envelope, for
 example one approved before store version 102, is told to log in again.
 A machine device lists its projects with `GET /v1/projects` and fetches its EK wraps per project.
 
@@ -1280,11 +1282,11 @@ This application's account routes:
 
 | Method and path | Purpose |
 |---|---|
-| `GET /v1/me` | Profile (user ID, email address or `null`, display name), admin flag, `mail` (whether the server sends mail), and `limits`: `create_projects` (may this account create projects) and the four maximums of [§14.3](#143-limits-and-abuse-controls) (0: no limit) |
+| `GET /v1/me` | Profile (user ID, email address or `null`, display name), admin flag, `mail` (whether the server sends mail), and `limits`: `create_projects` (may this account create projects) and the four maximums of [§14.3](#143-limits-and-abuse-controls) (0: no limit), and `xwing` (whether the server has the X-Wing key of the identity key) |
 | `GET /v1/signup` | `{open}`: whether open signup is on. No session |
 | `GET /v1/me/delete` | The projects that a deletion leaves and those that block it ([§7.8](#78-account-deletion-and-export)) |
 | `POST /v1/invites` | `{email}`: a server invite for one address, for users with the admin flag; never an admin invite. Answers `{email, link, expires, mailed}`; with `[mail]`, the server mails the link. An address that has an account is `409 duplicate` |
-| `GET /v1/me/keys` | For a device: its envelope (user device) or nothing (machine device) |
+| `GET /v1/me/keys` | For a device: its device and user IDs, and `xwing` (whether the server has the X-Wing key of the caller's key set) |
 | `PUT /v1/me/keys` | The caller's own public key set (`sig_pub`, `enc_pub`, `xwing`) with its X-Wing key: the identity key of a user, or the device key of a machine. `400` without a valid X-Wing binding, `403` for another fingerprint. The server stores the X-Wing key once and never replaces it ([§5.3](#53-key-types)). `204` |
 | `POST /v1/me/identity/start`, `POST /v1/me/identity` | Replace the identity key ([§9.6](#96-account-reset)); browser session and passkey only |
 | `GET /v1/users/{email}` | Public keys, display name and address of the enabled account with exactly this address (percent-encoded), to add a member. `404` otherwise; at most 30 per minute per account ([§7.7](#77-email-addresses)) |

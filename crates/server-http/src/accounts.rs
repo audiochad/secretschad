@@ -45,7 +45,8 @@ pub async fn me<P: Ports>(State(s): St<P>, Authed(caller): Authed) -> Result<Jso
     };
     let mail = s.settings().mail.is_some();
     let created = me.created;
-    Ok(Json(MeResponse { user: user(me), admin, mail, limits, created }))
+    let xwing = s.has_xwing_key(&caller).await.map_err(|e| s.fail(e))?;
+    Ok(Json(MeResponse { user: user(me), admin, mail, limits, created, xwing }))
 }
 
 pub async fn delete_plan<P: Ports>(State(s): St<P>, Authed(caller): Authed) -> Result<Json<DeletePlanResponse>> {

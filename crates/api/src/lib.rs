@@ -242,6 +242,9 @@ pub struct MeKeysResponse {
     pub device_id: Id<Device>,
     pub device_name: String,
     pub user_id: Option<Id<User>>,
+    /// The server has the X-Wing key of the caller's key set. Absent (false) from older servers.
+    #[serde(default)]
+    pub xwing: bool,
 }
 
 #[derive(Clone, PartialEq, Eq, Debug, Serialize, Deserialize)]
@@ -271,6 +274,9 @@ pub struct MeResponse {
     /// When the account was created, in Unix seconds. 0 from older servers.
     #[serde(default)]
     pub created: u64,
+    /// The server has the X-Wing key of the account's identity key. Absent (false) from older servers.
+    #[serde(default)]
+    pub xwing: bool,
 }
 
 /// `GET /v1/signup`: who may create an account on this server.

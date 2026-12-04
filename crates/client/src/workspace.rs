@@ -59,7 +59,14 @@ impl<H: Http, C: Clock, D: Draws + Clone> Api<H, C, D> {
         pins: &mut Pins,
     ) -> Result<Workspace, Error> {
         let mut project = self.project(id, pins).await?;
-        // The caller's own key set comes from its key pair, so a server cannot leave out its X-Wing key.
+        self.own_keys(&mut project, identity).await?;
+        let keys = self.env_keys(&project, identity).await?;
+        Ok(Workspace { project, keys })
+    }
+
+    /// Puts the caller's own key set, from its key pair, in place of the one the server sent, so a server cannot leave
+    /// out its X-Wing key. If the server had none, sends it. Every client calls this after it loads a project.
+    pub async fn own_keys(&mut self, project: &mut Project, identity: &Identity) -> Result<(), Error> {
         let own = identity.keys().public_ref();
         let mut publish = false;
         for k in project.keys.iter_mut().filter(|k| k.fingerprint() == own.fingerprint()) {
@@ -69,8 +76,7 @@ impl<H: Http, C: Clock, D: Draws + Clone> Api<H, C, D> {
         if publish {
             self.publish_xwing(identity).await?;
         }
-        let keys = self.env_keys(&project, identity).await?;
-        Ok(Workspace { project, keys })
+        Ok(())
     }
 
     /// Sends the X-Wing key of the caller's own key set to the server, which stores it once. A server from before

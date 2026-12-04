@@ -105,7 +105,8 @@ impl<'a> Client<'a> {
     }
 
     pub async fn load(&mut self, id: &Id<ProjectKind>) -> Result<Open> {
-        let project = self.api.project(id, &mut self.pins).await?;
+        let mut project = self.api.project(id, &mut self.pins).await?;
+        self.api.own_keys(&mut project, &self.session.identity).await?;
         for r in &project.rekeyed {
             if self.session.identity.writer() != Writer::User(r.user) {
                 say(&format!("WARNING: member {} of project {id} replaced their identity key.", r.user));

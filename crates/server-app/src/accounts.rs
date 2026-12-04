@@ -6,6 +6,7 @@ use auth_chad_e2ee::{self as e2ee, Envelope};
 use auth_chad_keys::PublicKey;
 use auth_chad_passkey::{self as passkey, Assertion, RequestOptions};
 use auth_chad_signup::Created;
+use secrets_core::fingerprint::Fingerprint;
 use secrets_core::id::{Id, Project, User};
 use secrets_core::keys::{PublicKeys, Purpose, Signature};
 use secrets_core::log::{EntryBody, SignedEntry};
@@ -141,17 +142,27 @@ impl<P: Ports> App<P> {
         if keys.xwing.is_none() {
             return Err(AppError::Invalid(secrets_core::Error::InvalidKey));
         }
-        let own = match caller.principal() {
+        if keys.fingerprint() != self.own_fingerprint(caller).await? {
+            return Err(AppError::Forbidden);
+        }
+        Ok(self.store.put_keys(keys).await?)
+    }
+
+    /// Whether the server has the X-Wing key of the caller's own key set, so that a client knows when to send it.
+    pub async fn has_xwing_key(&self, caller: &Caller) -> Result<bool, AppError> {
+        let own = self.own_fingerprint(caller).await?;
+        Ok(self.store.keys(&[own]).await?.iter().any(|k| k.xwing.is_some()))
+    }
+
+    /// The identity key of a user, or the device key of a machine.
+    async fn own_fingerprint(&self, caller: &Caller) -> Result<Fingerprint, AppError> {
+        Ok(match caller.principal() {
             Principal::User(_) => self.me(caller).await?.profile.fpr,
             Principal::Device(d) => {
                 let row = self.device_row(&d).await?.ok_or(AppError::NotFound)?;
                 crate::devices::device_keys(&row.public_key, &row.data).ok_or(AppError::Backend)?.fingerprint()
             }
-        };
-        if keys.fingerprint() != own {
-            return Err(AppError::Forbidden);
-        }
-        Ok(self.store.put_keys(keys).await?)
+        })
     }
 
     pub async fn me(&self, caller: &Caller) -> Result<UserRecord, AppError> {

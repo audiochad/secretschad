@@ -99,6 +99,9 @@ const NOTHING_CHOSEN: Error = Error::Invalid("Choose a project and at least one 
 impl Login {
     async fn new(mut api: WebApi, mount: String, identity: Identity) -> Result<Self, Error> {
         let me = api.me().await?;
+        if !me.xwing {
+            api.publish_xwing(&identity).await?;
+        }
         let user = me.user.user_id;
         let pins: Pins = browser::read_local(&pins_key(api.issuer(), &user)).unwrap_or_default();
         Ok(Self {

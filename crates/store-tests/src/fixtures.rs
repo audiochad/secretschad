@@ -405,6 +405,13 @@ pub async fn seed_machine(store: &impl Store, approver: &Person, id: &Id<Device>
     store.commit(Batch::auth(vec![Write::insert(device)])).await.unwrap();
 }
 
+/// A machine device whose key set the server has without its X-Wing key, as for a machine from before X-Wing.
+pub async fn seed_machine_before_xwing(store: &impl Store, approver: &Person, id: &Id<Device>, keys: &KeyPair) {
+    store.put_keys(&PublicKeys { xwing: None, ..keys.public() }).await.unwrap();
+    let device = device_row(approver, id, keys, rows::DeviceKind::Machine, "machine");
+    store.commit(Batch::auth(vec![Write::insert(device)])).await.unwrap();
+}
+
 /// The keys of a second device.
 pub fn machine_keys() -> KeyPair {
     KeyPair::generate(&mut SeqRng(201)).unwrap()

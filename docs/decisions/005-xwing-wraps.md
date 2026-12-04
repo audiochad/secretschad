@@ -33,7 +33,9 @@
   a new machine device must send its X-Wing key in the device request.
 - **Existing keys publish their X-Wing key.** `PUT /v1/me/keys` takes the caller's own key set with its X-Wing key.
   The server checks the fingerprint (the account's identity key, or the machine's device key) and the binding, and
-  stores the X-Wing key once. A client calls it when it opens a project and the server has no X-Wing key for it.
+  stores the X-Wing key once. `GET /v1/me` and `GET /v1/me/keys` answer `xwing`, whether the server has it. A client
+  calls the route when a session starts (CLI command, sidecar, web sign-in) and when it loads a project, each time
+  only if the server has no X-Wing key for it.
 - **The protocol version stays `1`.** The suite name tells old and new wraps apart. The protocol is alpha.
 - **Our own test vectors, for now.** The X-Wing and HPKE-PQ drafts have no final vectors for this combination. When
   they are final, check `docs/test-vectors/envelopes.json` against them.
@@ -75,8 +77,9 @@ the X-Wing key of that key set: the first contact, as for the fingerprint.
 2. **New keys get X-Wing.** A new identity (signup, key replacement) and a new device send their X-Wing key with the
    binding. Every wrap to them is `xwing`, and a key replacement re-wraps every epoch that the user holds to the new
    key, so all of that user's wraps move to `xwing`.
-3. **Existing keys publish their X-Wing key.** A client of this version that opens a project publishes the X-Wing key
-   of its identity or machine key with `PUT /v1/me/keys`, if the server has none. The server adds it to
+3. **Existing keys publish their X-Wing key.** A client of this version publishes the X-Wing key of its identity or
+   machine key with `PUT /v1/me/keys` at the start of a session, if the server has none. A user in no project and a
+   machine publish this way too. The server adds it to
    `public_keys` once and never replaces it. The next rotation wraps the new epoch to it with `xwing`.
 4. **Re-wrap on rotation** (not in this change): a rotation wraps the new epoch to every recipient's current suite. A
    further step lets an owner re-wrap the environment keys of earlier epochs to recipients that have an X-Wing key, and

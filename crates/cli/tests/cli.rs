@@ -8,7 +8,7 @@ use std::sync::Arc;
 use auth_chad_core::rows::DeviceRequest;
 use secrets_client::DeviceCredential;
 use secrets_core::id::{Device, Id};
-use secrets_core::keys::KeyPair;
+use secrets_core::keys::{KeyPair, PublicKeys};
 use secrets_core::log::EntryBody;
 use secrets_core::ports::{Clock, UnixTime};
 use secrets_core::testing::SeqRng;
@@ -110,6 +110,17 @@ impl World {
         let id: Id<Device> = Id::from_bytes([n + 100; 16]);
         secrets_store_tests::block_on(seed_device(&self.store, &person, &id, &keys));
         DeviceCredential { issuer: self.issuer.clone(), device: id, keys }.encode().unwrap().to_string()
+    }
+
+    /// A user, and a device of theirs, whose identity key the server has without its X-Wing key.
+    fn device_before_xwing(&self, n: u8, handle: &str) -> String {
+        let person = Person::new(n);
+        secrets_store_tests::block_on(secrets_store_tests::fixtures::seed_user_before_xwing(
+            &self.store,
+            &person,
+            handle,
+        ));
+        self.second_device(n, n)
     }
 
     fn run(&self, device: &str, args: &[&str], stdin: &str) -> Output {
@@ -735,13 +746,17 @@ fn machine_key(w: &World) -> String {
 
 /// A machine with read access to `project/env`, granted by `owner`. The server has no name for it: its name is its ID.
 fn granted_machine(w: &World, owner: &str, project: &str, env: &str) -> String {
+    granted_machine_with(w, owner, project, env, &KeyPair::generate(&mut SeqRng(MACHINE)).unwrap().public())
+}
+
+/// As `granted_machine`, with the key set that the owner's client sees for the machine.
+fn granted_machine_with(w: &World, owner: &str, project: &str, env: &str, keys: &PublicKeys) -> String {
     use secrets_client::plan::{Owner, grant_device};
     use secrets_server_app::AccessChange;
     let credential = DeviceCredential::decode(owner).unwrap();
     let agent: ureq::Agent = ureq::Agent::config_builder().http_status_as_error(false).build().into();
     let key = credential.copy_signing_key();
     let mut api = secrets_client::Api::new(TestNet(agent), Real, TestDraws, credential.issuer.clone(), &key);
-    let machine = KeyPair::generate(&mut SeqRng(MACHINE)).unwrap();
     let device: Id<Device> = Id::from_bytes([MACHINE; 16]);
     let project = Id::parse(project).unwrap();
     secrets_store_tests::block_on(async {
@@ -749,7 +764,7 @@ fn granted_machine(w: &World, owner: &str, project: &str, env: &str) -> String {
         let ws = api.open(&project, &session.identity, &mut secrets_client::Pins::default()).await.unwrap();
         let envs = [(Id::parse(env).unwrap(), secrets_core::log::Access::Read)];
         let owner = Owner::of(&session.identity).unwrap();
-        let req = grant_device(&mut api.rng(), &api.clock(), owner, ws.parts(), &device, &machine.public(), &envs);
+        let req = grant_device(&mut api.rng(), &api.clock(), owner, ws.parts(), &device, keys, &envs);
         let req = req.unwrap();
         let wraps: Vec<secrets_server_app::Wrap> = req
             .wraps
@@ -761,7 +776,7 @@ fn granted_machine(w: &World, owner: &str, project: &str, env: &str) -> String {
                 sealed: w.sealed.clone(),
             })
             .collect();
-        w.store.put_keys(&machine.public()).await.unwrap();
+        w.store.put_keys(keys).await.unwrap();
         let access = [AccessChange { principal: secrets_server_app::Principal::Device(device), visible: true }];
         let at = ws.project.state.head().seq;
         let commit = Commit { entries: &req.entries, wraps: &wraps, access: &access, ..Commit::new(&project, at) };
@@ -1554,4 +1569,55 @@ fn project_delete_is_for_an_owner_at_a_terminal_and_finishes_in_the_browser() {
     let owner = w.run(&jane, &["account", "delete"], "jane@example.com\n");
     assert!(String::from_utf8_lossy(&owner.stderr).contains("Delete each one"));
     assert!(w.ok(&jane, &["project", "ls"], "").starts_with("shop\t"), "nothing is deleted");
+}
+
+#[cfg(unix)]
+#[test]
+fn keys_from_before_xwing_publish_their_xwing_key_from_the_cli() {
+    use secrets_core::wrap::Suite;
+    use secrets_server_app::Principal;
+    let w = world("xwing");
+    let jane = w.device_for(1, "jane");
+    let (bob, carol) = (w.device_before_xwing(2, "bob"), w.device_before_xwing(3, "carol"));
+    let created = w.ok(&jane, &["project", "create", "shop/production"], "");
+    let (project, env) = created.trim().split_once('\t').unwrap();
+    w.ok(&jane, &["init", "-e", "shop/production"], "");
+    w.ok(&jane, &["set", "A"], "1");
+    w.ok(&jane, &["share", "bob@example.com", "--role", "reader", "--yes"], "");
+    let machine_keys = KeyPair::generate(&mut SeqRng(MACHINE)).unwrap();
+    let old_machine = PublicKeys { xwing: None, ..machine_keys.public() };
+    granted_machine_with(&w, &jane, project, env, &old_machine);
+    let device: Id<Device> = Id::from_bytes([MACHINE; 16]);
+    secrets_store_tests::block_on(secrets_store_tests::fixtures::seed_machine_before_xwing(
+        &w.store,
+        &Person::new(1),
+        &device,
+        &machine_keys,
+    ));
+
+    let id = Id::parse(project).unwrap();
+    let suites = |who: Principal| {
+        let wraps = secrets_store_tests::block_on(w.store.wraps(&id, &who, None)).unwrap();
+        wraps.iter().map(|w| w.sealed.suite()).collect::<Vec<_>>()
+    };
+    let (bob_p, machine_p) = (Principal::User(Person::new(2).id), Principal::Device(device));
+    assert_eq!(suites(bob_p), vec![Suite::X25519]);
+    assert_eq!(suites(machine_p), vec![Suite::X25519]);
+    let has_xwing = |keys: &PublicKeys| {
+        let stored = secrets_store_tests::block_on(w.store.keys(&[keys.fingerprint()])).unwrap();
+        stored.iter().any(|k| k.xwing.is_some())
+    };
+    assert!(!has_xwing(&Person::new(3).public()));
+
+    w.ok(&carol, &["project", "ls"], "");
+    assert!(has_xwing(&Person::new(3).public()), "a user in no project publishes on any command");
+    assert_eq!(w.ok(&bob, &["get", "A", "-p", project, "-e", env], ""), "1");
+    assert_eq!(w.ok(&machine_key(&w), &["get", "A", "-p", project, "-e", env], ""), "1");
+    assert!(has_xwing(&Person::new(2).public()) && has_xwing(&old_machine));
+
+    w.ok(&jane, &["rotate", "--yes"], "");
+    assert_eq!(suites(bob_p), vec![Suite::X25519, Suite::XWing]);
+    assert_eq!(suites(machine_p), vec![Suite::X25519, Suite::XWing]);
+    assert_eq!(w.ok(&bob, &["get", "A", "-p", project, "-e", env], ""), "1");
+    assert_eq!(w.ok(&machine_key(&w), &["get", "A", "-p", project, "-e", env], ""), "1");
 }
