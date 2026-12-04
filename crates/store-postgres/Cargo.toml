@@ -22,6 +22,7 @@ tokio-postgres.workspace = true
 tokio-postgres-rustls.workspace = true
 
 [dev-dependencies]
+auth-chad-e2ee.workspace = true
 secrets-store-tests.workspace = true
 
 [lints]

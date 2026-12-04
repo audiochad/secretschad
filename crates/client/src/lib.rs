@@ -11,6 +11,7 @@ pub mod signup;
 mod workspace;
 
 pub use api::{Api, discover};
+pub use auth_chad_client::DeviceSuite;
 pub use error::Error;
 pub use machines::{Machine, machines};
 pub use pins::{Pins, SecretPin};

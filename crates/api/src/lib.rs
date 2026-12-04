@@ -209,9 +209,16 @@ pub struct DeviceRequestRow {
     pub device: DeviceId,
     pub name: String,
     pub public_key: String,
-    /// The X25519 key that a user device sent to authchad. It is the `enc_key` of its data.
-    #[serde(default, with = "auth_chad_core::encoding::serde_b64::option_array")]
-    pub enc_key: Option<[u8; 32]>,
+    /// The encryption key that a user device sent to authchad: the `enc_key` of its data (`x25519`), or the X-Wing
+    /// key of its key pair (`xwing`).
+    #[serde(default, with = "auth_chad_core::encoding::serde_b64::option")]
+    pub enc_key: Option<Vec<u8>>,
+    /// The suite of `enc_key`. Absent from a server from before the suites: `x25519`.
+    #[serde(default)]
+    pub enc_suite: Option<auth_chad_e2ee::DeviceSuite>,
+    /// The request approves an existing device again, with a new encryption key.
+    #[serde(default)]
+    pub again: bool,
     pub scope: String,
     pub data: String,
     #[serde(default)]
@@ -421,9 +428,12 @@ pub struct ReplaceIdentityRequest {
     pub signature: [u8; 64],
     pub envelope: IdentityEnvelope,
     pub recovery_envelope: IdentityEnvelope,
-    /// The public key of the new recovery key's signer.
+    /// The Ed25519 public key of the new recovery key's signer.
     #[serde(with = "secrets_core::serde_b64::array")]
     pub recovery_verifier: [u8; 32],
+    /// The ML-DSA-65 public key of the composite verifier. Absent from an older client.
+    #[serde(default, skip_serializing_if = "Option::is_none", with = "auth_chad_core::encoding::serde_b64::option")]
+    pub recovery_verifier_mldsa: Option<Vec<u8>>,
     pub projects: Vec<ProjectRekeyDto>,
 }
 
@@ -520,6 +530,10 @@ pub mod auth {
         /// After a recovery: until then, an older passkey can undo it.
         pub hold_until: Option<UnixTime>,
         pub has_key: bool,
+        /// The recovery key's verifier is the composite of ML-DSA-65 and Ed25519. Absent (false) from an older
+        /// server.
+        #[serde(default)]
+        pub key_composite: bool,
     }
 
     #[derive(Clone, PartialEq, Eq, Debug, Serialize, Deserialize)]

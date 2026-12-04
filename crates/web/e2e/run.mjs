@@ -353,6 +353,14 @@ try {
   assert.equal(await page.js("window.__gets"), gets + 1, "one prompt in a new browser");
   console.log("signup ok");
 
+  assert.equal(await page.js(`!!document.querySelector("#recovery-upgrade")`), false, "a signup sends the composite verifier");
+  const old = spawnSync("sqlite3", [join(dir, "s.db"), "UPDATE auth_recovery_keys SET mldsa = NULL, mldsa_added = NULL;"], { encoding: "utf8" });
+  assert.equal(old.status, 0, old.stderr);
+  await page.go(WEB + "/#/account"); await page.js("location.reload()"); await sleep(300); await page.enter(); await page.has("#recovery-upgrade");
+  await page.type("#recovery-upgrade-key", key.replaceAll("-", " ").toLowerCase()); await page.click("#recovery-upgrade-go");
+  await page.has("#recovery-upgraded"); await until("composite", () => page.js(`!document.querySelector("#recovery-upgrade")`));
+  console.log("recovery key upgrade ok");
+
 
   const login = cliLive(["login", "--name", "laptop", "--yes"]);
   const code = (await until("user code", () => login.err.match(/code ([A-Z]{4}-[A-Z]{4})/)))[1];
@@ -373,6 +381,8 @@ try {
   await page.go(`${WEB}/device?user_code=${code0}`); await page.enter(); await page.click("#show"); await page.click("#approve"); await page.has("#approved");
   await until("prompt", () => wrong.err.includes("from the browser: ")); wrong.stdin.end();
   await until("refused", () => wrong.code !== null); assert.equal(wrong.code, 6, "--yes does not skip the identity check");
+  const who = cli(["whoami"]); assert.equal(who.code, 0, who.err);
+  assert.ok(!who.err.includes("X25519 envelope"), "a new device has an X-Wing envelope: " + who.err);
   console.log("device login ok");
 
   const made = cli(["project", "create", "shop", "--env", "production"]); assert.equal(made.code, 0, made.err);
@@ -458,7 +468,7 @@ try {
   const sameSecond = (list) => { const s = list.findIndex((t) => t.startsWith("Invite ")); let e = s; while (e < list.length && list[e].startsWith("Invite ")) e++; return s < 0 ? list : [...list.slice(0, s), ...list.slice(s, e).sort(), ...list.slice(e)]; };
   const login2 = "Login with a passkey", pair = ["Device approved", "Device logged in"];
   const lastTwo = (list) => [...list.slice(0, -2), ...list.slice(-2).sort()];
-  const out = "Log out"; assert.deepEqual(lastTwo(sameSecond(activity)), lastTwo(sameSecond(["You created the account", out, login2, out, login2, ...pair, ...pair, ...pair, ...pair, ...pair, "Device denied", "Invite created", "Invite created", "Invite cancelled", ...pair, "New recovery key", "Passkey added", "Passkey removed", "Project deleted", "Device revoked"])), "the last two can share a second");
+  const out = "Log out"; assert.deepEqual(lastTwo(sameSecond(activity)), lastTwo(sameSecond(["You created the account", out, login2, out, login2, "Recovery key given post-quantum protection", ...pair, ...pair, ...pair, ...pair, ...pair, "Device denied", "Invite created", "Invite created", "Invite cancelled", ...pair, "New recovery key", "Passkey added", "Passkey removed", "Project deleted", "Device revoked"])), "the last two can share a second");
   console.log("activity ok");
 
   const before = machine(["get", "API_KEY"]).stdout;

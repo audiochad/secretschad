@@ -1,4 +1,4 @@
-use auth_chad_client::{DeviceCode, DeviceKey, WaitingDevice};
+use auth_chad_client::{DeviceCode, DeviceKey, DeviceSuite, WaitingDevice};
 use auth_chad_core::encoding::{b64, unb64_array};
 use secrets_api::auth::Device as AuthDevice;
 use secrets_api::{
@@ -7,6 +7,7 @@ use secrets_api::{
     RotationsResponse, ScopeDto, UserDto, UserKeysResponse, WriteRecordsRequest, XWingKeyDto,
 };
 use secrets_core::encoding::{b64_decode, b64_encode};
+use secrets_core::fingerprint::Fingerprint;
 use secrets_core::id::{Device, Env, Id, Project as ProjectKind};
 use secrets_core::keys::{EncryptionPublic, EncryptionSecret, KeyPair, PublicKeys, SigningKey, VerifyingKey};
 use secrets_core::log::Access;
@@ -38,11 +39,20 @@ pub struct PendingLogin {
     pub authorization: DeviceAuthorizationResponse,
     code: DeviceCode,
     keys: KeyPair,
+    /// For a move to `xwing`: authchad's fingerprint over the device key and the X-Wing key.
+    moved: Option<String>,
 }
 
 impl PendingLogin {
-    pub fn fingerprint(&self) -> secrets_core::fingerprint::Fingerprint {
-        self.keys.public().fingerprint()
+    /// The fingerprint that the approving person compares: the key set's own, or for a move to `xwing` authchad's
+    /// over the device key and its X-Wing key (the stored data of an older device has no X-Wing key).
+    pub fn fingerprint(&self) -> String {
+        self.moved.clone().unwrap_or_else(|| self.keys.public().fingerprint().to_string())
+    }
+
+    /// The request moves an existing device to an `xwing` envelope.
+    pub const fn moves(&self) -> bool {
+        self.moved.is_some()
     }
 }
 
@@ -55,6 +65,9 @@ pub struct Session {
     pub device: Id<Device>,
     pub device_name: String,
     pub identity: Identity,
+    /// The suite of the envelope that opened the identity key of a user device. `x25519`: move the device with
+    /// [`Api::begin_move`].
+    pub envelope: Option<DeviceSuite>,
 }
 
 /// A device request, as the person who may approve it sees it.
@@ -68,6 +81,11 @@ pub struct DeviceRequest {
     /// The address that the request came from.
     pub ip: Option<String>,
     pub created: u64,
+    /// The request approves an existing user device again, to move it to an `xwing` envelope. `fingerprint` is then
+    /// authchad's, over the device key and the X-Wing key.
+    pub again: bool,
+    /// The key that the approval seals the identity key to: the device's X-Wing key, or its X25519 key.
+    seal_to: Option<(DeviceSuite, Vec<u8>)>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -75,6 +93,10 @@ struct CredentialJson {
     device_id: Id<Device>,
     #[serde(with = "secrets_core::serde_b64::array")]
     enc_priv: [u8; 32],
+    /// The identity fingerprint that the person checked for a user device. Absent from a machine, and from a
+    /// credential written before the pin.
+    #[serde(default, skip_serializing_if = "Option::is_none", with = "secrets_core::serde_b64::option_array")]
+    identity_fpr: Option<[u8; 20]>,
     issuer: String,
     #[serde(with = "secrets_core::serde_b64::array")]
     sig_priv: [u8; 32],
@@ -91,6 +113,10 @@ pub struct DeviceCredential {
     pub issuer: String,
     pub device: Id<Device>,
     pub keys: KeyPair,
+    /// A user device: the identity fingerprint that the person checked at login. Every session refuses an envelope
+    /// with another identity key, because anyone can seal to the device's key. `None`: a machine, or a credential from
+    /// before the pin (pin it at its next session, [`DeviceCredential::pin`]).
+    pub identity: Option<Fingerprint>,
 }
 
 impl DeviceCredential {
@@ -98,6 +124,7 @@ impl DeviceCredential {
         let json = CredentialJson {
             device_id: self.device,
             enc_priv: *self.keys.enc.as_bytes(),
+            identity_fpr: self.identity.map(|f| *f.as_bytes()),
             issuer: self.issuer.clone(),
             sig_priv: *self.keys.sig.seed(),
         };
@@ -111,7 +138,14 @@ impl DeviceCredential {
         let bytes = Zeroizing::new(b64_decode(body).map_err(|_| invalid.clone())?);
         let json: CredentialJson = serde_json::from_slice(&bytes).map_err(|_| invalid)?;
         let keys = KeyPair::new(SigningKey::from_seed(&json.sig_priv), EncryptionSecret::from_bytes(json.enc_priv))?;
-        Ok(Self { issuer: json.issuer.clone(), device: json.device_id, keys })
+        let identity = json.identity_fpr.map(Fingerprint::from_bytes);
+        Ok(Self { issuer: json.issuer.clone(), device: json.device_id, keys, identity })
+    }
+
+    /// Keeps the identity fingerprint of a user device, once the person checked it, or for a credential from before
+    /// the pin, the one of its first session.
+    pub const fn pin(&mut self, identity: Fingerprint) {
+        self.identity = Some(identity);
     }
 
     pub fn copy_signing_key(&self) -> SigningKey {
@@ -192,7 +226,7 @@ impl<H: Http, C: Clock, D: Draws + Clone> Api<H, C, D> {
         };
         let data = serde_json::to_string(&data).map_err(|_| Error::Response)?;
         let code = if params.scope == "user" {
-            let enc = DeviceKey::from_bytes(*keys.enc.as_bytes());
+            let enc = DeviceKey::from_bytes(DeviceSuite::XWing, *keys.xwing.as_bytes());
             api.client.request_device_sealed(params.name, params.scope, &data, &enc).await
         } else {
             api.client.request_device(params.name, params.scope, &data).await
@@ -206,7 +240,40 @@ impl<H: Http, C: Clock, D: Draws + Clone> Api<H, C, D> {
             expires_in: code.expires_in,
             interval: code.interval,
         };
-        Ok((api, PendingLogin { authorization, code, keys }))
+        Ok((api, PendingLogin { authorization, code, keys, moved: None }))
+    }
+
+    /// Asks that the person approve this user device again, so that its identity key comes in an `xwing` envelope
+    /// (authchad's `request_device_again`). The device keeps its ID, its keys and its credential; the approval replaces
+    /// its `x25519` envelope. Poll with [`Api::poll_login`], then open the session again.
+    pub async fn begin_move(
+        &mut self,
+        credential: &DeviceCredential,
+        name: &str,
+        client_info: &str,
+    ) -> Result<PendingLogin, Error> {
+        self.set_device(credential.device);
+        let keys = KeyPair::from_secret_bytes(&credential.keys.secret_bytes())?;
+        let public = keys.public_ref();
+        let data = DeviceData {
+            enc_key: public.enc.0,
+            client_info: client_info.into(),
+            xwing: public.xwing.as_ref().map(XWingKeyDto::from),
+        };
+        let data = serde_json::to_string(&data).map_err(|_| Error::Response)?;
+        let enc = DeviceKey::from_bytes(DeviceSuite::XWing, *keys.xwing.as_bytes());
+        let enc_public = enc.public().map_err(|_| Error::Core(secrets_core::Error::Crypto))?;
+        let code = self.client.request_device_again(name, "user", &data, &enc).await.map_err(oauth)?;
+        let moved = auth_chad_device::fingerprint_of(&self.client.key().public(), Some(&enc_public));
+        let authorization = DeviceAuthorizationResponse {
+            device_code: code.device_code.clone(),
+            user_code: code.user_code.clone(),
+            verification_uri: code.verification_uri.clone(),
+            verification_uri_complete: code.verification_uri_complete.clone(),
+            expires_in: code.expires_in,
+            interval: code.interval,
+        };
+        Ok(PendingLogin { authorization, code, keys, moved: Some(moved) })
     }
 
     /// A rate limit while polling means slow down (RFC 8628 §3.5): authchad's client answers it as `SlowDown`.
@@ -219,8 +286,24 @@ impl<H: Http, C: Clock, D: Draws + Clone> Api<H, C, D> {
         }
     }
 
+    /// The first session of a new user device. The device asked for an `xwing` envelope, so another suite is refused:
+    /// the server would have sealed it, not the approving browser. The caller then has the person check the identity
+    /// fingerprint, and pins it ([`DeviceCredential::pin`]).
+    pub async fn first_user_session(&mut self, credential: &DeviceCredential) -> Result<Session, Error> {
+        let session = self.open_session(credential).await?;
+        if !matches!(session.identity, Identity::User { .. }) {
+            return Err(Error::Integrity("the server did not log in a user"));
+        }
+        if session.envelope != Some(DeviceSuite::XWing) {
+            return Err(Error::Integrity(
+                "the identity key came in an X25519 envelope, which this device did not ask for",
+            ));
+        }
+        Ok(session)
+    }
+
     pub fn credential(&self, pending: PendingLogin, device: Id<Device>) -> DeviceCredential {
-        DeviceCredential { issuer: self.issuer().to_owned(), device, keys: pending.keys }
+        DeviceCredential { issuer: self.issuer().to_owned(), device, keys: pending.keys, identity: None }
     }
 
     pub async fn open_session(&mut self, credential: &DeviceCredential) -> Result<Session, Error> {
@@ -229,25 +312,38 @@ impl<H: Http, C: Clock, D: Draws + Clone> Api<H, C, D> {
         if me.device_id != credential.device {
             return Err(Error::Integrity("the server answered for another device"));
         }
-        let identity = match me.user_id {
-            Some(user) => {
-                let enc = DeviceKey::from_bytes(*credential.keys.enc.as_bytes());
-                let secret = self.client.device_secret(&enc).await.map_err(|e| match e {
-                    auth_chad_client::Error::Key => Error::Integrity("the identity key does not open"),
-                    e => e.into(),
-                })?;
-                let secret = secret.ok_or(Error::Invalid(NOT_SEALED))?;
-                Identity::User { id: user, keys: KeyPair::from_secret_bytes(&secret)? }
+        let (identity, envelope) = if let Some(user) = me.user_id {
+            let (secret, suite) = self.open_envelope(&credential.keys).await?;
+            let keys = KeyPair::from_secret_bytes(&secret)?;
+            if credential.identity.is_some_and(|pinned| pinned != keys.public().fingerprint()) {
+                return Err(Error::Integrity("the server sent another identity key than the one checked at login"));
             }
-            None => Identity::Machine {
-                id: credential.device,
-                keys: KeyPair::from_secret_bytes(&credential.keys.secret_bytes())?,
-            },
+            (Identity::User { id: user, keys }, Some(suite))
+        } else {
+            let keys = KeyPair::from_secret_bytes(&credential.keys.secret_bytes())?;
+            (Identity::Machine { id: credential.device, keys }, None)
         };
         if !me.xwing {
             self.publish_xwing(&identity).await?;
         }
-        Ok(Session { device: me.device_id, device_name: me.device_name, identity })
+        Ok(Session { device: me.device_id, device_name: me.device_name, identity, envelope })
+    }
+
+    /// The identity secret from the device's envelope. The device has a key of each suite, both from its key pair: the
+    /// X-Wing key of a device from this version or moved, the X25519 key of an older one. An envelope opens with the
+    /// key of its own suite only.
+    async fn open_envelope(&mut self, keys: &KeyPair) -> Result<(auth_chad_client::Secret, DeviceSuite), Error> {
+        let mut last = Error::Invalid(NOT_SEALED);
+        for (suite, secret) in [(DeviceSuite::XWing, keys.xwing.as_bytes()), (DeviceSuite::X25519, keys.enc.as_bytes())]
+        {
+            match self.client.device_secret(&DeviceKey::from_bytes(suite, *secret)).await {
+                Ok(Some(opened)) => return Ok((opened, suite)),
+                Ok(None) => return Err(Error::Invalid(NOT_SEALED)),
+                Err(auth_chad_client::Error::Key) => last = Error::Integrity("the identity key does not open"),
+                Err(e) => return Err(e.into()),
+            }
+        }
+        Err(last)
     }
 
     /// The user devices of this account, with their fingerprints.
@@ -346,21 +442,45 @@ impl<H: Http, C: Clock, D: Draws + Clone> Api<H, C, D> {
         if scope != ScopeDto::User && keys.xwing.is_none() {
             return Err(Error::Integrity("the machine sent no X-Wing key; update its secrets-chad"));
         }
-        if scope == ScopeDto::User {
-            match row.enc_key {
-                None => return Err(Error::Integrity("the device sent no encryption key")),
-                Some(k) if k != keys.enc.0 => return Err(Error::Integrity("the device sent two encryption keys")),
-                Some(_) => {}
+        let mut fingerprint = keys.fingerprint().display().as_str().to_owned();
+        let seal_to = if scope == ScopeDto::User {
+            let suite = DeviceSuite::or_old(row.enc_suite);
+            let sent = row.enc_key.ok_or(Error::Integrity("the device sent no encryption key"))?;
+            let own = match suite {
+                DeviceSuite::X25519 => Some(&keys.enc.0[..]),
+                DeviceSuite::XWing => keys.xwing.as_ref().map(|x| &x.key()[..]),
+            };
+            if suite == DeviceSuite::X25519 && keys.xwing.is_some() {
+                return Err(Error::Integrity("the device has an X-Wing key, but the request asks for X25519"));
             }
-        }
+            match (row.again, own) {
+                (false, Some(own)) if own == sent.as_slice() => {}
+                (false, _) => return Err(Error::Integrity("the device sent two encryption keys")),
+                (true, _) if suite != DeviceSuite::XWing || sent.len() != suite.key_len() => {
+                    return Err(Error::Integrity("a device asks again only to move to an X-Wing key"));
+                }
+                (true, Some(own)) if own != sent.as_slice() => {
+                    return Err(Error::Integrity("the device sent two encryption keys"));
+                }
+                (true, _) => {
+                    let key = auth_chad_keys::from_canonical(&row.public_key).map_err(|_| Error::Response)?;
+                    fingerprint = auth_chad_device::fingerprint_of(&key, Some(&sent));
+                }
+            }
+            Some((suite, sent))
+        } else {
+            None
+        };
         let view = DeviceRequest {
             device_id: Id::from_bytes(row.device.0),
             device_name: row.name,
             scope,
-            fingerprint: keys.fingerprint().display().as_str().into(),
+            fingerprint,
             client_info: data.client_info,
             ip: row.ip,
             created: row.created.0,
+            again: row.again,
+            seal_to,
         };
         Ok((view, keys))
     }
@@ -375,16 +495,18 @@ impl<H: Http, C: Clock, D: Draws + Clone> Api<H, C, D> {
         user_code: &str,
         identity: &Identity,
         view: &DeviceRequest,
-        keys: &PublicKeys,
     ) -> Result<(), Error> {
         let Identity::User { id, keys: mine } = identity else {
             return Err(Error::Forbidden("a machine device cannot approve devices"));
         };
+        let (suite, key) = view.seal_to.clone().ok_or(Error::Integrity("the device sent no encryption key"))?;
         let waiting = WaitingDevice {
             device: auth_chad_core::DeviceId(*view.device_id.as_bytes()),
             name: view.device_name.clone(),
             public_key: String::new(),
-            enc_key: Some(keys.enc.0),
+            enc_key: Some(key),
+            enc_suite: Some(suite),
+            again: view.again,
             scope: String::new(),
             data: String::new(),
             ip: None,

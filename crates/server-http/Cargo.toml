@@ -11,6 +11,7 @@ publish.workspace = true
 auth-chad-core.workspace = true
 auth-chad-axum.workspace = true
 auth-chad-passkey.workspace = true
+auth-chad-recovery.workspace = true
 auth-chad-signup.workspace = true
 secrets-api.workspace = true
 secrets-core.workspace = true
@@ -25,7 +26,6 @@ rand_core.workspace = true
 auth-chad-dpop.workspace = true
 auth-chad-e2ee = { workspace = true, features = ["hpke"] }
 auth-chad-keys.workspace = true
-auth-chad-recovery.workspace = true
 auth-chad-testing.workspace = true
 secrets-core = { workspace = true, features = ["testing"] }
 secrets-store-tests.workspace = true

@@ -272,7 +272,21 @@ fn RecoveryCard() -> impl IntoView {
             },
         );
     };
+    let typed = RwSignal::new(String::new());
+    let upgraded = RwSignal::new(false);
+    let upgrade = move || {
+        let text = typed.get_untracked();
+        ctx.run(
+            async move |l: &mut Login| l.upgrade_recovery(ctx, &text).await,
+            move |()| {
+                typed.set(String::new());
+                upgraded.set(true);
+                load();
+            },
+        );
+    };
     let missing = move || status.get().is_some_and(|s| !s.has_key);
+    let old = move || status.get().is_some_and(|s| s.has_key && !s.key_composite);
     let hold = move || status.get().and_then(|s| s.hold_until).map(|t| local_time(t.0));
     view! {
         <section class="card wide" id="recovery-card">
@@ -284,6 +298,14 @@ fn RecoveryCard() -> impl IntoView {
             {move || hold().map(|until| view! {
                 <p class="warn" id="recovery-hold">"Your account was recovered. Until " {until} ", an older passkey can undo the recovery, and the recovery key cannot change."</p>
             })}
+            <Show when=old>
+                <div id="recovery-upgrade">
+                    <p class="warn">"Your recovery key needs post-quantum protection: a future quantum computer could forge a recovery with it as it is stored now. Type your recovery key once to add it. The key stays the same."</p>
+                    <Field label="Recovery key" id="recovery-upgrade-key" value=typed />
+                    <Act id="recovery-upgrade-go" label="Add post-quantum protection" on=upgrade />
+                </div>
+            </Show>
+            <Show when=move || upgraded.get()><p id="recovery-upgraded" class="key">"Your recovery key has post-quantum protection now."</p></Show>
             <p class="soft">"A new recovery key replaces the old one. The old one stops working."</p>
             <Act id="new-recovery" label="Make a new recovery key" on=begin />
             <SaveKey recovery saved />
@@ -522,6 +544,7 @@ fn describe(e: &Event) -> String {
         "session_end" => "Session ended",
         "step_up" => "Passkey used again",
         "recovery_key_set" => "New recovery key",
+        "recovery_key_upgrade" => "Recovery key given post-quantum protection",
         "passkey_add" => "Passkey added",
         "passkey_remove" => "Passkey removed",
         "identity_replace" => "Identity key replaced",

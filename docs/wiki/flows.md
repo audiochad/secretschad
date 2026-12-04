@@ -129,8 +129,40 @@ sequenceDiagram
 
 - The approval page shows the device name, fingerprint, requested scope, IP address and client. The person compares the
   fingerprint with the terminal.
+- The device sends its X-Wing key to authchad (`enc_suite=xwing`), and the browser seals the identity key to it: the
+  envelope stays closed to a future quantum computer. The fingerprint covers the X-Wing key through its binding.
 - The sealed identity key is not authenticated, so the CLI makes the person type the identity fingerprint from the
   browser before it stores anything. No flag skips this.
+- The fingerprint does not cover the suite. So the browser refuses `x25519` for a device whose data has an X-Wing key,
+  and the CLI refuses a first envelope that is not `xwing`.
+- The device credential keeps the identity fingerprint that the person typed (`identity_fpr`). Every later session
+  refuses an envelope with another identity key: the server could seal one of its own. A stored credential from
+  before gets the fingerprint of its next session.
+
+### Move a device to X-Wing
+
+A user device approved before authchad 0.5.0 keeps its identity key in an `x25519` envelope. It still works, and
+`secrets-chad whoami` says to move it. `secrets-chad device upgrade` asks to be approved again
+(`request_device_again`, with the device's own ID and DPoP key):
+
+```mermaid
+sequenceDiagram
+    participant D as CLI (old device)
+    participant S as Server
+    participant B as Person's browser
+    D->>S: device_authorization (device_id, X-Wing key, enc_suite=xwing, DPoP proof)
+    S-->>D: user code, device code
+    D->>B: link + user code + fingerprint over device key and X-Wing key
+    B->>S: approve again: identity key sealed to the X-Wing key
+    Note over S: one commit replaces the x25519 envelope
+    D->>S: token (device code, DPoP proof)
+    S-->>D: access token, xwing envelope
+    Note over D: checks that it holds the same identity key
+```
+
+- authchad keeps the stored name and data of the device, which can be from before X-Wing keys. So the page shows
+  authchad's fingerprint over the device key and the X-Wing key, and the CLI shows the same.
+- The device keeps its ID, its key and its credential file; nothing changes in the projects.
 
 ## Machine device
 
@@ -255,12 +287,17 @@ When all passkeys are lost and the recovery key is not:
 
 1. The browser asks by email address. The server returns a challenge and the recovery envelope; for an unknown
    address it returns a decoy of the same shape.
-2. The browser opens the envelope with the recovery key, signs the challenge with the recovery key's signer, and
-   registers a new passkey with its own envelope.
+2. The browser opens the envelope with the recovery key, signs the challenge with both signers of the recovery key
+   (ML-DSA-65 and Ed25519), and registers a new passkey with its own envelope. A verifier of Ed25519 only becomes the
+   composite in the same commit.
 3. The account is on hold for 72 hours: an older passkey can undo the recovery, and the identity key cannot be replaced.
 
 Recovery by email or by an owner is refused, because it cannot restore the identity key. With mail, the account's
 address gets a "recovery key used" notice.
+
+A signup and a new recovery key send the composite verifier. For an account from before (`key_composite` false), the
+web app says so at login, and the account page asks the person to type the recovery key once: a fresh passkey use,
+then `recovery/key/upgrade/start` and `/finish` with both signatures. The key stays the same.
 
 ## Email addresses
 
@@ -332,6 +369,11 @@ None of these lets the server read a secret.
   source, which the spec requires.
 - The invite token is in the query string (`?invite=`), so the web host can see it in a request log.
 - An instance admin cannot yet start a reset; it is in the spec.
+- A user device approved before authchad 0.5.0 keeps an `x25519` envelope until the person moves it
+  (`secrets-chad device upgrade`). The server sets no end date for `x25519` device requests and envelopes yet
+  (authchad's `Policy::x25519_requests_until`, `x25519_envelopes_until`).
+- A recovery key verifier of Ed25519 only stays until the person types the key once; no end date is set
+  (`Config::ed25519_verifier_until`).
 - Wraps of past epochs stay `x25519`, and so do wraps to a key set until its client starts a session with this version
   and publishes its X-Wing key. A re-wrap of past epochs and an end date for `x25519` are planned. A client accepts a key set without an
   X-Wing key at first contact ([decision 005](../decisions/005-xwing-wraps.md)).

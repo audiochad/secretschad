@@ -811,6 +811,50 @@ mod tests {
         });
     }
 
+    /// The test server ran authchad 0.3.0: schema version 7, user devices with `x25519` envelopes, recovery keys of
+    /// Ed25519 only.
+    #[test]
+    fn auth_schema_7_moves_to_9_and_keeps_device_envelopes_and_recovery_keys() {
+        use auth_chad_core::row::Field;
+        use auth_chad_core::rows::{DeviceSuite, RecoveryKey};
+        use auth_chad_core::{Reader, UnixTime, UserId, Write};
+        use secrets_server_app::{Batch, ProjectStore};
+        use secrets_store_tests::fixtures::{DEVICE, Person, device_keys, seed_device, seed_user};
+        block_on(async {
+            let url = std::env::var("SECRETS_TEST_PG").unwrap();
+            let config: super::Config = url.parse().unwrap();
+            let schema = format!("auth7_{}_{}", std::process::id(), NEXT.fetch_add(1, Ordering::Relaxed));
+            let jane = Person::new(4);
+            let user = UserId(*jane.id.as_bytes());
+            let key = RecoveryKey { user, verifier: [7; 32], created: UnixTime(1), mldsa: None, mldsa_added: None };
+            {
+                let store = super::PostgresStore::connect(&config, &schema, 1).await.unwrap();
+                seed_user(&store, &jane, "jane", false).await;
+                seed_device(&store, &jane, &DEVICE, &device_keys()).await;
+                store.commit(Batch::auth(vec![Write::insert(key.clone())])).await.unwrap();
+            }
+            let client = super::open(&config).await.unwrap();
+            let downgrade = format!(
+                "SET search_path TO {schema};
+                 ALTER TABLE auth_device_requests DROP COLUMN enc_suite; ALTER TABLE auth_envelopes DROP COLUMN suite;
+                 ALTER TABLE auth_recovery_keys DROP COLUMN mldsa, DROP COLUMN mldsa_added;
+                 UPDATE auth_meta SET version = 7;"
+            );
+            client.batch_execute(&downgrade).await.unwrap();
+            let store = super::PostgresStore::connect(&config, &schema, 1).await.unwrap();
+            let device = auth_chad_core::DeviceId(*DEVICE.as_bytes());
+            let envelope = auth_chad_e2ee::device_envelope(&store, user, device).await.unwrap().unwrap();
+            assert_eq!(envelope.suite, DeviceSuite::X25519, "the device still opens its envelope");
+            let stored = store.get::<RecoveryKey>(&[user.store()]).await.unwrap().unwrap().row;
+            assert_eq!(stored, key, "the recovery key works as before, Ed25519 only");
+            let row = client.query_one(&format!("SELECT version FROM {schema}.auth_meta"), &[]).await.unwrap();
+            assert_eq!(row.get::<_, i64>(0), 9);
+            let sql = format!("SELECT suite FROM {schema}.auth_envelopes WHERE method = 'device'");
+            assert_eq!(client.query_one(&sql, &[]).await.unwrap().get::<_, String>(0), "x25519");
+            assert!(super::PostgresStore::connect(&config, &schema, 1).await.is_ok(), "migrates once");
+        });
+    }
+
     #[test]
     fn a_counted_user_needs_a_profile_row() {
         use secrets_server_app::{Batch, Commit, Conflict, ProjectStore, StoreError};

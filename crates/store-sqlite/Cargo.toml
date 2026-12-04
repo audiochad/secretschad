@@ -18,6 +18,7 @@ serde_json = { workspace = true, features = ["std"] }
 tokio = { workspace = true, features = ["rt"] }
 
 [dev-dependencies]
+auth-chad-e2ee.workspace = true
 secrets-store-tests.workspace = true
 tokio = { workspace = true, features = ["rt"] }
 

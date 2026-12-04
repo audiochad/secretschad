@@ -125,10 +125,14 @@ server to read a secret does not belong here.
 
 - **Endpoints are trusted.** A compromised laptop, CI runner or app host reveals what it can decrypt.
 - **Quantum computers ("harvest now, decrypt later").** An `xwing` wrap ([§5.5](#55-environment-keys)) stays closed
-  to a future quantum computer. An `x25519` wrap, a key set without an X-Wing key, and authchad's device envelope (which
-  carries the identity secret, and with it the X-Wing seed) do not. A server can omit the X-Wing key of a key set only
-  for a client that never saw it ([§5.7](#57-verification-rules-for-clients)); that client then makes an `x25519`
-  wrap. Signatures are Ed25519. See [decision 005](decisions/005-xwing-wraps.md).
+  to a future quantum computer, and so does a device envelope of suite `xwing` ([§5.4](#54-identity-key-protection)).
+  An `x25519` wrap, a key set without an X-Wing key, and a device envelope of suite `x25519` (a user device approved
+  before authchad 0.5.0 and not moved, which carries the identity secret, and with it the X-Wing seed) do not. A server
+  can omit the X-Wing key of a key set only for a client that never saw it
+  ([§5.7](#57-verification-rules-for-clients)); that client then makes an `x25519` wrap. Signatures are Ed25519, except
+  the recovery verifier, which is the composite of ML-DSA-65 and Ed25519 once the person typed the recovery key with a
+  current client. The TLS of the CLI and of the server's mail offer the hybrid key exchange X25519MLKEM768. See
+  [decision 005](decisions/005-xwing-wraps.md) and authchad's decision 006.
 - **Public key substitution at first contact.** When an owner shares a project with a user for the first time, the
   server supplies that user's public keys. A malicious server could supply its own. Clients pin a user's keys after
   first use (TOFU) and show the fingerprint; owners who care compare fingerprints out of band. Device approval is not
@@ -295,6 +299,7 @@ All cryptography lives in `secrets-core`. No other crate may call a cryptographi
 | Purpose | Primitive | Rust crate (planned) |
 |---|---|---|
 | Signatures | Ed25519 (RFC 8032), strict verification (reject non-canonical and small-order keys) | `ed25519-dalek` |
+| Recovery verifier (authchad) | The composite of ML-DSA-65 (FIPS 204, pure, empty context) and Ed25519, both over the same message; authchad's code, not `secrets-core` | `ml-dsa` `=0.1.2` (through authchad) |
 | Public-key encryption ("wrapping") | HPKE (RFC 9180), mode `base`, `HKDF-SHA256`, `ChaCha20Poly1305`, with one of two KEMs, named by a **suite**: `xwing` = X-Wing (ML-KEM-768 + X25519, KEM ID `0x647a`, draft-connolly-cfrg-xwing-kem-10 and draft-ietf-hpke-pq; an all-zero X25519 shared secret is refused), `x25519` = `DHKEM(X25519, HKDF-SHA256)` | `hpke` `=0.15.2`, feature `mlkem` (`XWingRejectNonContrib`) |
 | Symmetric encryption | XChaCha20-Poly1305, 24-byte random nonce | `chacha20poly1305` |
 | Key derivation | HKDF-SHA256 (RFC 5869) | `hkdf`, `sha2` |
@@ -365,18 +370,25 @@ Unlock methods:
    - Registration requires an authenticator that supports PRF. If the authenticator does not return PRF output, the
      web app refuses the registration and explains why.
 2. **Recovery key.** `unlock_secret` is the 32-byte recovery key. One envelope. The recovery key also gives the key that
-   proves a recovery (authchad's `recovery_signer`): the server keeps its public key, the **recovery verifier**, and
-   replaces it with the envelope. The recovery key is shown to the user
+   proves a recovery (authchad's `recovery_signer` and `recovery_mldsa_signer`): the server keeps their public keys,
+   the **recovery verifier**, and replaces it with the envelope. The verifier is the composite of ML-DSA-65 (FIPS 204)
+   and Ed25519: a proof needs both signatures over the same message (authchad spec 06). A verifier from before has
+   Ed25519 only; it becomes the composite when the person types the recovery key in a recovery or in the upgrade
+   ([§7.3](#73-people-passkeys-webauthn)), and a composite verifier is never replaced by one of Ed25519 only. The recovery key is shown to the user
    once, at signup, as 56 upper-case Crockford base32 characters in 14 groups of 4, joined by `-`: 52 characters for
    the key, then 4 for a checksum (the first 2 bytes of SHA-256 of the key). Each part is encoded most significant bit
    first and padded with zero bits. A client that reads a recovery key ignores case, `-` and white space, reads `O` as
    `0` and `I`/`L` as `1`, and rejects a wrong length, non-zero padding bits or a wrong checksum. The user can replace it later from the web app (new envelope, old one deleted).
 3. **User device.** When a user device is approved, the approving client seals the identity secret (the 64 bytes of
-   the identity key pair, the same secret that the passkey and recovery envelopes hold) to the device's X25519 public
-   key with authchad's device envelope (authchad spec 12, "User devices"): HPKE base mode with DHKEM(X25519,
-   HKDF-SHA256), HKDF-SHA256 and ChaCha20-Poly1305, `info` binding the namespace `secrets/v1`, the user (its text form,
-   `usr_…`) and the device ID. authchad stores one envelope per user device in the approval's commit, and deletes it
-   when the device is revoked.
+   the identity key pair, the same secret that the passkey and recovery envelopes hold) to the device with authchad's
+   device envelope (authchad spec 12, "User devices"): HPKE base mode, HKDF-SHA256 and ChaCha20-Poly1305, `info`
+   binding the namespace `secrets/v1`, the user (its text form, `usr_…`) and the device ID. The envelope names its
+   **suite**: `xwing` seals to the X-Wing key of the device key set ([§5.3](#53-key-types)) with KEM X-Wing (`0x647a`,
+   non-contributory X25519 results refused); `x25519` seals to the device's X25519 key with DHKEM(X25519,
+   HKDF-SHA256). A new user device asks for `xwing`. A device approved before authchad 0.5.0 has an `x25519` envelope;
+   it keeps working, and moves to `xwing` when the person approves it again ([§7.4](#74-cli-and-machines-device-authorization-grant-rfc-8628)).
+   authchad stores one envelope per user device in the approval's commit, replaces it in the commit of an approval
+   again, and deletes it when the device is revoked.
 
 If a user loses all passkeys, the recovery key and all user devices, the identity key is lost. See
 [§9.6](#96-account-reset).
@@ -395,7 +407,7 @@ If a user loses all passkeys, the recovery key and all user devices, the identit
 - Every HPKE wrap in this spec uses single-shot base mode with empty AAD (the context is in `info`) and is encoded as
   `enc || ciphertext || tag (16 B)`, the RFC 9180 single-shot output. `enc` is 32 bytes in suite `x25519` and 1,120
   bytes in suite `xwing`. An EK wrap is 80 bytes (`x25519`) or 1,168 bytes (`xwing`); an identity key sealed to a
-  device (authchad's envelope, `x25519` only) is 112 bytes.
+  device (authchad's envelope) is 112 bytes (`x25519`) or 1,200 bytes (`xwing`).
 - **Key commitment.** HPKE base mode does not authenticate the sender, so a wrap alone proves nothing about who made
   the key: the server could seal a key of its own to a member. Every `rotate` entry therefore carries
   `key_commitment = HKDF-SHA256(ikm = EK, salt = none, info = AAD("secrets/v1/ek-commit", project_id, env_id,
@@ -679,7 +691,8 @@ The server implements RFC 9449 with these choices:
      extension. If the create response has no PRF output, it runs one `get` to evaluate PRF, started by a new user
      gesture: some browsers refuse a second passkey prompt without one.
   3. The web app generates the identity key and the recovery key, builds two envelopes (passkey PRF, recovery key), and
-     sends them with the recovery verifier and the attestation (`POST {auth}/signup/finish`, field `e2ee`). The public
+     sends them with the recovery verifier (`recovery_verifier`, Ed25519, and `recovery_verifier_mldsa`, ML-DSA-65) and
+     the attestation (`POST {auth}/signup/finish`, field `e2ee`). The public
      keys of the identity key are in the signup's `app` field: `{"identity": {"sig_pub", "enc_pub", "xwing"}}`
      ([§5.3](#53-key-types)). The server stores
      the profile (display name, email address, fingerprint, and the admin flag of a host's admin invite) in the same
@@ -735,13 +748,21 @@ The server implements RFC 9449 with these choices:
   first.
 - **Recovery** (authchad's recovery with the key, end-to-end): `POST {auth}/recovery/key/start` with the account's
   email address (any case; the old handle for an account that has no address yet) returns the options of a new passkey
-  and the recovery envelope (for an unknown address, a decoy of the same shape, the same each time). The web app opens the envelope with the recovery key, signs the challenge with the recovery key's
-  signer, and finishes (`/recovery/key/finish`) with the new passkey and its envelope. The account is then on hold
+  and the recovery envelope (for an unknown address, a decoy of the same shape, the same each time). The web app opens the envelope with the recovery key, signs the challenge with both
+  signers of the recovery key (`signature`, Ed25519; `signature_mldsa` and `verifier_mldsa`, ML-DSA-65), and finishes
+  (`/recovery/key/finish`) with the new passkey and its envelope. A verifier of Ed25519 only becomes the composite in
+  the same commit. The account is then on hold
   (72 hours): an older passkey can undo the recovery, and the recovery key cannot change. Recovery by email or by an
   owner is refused: it cannot restore the identity key.
-- **Recovery status:** `GET {auth}/recovery` returns `has_key` and `hold_until`. Accounts from before the recovery
+- **New recovery key:** `PUT {auth}/recovery/key` with `verifier` (Ed25519), `verifier_mldsa` (ML-DSA-65) and the new
+  recovery envelope, after a passkey use in the last 15 minutes.
+- **Recovery status:** `GET {auth}/recovery` returns `has_key`, `key_composite` and `hold_until`. Accounts from before the recovery
   verifier have a recovery envelope but no verifier (`has_key` is false): the web app and the CLI tell such a user to make
   a new recovery key. The web app shows a hold on every page.
+- **Recovery key upgrade:** when `key_composite` is false, the web app says so at login and asks the person on the
+  account page to type the recovery key once. It runs `POST {auth}/recovery/key/upgrade/start` (a challenge) and
+  `/finish` with both signatures and the ML-DSA-65 public key, after a passkey use in the last 15 minutes. The stored
+  Ed25519 key checks that it is the same recovery key; the key does not change.
 
 ### 7.4 CLI and machines: Device Authorization Grant (RFC 8628)
 
@@ -756,7 +777,9 @@ and machine devices.
 | `scope` | `user` for a user device. `env:<project_id>/<env_id>:read` / `:read-write` (space-separated, all in one project, at most 20) for a machine device. `machine` for a machine device whose approver chooses the project, the environments and the access |
 | `device_name` | A label chosen by the user, for example `alice-laptop` or `shop-prod-web` (1–64 chars) |
 | `data` | JSON: `{"enc_key": <X25519 public key, base64url>, "client_info": <CLI name, version, OS and architecture, at most 128 characters, for example "secrets-chad/0.1.0 linux-aarch64">, "xwing": {"key", "binding"}}` ([§5.3](#53-key-types); absent from devices made before X-Wing). It stays below authchad's limit of 2,048 bytes. An approval refuses a device whose binding is not valid for its Ed25519 key |
-| `enc_key` | A user device only: the same X25519 public key, for authchad's device envelope. An approval refuses a user device whose two keys differ |
+| `enc_key` | A user device only: its key for authchad's device envelope. With `enc_suite=xwing`, the X-Wing key of the data (`xwing.key`); with `x25519` or without `enc_suite` (a client from before), the X25519 key of the data. An approval refuses a new user device whose `enc_key` is not that key |
+| `enc_suite` | A user device only: `xwing` (a client of this version) or `x25519` |
+| `device_id` | Only to move an approved user device to `xwing` (authchad's `request_device_again`): its own ID. The DPoP proof is of its key, `scope` is `user` and `enc_suite` is `xwing`. authchad keeps the device's stored name and data |
 
 The request MUST carry a DPoP proof made with the device's Ed25519 signing key: that key is the device key. A request
 with another scope or data is refused with `invalid_scope`. An approval of a device whose key is not Ed25519 is refused.
@@ -789,14 +812,24 @@ remote (SSH) or there is no desktop. It does both only if that link is `<web_app
 
 1. The user logs in with a passkey (if not already logged in) and enters or confirms the user code.
 2. The web app fetches the pending request (`GET {auth}/device/{user_code}`: `device`, `name`, `public_key`,
-   `enc_key`, `scope`, `data`, `ip`, `created`) and shows: device name, device fingerprint (from `public_key` and `enc_key`), requested scope
+   `enc_key`, `enc_suite`, `again`, `scope`, `data`, `ip`, `created`) and shows: device name, device fingerprint, requested scope
    (project and environment names, access level), the requester's IP address, `client_info`, and the time of the
-   request.
+   request. The device fingerprint is the one of the device key set ([§5.3](#53-key-types)), which covers the X-Wing
+   key through its binding. For a request **again** (`again` true, a move to `xwing`) the stored data can be from
+   before X-Wing keys, so the fingerprint is authchad's over the device key and the X-Wing key (`fingerprint_of`:
+   SHA-256 of the canonical JWK and the key, first 10 bytes, 5 groups of 4 hex digits); `secrets-chad device upgrade`
+   shows the same.
 3. The page shows a warning: *"Approve only if you started this on a device you control, just now."*
 4. The user clicks **Approve** or **Deny**.
-   - **User device (`scope=user`):** any logged-in user may approve, for their own account. The client checks that
-     `enc_key` is the `enc_key` of the data, seals the identity secret to it (see
-     [§5.4](#54-identity-key-protection)), and sends the envelope with the approval.
+   - **User device (`scope=user`):** any logged-in user may approve, for their own account. For a new device the
+     client checks that `enc_key` is the key of the data for `enc_suite` (the X-Wing key with a valid binding, or the
+     X25519 key). It refuses `x25519` when the data has a valid X-Wing binding: the fingerprint does not cover the
+     suite, so a server could otherwise ask for a weaker envelope. A client from before X-Wing keys has no binding and
+     still gets `x25519`. For a request again it checks that the suite is `xwing` and the key has 1,216 bytes, and,
+     when the stored data has an X-Wing key, that `enc_key` is that key. The server's hook applies the same rules. It seals the
+     identity secret to `enc_key` in that suite (see [§5.4](#54-identity-key-protection)), and sends the envelope with
+     the approval. authchad replaces the envelope of a device approved again in the same commit; the device keeps its
+     ID, its key and its credential file.
    - **Machine device (`scope=machine`):** the approver first chooses one project that they own, at least one of its
      environments, and the access. Anyone who is logged in and has the user code can see or deny the request, as for a
      user device. The rest is the same as below.
@@ -824,14 +857,22 @@ On success:
   "scope": "user",                 // the requested scope
   "device_id": "…",                // base64url
   "user": "…",                     // user devices: the user, base64url
-  "envelope": { "enc": "…", "ciphertext": "…", "tag": "…" }   // user devices: the identity secret, sealed to enc_key
+  "envelope": { "suite": "xwing", "enc": "…", "ciphertext": "…", "tag": "…" }   // user devices: sealed to enc_key
 }
 ```
 
-A user device opens `envelope` with its X25519 private key. Each later token answer (§7.5) has it again, so a device
+A user device opens `envelope` with the private key of its suite: the X-Wing seed or the X25519 key of its key set
+(an envelope without `suite` is `x25519`). The CLI says that a device with an `x25519` envelope should move
+(`secrets-chad whoami`, `secrets-chad device upgrade`). Each later token answer (§7.5) has it again, so a device
 that runs again opens it from its new token. The envelope that holds the identity key is not authenticated: the server
 could seal an identity of its own. A client MUST therefore make the user enter the identity fingerprint that the
-approving browser shows, and compare it, before it stores anything. No flag skips this. The device then fetches
+approving browser shows, and compare it, before it stores anything. No flag skips this. A device that asked for
+`xwing` refuses its first envelope in another suite. The device credential keeps the identity fingerprint that the
+user checked ([§7.6](#76-device-credential-storage)), and every later session refuses an envelope whose identity key
+has another fingerprint (an integrity error). A stored credential from before this rule has no fingerprint: the CLI
+adds the one of its next session (trust on first use) and writes the credential again. A credential from
+`SECRETS_DEVICE` or a file without a fingerprint is checked by no one; log in again to get one. Machine devices have
+no envelope: their key pair is their identity, so the rule does not apply. The device then fetches
 `GET /v1/me/keys`: `device_id`, `device_name`, `user_id` (user devices) and `xwing` (whether the server has the X-Wing
 key of the caller's key set, [§5.7](#57-verification-rules-for-clients)). A user device without an envelope, for
 example one approved before store version 102, is told to log in again.
@@ -884,7 +925,9 @@ assertion=<JWT>
 | CI | A single environment variable `SECRETS_DEVICE` holding an exported device credential (see [§11.7](#117-machine-and-device-commands)). |
 
 A **device credential** export is `sdc1_` followed by base64url of the JCS JSON
-`{issuer, device_id, sig_priv, enc_priv}`. It is a secret; the CLI warns before printing it.
+`{issuer, device_id, sig_priv, enc_priv, identity_fpr?}`. `identity_fpr` (base64url, 20 bytes) is the identity
+fingerprint that the user checked at login, for a user device only; a credential without it is from before the rule
+in [§7.4](#74-cli-and-machines-device-authorization-grant-rfc-8628). It is a secret; the CLI warns before printing it.
 
 ### 7.7 Email addresses
 
@@ -1268,7 +1311,7 @@ this application adds:
 | `POST {auth}/step-up/start`, `/step-up/finish` | A new passkey assertion in a session, for a named action |
 | `GET/DELETE {auth}/sessions`, `DELETE {auth}/sessions/{id}` | List the sessions (with the passkey that opened each), end all, end one |
 | `GET/POST {auth}/passkeys`, `POST {auth}/passkeys/start`, `DELETE {auth}/passkeys/{id}` | Passkeys and their envelopes |
-| `GET {auth}/recovery`, `PUT {auth}/recovery/key`, `POST {auth}/recovery/key/start`, `/finish`, `POST {auth}/recovery/undo` | Recovery status, a new recovery key, recovery with it, undo ([§7.3](#73-people-passkeys-webauthn)) |
+| `GET {auth}/recovery`, `PUT {auth}/recovery/key`, `POST {auth}/recovery/key/start`, `/finish`, `POST {auth}/recovery/key/upgrade/start`, `/finish`, `POST {auth}/recovery/undo` | Recovery status, a new recovery key, recovery with it, the composite verifier for an old key, undo ([§7.3](#73-people-passkeys-webauthn)) |
 | `GET {auth}/invites`, `GET/DELETE {auth}/invites/{id}` | Server invites, for users with the admin flag: each with its address (`identifier`). `GET` with a token checks it. `POST {auth}/invites` is refused (`403`): invites come from `POST /v1/invites` |
 | `GET {auth}/events?before=` | Own account activity ([§10.3](#103-audit-log)) |
 | `POST {auth}/me/identifier/start`, `POST {auth}/me/identifier` | A new email address, proved by a mailed code ([§7.7](#77-email-addresses)); a person's session with a recent passkey use only. Only with `[mail]` |
@@ -1540,6 +1583,7 @@ SECRETS_DEVICE="$DEPLOY_DEVICE" secrets-chad export --host secrets.example.com \
 | `secrets-chad machine create NAME [--env P/E[,E2]] [--access read\|read-write] [--no-browser] [--github[=OWNER/REPO] [--github-env NAME] \| --out FILE]` | Machine device grant. With names, the CLI looks them up, and needs a login. With IDs (also from `.secrets.toml`), it needs none. With neither, the approver chooses. Prints the user code and fingerprint, waits for an owner to approve, then prints what the machine can use. Stores the credential in `--out`, gives it to GitHub, or prints it (in the keyring: **planned**). |
 | `secrets-chad device export` (**planned**) | Print the current machine device credential as `sdc1_…` for a CI secret. Asks for confirmation; refuses when stdout is a TTY unless `--yes`. |
 | `secrets-chad device ls` / `revoke ID` | Own user devices; revoke one, with the rotation it requires. |
+| `secrets-chad device upgrade [--no-browser]` | Moves this user device from an `x25519` to an `xwing` envelope: a device grant again (`device_id`, [§7.4](#74-cli-and-machines-device-authorization-grant-rfc-8628)) that a person approves in the browser. It shows authchad's fingerprint over the device key and the X-Wing key, and checks after the approval that the new envelope holds the same identity key. A device with an `xwing` envelope already, or a machine, changes nothing. |
 | `secrets-chad machine ls` / `revoke NAME\|ID` | Owner: machine devices of the project; revoke one in the environment of `--env`, or in the whole project, with rotation. |
 | `secrets-chad machine grant ID --env E [--access …]` (**planned**) | Owner: add a grant to an existing machine device. |
 

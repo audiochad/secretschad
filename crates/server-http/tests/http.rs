@@ -359,7 +359,8 @@ async fn device_login_over_http() {
     let to = auth_chad_e2ee::DeviceContext { namespace: "secrets/v1", user: label.as_str(), device: device_id };
     let mut draws = auth_chad_testing::SeqDraws::default();
     let secret = w.owner.keys.secret_bytes();
-    let envelope = auth_chad_e2ee::seal_to_device(&mut draws, &public.enc.0, to, &secret).unwrap();
+    let suite = auth_chad_e2ee::DeviceSuite::X25519;
+    let envelope = auth_chad_e2ee::seal_to_device(&mut draws, suite, &public.enc.0, to, &secret).unwrap();
     let path = format!("/v1/auth/device/{user_code}/approve");
     let r = w
         .call(
@@ -387,7 +388,8 @@ async fn device_login_over_http() {
         (&r.body["envelope"], &r.body["user"]),
         (&json!(envelope), &json!(auth_chad_core::UserId(*w.owner.id.as_bytes())))
     );
-    let opened = auth_chad_e2ee::open_on_device(device.enc.as_bytes(), to, &envelope).unwrap();
+    let key = auth_chad_e2ee::DeviceKey::from_bytes(suite, *device.enc.as_bytes());
+    let opened = auth_chad_e2ee::open_on_device(&key, to, &envelope).unwrap();
     assert_eq!(*opened, *secret, "the device opens it");
     let as_device = Client { token: r.body["access_token"].as_str().unwrap().to_owned(), key: device.sig };
     let r = w.call(&as_device, Method::GET, "/v1/me/keys", None, None).await;

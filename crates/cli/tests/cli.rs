@@ -109,7 +109,15 @@ impl World {
         let keys = KeyPair::generate(&mut SeqRng(n.wrapping_mul(31))).unwrap();
         let id: Id<Device> = Id::from_bytes([n + 100; 16]);
         secrets_store_tests::block_on(seed_device(&self.store, &person, &id, &keys));
-        DeviceCredential { issuer: self.issuer.clone(), device: id, keys }.encode().unwrap().to_string()
+        DeviceCredential {
+            issuer: self.issuer.clone(),
+            device: id,
+            keys,
+            identity: Some(person.public().fingerprint()),
+        }
+        .encode()
+        .unwrap()
+        .to_string()
     }
 
     /// A user, and a device of theirs, whose identity key the server has without its X-Wing key.
@@ -689,6 +697,49 @@ fn github_is_checked_before_anyone_is_asked() {
 
 #[cfg(unix)]
 #[test]
+fn an_old_device_is_told_to_move_and_asks_to_be_approved_again_with_xwing() {
+    use std::io::{BufRead, BufReader};
+    let w = world("xwing-move");
+    let jane = w.device_for(1, "jane");
+    let out = w.run(&jane, &["whoami"], "");
+    assert!(out.status.success());
+    let told = String::from_utf8(out.stderr).unwrap();
+    assert!(told.contains("X25519 envelope") && told.contains("secrets-chad device upgrade"), "{told}");
+    assert_eq!(w.code(&jane, &["device", "upgrade", "--dry-run"], ""), 2);
+    let mut child = w.command(&jane, &["device", "upgrade", "--no-browser"], &[]).stdin(Stdio::null()).spawn().unwrap();
+    let lines = BufReader::new(child.stderr.take().unwrap()).lines().map_while(Result::ok);
+    let text: Vec<String> = lines.take_while(|l| !l.contains("Waiting")).collect();
+    child.kill().unwrap();
+    child.wait().unwrap();
+    let text = text.join("\n");
+    assert!(text.contains("enter the code ") && text.contains("Device fingerprint: "), "{text}");
+    let device = DeviceCredential::decode(&jane).unwrap().device;
+    let asked = secrets_store_tests::block_on(async {
+        use auth_chad_core::{Reader, Value};
+        let found = w.store.find_by::<DeviceRequest>("state", Value::Text("pending".into())).await.unwrap();
+        found.into_iter().map(|r| r.row).find(|r| r.device.0 == *device.as_bytes()).unwrap()
+    });
+    let suite = asked.enc_suite.map(auth_chad_core::rows::DeviceSuite::as_str);
+    assert_eq!((suite, asked.enc_key.map(|k| k.len())), (Some("xwing"), Some(1216)), "the same device, again");
+}
+
+#[cfg(unix)]
+#[test]
+fn a_device_refuses_an_identity_key_other_than_the_one_it_checked() {
+    let w = world("identity-pin");
+    let jane = w.device_for(1, "jane");
+    let mut forged = DeviceCredential::decode(&jane).unwrap();
+    forged.pin(Person::new(9).public().fingerprint());
+    let forged = forged.encode().unwrap().to_string();
+    let out = w.run(&forged, &["whoami"], "");
+    assert!(!out.status.success());
+    let told = String::from_utf8(out.stderr).unwrap();
+    assert!(told.contains("another identity key than the one checked at login"), "{told}");
+    assert!(w.run(&jane, &["whoami"], "").status.success());
+}
+
+#[cfg(unix)]
+#[test]
 fn a_user_without_a_recovery_key_is_told_to_make_one() {
     let w = world("recovery-hint");
     let jane = w.device_for(1, "jane");
@@ -738,7 +789,7 @@ const MACHINE: u8 = 201;
 /// The credential of the machine of `granted_machine`.
 fn machine_key(w: &World) -> String {
     let keys = KeyPair::generate(&mut SeqRng(MACHINE)).unwrap();
-    DeviceCredential { issuer: w.issuer.clone(), device: Id::from_bytes([MACHINE; 16]), keys }
+    DeviceCredential { issuer: w.issuer.clone(), device: Id::from_bytes([MACHINE; 16]), keys, identity: None }
         .encode()
         .unwrap()
         .to_string()

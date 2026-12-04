@@ -318,6 +318,18 @@ the CLI says "this device has no identity key from its approval: log in again". 
 `secrets-chad login`, approve it in the web app, and revoke the old entry on the account page. Machines are not
 affected: they never held the identity key, and their keys and grants stay.
 
+### Update to authchad 0.5.0
+
+The first start migrates authchad's tables from version 7 to 9 in one transaction (see [Data](data.md)). Nothing else
+changes for existing accounts and devices, and nobody logs in again:
+
+- A user device keeps its `x25519` envelope and works as before. `secrets-chad whoami` says to move it; `secrets-chad
+  device upgrade` asks for one approval in the web app, and the device then has an `xwing` envelope. Update the server
+  before the CLI: an older server refuses an `xwing` device request.
+- A recovery key keeps working. Its verifier is Ed25519 only until the person types the key once on the account page
+  (the web app says so at login), or uses it in a recovery.
+- Machines are not affected.
+
 ## Releases
 
 - Server and CLI share a version and are tagged `vX.Y.Z`.

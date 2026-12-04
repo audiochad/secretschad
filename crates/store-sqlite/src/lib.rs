@@ -957,6 +957,58 @@ mod tests {
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
+    /// The test server ran authchad 0.3.0: schema version 7, user devices with `x25519` envelopes, recovery keys of
+    /// Ed25519 only.
+    #[test]
+    fn auth_schema_7_moves_to_9_and_keeps_device_envelopes_and_recovery_keys() {
+        use auth_chad_core::row::Field;
+        use auth_chad_core::rows::{DeviceSuite, RecoveryKey};
+        use auth_chad_core::{Reader, UserId, Write};
+        use secrets_server_app::{Batch, ProjectStore};
+        use secrets_store_tests::fixtures::{DEVICE, Person, device_keys, seed_device, seed_user};
+        let dir = std::env::temp_dir().join(format!("secrets-store-sqlite-auth7-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("test.db");
+        let jane = Person::new(4);
+        let user = UserId(*jane.id.as_bytes());
+        let key = RecoveryKey {
+            user,
+            verifier: [7; 32],
+            created: auth_chad_core::UnixTime(1),
+            mldsa: None,
+            mldsa_added: None,
+        };
+        {
+            let store = super::SqliteStore::open(&path, 1).unwrap();
+            block_on(seed_user(&store, &jane, "jane", false));
+            block_on(seed_device(&store, &jane, &DEVICE, &device_keys()));
+            block_on(store.commit(Batch::auth(vec![Write::insert(key.clone())]))).unwrap();
+        }
+        let conn = rusqlite::Connection::open(&path).unwrap();
+        conn.execute_batch(
+            "ALTER TABLE auth_device_requests DROP COLUMN enc_suite; ALTER TABLE auth_envelopes DROP COLUMN suite;
+             ALTER TABLE auth_recovery_keys DROP COLUMN mldsa; ALTER TABLE auth_recovery_keys DROP COLUMN mldsa_added;
+             UPDATE auth_meta SET version = 7;",
+        )
+        .unwrap();
+        drop(conn);
+        let store = super::SqliteStore::open(&path, 1).unwrap();
+        let device = auth_chad_core::DeviceId(*DEVICE.as_bytes());
+        let envelope = block_on(auth_chad_e2ee::device_envelope(&store, user, device)).unwrap().unwrap();
+        assert_eq!(envelope.suite, DeviceSuite::X25519, "the device still opens its envelope");
+        let stored = block_on(store.get::<RecoveryKey>(&[user.store()])).unwrap().unwrap().row;
+        assert_eq!(stored, key, "the recovery key works as before, Ed25519 only");
+        drop(store);
+        let conn = rusqlite::Connection::open(&path).unwrap();
+        let version: i64 = conn.query_row("SELECT version FROM auth_meta", [], |r| r.get(0)).unwrap();
+        let suite: String =
+            conn.query_row("SELECT suite FROM auth_envelopes WHERE method = 'device'", [], |r| r.get(0)).unwrap();
+        assert_eq!((version, suite.as_str()), (9, "x25519"));
+        drop(conn);
+        assert!(super::SqliteStore::open(&path, 1).is_ok(), "migrates once");
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
     #[test]
     fn auth_schema_4_gets_the_core_tables_only_and_keeps_its_rows() {
         use secrets_server_app::KeyStore;
@@ -971,7 +1023,9 @@ mod tests {
         let conn = rusqlite::Connection::open(&path).unwrap();
         conn.execute_batch(
             "DROP TABLE auth_limits; DROP TABLE auth_leases; DROP TABLE auth_features;
-             ALTER TABLE auth_device_requests DROP COLUMN enc_key; UPDATE auth_meta SET version = 4;",
+             ALTER TABLE auth_device_requests DROP COLUMN enc_key; ALTER TABLE auth_device_requests DROP COLUMN enc_suite;
+             ALTER TABLE auth_envelopes DROP COLUMN suite; ALTER TABLE auth_recovery_keys DROP COLUMN mldsa;
+             ALTER TABLE auth_recovery_keys DROP COLUMN mldsa_added; UPDATE auth_meta SET version = 4;",
         )
         .unwrap();
         drop(conn);
@@ -986,7 +1040,7 @@ mod tests {
             .unwrap()
             .collect::<Result<_, _>>()
             .unwrap();
-        assert_eq!(version, 7);
+        assert_eq!(version, 9);
         assert!(tables.iter().any(|t| t == "auth_leases") && tables.iter().any(|t| t == "auth_limits"));
         assert!(!tables.iter().any(|t| t == "auth_tenants" || t == "auth_memberships" || t == "auth_places"));
         drop((store, conn));

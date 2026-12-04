@@ -1,6 +1,6 @@
 #![allow(clippy::unwrap_used, clippy::indexing_slicing)]
 
-use auth_chad_core::rows::{Device, DeviceKind, DeviceRequest, RequestState};
+use auth_chad_core::rows::{Device, DeviceKind, DeviceRequest, DeviceSuite, RequestState};
 use auth_chad_core::{Authenticated, DeviceId, Tenant, UnixTime, UserId, Write};
 use auth_chad_keys::SigningKey;
 use secrets_core::id::{Device as DeviceKindId, Env, Id};
@@ -51,7 +51,8 @@ fn request(scope: &str, keys: &KeyPair) -> DeviceRequest {
         expires: UnixTime(u64::MAX),
         state: RequestState::Pending,
         last_poll: None,
-        enc_key: (scope == "user").then_some(keys.public().enc.0),
+        enc_key: (scope == "user").then(|| keys.public().enc.0.to_vec()),
+        enc_suite: (scope == "user").then_some(DeviceSuite::X25519),
     }
 }
 
@@ -138,7 +139,7 @@ fn a_user_device_approval_commits_authchad_s_envelope_and_checks_the_encryption_
     let keys = device_keys();
     let r = request("user", &keys);
     let (bob, device) = (UserId(*w.bob.id.as_bytes()), DeviceId(*DEVICE.as_bytes()));
-    let envelope = DeviceEnvelope { enc: [1; 32], ciphertext: [2; 64], tag: [3; 16] };
+    let envelope = DeviceEnvelope { suite: DeviceSuite::X25519, enc: vec![1; 32], ciphertext: [2; 64], tag: [3; 16] };
     let ctx = auth_chad_testing::World::default();
     let writes = || {
         vec![Write::insert(approved(&r, &w.bob, DeviceKind::User)), attach_device(&ctx.ctx(), bob, device, &envelope)]
@@ -146,7 +147,7 @@ fn a_user_device_approval_commits_authchad_s_envelope_and_checks_the_encryption_
     let machine = request("machine", &keys);
     let wrong = block_on(app.commit_approve(&caller(w.bob.principal()), &machine, Approval::User, writes())).err();
     assert_eq!(wrong, Some(AppError::Forbidden), "a machine gets no identity");
-    let other = DeviceRequest { enc_key: Some([9; 32]), ..r.clone() };
+    let other = DeviceRequest { enc_key: Some(vec![9; 32]), ..r.clone() };
     let twice = block_on(app.commit_approve(&caller(w.bob.principal()), &other, Approval::User, writes())).err();
     assert_eq!(
         twice,
@@ -161,6 +162,49 @@ fn a_user_device_approval_commits_authchad_s_envelope_and_checks_the_encryption_
     let device = Caller { who: device_of(&w.bob, DeviceId(*DEVICE.as_bytes())), ip: None };
     let me = block_on(app.me_keys(&device)).unwrap();
     assert_eq!(me.device.fpr, keys.public().fingerprint());
+}
+
+#[test]
+fn an_xwing_device_seals_to_its_signed_xwing_key_and_a_moved_device_keeps_its_old_data() {
+    use auth_chad_e2ee::{DeviceEnvelope, attach_device};
+    use secrets_core::encoding::b64_encode;
+    let w = world();
+    let app = &w.m.app;
+    let keys = device_keys();
+    let x = keys.public().xwing.unwrap();
+    let old = request("user", &keys);
+    let data = format!(
+        r#"{{"enc_key":"{}","client_info":"test","xwing":{{"key":"{}","binding":"{}"}}}}"#,
+        b64_encode(&keys.public().enc.0),
+        b64_encode(x.key()),
+        b64_encode(&x.binding().0)
+    );
+    let xwing = Some(DeviceSuite::XWing);
+    let new = DeviceRequest { data, enc_key: Some(x.key().to_vec()), enc_suite: xwing, ..old.clone() };
+    let (bob, device) = (UserId(*w.bob.id.as_bytes()), DeviceId(*DEVICE.as_bytes()));
+    let envelope = DeviceEnvelope { suite: DeviceSuite::XWing, enc: vec![1; 1120], ciphertext: [2; 64], tag: [3; 16] };
+    let ctx = auth_chad_testing::World::default();
+    let writes = |r: &DeviceRequest| {
+        vec![Write::insert(approved(r, &w.bob, DeviceKind::User)), attach_device(&ctx.ctx(), bob, device, &envelope)]
+    };
+    let by = caller(w.bob.principal());
+    let invalid = Some(AppError::Invalid(secrets_core::Error::InvalidKey));
+    let unsigned = DeviceRequest { enc_key: Some(vec![9; 1216]), ..new.clone() };
+    let refused = block_on(app.commit_approve(&by, &unsigned, Approval::User, writes(&unsigned))).err();
+    assert_eq!(refused, invalid, "a new device seals to the X-Wing key that its key signed");
+    let bare = DeviceRequest { enc_key: Some(x.key().to_vec()), enc_suite: xwing, ..old.clone() };
+    let refused = block_on(app.commit_approve(&by, &bare, Approval::User, writes(&bare))).err();
+    assert_eq!(refused, invalid, "a new device has its X-Wing key in its data");
+    let x25519 = Some(DeviceSuite::X25519);
+    let downgrade = DeviceRequest { enc_key: Some(keys.public().enc.0.to_vec()), enc_suite: x25519, ..new.clone() };
+    let refused = block_on(app.commit_approve(&by, &downgrade, Approval::User, writes(&downgrade))).err();
+    assert_eq!(refused, invalid, "a device with an X-Wing key gets no X25519 envelope");
+    block_on(app.commit_approve(&by, &new, Approval::User, writes(&new))).unwrap();
+    let again = DeviceRequest { enc_key: Some(vec![9; 1216]), ..new };
+    let refused = block_on(app.commit_approve(&by, &again, Approval::User, Vec::new())).err();
+    assert_eq!(refused, invalid, "a device with an X-Wing key asks again only with that key");
+    let moved = DeviceRequest { enc_key: Some(vec![9; 1216]), enc_suite: xwing, ..old };
+    block_on(app.commit_approve(&by, &moved, Approval::User, Vec::new())).unwrap();
 }
 
 /// A user device acts as its user.
