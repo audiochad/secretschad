@@ -325,3 +325,123 @@ mod tests {
         assert_eq!(Sealed::<32>::from_slice(&[0; 81]), Err(Error::InvalidLength));
     }
 }
+
+/// The official vectors of X-Wing and of HPKE with X-Wing, in `docs/test-vectors/official/xwing-hpke-pq.json`.
+#[cfg(test)]
+mod official_vectors {
+    use alloc::string::String;
+    use serde_json::Value;
+
+    use super::*;
+
+    const FILE: &str = include_str!("../../../docs/test-vectors/official/xwing-hpke-pq.json");
+    type Kem = XWingRejectNonContrib;
+
+    /// Gives the bytes of a vector as randomness, then fails the test if more is asked.
+    struct Fixed(Vec<u8>);
+
+    impl rand_core::TryRng for Fixed {
+        type Error = core::convert::Infallible;
+
+        fn try_next_u32(&mut self) -> Result<u32, Self::Error> {
+            unreachable!("only fill_bytes")
+        }
+
+        fn try_next_u64(&mut self) -> Result<u64, Self::Error> {
+            unreachable!("only fill_bytes")
+        }
+
+        fn try_fill_bytes(&mut self, dst: &mut [u8]) -> Result<(), Self::Error> {
+            assert!(dst.len() <= self.0.len(), "the vector has too little randomness");
+            let rest = self.0.split_off(dst.len());
+            dst.copy_from_slice(&self.0);
+            self.0 = rest;
+            Ok(())
+        }
+    }
+
+    impl rand_core::TryCryptoRng for Fixed {}
+
+    fn hex(v: &Value) -> Vec<u8> {
+        let s = v.as_str().unwrap();
+        (0..s.len()).step_by(2).map(|i| u8::from_str_radix(&s[i..i + 2], 16).unwrap()).collect()
+    }
+
+    fn file() -> Value {
+        serde_json::from_str(FILE).unwrap()
+    }
+
+    fn seed(v: &Value) -> XWingSecret {
+        XWingSecret::from_bytes(hex(v).try_into().unwrap())
+    }
+
+    #[test]
+    fn xwing_kem_vectors() {
+        let file = file();
+        assert_eq!(file["xwing_kem"]["draft"], "draft-connolly-cfrg-xwing-kem-11");
+        let vectors = file["xwing_kem"]["vectors"].as_array().unwrap();
+        assert_eq!(vectors.len(), 3);
+        for (i, v) in vectors.iter().enumerate() {
+            assert_eq!(v["seed"], v["sk"], "vector {i}: the private key is its seed");
+            let public = xwing_public(&seed(&v["seed"])).unwrap();
+            assert_eq!(public.to_vec(), hex(&v["pk"]), "vector {i}: public key");
+            assert!(xwing_public_valid(&public));
+            let pk = <Kem as hpke::Kem>::PublicKey::from_bytes(public.as_slice()).unwrap();
+            let (ss, ct) = <Kem as hpke::Kem>::encap_with_rng(&pk, None, &mut Fixed(hex(&v["eseed"]))).unwrap();
+            assert_eq!(ct.to_bytes().to_vec(), hex(&v["ct"]), "vector {i}: ciphertext");
+            assert_eq!(ss.0.to_vec(), hex(&v["ss"]), "vector {i}: shared secret of the sender");
+            let sk = <Kem as hpke::Kem>::PrivateKey::from_bytes(&hex(&v["sk"])).unwrap();
+            let opened = <Kem as hpke::Kem>::decap(&sk, None, &ct).unwrap();
+            assert_eq!(opened.0.to_vec(), hex(&v["ss"]), "vector {i}: shared secret of the recipient");
+        }
+    }
+
+    #[test]
+    fn hpke_pq_vector_of_the_xwing_suite() {
+        let file = file();
+        assert_eq!(file["hpke_pq"]["draft"], "draft-ietf-hpke-pq-05");
+        let v = &file["hpke_pq"]["vector"];
+        let ids = (v["mode"].as_u64(), v["kem_id"].as_u64(), v["kdf_id"].as_u64(), v["aead_id"].as_u64());
+        assert_eq!(ids, (Some(0), Some(0x647a), Some(1), Some(3)), "base mode, X-Wing, HKDF-SHA256, ChaCha20Poly1305");
+        let info = hex(&v["info"]);
+
+        let derived = <Kem as hpke::Kem>::derive_keypair(&hex(&v["ikmR"]));
+        assert_eq!(derived.0.to_bytes().to_vec(), hex(&v["skRm"]), "DeriveKeyPair");
+        assert_eq!(derived.1.to_bytes().to_vec(), hex(&v["pkRm"]), "DeriveKeyPair");
+        assert_eq!(xwing_public(&seed(&v["skRm"])).unwrap().to_vec(), hex(&v["pkRm"]), "the public key of a seed");
+
+        let pk = <Kem as hpke::Kem>::PublicKey::from_bytes(&hex(&v["pkRm"])).unwrap();
+        let mut rng = Fixed(hex(&v["ikmE"]));
+        let (enc, mut sender) =
+            hpke::setup_sender_with_rng::<Aead, Kdf, Kem>(&OpModeS::Base, &pk, &info, &mut rng).unwrap();
+        assert!(rng.0.is_empty(), "encapsulation uses all of ikmE");
+        assert_eq!(enc.to_bytes().to_vec(), hex(&v["enc"]), "enc");
+
+        let sk = <Kem as hpke::Kem>::PrivateKey::from_bytes(&hex(&v["skRm"])).unwrap();
+        assert_eq!(<Kem as hpke::Kem>::decap(&sk, None, &enc).unwrap().0.to_vec(), hex(&v["shared_secret"]));
+        let mut receiver = hpke::setup_receiver::<Aead, Kdf, Kem>(&OpModeR::Base, &sk, &enc, &info).unwrap();
+
+        let encryptions = v["encryptions"].as_array().unwrap();
+        assert_eq!(encryptions.len(), 10);
+        for (seq, e) in encryptions.iter().enumerate() {
+            let (pt, aad, ct) = (hex(&e["pt"]), hex(&e["aad"]), hex(&e["ct"]));
+            assert_eq!(sender.seal(&pt, &aad).unwrap(), ct, "encryption {seq}");
+            assert_eq!(receiver.open(&ct, &aad).unwrap(), pt, "decryption {seq}");
+        }
+        let exports = v["exports"].as_array().unwrap();
+        assert_eq!(exports.len(), 5);
+        for x in exports {
+            let len = usize::try_from(x["L"].as_u64().unwrap()).unwrap();
+            let (mut a, mut b) = (alloc::vec![0u8; len], alloc::vec![0u8; len]);
+            sender.export(&hex(&x["exporter_context"]), &mut a).unwrap();
+            receiver.export(&hex(&x["exporter_context"]), &mut b).unwrap();
+            let want = hex(&x["exported_value"]);
+            assert_eq!(
+                (a, b),
+                (want.clone(), want),
+                "export {}",
+                String::from(x["exporter_context"].as_str().unwrap())
+            );
+        }
+    }
+}
