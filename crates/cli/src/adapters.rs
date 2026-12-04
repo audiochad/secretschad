@@ -1,4 +1,5 @@
 use std::future::Future;
+use std::sync::Arc;
 use std::time::Duration;
 
 use auth_chad_client::Error;
@@ -41,13 +42,26 @@ pub struct Net(ureq::Agent);
 
 impl Net {
     pub fn new() -> Self {
+        let tls = ureq::tls::TlsConfig::builder()
+            .provider(ureq::tls::TlsProvider::Rustls)
+            .unversioned_rustls_crypto_provider(tls_provider())
+            .build();
         let config = ureq::Agent::config_builder()
+            .tls_config(tls)
             .timeout_global(Some(Duration::from_secs(30)))
             .http_status_as_error(false)
             .max_redirects(0)
             .build();
         Self(config.into())
     }
+}
+
+/// The TLS provider of the CLI. It offers the hybrid key exchange X25519MLKEM768 first, so that a
+/// recorded session stays secret against a future quantum computer. X25519 and the NIST curves are the fallback.
+fn tls_provider() -> Arc<rustls::crypto::CryptoProvider> {
+    use rustls::crypto::aws_lc_rs::{default_provider, kx_group};
+    let kx_groups = vec![kx_group::X25519MLKEM768, kx_group::X25519, kx_group::SECP256R1, kx_group::SECP384R1];
+    Arc::new(rustls::crypto::CryptoProvider { kx_groups, ..default_provider() })
 }
 
 impl Http for Net {
@@ -147,5 +161,25 @@ pub fn block_on<F: Future>(future: F) -> F::Output {
             return out;
         }
         std::thread::yield_now();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use rustls::NamedGroup;
+
+    use super::*;
+
+    #[test]
+    fn tls_offers_the_hybrid_post_quantum_group_first() {
+        let names: Vec<NamedGroup> = tls_provider().kx_groups.iter().map(|g| g.name()).collect();
+        assert_eq!(names[..2], [NamedGroup::X25519MLKEM768, NamedGroup::X25519]);
+    }
+
+    #[test]
+    fn the_agent_uses_the_tls_provider() {
+        let net = Net::new();
+        let provider = net.0.config().tls_config().unversioned_rustls_crypto_provider().as_ref().unwrap();
+        assert_eq!(provider.kx_groups[0].name(), NamedGroup::X25519MLKEM768);
     }
 }

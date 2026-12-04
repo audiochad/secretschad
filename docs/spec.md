@@ -1324,6 +1324,11 @@ The operator reads instance-level entries (logins, invites, disables) with `secr
 
 Binary name: `secrets-chad`. Rust, single static binary per platform.
 
+The CLI connects to the server over TLS with rustls and the `aws-lc-rs` provider. It checks the certificate against the
+Web PKI roots. Its key exchange groups, in order of preference, are X25519MLKEM768 (the hybrid key exchange: X25519 with
+ML-KEM-768), X25519, P-256 and P-384. With a server that supports X25519MLKEM768, a recorded session stays secret
+against a later quantum computer that breaks X25519. With other servers, the CLI uses X25519 or a NIST curve.
+
 ### 11.1 Host resolution
 
 The CLI resolves the server in this order (first match wins):
@@ -2294,7 +2299,8 @@ in-memory fakes without HTTP or a database.
 - `#![forbid(unsafe_code)]` in `core`, `cli` and `web`; `server` allows `unsafe` only through dependencies.
 - Planned dependencies: `axum`, `tokio`, `tower`, `tower-http`, `rusqlite` (bundled), `tokio-postgres`, `rustls`,
   `auth-chad` (accounts, passkeys, sessions, devices), `serde`,
-  `serde_json`, `tracing`, `clap`, `reqwest` (rustls only), `keyring`, `leptos`, `lettre` through authchad's mail crate (SMTP with rustls,
+  `serde_json`, `tracing`, `clap`, `ureq` (rustls with `aws-lc-rs`, for the hybrid key exchange of
+  [§11](#11-cli)), `keyring`, `leptos`, `lettre` through authchad's mail crate (SMTP with rustls,
   `webpki-roots` and `ring` only, for [§14.8](#148-mail)), crypto crates from
   [§5.1](#51-primitives). Any new dependency needs a reason in the PR.
 - `cargo-deny` checks licenses (permissive only: MIT, Apache-2.0, BSD, ISC, Zlib, Unicode, CC0, BSL-1.0, CDLA-Permissive-2.0), advisories and duplicate versions.

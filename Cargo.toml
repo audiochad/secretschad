@@ -68,7 +68,9 @@ bytes = { version = "1.12", default-features = false }
 toml = { version = "1", default-features = false, features = ["parse", "serde"] }
 getrandom = "0.4"
 clap = { version = "4.6", default-features = false, features = ["std", "derive", "help", "usage", "error-context"] }
-ureq = { version = "3.5", default-features = false, features = ["rustls"] }
+ureq = { version = "3.5", default-features = false, features = ["rustls-no-provider", "rustls-webpki-roots"] }
+# The CLI's TLS provider: aws-lc-rs has the hybrid post-quantum key exchange X25519MLKEM768.
+rustls = { version = "0.23.46", default-features = false, features = ["aws-lc-rs", "std", "tls12"] }
 rpassword = "7.5"
 qrcodegen = { version = "1.8", default-features = false }
 tokio-postgres = { version = "0.7", default-features = false, features = ["runtime"] }

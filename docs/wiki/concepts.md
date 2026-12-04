@@ -142,6 +142,7 @@ fn same_person(sig_pub: &[u8; 32], enc_pub: &[u8; 32], shown_elsewhere: &str) ->
 | **Identity key** | A user's long-term Ed25519 and X25519 key pair | `PublicKeys` |
 | **Envelope** | The identity private key, encrypted for one passkey, the recovery key or one user device | authchad's `Envelope` (passkey, recovery key); `Sealed<64>` (user device) |
 | **Device key** | A device's Ed25519 and X25519 key pair. It also signs DPoP proofs | `KeyPair` |
+| **Hybrid key exchange** | The TLS key exchange X25519MLKEM768: X25519 and ML-KEM-768 together. A recorded session stays secret while one of the two is unbroken. The CLI offers it first | `tls_provider` in `crates/cli/src/adapters.rs` |
 | **Device credential** | A device key and its server in one string, `sdc1_…`, for `SECRETS_DEVICE` | `DeviceCredential` |
 | **Environment key** | The 32-byte key of one environment and epoch | `EnvKey` |
 | **Epoch** | The version number of an environment key | `epoch` |
