@@ -697,7 +697,7 @@ async fn recovery_with_the_recovery_key() {
                 "client_data_json": b64(&created.client_data_json),
                 "attestation_object": b64(&created.attestation_object),
             },
-            "signature": b64(&signer.sign(&message)),
+            "signature": b64(&signer.sign(&message).expect("sign")),
             "envelope": envelope(3),
         })
     };

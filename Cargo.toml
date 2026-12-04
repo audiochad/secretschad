@@ -22,23 +22,23 @@ secrets-server-http = { path = "crates/server-http" }
 secrets-store-sqlite = { path = "crates/store-sqlite" }
 secrets-store-postgres = { path = "crates/store-postgres" }
 
-auth-chad-core = { git = "https://github.com/audiochad/auth-chad", tag = "v0.5.0" }
-auth-chad-dpop = { git = "https://github.com/audiochad/auth-chad", tag = "v0.5.0" }
-auth-chad-e2ee = { git = "https://github.com/audiochad/auth-chad", tag = "v0.5.0" }
-auth-chad-keys = { git = "https://github.com/audiochad/auth-chad", tag = "v0.5.0" }
-auth-chad-passkey = { git = "https://github.com/audiochad/auth-chad", tag = "v0.5.0" }
-auth-chad-recovery = { git = "https://github.com/audiochad/auth-chad", tag = "v0.5.0" }
-auth-chad-signup = { git = "https://github.com/audiochad/auth-chad", tag = "v0.5.0" }
-auth-chad-session = { git = "https://github.com/audiochad/auth-chad", tag = "v0.5.0" }
-auth-chad-device = { git = "https://github.com/audiochad/auth-chad", tag = "v0.5.0" }
-auth-chad-sqlite = { git = "https://github.com/audiochad/auth-chad", tag = "v0.5.0" }
-auth-chad-postgres = { git = "https://github.com/audiochad/auth-chad", tag = "v0.5.0" }
-auth-chad-testing = { git = "https://github.com/audiochad/auth-chad", tag = "v0.5.0" }
-auth-chad-axum = { git = "https://github.com/audiochad/auth-chad", tag = "v0.5.0", features = ["e2ee"] }
-auth-chad-client = { git = "https://github.com/audiochad/auth-chad", tag = "v0.5.0", features = ["e2ee"] }
-auth-chad-email = { git = "https://github.com/audiochad/auth-chad", tag = "v0.5.0" }
-auth-chad-account = { git = "https://github.com/audiochad/auth-chad", tag = "v0.5.0" }
-auth-chad-mail = { git = "https://github.com/audiochad/auth-chad", tag = "v0.5.0" }
+auth-chad-core = { git = "https://github.com/audiochad/auth-chad", tag = "v0.6.0" }
+auth-chad-dpop = { git = "https://github.com/audiochad/auth-chad", tag = "v0.6.0" }
+auth-chad-e2ee = { git = "https://github.com/audiochad/auth-chad", tag = "v0.6.0" }
+auth-chad-keys = { git = "https://github.com/audiochad/auth-chad", tag = "v0.6.0" }
+auth-chad-passkey = { git = "https://github.com/audiochad/auth-chad", tag = "v0.6.0" }
+auth-chad-recovery = { git = "https://github.com/audiochad/auth-chad", tag = "v0.6.0" }
+auth-chad-signup = { git = "https://github.com/audiochad/auth-chad", tag = "v0.6.0" }
+auth-chad-session = { git = "https://github.com/audiochad/auth-chad", tag = "v0.6.0" }
+auth-chad-device = { git = "https://github.com/audiochad/auth-chad", tag = "v0.6.0" }
+auth-chad-sqlite = { git = "https://github.com/audiochad/auth-chad", tag = "v0.6.0" }
+auth-chad-postgres = { git = "https://github.com/audiochad/auth-chad", tag = "v0.6.0" }
+auth-chad-testing = { git = "https://github.com/audiochad/auth-chad", tag = "v0.6.0" }
+auth-chad-axum = { git = "https://github.com/audiochad/auth-chad", tag = "v0.6.0", features = ["e2ee"] }
+auth-chad-client = { git = "https://github.com/audiochad/auth-chad", tag = "v0.6.0", features = ["e2ee"] }
+auth-chad-email = { git = "https://github.com/audiochad/auth-chad", tag = "v0.6.0" }
+auth-chad-account = { git = "https://github.com/audiochad/auth-chad", tag = "v0.6.0" }
+auth-chad-mail = { git = "https://github.com/audiochad/auth-chad", tag = "v0.6.0" }
 
 base64 = { version = "0.23", default-features = false, features = ["alloc"] }
 chacha20poly1305 = { version = "0.11", default-features = false, features = ["zeroize"] }
