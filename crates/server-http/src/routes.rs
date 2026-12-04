@@ -8,8 +8,8 @@ use axum::middleware::Next;
 use axum::response::{IntoResponse, Response};
 use secrets_api::{
     AppendLogRequest, AuditEventDto, AuditResponse, CreateProjectRequest, Discovery, HeadResponse, KeysResponse,
-    LogResponse, PROTOCOL_VERSION, ProjectsResponse, PublicKeysDto, RecordsResponse, WrapDto, WrapsResponse,
-    WriteRecordsRequest,
+    LogResponse, PROTOCOL_VERSION, ProjectsResponse, PublicKeysDto, RecordsResponse, RewrapRequest, RewrapsResponse,
+    WrapDto, WrapSlotDto, WrapsResponse, WriteRecordsRequest,
 };
 use secrets_core::encoding::b64_decode_array;
 use secrets_core::id::{Env, Id, IdKind, Project, Secret};
@@ -175,6 +175,34 @@ pub async fn wraps<P: Ports>(
     let env: Option<Id<Env>> = query(q.as_deref(), "env").map(|e| id(&s, e)).transpose()?;
     let list = s.wraps(&caller.principal(), &project, env.as_ref()).await.map_err(|e| s.fail(e))?;
     Ok(Json(WrapsResponse { wraps: Cow::Owned(list.iter().map(to_dto).collect()) }))
+}
+
+pub async fn rewrap_slots<P: Ports>(
+    State(s): St<P>,
+    Authed(caller): Authed,
+    Path(p): Path<String>,
+) -> Result<Json<RewrapsResponse<'static>>> {
+    let project: Id<Project> = id(&s, &p)?;
+    let slots = s.rewrap_slots(&caller.principal(), &project).await.map_err(|e| s.fail(e))?;
+    let slots = slots
+        .iter()
+        .map(|w| WrapSlotDto { env_id: w.env, epoch: w.epoch, recipient: w.recipient.as_writer() })
+        .collect();
+    Ok(Json(RewrapsResponse { slots: Cow::Owned(slots) }))
+}
+
+pub async fn rewrap<P: Ports>(
+    State(s): St<P>,
+    Authed(caller): Authed,
+    Path(p): Path<String>,
+    headers: HeaderMap,
+    Body(req): Body<RewrapRequest>,
+) -> Result<StatusCode> {
+    let project: Id<Project> = id(&s, &p)?;
+    let expected = if_match(&s, &headers)?;
+    let wraps: Vec<Wrap> = req.wraps.iter().map(to_wrap).collect();
+    s.rewrap(&caller, &project, expected, &wraps).await.map_err(|e| s.fail(e))?;
+    Ok(StatusCode::NO_CONTENT)
 }
 
 pub async fn secrets<P: Ports>(

@@ -121,7 +121,7 @@ fn same_person(sig_pub: &[u8; 32], enc_pub: &[u8; 32], shown_elsewhere: &str) ->
 | **Client bucket** | What abuse limits count per client: an IPv4 address or an IPv6 /64 | authchad's `shared::ip_bucket` |
 | **Account export** | The account's data as JSON: profile, devices, passkeys, projects and roles, events. No keys and no secret values | authchad's `GET {auth}/me/export`, the hook `export_data`, `AccountExport`, `secrets-chad account export` |
 | **Client IP header** | The header in which the proxy in front of the server puts the client address (`client_ip_header`). The server and authchad read it; a request without a session that lacks it is refused | `client_ip_header`, `Auth::with_client_ip_header` |
-| **Notice** | A mail to an account about a security event: device approved, recovery key used, account disabled, added to a project | `Notice`, `Mail` |
+| **Notice** | A mail to an account about a security event: device approved, device approved again, recovery key used, account disabled, added to a project | `Notice`, `Mail` |
 | **Outbox** | authchad's table of work after a commit; it holds the queued mails until they are sent | `Outbox`, `mail::queue` |
 | **Mail worker** | The process that sends the queued mails: the server (`[mail] worker = "in-process"`) or `secrets-server mail-worker` (`"separate"`). Each send holds a lease row, so one mail goes out once | `deliver`, `mail_worker`, `App::mail_status` |
 | **Disabled account** | An account that cannot log in. Disabling ends its sessions and tokens and revokes its user devices | `User::disabled` (authchad) |
@@ -145,9 +145,11 @@ fn same_person(sig_pub: &[u8; 32], enc_pub: &[u8; 32], shown_elsewhere: &str) ->
 | **Move to X-Wing** | A user device with an `x25519` envelope asks to be approved again with its X-Wing key (`secrets-chad device upgrade`). It keeps its ID, key and credential; the new envelope replaces the old one | `Api::begin_move`, authchad's `request_device_again` |
 | **Composite recovery verifier** | The public keys that check a recovery key: ML-DSA-65 and Ed25519, both signatures needed. An older verifier has Ed25519 only until the person types the key once | authchad's `recovery::Verifier`, `RecoveryStatus::key_composite` |
 | **Device key** | A device's Ed25519, X25519 and X-Wing keys. The Ed25519 key also signs DPoP proofs | `KeyPair` |
-| **Hybrid key exchange** | The TLS key exchange X25519MLKEM768: X25519 and ML-KEM-768 together. A recorded session stays secret while one of the two is unbroken. The CLI offers it first | `tls_provider` in `crates/cli/src/adapters.rs` |
+| **Hybrid key exchange** | The TLS key exchange X25519MLKEM768: X25519 and ML-KEM-768 together. A recorded session stays secret while one of the two is unbroken. The CLI and the server's PostgreSQL connection offer it first | `tls_provider` in `crates/cli/src/adapters.rs` and `crates/store-postgres/src/lib.rs` |
 | **X-Wing key** | A hybrid encryption key (ML-KEM-768 and X25519) that keeps wraps closed to a future quantum computer. Derived from the key pair secret; the Ed25519 key signs it (the binding) | `XWingKey`, `XWingSecret` |
 | **Suite** | The HPKE KEM of a key or a wrap: `xwing` for new keys, `x25519` for keys and wraps from before X-Wing | `Suite` |
+| **Re-wrap** | An owner seals the key of an earlier epoch again with `xwing` for a recipient with an X-Wing key; the server replaces the `x25519` wrap of that slot. No key, record or log entry changes | `plan::rewrap`, `App::rewrap`, `secrets-chad rewrap` |
+| **Wrap slot** | Where a wrap is: an environment, an epoch and a recipient | `WrapSlot`, `WrapSlotDto` |
 | **Device credential** | A device key, its server and, for a user device, the identity fingerprint checked at login, in one string, `sdc1_…`, for `SECRETS_DEVICE` | `DeviceCredential` |
 | **Environment key** | The 32-byte key of one environment and epoch | `EnvKey` |
 | **Epoch** | The version number of an environment key | `epoch` |

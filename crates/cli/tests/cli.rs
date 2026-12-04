@@ -232,6 +232,7 @@ fn everyday_use() {
     assert_eq!(w.code(&jane, &["get", "NEW"], ""), 5);
     w.ok(&jane, &["set", "NEW"], "again");
     w.ok(&jane, &["rotate"], "");
+    w.ok(&jane, &["rewrap"], "");
     assert_eq!(w.ok(&jane, &["get", "NEW"], ""), "again");
     assert!(w.ok(&jane, &["verify"], "").starts_with("OK: 4 log entries, 3 secrets"));
 }
@@ -907,6 +908,7 @@ fn a_dry_run_checks_everything_and_changes_nothing() {
         (&["unshare", "bob@example.com"], "", format!("unshare bob@example.com\n{rotate}")),
         (&["rotate"], "", rotate.into()),
         (&["rotate", "--all"], "", rotate.into()),
+        (&["rewrap"], "", "nothing to change\n".into()),
         (&["machine", "revoke", &machine], "", format!("revoke machine {machine} shop/production\n{rotate}")),
         (&["device", "revoke", &phone_id], "", format!("revoke device {phone_id}\n{rotate}")),
         (&["logout"], "", format!("revoke device {jane_id}\n")),

@@ -35,7 +35,7 @@ pub use mail::{Brand, Colors, Mail, MailSettings, MemoryMail, Message, Notice, N
 pub use ports::{
     AccessChange, AuditStore, AuthStore, Batch, Commit, Conflict, DeviceOwner, DeviceRecord, EnvAccess, Health,
     KeyStore, MailError, MailTransport, Ports, Principal, Profile, ProfileStore, ProjectStore, Random, Scope, Store,
-    StoreError, Wrap,
+    StoreError, Wrap, WrapSlot,
 };
 pub use signup::{
     MAX_DOMAINS, MAX_PER_HOUR, SIGNUP_INVITE_MINUTES, SignupMode, SignupSettings, domain_allowed, valid_domain,

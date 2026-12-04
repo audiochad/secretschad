@@ -451,6 +451,84 @@ fn a_key_from_before_xwing_publishes_its_xwing_key() {
 }
 
 #[test]
+fn an_owner_moves_x25519_wraps_of_earlier_epochs_to_xwing() {
+    use secrets_api::{RewrapRequest, WrapSlotDto};
+    use secrets_core::record::Writer;
+    use secrets_core::wrap::Suite;
+    use secrets_server_app::{Principal, ProjectStore};
+    run(async {
+        let w = world();
+        let (pa, pb, pc) = (Person::new(1), Person::new(2), Person::new(3));
+        let (mut a, mut c) = (w.user(&pa).await, w.user(&pc).await);
+        let mut b = w.user_before_xwing(&pb).await;
+        let (id, env) = a.new_project().await;
+        a.set(&id, &env, &[("DB", Some("one"))]).await.unwrap();
+        let email = secrets_store_tests::fixtures::email_of(&pb.id.to_string());
+        let (_, old) = a.api.user(&email, &mut a.pins).await.unwrap();
+        let ws = a.api.open(&id, &a.identity, &mut a.pins).await.unwrap();
+        a.api.share(&ws, &a.identity, &pb.id, &old, Role::Writer).await.unwrap();
+        a.rotate(&id, Trigger::Manual(&env)).await.unwrap();
+        a.share(&id, &pc, Role::Reader).await.unwrap();
+        let suites = |who: Principal| {
+            let store = w.app.store();
+            async move {
+                let wraps = store.wraps(&id, &who, None).await.unwrap();
+                wraps.iter().map(|w| (w.epoch, w.sealed.suite())).collect::<Vec<_>>()
+            }
+        };
+        let both_x25519 = vec![(1, Suite::X25519), (2, Suite::X25519)];
+        assert_eq!(suites(Principal::User(pb.id)).await, both_x25519);
+
+        let ws = a.api.open(&id, &a.identity, &mut a.pins).await.unwrap();
+        let plan = a.api.plan_rewrap(&ws, &a.identity).await.unwrap();
+        assert_eq!((plan.request.wraps.len(), plan.left), (0, 2), "B has no X-Wing key yet");
+
+        b.api.open(&id, &b.identity, &mut b.pins).await.unwrap();
+        let ws = a.api.open(&id, &a.identity, &mut a.pins).await.unwrap();
+        let plan = a.api.plan_rewrap(&ws, &a.identity).await.unwrap();
+        assert_eq!((plan.request.wraps.len(), plan.left), (2, 0));
+        assert!(plan.request.wraps.iter().all(|w| w.sealed.suite() == Suite::XWing));
+
+        let refused =
+            |r: Result<(), Error>, status: u16| matches!(r, Err(Error::Status { status: s, .. }) if s == status);
+        let wb = b.api.open(&id, &b.identity, &mut b.pins).await.unwrap();
+        let path = format!("/v1/projects/{id}/rewraps");
+        let listing = b.api.fetch::<Value>(Call::get(&path)).await.map(|_| ());
+        assert!(refused(listing, 403), "only owners list");
+        assert!(refused(b.api.rewrap(&wb.project, &plan.request).await, 403), "only owners replace");
+        let x25519 = RewrapRequest { wraps: vec![] };
+        assert!(refused(a.api.rewrap(&ws.project, &x25519).await, 400), "an empty request");
+        let mut twice = plan.request.clone();
+        twice.wraps.push(plan.request.wraps[0].clone());
+        assert!(refused(a.api.rewrap(&ws.project, &twice).await, 400), "a slot twice");
+
+        let early = WrapSlotDto { env_id: env, epoch: 1, recipient: Writer::User(pc.id) };
+        let slot = serde_json::to_value(early).unwrap();
+        w.tamper(move |p, v| {
+            if p.ends_with("/rewraps") {
+                v["slots"].as_array_mut().unwrap().push(slot.clone());
+            }
+        });
+        let planned = a.api.plan_rewrap(&ws, &a.identity).await.map(|_| ());
+        assert!(matches!(planned, Err(Error::Integrity(_))), "no key from before C joined");
+        w.honest();
+
+        a.api.rewrap(&ws.project, &plan.request).await.unwrap();
+        assert_eq!(suites(Principal::User(pb.id)).await, vec![(1, Suite::XWing), (2, Suite::XWing)]);
+        assert_eq!(suites(Principal::User(pc.id)).await, vec![(2, Suite::XWing)], "C gets no earlier epoch");
+        assert!(refused(a.api.rewrap(&ws.project, &plan.request).await, 400), "the slots are xwing now");
+        let again = a.api.plan_rewrap(&ws, &a.identity).await.unwrap();
+        assert_eq!((again.request.wraps.len(), again.left), (0, 0));
+        let (_, keys) = b.open(&id).await.unwrap();
+        assert!(keys.get(&env, 1).is_some() && keys.get(&env, 2).is_some(), "B opens both epochs");
+        assert_eq!(b.pairs(&id, &env).await.unwrap(), vec![pair("DB", "one")]);
+        let rows = a.api.audit(&id, None).await.unwrap();
+        assert!(rows.events.iter().any(|e| e.action == "rewrap" && e.number == Some(2) && e.env_id == Some(env)));
+        c.open(&id).await.unwrap();
+    });
+}
+
+#[test]
 fn types_survive_a_rotation_and_invalid_values_are_refused() {
     run(async {
         let w = world();

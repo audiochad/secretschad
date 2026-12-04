@@ -5,9 +5,10 @@ use secrets_core::id::{Env, Id, Project, User};
 use secrets_core::keys::{PublicKeys, Purpose, Signature};
 use secrets_core::log::{Access, EntryBody, EnvStatus, ProjectState, SignedEntry};
 use secrets_core::record::{MAX_NAME_LEN, MAX_VALUE_LEN, Record, Writer, check_successor};
+use secrets_core::wrap::Suite;
 
 use crate::error::AppError;
-use crate::ports::{AccessChange, Principal, Wrap};
+use crate::ports::{AccessChange, Principal, Wrap, WrapSlot};
 
 const TAG_LEN: usize = 16;
 
@@ -210,4 +211,46 @@ pub fn split_rewraps(who: &Principal, slots: &[(Id<Env>, u32)], wraps: &[Wrap]) 
     given.sort_unstable();
     wanted.sort_unstable();
     if given == wanted { Ok(new) } else { Err(AppError::Wraps) }
+}
+
+/// The `x25519` slots that an owner may seal again with `xwing`: those of a current recipient in a live environment.
+pub fn rewrappable(state: &ProjectState, stored: &[WrapSlot]) -> Vec<WrapSlot> {
+    let live = |s: &WrapSlot| {
+        state.env(&s.env).is_some_and(|e| e.status != EnvStatus::Deleted && (1..=e.epoch).contains(&s.epoch))
+    };
+    let mut out: Vec<WrapSlot> =
+        stored.iter().copied().filter(|s| live(s) && recipients(state, &s.env).any(|r| r == s.recipient)).collect();
+    out.sort_unstable();
+    out.dedup();
+    out
+}
+
+/// Checks `xwing` wraps that replace `x25519` wraps. Each must fill a slot of `rewrappable`, once, for a recipient
+/// whose key set on the server has an X-Wing key (`has_xwing`), and the caller must hold the key of that epoch
+/// (`held`: the caller's own slots). The server cannot check what a wrap holds: the recipient checks the key against
+/// the commitment of the signed log.
+pub fn check_rewraps(
+    rewrappable: &[WrapSlot],
+    held: &[WrapSlot],
+    has_xwing: impl Fn(&Principal) -> bool,
+    wraps: &[Wrap],
+) -> Result<(), AppError> {
+    if wraps.is_empty() {
+        return Err(AppError::Wraps);
+    }
+    let mut slots: Vec<WrapSlot> = wraps.iter().map(Wrap::slot).collect();
+    slots.sort_unstable();
+    if slots.windows(2).any(|w| w.first() == w.last()) {
+        return Err(AppError::Wraps);
+    }
+    for w in wraps {
+        let slot = w.slot();
+        if w.sealed.suite() != Suite::XWing || rewrappable.binary_search(&slot).is_err() || !has_xwing(&w.recipient) {
+            return Err(AppError::Wraps);
+        }
+        if !held.iter().any(|h| h.env == w.env && h.epoch == w.epoch) {
+            return Err(AppError::Forbidden);
+        }
+    }
+    Ok(())
 }

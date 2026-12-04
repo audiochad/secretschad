@@ -13,9 +13,10 @@ use secrets_core::keys::PublicKeys;
 use secrets_core::log::SignedEntry;
 use secrets_core::ports::UnixTime;
 use secrets_core::record::{HASH_LEN, Record};
+use secrets_core::wrap::Suite;
 use secrets_server_app::{
     AuditEvent, AuditStore, Batch, Commit, Conflict, Health, KeyStore, Principal, Profile, ProfileStore, ProjectStore,
-    StoreError, Wrap,
+    StoreError, Wrap, WrapSlot,
 };
 
 type SecretKey = (Id<Project>, Id<Env>, Id<Secret>);
@@ -91,6 +92,14 @@ fn apply(inner: &mut Inner, c: &Commit<'_>) -> Result<(), StoreError> {
     }
     if let Some(who) = c.rewrapped {
         inner.wraps.retain(|(p, w)| p != c.project || w.recipient != who);
+    }
+    for w in c.replaced {
+        let slot = w.slot();
+        let old = inner.wraps.iter_mut().find(|(p, x)| p == c.project && x.slot() == slot);
+        match old {
+            Some((_, x)) if x.sealed.suite() == Suite::X25519 => x.clone_from(w),
+            _ => return conflict(Conflict::State),
+        }
     }
     for w in c.wraps {
         let dup = inner
@@ -182,6 +191,12 @@ impl ProjectStore for MemStore {
                 .filter(|(p, w)| p == project && w.env == *env && w.epoch == epoch)
                 .map(|(_, w)| w.recipient)
                 .collect()
+        })
+    }
+
+    async fn wrap_slots(&self, project: &Id<Project>, suite: Suite) -> Result<Vec<WrapSlot>, StoreError> {
+        self.read(|i| {
+            i.wraps.iter().filter(|(p, w)| p == project && w.sealed.suite() == suite).map(|(_, w)| w.slot()).collect()
         })
     }
 

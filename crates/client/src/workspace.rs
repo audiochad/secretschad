@@ -1,4 +1,4 @@
-use secrets_api::{LogResponse, RecordsResponse};
+use secrets_api::{LogResponse, RecordsResponse, RewrapRequest, RewrapsResponse};
 use secrets_core::id::{Env, Id, Project as ProjectKind, Secret as SecretKind, User};
 use secrets_core::keys::PublicKeys;
 use secrets_core::log::{EntryBody, Role, SignedEntry};
@@ -7,7 +7,7 @@ use secrets_core::value::{SecretType, TypedValue};
 use zeroize::Zeroizing;
 
 use crate::api::{Api, Call};
-use crate::plan::{self, Opened, Owner, Trigger};
+use crate::plan::{self, Opened, Owner, Rewrap, Trigger};
 use crate::ports::{Clock, Draws, Http};
 use crate::{EnvKeys, Error, Identity, Pins, Project, Secret};
 
@@ -143,6 +143,25 @@ impl<H: Http, C: Clock, D: Draws + Clone> Api<H, C, D> {
         let owner = Owner::of(identity)?;
         let req = plan::add_member(&mut self.rng(), &self.clock(), owner, ws.parts(), user, keys, role)?;
         self.append(&ws.project, &req).await
+    }
+
+    /// Plans `xwing` wraps for the `x25519` wraps of earlier epochs that the server lists (owners only).
+    pub async fn plan_rewrap(&mut self, ws: &Workspace, identity: &Identity) -> Result<Rewrap, Error> {
+        Owner::of(identity)?;
+        let path = format!("/v1/projects/{}/rewraps", ws.project.state.project());
+        let listed: RewrapsResponse<'static> = self.fetch(Call::get(&path)).await?;
+        if listed.slots.is_empty() {
+            return Ok(Rewrap { request: RewrapRequest { wraps: Vec::new() }, left: 0 });
+        }
+        let entries = self.log(&ws.project).await?;
+        plan::rewrap(&mut self.rng(), ws.parts(), &entries, &listed.slots)
+    }
+
+    /// Sends the wraps of `plan_rewrap`. The server replaces the `x25519` wrap of each slot.
+    pub async fn rewrap(&mut self, project: &Project, request: &RewrapRequest) -> Result<(), Error> {
+        let path = format!("/v1/projects/{}/rewraps", project.state.project());
+        let call = Call { if_match: Some(project.state.head().seq), ..Call::post(&path) };
+        self.submit(call, request).await
     }
 
     pub async fn rotate(

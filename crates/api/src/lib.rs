@@ -27,6 +27,26 @@ pub struct WrapDto {
     pub sealed: EnvKeyWrap,
 }
 
+/// A slot of an environment key: an environment, an epoch and a recipient.
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Serialize, Deserialize)]
+pub struct WrapSlotDto {
+    pub env_id: Id<Env>,
+    pub epoch: u32,
+    pub recipient: Writer,
+}
+
+/// `GET /v1/projects/{p}/rewraps`: the slots whose wrap is `x25519`, of current recipients in live environments.
+#[derive(Clone, PartialEq, Eq, Debug, Serialize, Deserialize)]
+pub struct RewrapsResponse<'a> {
+    pub slots: Cow<'a, [WrapSlotDto]>,
+}
+
+/// `POST /v1/projects/{p}/rewraps`: `xwing` wraps, each in place of the `x25519` wrap of its slot.
+#[derive(Clone, PartialEq, Eq, Debug, Serialize, Deserialize)]
+pub struct RewrapRequest {
+    pub wraps: Vec<WrapDto>,
+}
+
 #[derive(Clone, PartialEq, Eq, Debug, Serialize, Deserialize)]
 pub struct CreateProjectRequest {
     pub entries: Vec<SignedEntry>,

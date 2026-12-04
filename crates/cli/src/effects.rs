@@ -18,6 +18,7 @@ pub enum Change {
     Write(String),
     Remove(String),
     Rotate(String),
+    Rewrap(String),
     Share { email: String, role: &'static str },
     Unshare(String),
     CreateProject(String),
@@ -36,6 +37,7 @@ impl Change {
             Self::Write(path) => format!("write {path}"),
             Self::Remove(path) => format!("remove {path}"),
             Self::Rotate(env) => format!("rotate {env}"),
+            Self::Rewrap(project) => format!("rewrap {project}"),
             Self::Share { email, role } => format!("share {email} {role}"),
             Self::Unshare(email) => format!("unshare {email}"),
             Self::CreateProject(name) => format!("create project {name}"),
@@ -62,6 +64,7 @@ impl Change {
             Self::Write(t) => ("write", t),
             Self::Remove(t) => ("remove", t),
             Self::Rotate(t) => ("rotate", t),
+            Self::Rewrap(t) => ("rewrap", t),
             Self::Unshare(t) => ("unshare", t),
             Self::CreateProject(t) => ("create-project", t),
             Self::CreateEnv(t) => ("create-env", t),
@@ -151,6 +154,7 @@ pub fn dry_run(command: &Command) -> DryRun {
         | Command::Share { .. }
         | Command::Unshare { .. }
         | Command::Rotate { .. }
+        | Command::Rewrap
         | Command::Machine(MachineCommand::Revoke { .. })
         | Command::Device(DeviceCommand::Revoke { .. }) => DryRun::Plans,
     }

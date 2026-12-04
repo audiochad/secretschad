@@ -14,6 +14,7 @@ use secrets_core::log::Access;
 use secrets_core::log::SignedEntry;
 use secrets_core::ports::{Clock, UnixTime};
 use secrets_core::record::{HASH_LEN, Record, Writer};
+use secrets_core::wrap::Suite;
 
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Debug)]
 pub enum Principal {
@@ -37,6 +38,21 @@ pub struct Wrap {
     pub epoch: u32,
     pub recipient: Principal,
     pub sealed: EnvKeyWrap,
+}
+
+/// Where a wrap is: the environment key of one epoch, for one recipient.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Debug)]
+pub struct WrapSlot {
+    pub env: Id<Env>,
+    pub epoch: u32,
+    pub recipient: Principal,
+}
+
+impl Wrap {
+    #[inline]
+    pub const fn slot(&self) -> WrapSlot {
+        WrapSlot { env: self.env, epoch: self.epoch, recipient: self.recipient }
+    }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -123,6 +139,9 @@ pub struct Commit<'a> {
     pub access: &'a [AccessChange],
     pub rotated: &'a [Id<Env>],
     pub rewrapped: Option<Principal>,
+    /// `xwing` wraps, each in place of the `x25519` wrap of its slot. A slot without an `x25519` wrap is
+    /// `Conflict::State`, and nothing is stored.
+    pub replaced: &'a [Wrap],
     pub audit: &'a [AuditEvent],
 }
 
@@ -137,6 +156,7 @@ impl<'a> Commit<'a> {
             access: &[],
             rotated: &[],
             rewrapped: None,
+            replaced: &[],
             audit: &[],
         }
     }
@@ -240,6 +260,13 @@ pub trait ProjectStore: Send + Sync {
         env: &Id<Env>,
         epoch: u32,
     ) -> impl Future<Output = Result<Vec<Principal>, StoreError>> + Send;
+
+    /// The slots of the project whose wrap has this suite, in no fixed order.
+    fn wrap_slots(
+        &self,
+        project: &Id<Project>,
+        suite: Suite,
+    ) -> impl Future<Output = Result<Vec<WrapSlot>, StoreError>> + Send;
 
     fn latest_records(
         &self,

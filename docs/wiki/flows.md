@@ -281,6 +281,26 @@ provider). Encryption cannot take back what B already read.
 | An owner revokes a machine | One request removes the grant and rotates that environment |
 | A laptop is stolen | It held the identity key, so the user also replaces the identity key with a passkey. This re-keys every project log and ends all other passkeys, sessions and user devices |
 
+## Re-wrap earlier epochs
+
+A rotation seals only the new epoch, so wraps of earlier epochs keep their suite. Owner A replaces the `x25519` wraps
+of earlier epochs with `xwing` wraps for each recipient that has an X-Wing key (`secrets-chad rewrap`, spec §9.8).
+
+```mermaid
+flowchart LR
+    L["GET rewraps: x25519 slots<br/>of current recipients"] --> C["A's client: each slot must be<br/>one the verified log gives"]
+    C --> W["Seal the epoch key again, xwing,<br/>to the pinned X-Wing key"]
+    W --> S[["Server: one transaction<br/>replaces each x25519 wrap"]]
+```
+
+| Check | Where | Result |
+|---|---|---|
+| A slot the log does not give (an epoch before the recipient joined) | Client | Integrity error: the server cannot make A give out history |
+| A recipient without an X-Wing key, or an epoch A does not hold | Client | The slot stays `x25519`; the client counts it |
+| Not an owner, no wrap of that epoch | Server | `403 forbidden` |
+| Not `xwing`, a slot not listed or given twice, no X-Wing key on the server | Server | `400 wraps_mismatch` |
+| The wrap is no longer `x25519` | Server | `409 conflict`, nothing stored |
+
 ## Recover an account
 
 When all passkeys are lost and the recovery key is not:
@@ -329,8 +349,8 @@ sequenceDiagram
   admin set-email`.
 - An account from before addresses keeps its handle as identifier until it gets an address. It logs in and uses its
   projects, but nobody can add it as a member, and the account page asks it for an address.
-- Notices go through the outbox of the account API in the commit of the change: a new device or machine approved, the
-  recovery key used, the account disabled, added to a project.
+- Notices go through the outbox of the account API in the commit of the change: a new device or machine approved, a
+  device approved again (a new encryption key), the recovery key used, the account disabled, added to a project.
 
 ## Delete an account
 

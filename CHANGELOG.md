@@ -52,6 +52,24 @@ session (every CLI command, the sidecar, the web sign-in) and when it loads a pr
 (`xwing` in `GET /v1/me` and `GET /v1/me/keys`). Clients pin each X-Wing key they see (`pins.json` gains `xwing`) and refuse that key set later without it, so a
 server cannot force an `x25519` wrap to it; an approver refuses a machine device request without an X-Wing key.
 
+**Earlier epochs move to X-Wing** (`secrets-chad rewrap`, spec §9.8). An owner seals the keys of earlier epochs
+again with `xwing` for each member and machine with an X-Wing key, and the server replaces their `x25519` wraps in one
+transaction. New routes `GET` and `POST /v1/projects/{p}/rewraps`, a `rewrap` audit row per environment,
+`ProjectStore::wrap_slots`, `Commit::replaced`, `plan::rewrap` and `plan::entitled_slots`. The client checks every
+listed slot against the log, so a server cannot make an owner give a key from before a recipient joined. No store
+migration.
+
+**An approval again sends its own notice.** A user device approved again (`secrets-chad device upgrade`) gets the mail
+"Device approved again" (`Mail::DeviceKey`, `secrets.device_key`): the device holds the identity key under a new
+encryption key now. It no longer gets the new-device mail. Both use the `device` notice setting.
+
+**Hybrid post-quantum TLS to PostgreSQL.** The PostgreSQL store uses rustls with `aws-lc-rs` and the group order of the
+CLI (X25519MLKEM768, X25519, P-256, P-384); `tokio-postgres-rustls` no longer enables `ring`.
+
+**Official X-Wing and HPKE-PQ vectors.** `docs/test-vectors/official/xwing-hpke-pq.json` holds the X-Wing KEM vectors
+of draft-connolly-cfrg-xwing-kem-11 and the HPKE vector of MLKEM768-X25519, HKDF-SHA256, ChaCha20Poly1305
+(draft-ietf-hpke-pq-05, A.5). `secrets-core` checks its X-Wing keys and its `hpke` configuration against them.
+
 **User device envelopes are authchad's.** The approving client seals the identity key to a user device with
 authchad's device envelope (HPKE, authchad spec 12), and authchad stores it, returns it in each token answer, and
 deletes it when the device is revoked. secretschad's own `device_envelopes` table, `seal_identity_to_device`,

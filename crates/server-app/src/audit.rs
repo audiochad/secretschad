@@ -9,7 +9,7 @@ use secrets_core::record::Record;
 use crate::app::App;
 use crate::auth::Caller;
 use crate::error::AppError;
-use crate::ports::{AuditStore, Ports, Principal};
+use crate::ports::{AuditStore, Ports, Principal, Wrap};
 
 pub const AUDIT_PAGE: u32 = 100;
 pub const AUDIT_BUFFER: usize = 16_384;
@@ -45,6 +45,7 @@ actions! {
     ProjectRename => "project_rename",
     SecretWrite => "secret_write",
     SecretRead => "secret_read",
+    Rewrap => "rewrap",
 }
 
 impl AuditAction {
@@ -137,6 +138,23 @@ impl Actor {
             ..self.event(time, AuditAction::SecretWrite, project)
         };
         records.iter().map(row).collect()
+    }
+
+    /// One row per environment: `number` is how many wraps of it were sealed again.
+    pub(crate) fn rewrapped(&self, time: UnixTime, project: &Id<Project>, wraps: &[Wrap]) -> Vec<AuditEvent> {
+        let mut envs: Vec<(Id<Env>, u64)> = Vec::new();
+        for w in wraps {
+            match envs.iter_mut().find(|(e, _)| *e == w.env) {
+                Some((_, n)) => *n = n.saturating_add(1),
+                None => envs.push((w.env, 1)),
+            }
+        }
+        let row = |(env, n): (Id<Env>, u64)| AuditEvent {
+            env: Some(env),
+            number: Some(n),
+            ..self.event(time, AuditAction::Rewrap, project)
+        };
+        envs.into_iter().map(row).collect()
     }
 
     pub(crate) const fn read(

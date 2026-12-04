@@ -69,12 +69,15 @@ toml = { version = "1", default-features = false, features = ["parse", "serde"] 
 getrandom = "0.4"
 clap = { version = "4.6", default-features = false, features = ["std", "derive", "help", "usage", "error-context"] }
 ureq = { version = "3.5", default-features = false, features = ["rustls-no-provider", "rustls-webpki-roots"] }
-# The CLI's TLS provider: aws-lc-rs has the hybrid post-quantum key exchange X25519MLKEM768.
+# The TLS provider of the CLI and of the PostgreSQL store: aws-lc-rs has the hybrid post-quantum key exchange
+# X25519MLKEM768.
 rustls = { version = "0.23.46", default-features = false, features = ["aws-lc-rs", "std", "tls12"] }
 rpassword = "7.5"
 qrcodegen = { version = "1.8", default-features = false }
 tokio-postgres = { version = "0.7", default-features = false, features = ["runtime"] }
-tokio-postgres-rustls = { version = "0.14", default-features = false, features = ["ring", "webpki-roots"] }
+# No crypto feature: the store gives it a configuration with the aws-lc-rs provider and the hybrid key exchange.
+tokio-postgres-rustls = { version = "0.14", default-features = false }
+webpki-roots = "1"
 
 proptest = { version = "1.12", default-features = false, features = ["std"] }
 js-sys = "0.3"
