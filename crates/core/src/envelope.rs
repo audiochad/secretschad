@@ -274,4 +274,78 @@ mod tests {
     fn debug_hides_env_key() {
         assert_eq!(std::format!("{:?}", EnvKey::from_bytes([1; 32])), "EnvKey(..)");
     }
+
+    /// The `info` of spec §5.9, written out by hand: the domain, then each field with its
+    /// length as a big-endian `u32`.
+    fn spelled_out_info() -> Vec<u8> {
+        let mut info = Vec::new();
+        info.extend_from_slice(b"secrets/v1/ek-wrap");
+        info.extend_from_slice(&[0, 0, 0, 30]);
+        info.extend_from_slice(b"prj_030g2gc1r81450p30d1r7h048j");
+        info.extend_from_slice(&[0, 0, 0, 30]);
+        info.extend_from_slice(b"env_040m30e209185gr38e1w8124gk");
+        info.extend_from_slice(&[0, 0, 0, 4, 0, 0, 0, 2]);
+        info.extend_from_slice(&[0, 0, 0, 30]);
+        info.extend_from_slice(b"dev_020c20a1g7104gm2rc1m70y40h");
+        info
+    }
+
+    /// Known answers of the public wrap functions in both suites, from `docs/test-vectors/envelopes.json`: a change of
+    /// the KEM, of the `info` or of the layout changes the bytes.
+    #[test]
+    fn pinned_wraps_of_both_suites() {
+        use crate::encoding::{b64_decode, b64_decode_array};
+        use crate::wrap::{ENC_LEN, TAG_LEN, XWING_ENC_LEN};
+        let file: serde_json::Value =
+            serde_json::from_str(include_str!("../../../docs/test-vectors/envelopes.json")).unwrap();
+        let (old, new) = (&file["env_key_wrap"], &file["env_key_wrap_xwing"]);
+        let text = |v: &serde_json::Value| alloc::string::String::from(v.as_str().unwrap());
+        let project: Id<Project> = Id::parse(&text(&new["project_id"])).unwrap();
+        let env: Id<Env> = Id::parse(&text(&new["env_id"])).unwrap();
+        let dev: Id<Device> = Id::parse(&text(&new["recipient_id"])).unwrap();
+        let at = EnvKeyRef { project: &project, env: &env, epoch: 2 };
+        assert_eq!(new["epoch"], 2);
+        for key in ["project_id", "env_id", "epoch", "recipient_id", "recipient_secret_b64", "env_key_b64"] {
+            assert_eq!(old[key], new[key], "{key}");
+        }
+
+        let info = spelled_out_info();
+        assert_eq!(env_key_info(at, &dev).unwrap(), info, "info");
+        assert_eq!(b64_decode(&text(&new["info_b64"])).unwrap(), info, "info of the vector file");
+
+        let pair = KeyPair::from_secret_bytes(&b64_decode_array(&text(&new["recipient_secret_b64"])).unwrap()).unwrap();
+        let ek = EnvKey::from_bytes(b64_decode_array(&text(&new["env_key_b64"])).unwrap());
+        let want_x25519 = b64_decode(&text(&old["sealed_b64"])).unwrap();
+        let want_xwing = b64_decode(&text(&new["sealed_b64"])).unwrap();
+        assert_eq!(want_x25519.len(), ENC_LEN + 32 + TAG_LEN);
+        assert_eq!(want_xwing.len(), XWING_ENC_LEN + 32 + TAG_LEN);
+
+        let xwing = wrap_env_key(&mut SeqRng(0x30), &ek, at, &dev, pair.public_ref()).unwrap();
+        assert_eq!(xwing.suite(), Suite::XWing);
+        let bytes = xwing.to_vec();
+        let (enc, rest) = bytes.split_at(XWING_ENC_LEN);
+        let (ct, tag) = rest.split_at(32);
+        assert_eq!(enc, &want_xwing[..XWING_ENC_LEN], "xwing enc");
+        assert_eq!(ct, &want_xwing[XWING_ENC_LEN..XWING_ENC_LEN + 32], "xwing ciphertext");
+        assert_eq!(tag, &want_xwing[XWING_ENC_LEN + 32..], "xwing tag");
+
+        let mut without_xwing = pair.public();
+        without_xwing.xwing = None;
+        let x25519 = wrap_env_key(&mut SeqRng(0x30), &ek, at, &dev, &without_xwing).unwrap();
+        assert_eq!(x25519.suite(), Suite::X25519);
+        let bytes = x25519.to_vec();
+        let (enc, rest) = bytes.split_at(ENC_LEN);
+        let (ct, tag) = rest.split_at(32);
+        assert_eq!(enc, &want_x25519[..ENC_LEN], "x25519 enc");
+        assert_eq!(ct, &want_x25519[ENC_LEN..ENC_LEN + 32], "x25519 ciphertext");
+        assert_eq!(tag, &want_x25519[ENC_LEN + 32..], "x25519 tag");
+        let old_client = wrap_env_key_x25519(&mut SeqRng(0x30), &ek, at, &dev, &pair.public().enc).unwrap();
+        assert_eq!(old_client, x25519);
+
+        for wrap in [&xwing, &x25519] {
+            assert_eq!(unwrap_env_key(&pair, at, &dev, wrap).unwrap().as_bytes(), ek.as_bytes());
+            let other = EnvKeyRef { epoch: 3, ..at };
+            assert_eq!(unwrap_env_key(&pair, other, &dev, wrap).map(|_| ()), Err(Error::Decrypt));
+        }
+    }
 }
