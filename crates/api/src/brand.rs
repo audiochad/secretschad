@@ -8,18 +8,20 @@ use serde::{Deserialize, Serialize};
 #[derive(Clone, PartialEq, Eq, Debug, Default, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct WebBrand<'a> {
-    /// The product name, in the title and the header.
-    #[serde(default, borrow, skip_serializing_if = "Option::is_none")]
-    pub name: Option<Cow<'a, str>>,
+    // The fields are in the order of their names: `secrets-deploy` writes `config.json` in this order, as a
+    // `serde_json::Map` without `preserve_order` did before.
+    /// Whether the page loads `/brand.css` after its own style sheet.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub css: bool,
     /// Whether the wordmark ends with the accent dot. Without it, it does.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub dot: Option<bool>,
     /// A path of the web app, such as `/brand/logo.svg`, in place of the key icon.
     #[serde(default, borrow, skip_serializing_if = "Option::is_none")]
     pub logo: Option<Cow<'a, str>>,
-    /// Whether the page loads `/brand.css` after its own style sheet.
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-    pub css: bool,
+    /// The product name, in the title and the header.
+    #[serde(default, borrow, skip_serializing_if = "Option::is_none")]
+    pub name: Option<Cow<'a, str>>,
 }
 
 impl WebBrand<'_> {
@@ -88,6 +90,6 @@ mod tests {
         let brand = WebBrand { name: Some("Example Vault".into()), ..WebBrand::default() };
         assert_eq!(serde_json::to_string(&brand).unwrap(), r#"{"name":"Example Vault"}"#);
         let all = WebBrand { name: None, dot: Some(false), logo: Some("/brand/logo.png".into()), css: true };
-        assert_eq!(serde_json::to_string(&all).unwrap(), r#"{"dot":false,"logo":"/brand/logo.png","css":true}"#);
+        assert_eq!(serde_json::to_string(&all).unwrap(), r#"{"css":true,"dot":false,"logo":"/brand/logo.png"}"#);
     }
 }

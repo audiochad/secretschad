@@ -76,7 +76,7 @@ pub struct Ctx {
     answer: StoredValue<Answer, LocalStorage>,
 }
 
-fn explain(e: &Error) -> String {
+pub fn explain(e: &Error) -> String {
     match e {
         Error::Status { message: Some(told), .. } => told.clone(),
         Error::LoggedOut => "Your session ended. Log in again.".into(),

@@ -453,6 +453,22 @@ pub struct Rewrap {
     pub left: usize,
 }
 
+/// How many listed slots `rewrap` can seal again now: the recipient is current and has an X-Wing key, and the caller
+/// holds the key of that epoch. It does not check the slots against the log; `rewrap` does.
+pub fn rewrap_ready(opened: Opened<'_>, slots: &[WrapSlotDto]) -> usize {
+    let Opened { project, env_keys } = opened;
+    let state = &project.state;
+    let ready = |slot: &&WrapSlotDto| {
+        let fpr = match slot.recipient {
+            Writer::User(u) => state.member(&u).map(|m| m.fpr),
+            Writer::Device(d) => state.grants().iter().find(|g| g.device == d && g.env == slot.env_id).map(|g| g.fpr),
+        };
+        let xwing = fpr.and_then(|f| find_keys(&project.keys, &f).ok()).is_some_and(|k| k.xwing.is_some());
+        xwing && env_keys.get(&slot.env_id, slot.epoch).is_some()
+    };
+    slots.iter().filter(ready).count()
+}
+
 /// Seals the key of each listed slot again, with `xwing`, to the recipient's pinned key set. The server lists the
 /// slots, so each must be one that the log gives a key to, of a current recipient: a server cannot make an owner give
 /// a recipient a key from before it joined. A slot whose recipient has no X-Wing key, or whose key the caller does

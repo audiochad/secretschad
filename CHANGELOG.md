@@ -59,6 +59,23 @@ transaction. New routes `GET` and `POST /v1/projects/{p}/rewraps`, a `rewrap` au
 listed slot against the log, so a server cannot make an owner give a key from before a recipient joined. No store
 migration.
 
+**Re-wrap in the web app.** A project page shows its owners how many key wraps of earlier epochs they can move to
+X-Wing now, with a button that runs the steps of `secrets-chad rewrap`: the same plan and checks, requests in chunks,
+and a new plan after a `409` or `412` (at most two times). The page shows the progress and how many wraps it
+replaced and how many stay `x25519`. Other members see nothing. `secrets-chad rewrap` also plans again after a `409`,
+a `412` or a `400 wraps_mismatch` (another owner replaced a wrap first). If the list of wraps fails, the page shows no
+notice; after a failure of the re-wrap, it says so and counts what is left. `secrets-client`: `Api::rewraps` (the listed slots), `Api::rewrap_reporting` (`rewrap_in_chunks` with a
+count after each request), `Api::rewrap_retrying` (the send and the new plans, shared by the CLI and the web app,
+`REWRAP_RETRIES`, `Rewrapped`) and `plan::rewrap_ready`.
+
+**Fixed: a `secrets-deploy` test failed in `cargo test --workspace`.** `secrets-chad` turns on the `preserve_order`
+feature of `serde_json`, and Cargo unifies features across one build, so the order of the keys in `config.json` and
+`.well-known/secrets-server` depended on which crates were in the build. Structs now write these files, with one key
+order in every build: `config.json` keeps the sorted order (the fields of `WebBrand` are now in the order of their
+names), and `.well-known/secrets-server` has the order of `Discovery`. So the key order of the discovery document
+changed for some builds (those without the CLI, such as `cargo build -p secrets-server`); it parses to the same
+content.
+
 **An approval again sends its own notice.** A user device approved again (`secrets-chad device upgrade`) gets the mail
 "Device approved again" (`Mail::DeviceKey`, `secrets.device_key`): the device holds the identity key under a new
 encryption key now. It no longer gets the new-device mail. Both use the `device` notice setting.

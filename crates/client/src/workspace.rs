@@ -1,4 +1,4 @@
-use secrets_api::{LogResponse, RecordsResponse, RewrapRequest, RewrapsResponse};
+use secrets_api::{LogResponse, RecordsResponse, RewrapRequest, RewrapsResponse, WrapSlotDto};
 use secrets_core::id::{Env, Id, Project as ProjectKind, Secret as SecretKind, User};
 use secrets_core::keys::PublicKeys;
 use secrets_core::log::{EntryBody, Role, SignedEntry};
@@ -14,6 +14,23 @@ use crate::{EnvKeys, Error, Identity, Pins, Project, Secret};
 /// The most JSON bytes of wraps in one re-wrap request: an `xwing` wrap is about 1.7 KB, and the server takes at most
 /// 1 MiB in one request.
 pub const REWRAP_CHUNK_BYTES: usize = 256 * 1024;
+
+/// A refusal that means the plan is out of date: the log moved (`412`), another owner replaced a wrap at the same
+/// time (`409`), or before the request (`400 wraps_mismatch`: the slot is no longer listed).
+fn stale(e: &Error) -> bool {
+    matches!(e, Error::Status { status: 409 | 412, .. })
+        || matches!(e, Error::Status { status: 400, code, .. } if code == "wraps_mismatch")
+}
+
+/// How many times `rewrap_retrying` plans again after the server refused a request because the project changed.
+pub const REWRAP_RETRIES: u32 = 2;
+
+/// What a re-wrap did: wraps that the server stored, and wraps that the last plan left `x25519`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Rewrapped {
+    pub sent: usize,
+    pub left: usize,
+}
 
 pub struct Workspace {
     pub project: Project,
@@ -152,13 +169,20 @@ impl<H: Http, C: Clock, D: Draws + Clone> Api<H, C, D> {
     /// Plans `xwing` wraps for the `x25519` wraps of earlier epochs that the server lists (owners only).
     pub async fn plan_rewrap(&mut self, ws: &Workspace, identity: &Identity) -> Result<Rewrap, Error> {
         Owner::of(identity)?;
-        let path = format!("/v1/projects/{}/rewraps", ws.project.state.project());
-        let listed: RewrapsResponse<'static> = self.fetch(Call::get(&path)).await?;
-        if listed.slots.is_empty() {
+        let slots = self.rewraps(&ws.project).await?;
+        if slots.is_empty() {
             return Ok(Rewrap { request: RewrapRequest { wraps: Vec::new() }, left: 0 });
         }
         let entries = self.log(&ws.project).await?;
-        plan::rewrap(&mut self.rng(), ws.parts(), &entries, &listed.slots)
+        plan::rewrap(&mut self.rng(), ws.parts(), &entries, &slots)
+    }
+
+    /// The slots whose wrap is `x25519`, as the server lists them (owners only). `plan_rewrap` checks them against the
+    /// log.
+    pub async fn rewraps(&mut self, project: &Project) -> Result<Vec<WrapSlotDto>, Error> {
+        let path = format!("/v1/projects/{}/rewraps", project.state.project());
+        let listed: RewrapsResponse<'static> = self.fetch(Call::get(&path)).await?;
+        Ok(listed.slots.into_owned())
     }
 
     /// Sends the wraps of `plan_rewrap`, in requests of at most `REWRAP_CHUNK_BYTES`. The server replaces the
@@ -168,12 +192,61 @@ impl<H: Http, C: Clock, D: Draws + Clone> Api<H, C, D> {
         self.rewrap_in_chunks(project, request, REWRAP_CHUNK_BYTES).await
     }
 
+    /// Sends `plan`, a plan of `plan_rewrap` for `ws`. After a refusal because the plan is out of date (`409`, `412`,
+    /// `400 wraps_mismatch`), it
+    /// opens the project again and plans again, at most `REWRAP_RETRIES` times: the server lists only the slots that
+    /// are still `x25519`. `progress` gets the wraps stored and the wraps planned so far, after each request.
+    pub async fn rewrap_retrying(
+        &mut self,
+        ws: &Workspace,
+        identity: &Identity,
+        pins: &mut Pins,
+        plan: Rewrap,
+        mut progress: impl FnMut(usize, usize),
+    ) -> Result<Rewrapped, Error> {
+        let id = ws.project.state.project();
+        let mut fresh: Option<Workspace> = None;
+        let mut plan = plan;
+        let mut sent = 0;
+        let mut attempt = 0;
+        loop {
+            let at = fresh.as_ref().unwrap_or(ws);
+            let total = sent + plan.request.wraps.len();
+            progress(sent, total);
+            let step = |n: usize| {
+                sent += n;
+                progress(sent, total);
+            };
+            match self.rewrap_reporting(&at.project, &plan.request, REWRAP_CHUNK_BYTES, step).await {
+                Ok(()) => return Ok(Rewrapped { sent, left: plan.left }),
+                Err(e) if stale(&e) && attempt < REWRAP_RETRIES => {
+                    attempt += 1;
+                    let opened = self.open(id, identity, pins).await?;
+                    plan = self.plan_rewrap(&opened, identity).await?;
+                    fresh = Some(opened);
+                }
+                Err(e) => return Err(e),
+            }
+        }
+    }
+
     /// `rewrap` with another bound on the JSON size of the wraps in one request.
     pub async fn rewrap_in_chunks(
         &mut self,
         project: &Project,
         request: &RewrapRequest,
         max_bytes: usize,
+    ) -> Result<(), Error> {
+        self.rewrap_reporting(project, request, max_bytes, |_| ()).await
+    }
+
+    /// `rewrap_in_chunks` that calls `sent` with the number of wraps of each request after the server stored them.
+    pub async fn rewrap_reporting(
+        &mut self,
+        project: &Project,
+        request: &RewrapRequest,
+        max_bytes: usize,
+        mut sent: impl FnMut(usize),
     ) -> Result<(), Error> {
         let mut chunks: Vec<RewrapRequest> = Vec::new();
         let mut size = 0;
@@ -192,6 +265,7 @@ impl<H: Http, C: Clock, D: Draws + Clone> Api<H, C, D> {
         for chunk in &chunks {
             let call = Call { if_match: Some(project.state.head().seq), ..Call::post(&path) };
             self.submit(call, chunk).await?;
+            sent(chunk.wraps.len());
         }
         Ok(())
     }

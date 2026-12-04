@@ -196,20 +196,35 @@ async function screens(page, admin) {
   await tab(page, "people"); assert.ok((await page.text(".panel h3")).includes("Add member"));
   await page.type("#share-email", "nobody@example.com"); await page.click("#share-look");
   assert.ok((await page.text("#share-missing")).startsWith("No account with the address nobody@example.com on this server.")); await page.has("#share-invite");
+  // Bob's key set as from before X-Wing: the share seals bob's key with x25519. Then bob's X-Wing key comes back, as a
+  // current client publishes it, and the owner re-wraps.
+  const sql = (q) => { const r = spawnSync("sqlite3", [join(dir, "s.db"), q], { encoding: "utf8" }); assert.equal(r.status, 0, r.stderr); return r.stdout.trim(); };
+  const x25519 = () => Number(sql("SELECT count(*) FROM wraps WHERE suite = 'x25519';"));
+  assert.equal(x25519(), 0, "every wrap is xwing before");
+  sql("CREATE TABLE e2e_xwing AS SELECT fpr, xwing FROM public_keys WHERE fpr = (SELECT fpr FROM profiles WHERE lower(email) = 'bob@example.com'); UPDATE public_keys SET xwing = NULL WHERE fpr IN (SELECT fpr FROM e2e_xwing);");
   await page.type("#share-email", "BOB@example.com"); await page.click("#share-look");
   assert.equal(await page.text("#share-person"), `Bob (${written})`);
   assert.equal(await page.text("#share-fingerprint"), bobPrint, "the fingerprint bob sees"); await page.click("#share"); await page.mark("#people", written); await page.idle();
-  await bob.go(WEB + "/"); await bob.enter(); await bob.click(".tile"); await bob.has("#secrets li"); assert.equal(await bob.text("#role"), "writer");
+  assert.ok(x25519() > 0, "the share made x25519 wraps"); assert.ok(!(await page.js("!!document.querySelector('#rewrap')")), "nothing to re-wrap while bob has no X-Wing key");
+  assert.ok(cli(["-p", "web-made", "-e", "dev", "rotate", "--yes"]).code === 0); const old = x25519();
+  sql("UPDATE public_keys SET xwing = (SELECT xwing FROM e2e_xwing) WHERE fpr IN (SELECT fpr FROM e2e_xwing); DROP TABLE e2e_xwing;");
+  await page.js("location.reload()"); await sleep(300); await page.has("#rewrap"); await page.idle();
+  assert.ok((await page.text("#rewrap")).startsWith(`${old} key wraps of earlier keys of this project need post-quantum protection`), await page.text("#rewrap"));
+  await page.click("#rewrap-go"); await page.idle();
+  assert.equal(await page.text("#rewrapped"), `${old} key wraps now use X-Wing.`); assert.equal(x25519(), 0, "every wrap is xwing after");
+  assert.ok(!(await page.js("!!document.querySelector('#rewrap')")), "the notice goes away");
+  console.log("rewrap ok");
+  await bob.go(WEB + "/"); await bob.enter(); await bob.click(".tile"); await bob.has("#secrets li"); assert.equal(await bob.text("#role"), "writer"); assert.ok(!(await bob.js("!!document.querySelector('#rewrap')")), "only owners see the re-wrap");
   row = await bob.mark("#secrets", "WEB_TOKEN"); await bob.click(row + ".reveal"); assert.equal(await bob.text(row + ".value"), "hidden-from-server");
   await bob.click(row + ".edit"); await bob.type("#secret-value", "bob wrote"); await bob.click("#save-secret"); await bob.has("#add-secret"); await bob.idle();
-  await bob.click(await bob.mark("#secrets", "WEB_TOKEN") + ".history"); await bob.has("#history"); assert.equal((await bob.js("document.querySelectorAll('#history li').length")), 5);
+  await bob.click(await bob.mark("#secrets", "WEB_TOKEN") + ".history"); await bob.has("#history"); assert.equal((await bob.js("document.querySelectorAll('#history li').length")), 6, "the rotation before the re-wrap wrote a version");
   await tab(bob, "audit"); assert.ok((await bob.text("main")).includes("Only owners"));
   await tab(page, "people"); row = await page.mark("#people", written);
   await page.js(`{const e=document.querySelector("[data-at] select"); e.value="reader"; e.dispatchEvent(new Event("change",{bubbles:true}))}`); await page.idle();
   await tab(bob, "secrets"); await bob.js("location.reload()"); await sleep(300); await bob.has("#secrets li"); assert.equal(await bob.text("#role"), "reader"); assert.ok(!(await bob.js("!!document.querySelector('#add-secret, .edit')")), "a reader cannot write");
   await tab(page, "settings"); await page.type("#env-name", "staging"); await page.click("#create-env"); await page.mark("#environments", "staging"); await page.idle();
   row = await page.mark("#environments", "staging"); await page.confirm(row + ".delete-env"); await until("env deleted", async () => !(await page.text("#environments")).includes("staging"));
-  row = await page.mark("#environments", "dev"); await page.confirm(row + ".rotate"); await until("rotated", async () => (await page.text("#environments")).includes("key 2"));
+  row = await page.mark("#environments", "dev"); await page.confirm(row + ".rotate"); await until("rotated", async () => (await page.text("#environments")).includes("key 3"));
   await page.type("#rename-project", "renamed"); await page.click("#rename"); await until("renamed", async () => (await page.text("#project-title")) === "renamed"); await page.idle();
   await tab(page, "people"); await page.mark("#people", written);
   await page.js(`{const e=document.querySelector("[data-at] select"); e.value="owner"; e.dispatchEvent(new Event("change",{bubbles:true}))}`); await page.idle();
