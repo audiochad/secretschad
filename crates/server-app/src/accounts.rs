@@ -134,6 +134,26 @@ impl<P: Ports> App<P> {
         Ok(out)
     }
 
+    /// Adds the X-Wing key of the caller's own key set: the identity key of a user, or the key of a machine. The key
+    /// set must have the caller's fingerprint and a valid binding (checked when it was parsed). A stored X-Wing key
+    /// stays.
+    pub async fn add_xwing_key(&self, caller: &Caller, keys: &PublicKeys) -> Result<(), AppError> {
+        if keys.xwing.is_none() {
+            return Err(AppError::Invalid(secrets_core::Error::InvalidKey));
+        }
+        let own = match caller.principal() {
+            Principal::User(_) => self.me(caller).await?.profile.fpr,
+            Principal::Device(d) => {
+                let row = self.device_row(&d).await?.ok_or(AppError::NotFound)?;
+                crate::devices::device_keys(&row.public_key, &row.data).ok_or(AppError::Backend)?.fingerprint()
+            }
+        };
+        if keys.fingerprint() != own {
+            return Err(AppError::Forbidden);
+        }
+        Ok(self.store.put_keys(keys).await?)
+    }
+
     pub async fn me(&self, caller: &Caller) -> Result<UserRecord, AppError> {
         let account = self.account(&caller.user()?).await?.ok_or(AppError::NotFound)?;
         self.record(account).await

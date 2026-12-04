@@ -9,7 +9,10 @@ X-Wing key (ML-KEM-768 and X25519), derived from its secret and signed by its Ed
 devices publish it (`xwing` in public keys and device data), and every wrap to such a key uses suite `xwing` (1,168
 bytes). Wraps name their suite (`suite`, `x25519` when absent); existing wraps and keys keep working. The store moves to
 version 103 (`public_keys.xwing`, `wraps.suite`). **Update every client before the server:** a client from before this
-change cannot open an `xwing` wrap and fails closed. `hpke` is pinned to `=0.15.2` with its `mlkem` feature.
+change cannot open an `xwing` wrap and fails closed. `hpke` is pinned to `=0.15.2` with its `mlkem` feature. A
+client publishes the X-Wing key of an existing identity or machine with the new `PUT /v1/me/keys` when it opens a
+project. Clients pin each X-Wing key they see (`pins.json` gains `xwing`) and refuse that key set later without it, so a
+server cannot force an `x25519` wrap to it; an approver refuses a machine device request without an X-Wing key.
 
 **User device envelopes are authchad's.** The approving client seals the identity key to a user device with
 authchad's device envelope (HPKE, authchad spec 12), and authchad stores it, returns it in each token answer, and

@@ -239,6 +239,12 @@ impl XWingKey {
         Self::verified(sig, key, &Signature(binding.try_into().map_err(|_| Error::InvalidLength)?))
     }
 
+    /// SHA-256 of the public key, which a client keeps to see the same key again.
+    pub fn digest(&self) -> [u8; 32] {
+        use sha2::Digest;
+        sha2::Sha256::digest(self.key.as_slice()).into()
+    }
+
     #[inline]
     pub fn key(&self) -> &[u8; XWING_PUBLIC_LEN] {
         &self.key

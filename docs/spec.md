@@ -126,8 +126,9 @@ server to read a secret does not belong here.
 - **Endpoints are trusted.** A compromised laptop, CI runner or app host reveals what it can decrypt.
 - **Quantum computers ("harvest now, decrypt later").** An `xwing` wrap ([§5.5](#55-environment-keys)) stays closed
   to a future quantum computer. An `x25519` wrap, a key set without an X-Wing key, and authchad's device envelope (which
-  carries the identity secret, and with it the X-Wing seed) do not. A server can also omit the X-Wing key of a key set,
-  so that a writer makes an `x25519` wrap. Signatures are Ed25519. See [decision 005](decisions/005-xwing-wraps.md).
+  carries the identity secret, and with it the X-Wing seed) do not. A server can omit the X-Wing key of a key set only
+  for a client that never saw it ([§5.7](#57-verification-rules-for-clients)); that client then makes an `x25519`
+  wrap. Signatures are Ed25519. See [decision 005](decisions/005-xwing-wraps.md).
 - **Public key substitution at first contact.** When an owner shares a project with a user for the first time, the
   server supplies that user's public keys. A malicious server could supply its own. Clients pin a user's keys after
   first use (TOFU) and show the fingerprint; owners who care compare fingerprints out of band. Device approval is not
@@ -506,6 +507,13 @@ A client that reads a secret record MUST check, before it uses the value:
    same name.
 
 If any check fails, the client MUST stop and report an integrity error. It MUST NOT fall back to an unverified value.
+
+**X-Wing pins.** A client that receives a key set with a valid X-Wing key (project keys, `GET /v1/users/{email}`)
+stores the SHA-256 of that X-Wing key with the fingerprint. It MUST refuse, with an integrity error, a later key set
+with that fingerprint that has no X-Wing key or another one, so that it never makes an `x25519` wrap to it. It takes
+its own key set from its key pair, not from the server. An approver MUST refuse a machine device request without a
+valid X-Wing key. If the server has no X-Wing key for the client's own key set, the client sends it with
+`PUT /v1/me/keys` when it opens a project.
 
 ### 5.8 Memory hygiene
 
@@ -1277,6 +1285,7 @@ This application's account routes:
 | `GET /v1/me/delete` | The projects that a deletion leaves and those that block it ([§7.8](#78-account-deletion-and-export)) |
 | `POST /v1/invites` | `{email}`: a server invite for one address, for users with the admin flag; never an admin invite. Answers `{email, link, expires, mailed}`; with `[mail]`, the server mails the link. An address that has an account is `409 duplicate` |
 | `GET /v1/me/keys` | For a device: its envelope (user device) or nothing (machine device) |
+| `PUT /v1/me/keys` | The caller's own public key set (`sig_pub`, `enc_pub`, `xwing`) with its X-Wing key: the identity key of a user, or the device key of a machine. `400` without a valid X-Wing binding, `403` for another fingerprint. The server stores the X-Wing key once and never replaces it ([§5.3](#53-key-types)). `204` |
 | `POST /v1/me/identity/start`, `POST /v1/me/identity` | Replace the identity key ([§9.6](#96-account-reset)); browser session and passkey only |
 | `GET /v1/users/{email}` | Public keys, display name and address of the enabled account with exactly this address (percent-encoded), to add a member. `404` otherwise; at most 30 per minute per account ([§7.7](#77-email-addresses)) |
 
@@ -1616,7 +1625,8 @@ bias by rejection sampling.
 `$XDG_CONFIG_HOME/secrets-chad/` (on macOS `~/Library/Application Support/secrets-chad/`, on Windows `%APPDATA%\secrets-chad\`):
 
 - `config.toml`: default host, per-host issuer and device ID.
-- `state/<issuer-hash>/pins.json`: pinned user fingerprints, verified log heads, highest seen secret versions.
+- `state/<issuer-hash>/pins.json`: pinned user fingerprints, X-Wing pins ([§5.7](#57-verification-rules-for-clients)),
+  verified log heads, highest seen secret versions.
 - `devices/<device-id>.key`: device key files, mode `0600`.
 
 No local cache of secret values or EKs on disk. `serve` keeps the values of one environment in memory

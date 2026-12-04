@@ -18,7 +18,7 @@ use crate::accounts::{address_segment, segment};
 use crate::api::{Api, Call};
 use crate::plan::{self, NewProject, Owner};
 use crate::ports::{Clock, Draws, Http, Rng};
-use crate::{Error, Identity, Project};
+use crate::{Error, Identity, Pins, Project};
 
 /// What a user device without an envelope of the identity key says: it was approved before the envelopes were
 /// authchad's, or without its encryption key.
@@ -299,8 +299,8 @@ impl<H: Http, C: Clock, D: Draws + Clone> Api<H, C, D> {
         Ok(list.devices)
     }
 
-    /// The account with exactly this email address, and its identity key.
-    pub async fn user(&mut self, email: &str) -> Result<(UserKeysResponse, PublicKeys), Error> {
+    /// The account with exactly this email address, and its identity key, checked against the X-Wing pins.
+    pub async fn user(&mut self, email: &str, pins: &mut Pins) -> Result<(UserKeysResponse, PublicKeys), Error> {
         let email = email.trim();
         let user: UserKeysResponse = self.fetch(Call::get(&format!("/v1/users/{}", address_segment(email)?))).await?;
         let keys = PublicKeys::try_from(&user.keys)?;
@@ -308,6 +308,7 @@ impl<H: Http, C: Clock, D: Draws + Clone> Api<H, C, D> {
         if !same || user.fingerprint != keys.fingerprint().display().as_str() {
             return Err(Error::Integrity("the server sent inconsistent user keys"));
         }
+        pins.check_keys(core::slice::from_ref(&keys))?;
         Ok((user, keys))
     }
 
@@ -339,6 +340,9 @@ impl<H: Http, C: Clock, D: Draws + Clone> Api<H, C, D> {
         let (keys, data) =
             device_keys(&row.public_key, &row.data).ok_or(Error::Integrity("the device sent no keys"))?;
         let scope = parse_scope(&row.scope).ok_or(Error::Response)?;
+        if scope != ScopeDto::User && keys.xwing.is_none() {
+            return Err(Error::Integrity("the machine sent no X-Wing key; update its secrets-chad"));
+        }
         if scope == ScopeDto::User {
             match row.enc_key {
                 None => return Err(Error::Integrity("the device sent no encryption key")),

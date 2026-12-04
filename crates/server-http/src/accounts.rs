@@ -87,6 +87,17 @@ pub async fn replace_identity<P: Ports>(
     Ok(StatusCode::NO_CONTENT)
 }
 
+/// `PUT /v1/me/keys`: the X-Wing key of the caller's own key set.
+pub async fn add_xwing_key<P: Ports>(
+    State(s): St<P>,
+    Authed(caller): Authed,
+    Body(req): Body<PublicKeysDto>,
+) -> Result<StatusCode> {
+    let keys = PublicKeys::try_from(&req).map_err(|e| s.fail(AppError::Invalid(e)))?;
+    s.add_xwing_key(&caller, &keys).await.map_err(|e| s.fail(e))?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
 pub async fn user_by_email<P: Ports>(
     State(s): St<P>,
     Authed(caller): Authed,

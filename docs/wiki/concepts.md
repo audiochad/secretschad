@@ -155,7 +155,7 @@ fn same_person(sig_pub: &[u8; 32], enc_pub: &[u8; 32], shown_elsewhere: &str) ->
 | **Rotation** | A new epoch for an environment, with every latest record re-encrypted | `rotate` entry |
 | **Rotation required** | A mark on an environment after a removal without an owner; writes stop until rotation | `rotation_required` |
 | **Fingerprint** | A short hash of a public key pair, for comparison by people | `Fingerprint` |
-| **Pin** | A fingerprint that a client stored at first use and compares later | `Pins` |
+| **Pin** | A fingerprint that a client stored at first use and compares later. An X-Wing pin keeps the hash of a key set's X-Wing key, which the key set must then always have | `Pins` |
 | **Recovery key** | A 32-byte key the person stores, which opens the recovery envelope | authchad's e2ee recovery |
 | **Workspace** | A verified project with the environment keys the caller can open | `Workspace` |
 | **Web bundle** | The static files of the web app. A release has one generic bundle; a deployment adds `config.json`, `_headers` and the discovery document | `secrets_deploy::web_files`, `WebBundle` |

@@ -145,7 +145,7 @@ impl<'a> Client<'a> {
     }
 
     pub async fn user(&mut self, email: &str) -> Result<(UserKeysResponse, PublicKeys)> {
-        Ok(self.api.user(email).await?)
+        Ok(self.api.user(email, &mut self.pins).await?)
     }
 
     pub async fn me(&mut self) -> Result<secrets_api::MeResponse> {

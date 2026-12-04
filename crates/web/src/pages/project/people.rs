@@ -224,7 +224,7 @@ fn Share(page: Page) -> impl IntoView {
         missing.set(None);
         ctx.run(
             async move |l: &mut Login| {
-                let (user, keys) = match l.api.user(&email).await {
+                let (user, keys) = match l.api.user(&email, &mut l.pins).await {
                     Err(Error::Status { status: 404, .. } | Error::Invalid(_)) => {
                         return Ok(Err(Missing { email, admin: l.api.me().await?.admin }));
                     }

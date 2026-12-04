@@ -281,13 +281,30 @@ pub async fn seed_user(store: &impl Store, person: &Person, name: &str, admin: b
     seed_account(store, person, name, Some(&email_of(name)), admin).await;
 }
 
+/// A user whose identity key the server has without its X-Wing key, as for an account from before X-Wing.
+pub async fn seed_user_before_xwing(store: &impl Store, person: &Person, name: &str) {
+    let old = PublicKeys { xwing: None, ..person.public() };
+    seed_account_with(store, person, &old, name, Some(&email_of(name)), false).await;
+}
+
 /// A user from before addresses: the account's identifier is a handle, and the profile has no address.
 pub async fn seed_legacy_user(store: &impl Store, person: &Person, handle: &str, admin: bool) {
     seed_account(store, person, handle, None, admin).await;
 }
 
 async fn seed_account(store: &impl Store, person: &Person, name: &str, email: Option<&str>, admin: bool) {
-    store.put_keys(&person.public()).await.unwrap();
+    seed_account_with(store, person, &person.public(), name, email, admin).await;
+}
+
+async fn seed_account_with(
+    store: &impl Store,
+    person: &Person,
+    keys: &PublicKeys,
+    name: &str,
+    email: Option<&str>,
+    admin: bool,
+) {
+    store.put_keys(keys).await.unwrap();
     let account = rows::User {
         id: UserId(*person.id.as_bytes()),
         identifier: Some(email.map_or_else(|| name.into(), str::to_lowercase)),

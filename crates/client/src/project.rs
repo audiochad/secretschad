@@ -197,6 +197,7 @@ impl<H: Http, C: Clock, D: Draws + Clone> Api<H, C, D> {
         let keys: KeysResponse<'static> = self.fetch(Call::get(&format!("/v1/projects/{id}/keys"))).await?;
         let keys = keys.keys.iter().map(PublicKeys::try_from).collect::<Result<Vec<_>, _>>()?;
         let project = Project::verify(id, &log.entries, keys, pins.head(id))?;
+        pins.check_keys(&project.keys)?;
         pins.set_head(id, project.state.head());
         Ok(project)
     }
