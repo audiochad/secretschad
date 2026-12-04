@@ -171,6 +171,10 @@ pub enum Mail {
         name: String,
         machine: bool,
     },
+    /// A user device was approved again (a move to X-Wing): its identity envelope is sealed to a new encryption key.
+    DeviceKey {
+        name: String,
+    },
     /// A passkey was added to the account, or removed from it. authchad queues it.
     Passkey {
         added: bool,
@@ -195,6 +199,7 @@ impl Mail {
             Self::AddressTaken { .. } => "secrets.address_taken",
             Self::AddressChanged { .. } => "secrets.address_changed",
             Self::Device { .. } => "secrets.device",
+            Self::DeviceKey { .. } => "secrets.device_key",
             Self::Passkey { .. } => "secrets.passkey",
             Self::Recovery => "secrets.recovery",
             Self::Disabled => "secrets.disabled",
@@ -302,6 +307,7 @@ fn content(mail: &Mail) -> &'static str {
         Mail::AddressTaken { .. } => include_str!("../mail/taken.txt"),
         Mail::AddressChanged { .. } => include_str!("../mail/changed.txt"),
         Mail::Device { .. } => include_str!("../mail/device.txt"),
+        Mail::DeviceKey { .. } => include_str!("../mail/device_key.txt"),
         Mail::Passkey { .. } => include_str!("../mail/passkey.txt"),
         Mail::Recovery => include_str!("../mail/recovery.txt"),
         Mail::Disabled => include_str!("../mail/disabled.txt"),
@@ -323,6 +329,7 @@ fn values(mail: &Mail, host: &str) -> Vec<(&'static str, String)> {
         Mail::Device { name, machine } => {
             vec![("name", name.clone()), ("device", if *machine { "machine" } else { "device" }.into())]
         }
+        Mail::DeviceKey { name } => vec![("name", name.clone())],
         Mail::Member { by, project, role } => {
             vec![("by", by.clone()), ("project", project.clone()), ("role", role.clone())]
         }
@@ -412,6 +419,7 @@ mod tests {
             Mail::Member { by: "Bob".into(), project: "api & <web>".into(), role: "writer".into() },
             Mail::Test,
             Mail::AddressChanged { new: "a\u{2026}@example.org".into() },
+            Mail::DeviceKey { name: "laptop".into() },
         ]
     }
 

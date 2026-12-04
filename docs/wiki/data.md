@@ -30,7 +30,7 @@ erDiagram
 | `projects` | A project | The ID and the current log head (`head`), which serializes appends |
 | `log_entries` | One signed log entry | Primary key `(project, seq)`; the entry JSON with its signature |
 | `public_keys` | A public key set | Keyed by fingerprint, so a client can verify entries of past members. `xwing`: the X-Wing key and its binding (1,280 bytes), or null for a key set from before X-Wing; set once, never replaced |
-| `wraps` | An environment key sealed to one member or machine | `(project, env, epoch, kind, recipient)`; `suite` (`x25519` or `xwing`) and the HPKE output: 80 bytes (`x25519`) or 1,168 bytes (`xwing`) |
+| `wraps` | An environment key sealed to one member or machine | `(project, env, epoch, kind, recipient)`; `suite` (`x25519` or `xwing`) and the HPKE output: 80 bytes (`x25519`) or 1,168 bytes (`xwing`). A re-wrap replaces an `x25519` row with an `xwing` row in place |
 | `records` | One signed version of one secret | `(project, env, secret, version)`; the record JSON |
 | `secrets` | The latest version of a secret | With `name_hmac`, unique per environment, deleted secrets included |
 | `project_access` | A user or machine that can see a project | Derived from the log; answers `404` for everyone else |
@@ -99,7 +99,7 @@ client that opens the value learns it. A `string` record has the same form as ev
 | `Principal` | A user or a device, as the actor or recipient of something | The HTTP layer, from authchad's proof |
 | `Caller` | authchad's `Authenticated` proof and the client address | `secrets-server-http`, per request |
 | `Actor` | The principal, its device and its address, for the audit log | `App`, from a `Caller` |
-| `Commit` | One project's change: entries, wraps, records, access changes, rotations, audit rows | A use case in `App` |
+| `Commit` | One project's change: entries, wraps, re-wraps (`replaced`), records, access changes, rotations, audit rows | A use case in `App` |
 | `Batch` | One transaction: project commits, authchad writes (outbox mails and envelopes among them), a profile, a new address, rotation marks | A use case, or an authchad hook |
 | `Wrap` | An environment key sealed to one principal | Clients; checked by `policy` |
 | `Profile` | Display name, fingerprint, admin flag | Signup |

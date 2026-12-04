@@ -8,7 +8,7 @@
 > **Related:** [Spec §5](../spec.md#5-cryptography) · [Concepts](../wiki/concepts.md) · [Data](../wiki/data.md) ·
 > authchad decision 006 (hybrid device envelope)
 
-**Date:** 2026-12-03. **State:** in force for new keys; the end date of `x25519` is not set.
+**Date:** 2026-12-03. **State:** in force for new keys and for re-wrapped earlier epochs; the end date of `x25519` is not set.
 
 ## Decided
 
@@ -37,8 +37,10 @@
   calls the route when a session starts (CLI command, sidecar, web sign-in) and when it loads a project, each time
   only if the server has no X-Wing key for it.
 - **The protocol version stays `1`.** The suite name tells old and new wraps apart. The protocol is alpha.
-- **Our own test vectors, for now.** The X-Wing and HPKE-PQ drafts have no final vectors for this combination. When
-  they are final, check `docs/test-vectors/envelopes.json` against them.
+- **Our own test vectors, and the drafts' vectors.** `docs/test-vectors/envelopes.json` holds our wraps. The tests
+  also run the X-Wing KEM vectors of draft-connolly-cfrg-xwing-kem-11 and the HPKE vector of our suite
+  (draft-ietf-hpke-pq-05, Appendix A.5) from `docs/test-vectors/official/`. Check them again when the RFCs are
+  published.
 - **Pin the library.** `hpke = "=0.15.2"` with the feature `mlkem` (it brings `ml-kem` 0.3 and `x-wing` 0.1.1).
 
 ## Why
@@ -81,10 +83,10 @@ the X-Wing key of that key set: the first contact, as for the fingerprint.
    machine key with `PUT /v1/me/keys` at the start of a session, if the server has none. A user in no project and a
    machine publish this way too. The server adds it to
    `public_keys` once and never replaces it. The next rotation wraps the new epoch to it with `xwing`.
-4. **Re-wrap on rotation** (not in this change): a rotation wraps the new epoch to every recipient's current suite. A
-   further step lets an owner re-wrap the environment keys of earlier epochs to recipients that have an X-Wing key, and
-   deletes the old `x25519` wraps in the same commit. Until then, an `x25519` wrap of an earlier epoch stays open to the
-   attack.
+4. **Re-wrap earlier epochs.** A rotation wraps the new epoch to every recipient's current suite. An owner re-wraps
+   the environment keys of earlier epochs to recipients that have an X-Wing key (`secrets-chad rewrap`,
+   [spec §9.8](../spec.md#98-re-wrap-earlier-epochs)): the server replaces each `x25519` wrap with the `xwing` wrap in
+   one commit. A copy of an `x25519` wrap made before the re-wrap stays open to the attack.
 5. **An end date** (a later decision): after it, a server refuses new `x25519` wraps to a key set that has an X-Wing
    key, and later refuses `x25519` wraps and key sets without an X-Wing key.
 
@@ -94,7 +96,8 @@ the X-Wing key of that key set: the first contact, as for the fingerprint.
   forged after the fact; signatures move to ML-DSA in later steps, as in authchad decision 006.
 - **The device envelope of authchad**, which brings the identity secret to a user device. It is still DHKEM(X25519).
   A copy of it gives the identity secret, and with it the X-Wing seed. That move is authchad's work (its decision 006).
-- **TLS.** Hybrid key exchange on the connections is a separate check of the edge, the origin and the clients.
+- **TLS.** Hybrid key exchange on the connections is a separate check of the edge, the origin and the clients. The
+  CLI and the PostgreSQL connection of the server offer X25519MLKEM768 first.
 - **A downgrade at first contact.** A client that never saw the X-Wing key of a key set accepts that key set without
   one, as it accepts a fingerprint at first use. The end date closes this.
 - **Pins on one client only.** Pins stay on the client (`pins.json`, browser storage). Another client, or a cleared

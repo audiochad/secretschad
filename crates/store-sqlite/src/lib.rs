@@ -18,7 +18,7 @@ use secrets_core::record::{HASH_LEN, Record};
 use secrets_core::wrap::Suite;
 use secrets_server_app::{
     AuditAction, AuditEvent, AuditStore, Batch, Commit, Conflict, Health, KeyStore, Principal, Profile, ProfileStore,
-    ProjectStore, StoreError, Wrap,
+    ProjectStore, StoreError, Wrap, WrapSlot,
 };
 
 const SCHEMA: &str = include_str!("schema.sql");
@@ -215,6 +215,7 @@ struct OwnedCommit {
     access: Vec<(Principal, bool)>,
     rotated: Vec<[u8; 16]>,
     rewrapped: Option<Principal>,
+    replaced: Vec<(Wrap, Vec<u8>)>,
     audit: Vec<AuditEvent>,
 }
 
@@ -243,6 +244,7 @@ fn own(commit: &Commit<'_>) -> Result<OwnedCommit, StoreError> {
         access: commit.access.iter().map(|a| (a.principal, a.visible)).collect(),
         rotated: commit.rotated.iter().map(blob).collect(),
         rewrapped: commit.rewrapped,
+        replaced: commit.replaced.iter().map(|w| (w.clone(), w.sealed.to_vec())).collect(),
         audit: commit.audit.to_vec(),
     };
     Ok(owned)
@@ -317,6 +319,27 @@ fn apply_access(tx: &Transaction<'_>, c: &OwnedCommit) -> Result<(), StoreError>
     Ok(())
 }
 
+/// Each re-wrap replaces the `x25519` wrap of its slot; a slot without one fails the whole commit.
+fn replace_wraps(tx: &Transaction<'_>, c: &OwnedCommit) -> Result<(), StoreError> {
+    let mut replace_wrap = tx
+        .prepare_cached(
+            "UPDATE wraps SET sealed = ?1, suite = ?2
+             WHERE project = ?3 AND env = ?4 AND epoch = ?5 AND kind = ?6 AND recipient = ?7 AND suite = 'x25519'",
+        )
+        .map_err(backend)?;
+    for (w, sealed) in &c.replaced {
+        let (kind, recipient) = principal_parts(&w.recipient);
+        let suite = w.sealed.suite().as_str();
+        let changed = replace_wrap
+            .execute(params![sealed, suite, &c.project, blob(&w.env), w.epoch, kind, recipient])
+            .map_err(backend)?;
+        if changed != 1 {
+            return Err(StoreError::Conflict(Conflict::State));
+        }
+    }
+    Ok(())
+}
+
 fn apply(tx: &Transaction<'_>, c: &OwnedCommit) -> Result<(), StoreError> {
     let conflict = |k| Err(StoreError::Conflict(k));
     let head: i64 = tx
@@ -352,6 +375,7 @@ fn apply(tx: &Transaction<'_>, c: &OwnedCommit) -> Result<(), StoreError> {
         )
         .map_err(backend)?;
     }
+    replace_wraps(tx, c)?;
     let mut insert_wrap = tx
         .prepare_cached(
             "INSERT INTO wraps (project, env, epoch, kind, recipient, sealed, suite) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
@@ -500,6 +524,27 @@ impl ProjectStore for SqliteStore {
                 .map_err(backend)?;
             let rows = stmt.query_map(params![project, env, epoch], |r| Ok((r.get(0)?, r.get(1)?))).map_err(backend)?;
             rows.map(|row| row.map_err(backend).and_then(|(kind, who)| principal_from(kind, who))).collect()
+        })
+        .await
+    }
+
+    async fn wrap_slots(&self, project: &Id<Project>, suite: Suite) -> Result<Vec<WrapSlot>, StoreError> {
+        let project = blob(project);
+        self.read(move |c| {
+            let mut stmt = c
+                .prepare_cached("SELECT env, epoch, kind, recipient FROM wraps WHERE project = ?1 AND suite = ?2")
+                .map_err(backend)?;
+            let rows = stmt
+                .query_map(params![project, suite.as_str()], |r| {
+                    Ok((r.get::<_, Vec<u8>>(0)?, r.get::<_, u32>(1)?, r.get(2)?, r.get(3)?))
+                })
+                .map_err(backend)?;
+            rows.map(|row| {
+                let (env, epoch, kind, who) = row.map_err(backend)?;
+                let env = Id::from_bytes(env.as_slice().try_into().map_err(backend)?);
+                Ok(WrapSlot { env, epoch, recipient: principal_from(kind, who)? })
+            })
+            .collect()
         })
         .await
     }

@@ -230,13 +230,17 @@ impl<P: Ports> App<P> {
         let keys = device_keys(&request.public_key, &request.data).ok_or(AppError::Forbidden)?;
         let device = from_device(request.device);
         self.store.put_keys(&keys).await?;
+        let again = scope == Scope::User && self.device_row(&device).await?.is_some();
         let (ctx, mut dice) = (self.ctx(None), self.dice());
-        let mail = Mail::Device { name: request.name.clone(), machine: scope != Scope::User };
+        let mail = if again {
+            Mail::DeviceKey { name: request.name.clone() }
+        } else {
+            Mail::Device { name: request.name.clone(), machine: scope != Scope::User }
+        };
         let mut writes = writes;
         writes.extend(self.notice(&ctx, &mut dice, &user, Notice::Device, mail).await?);
         match approval {
             Approval::User if scope == Scope::User => {
-                let again = self.device_row(&device).await?.is_some();
                 if !sealed_to_own_key(request, &keys, again) {
                     return Err(AppError::Invalid(secrets_core::Error::InvalidKey));
                 }

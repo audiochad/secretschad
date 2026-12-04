@@ -1278,6 +1278,7 @@ async fn owner_command<F: Fn(&str) -> Option<String>>(ctx: &Ctx<'_, F>) -> Resul
             }
             Ok(())
         }
+        Command::Rewrap => c.rewrap(&open).await,
         Command::Machine(MachineCommand::Ls) => list_machines(&mut c, &open).await,
         Command::Machine(MachineCommand::Revoke { machine }) => revoke_machine(ctx, &mut c, &open, machine).await,
         Command::Env(EnvCommand::Create { name }) => match c.create_env(&open, name).await? {
@@ -1602,6 +1603,7 @@ async fn execute<F: Fn(&str) -> Option<String>>(ctx: &Ctx<'_, F>) -> Result<u8> 
         }
         Command::Unshare { .. }
         | Command::Rotate { .. }
+        | Command::Rewrap
         | Command::Machine(_)
         | Command::Env(_)
         | Command::Audit { .. }

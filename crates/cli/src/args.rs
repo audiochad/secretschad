@@ -263,6 +263,8 @@ pub enum Command {
         #[arg(long)]
         all: bool,
     },
+    /// Seal the keys of earlier epochs again with X-Wing, for each member and machine that has an X-Wing key
+    Rewrap,
     /// Show where a person approves a device
     Approve { user_code: String },
     /// Manage machines: servers and CI jobs, each with its own key

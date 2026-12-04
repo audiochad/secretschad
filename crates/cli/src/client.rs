@@ -224,6 +224,26 @@ impl<'a> Client<'a> {
         Ok(())
     }
 
+    /// Seals the `x25519` wraps of earlier epochs again with `xwing`, for recipients that have an X-Wing key.
+    pub async fn rewrap(&mut self, open: &Open) -> Result<()> {
+        may_own(open, &self.session.identity)?;
+        let plan = self.api.plan_rewrap(open, &self.session.identity).await?;
+        let n = plan.request.wraps.len();
+        if n == 0 {
+            say("No key wrap to move to X-Wing.");
+        } else if self.effects.allow([Change::Rewrap(format!("{} ({n} key wraps)", open.project.state.name()))]) {
+            self.api.rewrap(&open.project, &plan.request).await?;
+            say(&format!("{n} key wraps of earlier epochs now use X-Wing. The server replaced the x25519 wraps."));
+        }
+        if plan.left > 0 {
+            say(&format!(
+                "{} key wraps stay x25519: the recipient has no X-Wing key yet (a current client publishes it), or you do not hold the key of that epoch.",
+                plan.left
+            ));
+        }
+        Ok(())
+    }
+
     pub async fn share(
         &mut self,
         open: &Open,

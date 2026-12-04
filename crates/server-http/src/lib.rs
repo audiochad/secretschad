@@ -127,6 +127,7 @@ pub fn router_with<P: Ports, W: LogSink>(
         .route("/v1/projects/{p}/audit", get(routes::audit::<P>))
         .route("/v1/projects/{p}/pending", get(devices::pending::<P>))
         .route("/v1/projects/{p}/wraps", get(routes::wraps::<P>))
+        .route("/v1/projects/{p}/rewraps", get(routes::rewrap_slots::<P>).post(routes::rewrap::<P>).layer(bulk))
         .route(
             "/v1/projects/{p}/envs/{e}/secrets",
             get(routes::secrets::<P>).put(routes::write_secrets::<P>).layer(bulk),

@@ -16,7 +16,7 @@ use secrets_core::record::{HASH_LEN, Record};
 use secrets_core::wrap::Suite;
 use secrets_server_app::{
     AuditAction, AuditEvent, AuditStore, Batch, Commit, Conflict, Health, KeyStore, Principal, Profile, ProfileStore,
-    ProjectStore, StoreError, Wrap,
+    ProjectStore, StoreError, Wrap, WrapSlot,
 };
 use tokio::sync::{Mutex, MutexGuard};
 use tokio_postgres::config::{Host, SslMode};
@@ -88,13 +88,33 @@ fn effective_ssl_mode(config: &Config) -> SslMode {
     }
 }
 
+/// The TLS provider of the connection to PostgreSQL. It offers the hybrid key exchange X25519MLKEM768 first, so that a
+/// recorded connection (records, wraps, envelopes) stays secret against a future quantum computer. X25519 and the NIST
+/// curves are the fallback for a server without it. The CLI uses the same order.
+fn tls_provider() -> Arc<rustls::crypto::CryptoProvider> {
+    use rustls::crypto::aws_lc_rs::{default_provider, kx_group};
+    let kx_groups = vec![kx_group::X25519MLKEM768, kx_group::X25519, kx_group::SECP256R1, kx_group::SECP384R1];
+    Arc::new(rustls::crypto::CryptoProvider { kx_groups, ..default_provider() })
+}
+
+/// The provider is given explicitly: the process has no default provider, and other crates bring `ring` too.
+fn tls_config() -> Result<rustls::ClientConfig, StoreError> {
+    let roots = rustls::RootCertStore { roots: webpki_roots::TLS_SERVER_ROOTS.to_vec() };
+    let config = rustls::ClientConfig::builder_with_provider(tls_provider())
+        .with_safe_default_protocol_versions()
+        .map_err(backend)?
+        .with_root_certificates(roots)
+        .with_no_client_auth();
+    Ok(config)
+}
+
 async fn open(config: &Config) -> Result<Client, StoreError> {
     if config.get_ssl_mode() == SslMode::Disable {
         let (client, connection) = config.connect(NoTls).await.map_err(backend)?;
         tokio::spawn(async move { connection.await.is_ok() });
         Ok(client)
     } else {
-        let (client, connection) = config.connect(MakeRustlsConnect::with_webpki_roots()).await.map_err(backend)?;
+        let (client, connection) = config.connect(MakeRustlsConnect::new(tls_config()?)).await.map_err(backend)?;
         tokio::spawn(async move { connection.await.is_ok() });
         Ok(client)
     }
@@ -265,6 +285,35 @@ async fn apply_access(tx: &Transaction<'_>, c: &Commit<'_>, project: &[u8]) -> R
     Ok(())
 }
 
+/// A new identity key deletes the user's wraps (`rewrapped`). Each re-wrap replaces the `x25519` wrap of its slot; a
+/// slot without one fails the whole commit.
+async fn replace_wraps(tx: &Transaction<'_>, c: &Commit<'_>) -> Result<(), StoreError> {
+    let project = c.project.as_bytes().as_slice();
+    if let Some(who) = &c.rewrapped {
+        let (kind, recipient) = principal_parts(who);
+        let sql = "DELETE FROM wraps WHERE project = $1 AND kind = $2 AND recipient = $3";
+        tx.execute(sql, &[&project, &kind, &recipient]).await.map_err(backend)?;
+    }
+    let replace_wrap = tx
+        .prepare(
+            "UPDATE wraps SET sealed = $1, suite = $2
+             WHERE project = $3 AND env = $4 AND epoch = $5 AND kind = $6 AND recipient = $7 AND suite = 'x25519'",
+        )
+        .await
+        .map_err(backend)?;
+    for w in c.replaced {
+        let (kind, who) = principal_parts(&w.recipient);
+        let (env, epoch, sealed, suite) =
+            (w.env.as_bytes().as_slice(), i64::from(w.epoch), w.sealed.to_vec(), w.sealed.suite().as_str());
+        let params: [&(dyn tokio_postgres::types::ToSql + Sync); 7] =
+            [&sealed, &suite, &project, &env, &epoch, &kind, &who];
+        if tx.execute(&replace_wrap, &params).await.map_err(backend)? != 1 {
+            return Err(StoreError::Conflict(Conflict::State));
+        }
+    }
+    Ok(())
+}
+
 async fn apply(tx: &Transaction<'_>, c: &Commit<'_>, entries: &[String], records: &[String]) -> Result<(), StoreError> {
     let conflict = |k| Err(StoreError::Conflict(k));
     let project = c.project.as_bytes().as_slice();
@@ -291,11 +340,7 @@ async fn apply(tx: &Transaction<'_>, c: &Commit<'_>, entries: &[String], records
             tx.execute(&insert, &[&project, &big(e.entry.seq)?, body]).await.map_err(on_unique(Conflict::Head))?;
         }
     }
-    if let Some(who) = &c.rewrapped {
-        let (kind, recipient) = principal_parts(who);
-        let sql = "DELETE FROM wraps WHERE project = $1 AND kind = $2 AND recipient = $3";
-        tx.execute(sql, &[&project, &kind, &recipient]).await.map_err(backend)?;
-    }
+    replace_wraps(tx, c).await?;
     let insert_wrap = tx
         .prepare(
             "INSERT INTO wraps (project, env, epoch, kind, recipient, sealed, suite) VALUES ($1, $2, $3, $4, $5, $6, $7)",
@@ -460,6 +505,23 @@ impl ProjectStore for PostgresStore {
             .await
             .map_err(backend)?;
         rows.iter().map(|r| principal(r, 0, 1)).collect()
+    }
+
+    async fn wrap_slots(&self, project: &Id<Project>, suite: Suite) -> Result<Vec<WrapSlot>, StoreError> {
+        let client = self.client().await?;
+        let rows = client
+            .query(
+                "SELECT env, epoch, kind, recipient FROM wraps WHERE project = $1 AND suite = $2",
+                &[&project.as_bytes().as_slice(), &suite.as_str()],
+            )
+            .await
+            .map_err(backend)?;
+        rows.iter()
+            .map(|r| {
+                let epoch = u32::try_from(r.try_get::<_, i64>(1).map_err(backend)?).map_err(backend)?;
+                Ok(WrapSlot { env: id(r, 0)?, epoch, recipient: principal(r, 2, 3)? })
+            })
+            .collect()
     }
 
     async fn latest_records(&self, project: &Id<Project>, env: &Id<Env>) -> Result<Vec<Record>, StoreError> {
@@ -894,6 +956,18 @@ mod tests {
             let opened = super::PostgresStore::connect(&config, "tls_test", 1).await;
             assert_eq!(opened.err(), Some(secrets_server_app::StoreError::Backend));
         });
+    }
+
+    #[test]
+    fn tls_offers_the_hybrid_key_exchange_first() {
+        use rustls::NamedGroup;
+        let config = super::tls_config().unwrap();
+        let groups: Vec<NamedGroup> = config.crypto_provider().kx_groups.iter().map(|g| g.name()).collect();
+        let order = [NamedGroup::X25519MLKEM768, NamedGroup::X25519, NamedGroup::secp256r1, NamedGroup::secp384r1];
+        assert_eq!(groups, order);
+        assert!(
+            config.crypto_provider().kx_groups.iter().all(|g| g.usable_for_version(rustls::ProtocolVersion::TLSv1_3))
+        );
     }
 
     #[test]

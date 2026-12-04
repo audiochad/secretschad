@@ -225,7 +225,7 @@ working. The server refuses to start with `mode = "open"` and no `[mail]`.
 Mail is optional. Without `[mail]`, nothing is sent: an admin sends invite links, and only `admin set-email` changes an
 address. With it, the server sends the invite link, the code for a new address, the signup code or "account exists" mail of
 an open signup, and notices to the account's address: a
-new device or machine approved, a passkey added or removed, the recovery key used, the account disabled, added to a
+new device or machine approved, a device approved again (a new encryption key), a passkey added or removed, the recovery key used, the account disabled, added to a
 project. `notices = [...]` in `[mail]` turns notices off one by one (default: all five). A mail never holds a secret value, a login link or a recovery
 link.
 

@@ -205,6 +205,14 @@ fn an_xwing_device_seals_to_its_signed_xwing_key_and_a_moved_device_keeps_its_ol
     assert_eq!(refused, invalid, "a device with an X-Wing key asks again only with that key");
     let moved = DeviceRequest { enc_key: Some(vec![9; 1216]), enc_suite: xwing, ..old };
     block_on(app.commit_approve(&by, &moved, Approval::User, Vec::new())).unwrap();
+    let to = || "bob@example.com".to_owned();
+    let new_device = (to(), secrets_server_app::Mail::Device { name: "laptop".into(), machine: false });
+    let new_key = (to(), secrets_server_app::Mail::DeviceKey { name: "laptop".into() });
+    assert_eq!(
+        secrets_store_tests::fixtures::queued(&w.m.store),
+        vec![new_device, new_key],
+        "a new device gets the new-device notice; an approval again gets the new-key notice"
+    );
 }
 
 /// A user device acts as its user.

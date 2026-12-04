@@ -24,6 +24,7 @@ async fn seeded<S: Store>(store: &S, owner: &Person, project: &Id<Project>) {
     let commit = Commit {
         rotated: &[],
         rewrapped: None,
+        replaced: &[],
         audit: &[],
         access: &[],
         project,
@@ -54,6 +55,7 @@ async fn write<S: Store>(store: &S, project: &Id<Project>, seq: u64, records: &[
     let commit = Commit {
         rotated: &[],
         rewrapped: None,
+        replaced: &[],
         audit: &[],
         access: &[],
         project,
@@ -123,6 +125,59 @@ pub async fn wraps_keep_their_suite<S: Store>(store: S) {
     assert_eq!(got, vec![new, old]);
 }
 
+pub async fn x25519_wraps_are_replaced_in_place<S: Store>(store: S) {
+    use secrets_core::envelope::{EnvKeyRef, wrap_env_key_x25519};
+    use secrets_core::wrap::Suite;
+    use secrets_server_app::{Wrap, WrapSlot};
+    let owner = Person::new(1);
+    seeded(&store, &owner, &PROJECT).await;
+    let device = Principal::Device(DEVICE);
+    let old = |env| {
+        let key = crate::fixtures::env_key(env, 1);
+        let at = EnvKeyRef { project: &PROJECT, env, epoch: 1 };
+        let sealed =
+            wrap_env_key_x25519(&mut crate::fixtures::SeqRng(9), &key, at, &DEVICE, &device_keys().public().enc);
+        Wrap { env: *env, epoch: 1, recipient: device, sealed: sealed.unwrap() }
+    };
+    let new = |env, epoch| wrap(&PROJECT, env, epoch, device, &device_keys().public());
+    let head = store.log_entries(&PROJECT).await.unwrap().last().unwrap().head().unwrap();
+    let entries =
+        chain(&owner, &PROJECT, Some(head), vec![EntryBody::ProjectRename { project_name: "renamed".into() }]);
+    let wraps = [old(&ENV), old(&ENV2)];
+    one(&store, Commit { entries: &entries, wraps: &wraps, ..Commit::new(&PROJECT, 3) }).await.unwrap();
+    let slots = |suite| {
+        let store = &store;
+        async move {
+            let mut got = store.wrap_slots(&PROJECT, suite).await.unwrap();
+            got.sort_unstable();
+            got
+        }
+    };
+    let mut legacy = vec![wraps[0].slot(), wraps[1].slot()];
+    legacy.sort_unstable();
+    assert_eq!(slots(Suite::X25519).await, legacy);
+    assert_eq!(slots(Suite::XWing).await, vec![WrapSlot { env: ENV, epoch: 1, recipient: owner.principal() }]);
+    assert_eq!(store.wrap_slots(&OTHER, Suite::X25519).await.unwrap(), vec![]);
+
+    let owners = wrap(&PROJECT, &ENV, 1, owner.principal(), &owner.public());
+    for refused in [vec![new(&ENV, 1), new(&ENV, 2)], vec![new(&ENV, 1), owners]] {
+        let commit = Commit { replaced: &refused, ..Commit::new(&PROJECT, 4) };
+        assert_eq!(one(&store, commit).await, Err(StoreError::Conflict(Conflict::State)));
+        assert_eq!(slots(Suite::X25519).await, legacy, "a refused commit replaces nothing");
+    }
+    let stale = [new(&ENV, 1)];
+    let commit = Commit { replaced: &stale, ..Commit::new(&PROJECT, 3) };
+    assert_eq!(one(&store, commit).await, Err(StoreError::Conflict(Conflict::Head)));
+
+    let replaced = [new(&ENV, 1), new(&ENV2, 1)];
+    one(&store, Commit { replaced: &replaced, ..Commit::new(&PROJECT, 4) }).await.unwrap();
+    assert_eq!(slots(Suite::X25519).await, vec![]);
+    assert_eq!(store.wraps(&PROJECT, &device, None).await.unwrap(), replaced.to_vec());
+    assert_eq!(store.log_entries(&PROJECT).await.unwrap().len(), 4, "a replacement appends nothing to the log");
+    let again = Commit { replaced: &replaced, ..Commit::new(&PROJECT, 4) };
+    assert_eq!(one(&store, again).await, Err(StoreError::Conflict(Conflict::State)), "an xwing wrap stays");
+}
+
 pub async fn commit_and_read_back<S: Store>(store: S) {
     let owner = Person::new(1);
     seeded(&store, &owner, &PROJECT).await;
@@ -142,6 +197,7 @@ pub async fn stale_head_conflicts<S: Store>(store: S) {
     let again = Commit {
         rotated: &[],
         rewrapped: None,
+        replaced: &[],
         audit: &[],
         access: &[],
         project: &PROJECT,
@@ -178,6 +234,7 @@ pub async fn failed_commit_changes_nothing<S: Store>(store: S) {
     let commit = Commit {
         rotated: &[],
         rewrapped: None,
+        replaced: &[],
         audit: &[],
         access: &[],
         project: &PROJECT,
@@ -285,6 +342,7 @@ pub async fn rotation_commit_moves_every_secret<S: Store>(store: S) {
     let commit = Commit {
         rotated: &[],
         rewrapped: None,
+        replaced: &[],
         audit: &[],
         access: &[],
         project: &PROJECT,
@@ -314,6 +372,7 @@ pub async fn wraps_filter_by_recipient_and_env<S: Store>(store: S) {
     let commit = Commit {
         rotated: &[],
         rewrapped: None,
+        replaced: &[],
         audit: &[],
         access: &[],
         project: &PROJECT,
@@ -354,6 +413,7 @@ pub async fn concurrent_commits_one_wins<S: Store>(store: S) {
     let create = Commit {
         rotated: &[],
         rewrapped: None,
+        replaced: &[],
         audit: &[],
         access: &[],
         project: &PROJECT,
@@ -371,6 +431,7 @@ pub async fn concurrent_commits_one_wins<S: Store>(store: S) {
     let c1 = Commit {
         rotated: &[],
         rewrapped: None,
+        replaced: &[],
         audit: &[],
         access: &[],
         project: &PROJECT,
@@ -382,6 +443,7 @@ pub async fn concurrent_commits_one_wins<S: Store>(store: S) {
     let c2 = Commit {
         rotated: &[],
         rewrapped: None,
+        replaced: &[],
         audit: &[],
         access: &[],
         project: &PROJECT,
@@ -723,6 +785,7 @@ macro_rules! conformance {
             keys_round_trip,
             keys_gain_an_xwing_key_once,
             wraps_keep_their_suite,
+            x25519_wraps_are_replaced_in_place,
             commit_and_read_back,
             stale_head_conflicts,
             failed_commit_changes_nothing,

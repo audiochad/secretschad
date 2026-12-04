@@ -20,7 +20,7 @@ The key words MUST, MUST NOT, SHOULD, SHOULD NOT and MAY are used as described i
 6. [The project log](#6-the-project-log)
 7. [Identity and authentication](#7-identity-and-authentication) (email addresses: [§7.7](#77-email-addresses), account deletion and export: [§7.8](#78-account-deletion-and-export))
 8. [Authorization](#8-authorization)
-9. [Key lifecycle: members, approval, removal, rotation, project deletion](#9-key-lifecycle)
+9. [Key lifecycle: members, approval, removal, rotation, project deletion, re-wrap](#9-key-lifecycle)
 10. [HTTP API](#10-http-api)
 11. [CLI](#11-cli)
 12. [Web app](#12-web-app)
@@ -131,7 +131,10 @@ server to read a secret does not belong here.
   can omit the X-Wing key of a key set only for a client that never saw it
   ([§5.7](#57-verification-rules-for-clients)); that client then makes an `x25519` wrap. Signatures are Ed25519, except
   the recovery verifier, which is the composite of ML-DSA-65 and Ed25519 once the person typed the recovery key with a
-  current client. The TLS of the CLI and of the server's mail offer the hybrid key exchange X25519MLKEM768. See
+  current client. An owner can seal the `x25519` wraps of earlier epochs again with `xwing`
+  ([§9.8](#98-re-wrap-earlier-epochs)); a copy of an `x25519` wrap taken before that stays open to the attack. The TLS
+  of the CLI, of the server's mail and of the server's PostgreSQL connection offer the hybrid key exchange
+  X25519MLKEM768. See
   [decision 005](decisions/005-xwing-wraps.md) and authchad's decision 006.
 - **Public key substitution at first contact.** When an owner shares a project with a user for the first time, the
   server supplies that user's public keys. A malicious server could supply its own. Clients pin a user's keys after
@@ -300,7 +303,7 @@ All cryptography lives in `secrets-core`. No other crate may call a cryptographi
 |---|---|---|
 | Signatures | Ed25519 (RFC 8032), strict verification (reject non-canonical and small-order keys) | `ed25519-dalek` |
 | Recovery verifier (authchad) | The composite of ML-DSA-65 (FIPS 204, pure, empty context) and Ed25519, both over the same message; authchad's code, not `secrets-core` | `ml-dsa` `=0.1.2` (through authchad) |
-| Public-key encryption ("wrapping") | HPKE (RFC 9180), mode `base`, `HKDF-SHA256`, `ChaCha20Poly1305`, with one of two KEMs, named by a **suite**: `xwing` = X-Wing (ML-KEM-768 + X25519, KEM ID `0x647a`, draft-connolly-cfrg-xwing-kem-10 and draft-ietf-hpke-pq; an all-zero X25519 shared secret is refused), `x25519` = `DHKEM(X25519, HKDF-SHA256)` | `hpke` `=0.15.2`, feature `mlkem` (`XWingRejectNonContrib`) |
+| Public-key encryption ("wrapping") | HPKE (RFC 9180), mode `base`, `HKDF-SHA256`, `ChaCha20Poly1305`, with one of two KEMs, named by a **suite**: `xwing` = X-Wing (ML-KEM-768 + X25519, KEM ID `0x647a`, draft-connolly-cfrg-xwing-kem-11 and draft-ietf-hpke-pq-05, checked against their vectors; an all-zero X25519 shared secret is refused), `x25519` = `DHKEM(X25519, HKDF-SHA256)` | `hpke` `=0.15.2`, feature `mlkem` (`XWingRejectNonContrib`) |
 | Symmetric encryption | XChaCha20-Poly1305, 24-byte random nonce | `chacha20poly1305` |
 | Key derivation | HKDF-SHA256 (RFC 5869) | `hkdf`, `sha2` |
 | Keyed hash (name lookup) | HMAC-SHA256 (RFC 2104) | `hmac`, `sha2` |
@@ -311,8 +314,8 @@ All cryptography lives in `secrets-core`. No other crate may call a cryptographi
 
 No other algorithms are allowed in protocol version 1. A new algorithm needs a new protocol version, or a new suite
 name that a client which does not know it refuses (fails closed), as `xwing` ([decision 005](decisions/005-xwing-wraps.md)).
-The X-Wing drafts can still change: the version of `hpke` is pinned, and the vectors are checked again against the RFC
-when it is published.
+The X-Wing drafts can still change: the version of `hpke` is pinned, and the official vectors of the drafts
+(`docs/test-vectors/official/`) are checked again against the RFC when it is published.
 
 ### 5.2 Encodings
 
@@ -413,6 +416,8 @@ If a user loses all passkeys, the recovery key and all user devices, the identit
   `key_commitment = HKDF-SHA256(ikm = EK, salt = none, info = AAD("secrets/v1/ek-commit", project_id, env_id,
   u32_be(epoch)))`, 32 bytes in base64url, signed by the owner with the entry. A client MUST check every EK it unwraps
   against the commitment in the verified log before it uses the key to read or write.
+- An owner can replace the `x25519` wraps of earlier epochs with `xwing` wraps ([§9.8](#98-re-wrap-earlier-epochs)).
+  A rotation wraps only the new epoch.
 - A recipient gets wraps for the epochs from its join epoch onward. History before a recipient joined stays unreadable
   to it, by design.
 - User devices do not get their own EK wraps: they hold the user's identity key and use the member wraps.
@@ -1226,6 +1231,46 @@ with no grant in the project.
 name (exit `2` without one), and prints the project's settings page, where the person confirms with a passkey. A
 coding agent is refused with exit `9`.
 
+### 9.8 Re-wrap earlier epochs
+
+A rotation seals only the new epoch. The wraps of earlier epochs stay in the suite that they were made in, so an
+`x25519` wrap made before its recipient had an X-Wing key stays open to a future quantum computer
+([decision 005](decisions/005-xwing-wraps.md)). A re-wrap replaces such wraps with `xwing` wraps of the same key. It
+changes no key, no record and no log entry.
+
+1. An owner's client asks for the slots (`GET /v1/projects/{p}/rewraps`). The server lists each `(env_id, epoch,
+   recipient)` whose wrap is `x25519`, for a current recipient (a member, or a machine with a grant on that
+   environment) in a live environment.
+2. The client checks each slot against the verified log. The log must give that recipient the key of that epoch: a
+   member gets the current epoch of every environment when it is added and every later epoch while it is a member; a
+   machine the same for the environments of its grants. A removal ends this: a member removed and added again, or a
+   machine whose grant ended and was given again, gets only the epochs from its new membership or grant. A slot that
+   the log does not give, or of someone who is not a current recipient, is an integrity error. So a server cannot make
+   an owner give a recipient a key from before it joined, or from an earlier membership.
+3. For each slot whose recipient's pinned key set has an X-Wing key with a valid binding
+   ([§5.7](#57-verification-rules-for-clients)), and whose key the owner holds (checked against the commitment of the
+   log), the client seals the key with suite `xwing`. It leaves the other slots as they are and says how many.
+4. The client sends the wraps with `POST /v1/projects/{p}/rewraps` and `If-Match: "log:<seq>"`, in requests of at
+   most 256 KiB of wraps (an `xwing` wrap is about 1.7 KB of JSON; the body limit is 1 MiB). Each request commits on
+   its own. After a failure, the client plans again: the server lists only the slots that are still `x25519`. The server checks that
+   the caller is an owner and holds a wrap of each epoch, that each wrap is `xwing`, fills a listed slot once, and is
+   for a recipient whose key set has an X-Wing key. Otherwise it answers `400 wraps_mismatch` or `403 forbidden`. In
+   one transaction it replaces the sealed bytes and the suite of each slot whose wrap is still `x25519`; if one is not,
+   it stores nothing and answers `409 conflict`.
+
+The server cannot check what an `xwing` wrap holds. The recipient checks the key against the commitment of the log
+before it uses it ([§5.5](#55-environment-keys)), as for every wrap. An owner who sends a wrong key makes that epoch
+unreadable to that recipient; an owner can do the same with any rotation.
+
+A re-wrap protects the stored data from then on. A copy of an `x25519` wrap made before it (a backup, a copy of the
+database, recorded traffic) stays open to the attack. The database can keep the old bytes for a time after the
+update: free pages of SQLite and dead row versions of PostgreSQL until a vacuum. Clients from before this change read
+`xwing` wraps only if they know the suite ([decision 005](decisions/005-xwing-wraps.md)).
+
+`secrets-chad rewrap` does this for the project of `-p` (owners). It says how many wraps it replaced and how many stay
+`x25519`. A recipient without an X-Wing key gets one when it runs a current client, which publishes it; run
+`rewrap` again after that.
+
 ---
 
 ## 10. HTTP API
@@ -1346,6 +1391,8 @@ Projects:
 | `GET /v1/projects/{p}/keys` | Every public key set the log pins (members, past members, devices), to verify the log |
 | `GET /v1/projects/{p}/people` | User ID, email address and display name of members and past members (users only). Names only: the log pins the keys |
 | `GET /v1/projects/{p}/wraps?env=` | EK wraps for the caller |
+| `GET /v1/projects/{p}/rewraps` | `{slots: [{env_id, epoch, recipient}]}`: the `x25519` wraps of current recipients in live environments (owners, [§9.8](#98-re-wrap-earlier-epochs)) |
+| `POST /v1/projects/{p}/rewraps` | `{wraps}` with `If-Match`: `xwing` wraps, each in place of the `x25519` wrap of its slot. `204`; the log does not change (owners, [§9.8](#98-re-wrap-earlier-epochs)) |
 | `GET /v1/projects/{p}/devices` | Machine devices with grants: ID, name, fingerprint (owners) |
 | `GET /v1/projects/{p}/audit?cursor=` | Audit log (owners) |
 | `GET /v1/projects/{p}/pending` | Environments that wait for a rotation (members) |
@@ -1372,7 +1419,8 @@ IP address, action, project, environment, `secret_id`, and a number (the log `se
 written secret). It does not record the user agent: a client can send any text there.
 
 - **Changes:** one row per log entry (the action is the entry type) and one `secret_write` row per written record, in the
-  same transaction as the change. Re-encrypted records of a rotation get no row of their own.
+  same transaction as the change. Re-encrypted records of a rotation get no row of their own. A re-wrap
+  ([§9.8](#98-re-wrap-earlier-epochs)) writes one `rewrap` row per environment, with the number of wraps it replaced.
 - **Reads:** one `secret_read` row per request that returns records. `secret_id` is set when the request names one secret.
   The server keeps these rows in memory and stores them at least once per second and at shutdown. A crash can lose the
   last second of reads, but never a change. When the rows cannot be stored and the memory buffer (16,384 rows) is
@@ -1625,6 +1673,7 @@ first three fails. A missing `gh` is a note, because only `--github` needs it.
 | `secrets-chad check [NAME…] [--json]` | Which names are missing: these, or `required` in `.secrets.toml`. Exit code 1 if any is. |
 | `secrets-chad agent` | Prints the guide for coding agents ([§11.11](#1111-coding-agents)). |
 | `secrets-chad rotate [--env E \| --all]` | Rotate keys, and complete pending required rotations. |
+| `secrets-chad rewrap` | Seal the `x25519` wraps of earlier epochs again with `xwing`, for each recipient with an X-Wing key ([§9.8](#98-re-wrap-earlier-epochs)). |
 | `secrets-chad activity [--limit N]` | Own account activity, newest first, one tab-separated line per row: time, acting device, IP address, action, target device. |
 | `secrets-chad audit [--limit N]` | Project audit log, newest first, one tab-separated line per row: time, actor, device, IP address, action, environment, secret, number. Showing secret names fetches them, which is itself a recorded read. |
 | `secrets-chad verify` | Fetch and verify the whole project log and every latest record; print the result. |
@@ -2108,7 +2157,10 @@ A release binary includes both. The server refuses to start if the URL scheme na
   `READ COMMITTED`; the uniqueness constraints are the final guard.
 - TLS: for a host that is not a Unix socket or loopback, the default (`sslmode=prefer`) becomes `require`, with the
   certificate checked against the bundled Mozilla roots. It never falls back to plaintext. `sslmode=disable` turns
-  TLS off explicitly. Private certificate authorities are not supported yet.
+  TLS off explicitly. Private certificate authorities are not supported yet. The TLS provider is `aws-lc-rs` with the
+  key exchange groups of the CLI ([§11](#11-cli)): X25519MLKEM768 first, then X25519, P-256 and P-384. The connection
+  carries records, wraps and envelopes, so a recorded connection to a server with X25519MLKEM768 stays secret against
+  a later quantum computer.
 - The server needs a database it owns (it creates its tables in the `secrets` schema).
 - Backups are the operator's job (for example `pg_dump`, or WAL archiving).
 
@@ -2307,6 +2359,7 @@ above 0 for more than a minute means that no worker sends or that the SMTP serve
 | Signup code | The address | `POST {auth}/signup/code/start`, for an address without an account | No |
 | Account exists | The address | `POST {auth}/signup/code/start`, for an address with an account: how to log in, no code | No |
 | New device approved | The account | A user device or a machine is approved | `device` |
+| Device approved again | The account | A user device is approved again (`secrets-chad device upgrade`): its identity key is sealed to a new encryption key. It names the device and replaces the new-device mail | `device` |
 | Recovery key used | The account | A recovery with the recovery key | `recovery` |
 | Account disabled | The account | `admin disable` | `disabled` |
 | Added to a project | The new member | `member_add`: who added them, the project's name, the role | `member` |
@@ -2379,7 +2432,7 @@ in-memory fakes without HTTP or a database.
 - Planned dependencies: `axum`, `tokio`, `tower`, `tower-http`, `rusqlite` (bundled), `tokio-postgres`, `rustls`,
   `auth-chad` (accounts, passkeys, sessions, devices), `serde`,
   `serde_json`, `tracing`, `clap`, `ureq` (rustls with `aws-lc-rs`, for the hybrid key exchange of
-  [§11](#11-cli)), `keyring`, `leptos`, `lettre` through authchad's mail crate (SMTP with rustls,
+  [§11](#11-cli)), `tokio-postgres-rustls` (with the same `aws-lc-rs` provider), `keyring`, `leptos`, `lettre` through authchad's mail crate (SMTP with rustls,
   `webpki-roots` and `ring` only, for [§14.8](#148-mail)), crypto crates from
   [§5.1](#51-primitives). Any new dependency needs a reason in the PR.
 - `cargo-deny` checks licenses (permissive only: MIT, Apache-2.0, BSD, ISC, Zlib, Unicode, CC0, BSL-1.0, CDLA-Permissive-2.0), advisories and duplicate versions.
@@ -2407,6 +2460,9 @@ test vector check, and an end-to-end test (server + CLI + headless browser for t
 - **Test vectors** in `docs/test-vectors/` for: fingerprints, AAD encoding, identity envelopes, EK subkeys, name hashes and name encryption, EK wraps in both suites (with fixed
   HPKE ephemeral keys and X-Wing encapsulation randomness), the X-Wing seed, public key and binding, secret records (one of each type), log entries and chains (valid and each kind of invalid), DPoP proofs, JWT
   assertions, and `env` format escaping and merge cases. A compatible implementation passes all of them.
+  `docs/test-vectors/official/` holds the official vectors that the HPKE and X-Wing use is checked against: the X-Wing
+  KEM vectors of draft-connolly-cfrg-xwing-kem-11 and the HPKE vector of MLKEM768-X25519, HKDF-SHA256 and
+  ChaCha20Poly1305 of draft-ietf-hpke-pq-05 (Appendix A.5), each with its source URL.
 - **Property tests** (`proptest`) for the dotenv parser and writer (round trip) and for log validation.
 - **Adversarial server tests:** a test harness that plays a malicious server (swaps keys, reorders or drops log
   entries, rolls back versions, swaps ciphertexts between names) and checks the CLI stops with exit code `6`.

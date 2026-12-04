@@ -180,6 +180,10 @@ impl XWingSecret {
     pub const fn as_bytes(&self) -> &[u8; 32] {
         &self.0
     }
+    #[cfg(test)]
+    pub(crate) const fn from_bytes(seed: [u8; 32]) -> Self {
+        Self(seed)
+    }
 }
 
 impl core::fmt::Debug for XWingSecret {

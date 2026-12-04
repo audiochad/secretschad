@@ -2652,7 +2652,6 @@ dependencies = [
  "aws-lc-rs",
  "log",
  "once_cell",
- "ring",
  "rustls-pki-types",
  "rustls-webpki",
  "subtle",
@@ -2905,6 +2904,7 @@ dependencies = [
  "auth-chad-core",
  "auth-chad-e2ee",
  "auth-chad-postgres",
+ "rustls",
  "secrets-core",
  "secrets-server-app",
  "secrets-store-tests",
@@ -2913,6 +2913,7 @@ dependencies = [
  "tokio",
  "tokio-postgres",
  "tokio-postgres-rustls",
+ "webpki-roots",
 ]
 
 [[package]]
@@ -3537,7 +3538,6 @@ dependencies = [
  "tokio",
  "tokio-postgres",
  "tokio-rustls",
- "webpki-roots",
  "x509-cert",
 ]
 

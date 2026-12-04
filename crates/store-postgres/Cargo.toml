@@ -20,6 +20,8 @@ serde_json = { workspace = true, features = ["std"] }
 tokio = { workspace = true, features = ["rt", "sync"] }
 tokio-postgres.workspace = true
 tokio-postgres-rustls.workspace = true
+rustls.workspace = true
+webpki-roots.workspace = true
 
 [dev-dependencies]
 auth-chad-e2ee.workspace = true

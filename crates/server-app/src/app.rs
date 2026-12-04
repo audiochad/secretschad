@@ -8,6 +8,7 @@ use secrets_core::keys::PublicKeys;
 use secrets_core::log::{EntryBody, Head, ProjectState, Role, SignedEntry, replay};
 use secrets_core::ports::Clock as _;
 use secrets_core::record::{HASH_LEN, Record};
+use secrets_core::wrap::Suite;
 
 use crate::audit::{Actor, AuditEvent};
 use crate::entitlements::{self, Ask, Entitlements, Limit, Limits};
@@ -16,7 +17,7 @@ use crate::mail::{Brand, Mail, MailSettings, Notice};
 use crate::policy::{self, EnvRecords, StoredWraps};
 use crate::ports::{
     AccessChange, Batch, Commit, Conflict, KeyStore, Ports, Principal, ProfileStore, ProjectStore, Random, StoreError,
-    Wrap,
+    Wrap, WrapSlot,
 };
 use crate::signup::SignupSettings;
 
@@ -488,6 +489,53 @@ impl<P: Ports> App<P> {
         Ok(self.store.wraps(project, who, env).await?)
     }
 
+    /// The `x25519` wraps that an owner may seal again with `xwing`: of current recipients, in live environments.
+    pub async fn rewrap_slots(&self, who: &Principal, project: &Id<Project>) -> Result<Vec<WrapSlot>, AppError> {
+        let loaded = self.load(project, who).await?;
+        if !is_owner(&loaded.state, who) {
+            return Err(AppError::Forbidden);
+        }
+        Ok(policy::rewrappable(&loaded.state, &self.store.wrap_slots(project, Suite::X25519).await?))
+    }
+
+    /// Replaces `x25519` wraps with `xwing` wraps that an owner sealed again, for the same environment, epoch and
+    /// recipient. The log does not change.
+    pub async fn rewrap(
+        &self,
+        who: impl Into<Actor>,
+        project: &Id<Project>,
+        expected_seq: u64,
+        wraps: &[Wrap],
+    ) -> Result<(), AppError> {
+        let actor = who.into();
+        let who = &actor.principal;
+        let loaded = self.load(project, who).await?;
+        let head = loaded.state.head().seq;
+        if expected_seq != head {
+            return Err(AppError::Precondition(head));
+        }
+        if !is_owner(&loaded.state, who) {
+            return Err(AppError::Forbidden);
+        }
+        let rewrappable = policy::rewrappable(&loaded.state, &self.store.wrap_slots(project, Suite::X25519).await?);
+        let own: Vec<WrapSlot> = self.store.wraps(project, who, None).await?.iter().map(Wrap::slot).collect();
+        let mut fprs = Vec::new();
+        for w in wraps {
+            fprs.extend(policy::current_fingerprint(&loaded.state, &w.recipient));
+        }
+        fprs.sort_unstable_by_key(|f| *f.as_bytes());
+        fprs.dedup();
+        let keys = self.store.keys(&fprs).await?;
+        let has_xwing = |p: &Principal| {
+            policy::current_fingerprint(&loaded.state, p)
+                .is_some_and(|f| keys.iter().any(|k| k.fingerprint() == f && k.xwing.is_some()))
+        };
+        policy::check_rewraps(&rewrappable, &own, has_xwing, wraps)?;
+        let audit = actor.rewrapped(self.clock.now(), project, wraps);
+        let commit = Commit { replaced: wraps, audit: &audit, ..Commit::new(project, head) };
+        Ok(self.store.commit(Batch { projects: &[commit], ..Batch::default() }).await?)
+    }
+
     async fn readable(&self, who: &Principal, project: &Id<Project>, env: &Id<Env>) -> Result<(), AppError> {
         let loaded = self.load(project, who).await?;
         if policy::can_read(&loaded.state, who, env) { Ok(()) } else { Err(AppError::NotFound) }
@@ -549,4 +597,8 @@ impl<P: Ports> App<P> {
         self.record_read(&actor, project, env, Some(secret))?;
         Ok(versions)
     }
+}
+
+fn is_owner(state: &ProjectState, who: &Principal) -> bool {
+    matches!(who, Principal::User(u) if state.member(u).is_some_and(|m| m.role == Role::Owner))
 }
