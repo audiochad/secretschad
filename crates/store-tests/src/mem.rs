@@ -100,7 +100,7 @@ fn apply(inner: &mut Inner, c: &Commit<'_>) -> Result<(), StoreError> {
         if dup {
             return conflict(Conflict::Duplicate);
         }
-        inner.wraps.push((*c.project, *w));
+        inner.wraps.push((*c.project, w.clone()));
     }
     for r in c.records {
         let b = &r.body;
@@ -137,12 +137,15 @@ fn apply(inner: &mut Inner, c: &Commit<'_>) -> Result<(), StoreError> {
 
 impl KeyStore for MemStore {
     async fn keys(&self, fingerprints: &[Fingerprint]) -> Result<Vec<PublicKeys>, StoreError> {
-        self.read(|i| fingerprints.iter().filter_map(|f| i.keys.get(f).copied()).collect())
+        self.read(|i| fingerprints.iter().filter_map(|f| i.keys.get(f).cloned()).collect())
     }
 
     async fn put_keys(&self, keys: &PublicKeys) -> Result<(), StoreError> {
         let mut g = self.inner.lock().map_err(|_| StoreError::Backend)?;
-        g.keys.insert(keys.fingerprint(), *keys);
+        let stored = g.keys.entry(keys.fingerprint()).or_insert_with(|| keys.clone());
+        if stored.xwing.is_none() {
+            stored.xwing.clone_from(&keys.xwing);
+        }
         Ok(())
     }
 }
@@ -162,7 +165,7 @@ impl ProjectStore for MemStore {
             i.wraps
                 .iter()
                 .filter(|(p, w)| p == project && w.recipient == *recipient && env.is_none_or(|e| *e == w.env))
-                .map(|(_, w)| *w)
+                .map(|(_, w)| w.clone())
                 .collect()
         })
     }

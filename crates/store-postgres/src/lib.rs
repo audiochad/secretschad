@@ -6,13 +6,14 @@ use auth_chad_core::row::Table;
 use auth_chad_core::sql::Sql;
 use auth_chad_core::store::{Query, RawRow};
 use auth_chad_core::{Prefix, Reader, Value};
+use secrets_core::envelope::EnvKeyWrap;
 use secrets_core::fingerprint::Fingerprint;
 use secrets_core::id::{Device, Env, Id, IdKind, Project, Secret, User};
-use secrets_core::keys::{EncryptionPublic, PublicKeys, VerifyingKey};
+use secrets_core::keys::{EncryptionPublic, PublicKeys, VerifyingKey, XWingKey};
 use secrets_core::log::SignedEntry;
 use secrets_core::ports::UnixTime;
 use secrets_core::record::{HASH_LEN, Record};
-use secrets_core::wrap::Sealed;
+use secrets_core::wrap::Suite;
 use secrets_server_app::{
     AuditAction, AuditEvent, AuditStore, Batch, Commit, Conflict, Health, KeyStore, Principal, Profile, ProfileStore,
     ProjectStore, StoreError, Wrap,
@@ -27,11 +28,13 @@ pub use tokio_postgres::Config as PostgresConfig;
 
 const SCHEMA: &str = include_str!("schema.sql");
 /// Versions 1 to 8 were drafts with their own account tables.
-const VERSION: i32 = 102;
+const VERSION: i32 = 103;
 /// From version 100: the address of a profile.
 const TO_101: &str = "ALTER TABLE profiles ADD COLUMN email TEXT;";
 /// From version 101: the envelopes of user devices are authchad's. Those devices are approved again.
 const TO_102: &str = "DROP TABLE device_envelopes;";
+/// From version 102: X-Wing keys (`key || binding`), and the suite of each wrap. Every earlier wrap is `x25519`.
+const TO_103: &str = "ALTER TABLE public_keys ADD COLUMN xwing BYTEA; ALTER TABLE wraps ADD COLUMN suite TEXT NOT NULL DEFAULT 'x25519';";
 const MIGRATION_LOCK: i64 = 0x7365_6372_6574_7301;
 const KIND_USER: i16 = 0;
 const KIND_DEVICE: i16 = 1;
@@ -113,13 +116,11 @@ async fn migrate(client: &mut Client, schema: &str) -> Result<(), StoreError> {
             tx.batch_execute(SCHEMA).await.map_err(backend)?;
             tx.execute("INSERT INTO schema_version (version) VALUES ($1)", &[&VERSION]).await.map_err(backend)?;
         }
-        100 => {
-            tx.batch_execute(TO_101).await.map_err(backend)?;
-            tx.batch_execute(TO_102).await.map_err(backend)?;
-            tx.execute("UPDATE schema_version SET version = $1", &[&VERSION]).await.map_err(backend)?;
-        }
-        101 => {
-            tx.batch_execute(TO_102).await.map_err(backend)?;
+        100..=102 => {
+            let steps = [(100, TO_101), (101, TO_102), (102, TO_103)];
+            for (_, sql) in steps.iter().filter(|(from, _)| *from >= version) {
+                tx.batch_execute(sql).await.map_err(backend)?;
+            }
             tx.execute("UPDATE schema_version SET version = $1", &[&VERSION]).await.map_err(backend)?;
         }
         VERSION => {}
@@ -296,13 +297,17 @@ async fn apply(tx: &Transaction<'_>, c: &Commit<'_>, entries: &[String], records
         tx.execute(sql, &[&project, &kind, &recipient]).await.map_err(backend)?;
     }
     let insert_wrap = tx
-        .prepare("INSERT INTO wraps (project, env, epoch, kind, recipient, sealed) VALUES ($1, $2, $3, $4, $5, $6)")
+        .prepare(
+            "INSERT INTO wraps (project, env, epoch, kind, recipient, sealed, suite) VALUES ($1, $2, $3, $4, $5, $6, $7)",
+        )
         .await
         .map_err(backend)?;
     for w in c.wraps {
         let (kind, who) = principal_parts(&w.recipient);
-        let params: [&(dyn tokio_postgres::types::ToSql + Sync); 6] =
-            [&project, &w.env.as_bytes().as_slice(), &i64::from(w.epoch), &kind, &who, &w.sealed.to_vec()];
+        let (env, epoch, sealed, suite) =
+            (w.env.as_bytes().as_slice(), i64::from(w.epoch), w.sealed.to_vec(), w.sealed.suite().as_str());
+        let params: [&(dyn tokio_postgres::types::ToSql + Sync); 7] =
+            [&project, &env, &epoch, &kind, &who, &sealed, &suite];
         tx.execute(&insert_wrap, &params).await.map_err(on_unique(Conflict::Duplicate))?;
     }
     let current = tx
@@ -365,25 +370,30 @@ impl KeyStore for PostgresStore {
     async fn keys(&self, fingerprints: &[Fingerprint]) -> Result<Vec<PublicKeys>, StoreError> {
         let fprs: Vec<&[u8]> = fingerprints.iter().map(|f| f.as_bytes().as_slice()).collect();
         let client = self.client().await?;
-        let rows =
-            client.query("SELECT sig, enc FROM public_keys WHERE fpr = ANY($1)", &[&fprs]).await.map_err(backend)?;
+        let rows = client
+            .query("SELECT sig, enc, xwing FROM public_keys WHERE fpr = ANY($1)", &[&fprs])
+            .await
+            .map_err(backend)?;
         rows.iter()
             .map(|r| {
-                Ok(PublicKeys {
-                    sig: VerifyingKey::from_bytes(&array(r, 0)?).map_err(backend)?,
-                    enc: EncryptionPublic(array(r, 1)?),
-                })
+                let sig = VerifyingKey::from_bytes(&array(r, 0)?).map_err(backend)?;
+                let xwing = r.try_get::<_, Option<&[u8]>>(2).map_err(backend)?;
+                let xwing = xwing.map(|x| XWingKey::from_slice(&sig, x)).transpose().map_err(backend)?;
+                Ok(PublicKeys { sig, enc: EncryptionPublic(array(r, 1)?), xwing })
             })
             .collect()
     }
 
     async fn put_keys(&self, keys: &PublicKeys) -> Result<(), StoreError> {
         let (fpr, sig, enc) = (*keys.fingerprint().as_bytes(), keys.sig.to_bytes(), keys.enc.0);
+        let xwing = keys.xwing.as_ref().map(XWingKey::to_vec);
         let client = self.client().await?;
         client
             .execute(
-                "INSERT INTO public_keys (fpr, sig, enc) VALUES ($1, $2, $3) ON CONFLICT (fpr) DO NOTHING",
-                &[&fpr.as_slice(), &sig.as_slice(), &enc.as_slice()],
+                "INSERT INTO public_keys (fpr, sig, enc, xwing) VALUES ($1, $2, $3, $4)
+                 ON CONFLICT (fpr) DO UPDATE SET xwing = excluded.xwing
+                 WHERE public_keys.xwing IS NULL AND excluded.xwing IS NOT NULL",
+                &[&fpr.as_slice(), &sig.as_slice(), &enc.as_slice(), &xwing.as_deref()],
             )
             .await
             .map(|_| ())
@@ -412,7 +422,7 @@ impl ProjectStore for PostgresStore {
         let client = self.client().await?;
         let rows = client
             .query(
-                "SELECT env, epoch, kind, recipient, sealed FROM wraps
+                "SELECT env, epoch, kind, recipient, sealed, suite FROM wraps
                  WHERE project = $1 AND kind = $2 AND recipient = $3 AND ($4::BYTEA IS NULL OR env = $4)
                  ORDER BY env, epoch",
                 &[&project.as_bytes().as_slice(), &kind, &who, &env],
@@ -425,7 +435,11 @@ impl ProjectStore for PostgresStore {
                     env: id(r, 0)?,
                     epoch: u32::try_from(r.try_get::<_, i64>(1).map_err(backend)?).map_err(backend)?,
                     recipient: principal(r, 2, 3)?,
-                    sealed: Sealed::from_slice(r.try_get::<_, &[u8]>(4).map_err(backend)?).map_err(backend)?,
+                    sealed: EnvKeyWrap::from_parts(
+                        Suite::parse(r.try_get::<_, &str>(5).map_err(backend)?).map_err(backend)?,
+                        r.try_get::<_, &[u8]>(4).map_err(backend)?,
+                    )
+                    .map_err(backend)?,
                 })
             })
             .collect()
@@ -776,8 +790,14 @@ mod tests {
             tx.batch_execute(&setup).await.unwrap();
             let sql = "INSERT INTO profiles (owner, display_name, fpr, admin) VALUES ($1, 'Jane Doe', $2, TRUE)";
             tx.execute(sql, &[&jane.id.as_bytes().as_slice(), &fpr.as_bytes().as_slice()]).await.unwrap();
+            let (sig, enc) = (jane.public().sig.to_bytes(), jane.public().enc.0);
+            let sql = "INSERT INTO public_keys (fpr, sig, enc) VALUES ($1, $2, $3)";
+            tx.execute(sql, &[&fpr.as_bytes().as_slice(), &sig.as_slice(), &enc.as_slice()]).await.unwrap();
             tx.commit().await.unwrap();
             let store = super::PostgresStore::connect(&config, &schema, 1).await.unwrap();
+            let old_keys = secrets_core::keys::PublicKeys { xwing: None, ..jane.public() };
+            let keys = secrets_server_app::KeyStore::keys(&store, &[fpr]).await.unwrap();
+            assert_eq!(keys, vec![old_keys], "a key from before X-Wing");
             let before = Profile { user: jane.id, display_name: "Jane Doe".into(), fpr, admin: true, email: None };
             assert_eq!(store.profile(&jane.id).await.unwrap(), Some(before.clone()));
             let batch = Batch { new_email: Some((&jane.id, "Jane@example.com")), ..Batch::default() };

@@ -12,7 +12,7 @@ struct Person {
 
 impl Person {
     fn new(n: u8) -> Self {
-        Self { id: Id::from_bytes([n; 16]), keys: KeyPair::generate(&mut SeqRng(n.wrapping_mul(41))) }
+        Self { id: Id::from_bytes([n; 16]), keys: KeyPair::generate(&mut SeqRng(n.wrapping_mul(41))).unwrap() }
     }
 
     fn fpr(&self) -> Fingerprint {
@@ -39,7 +39,7 @@ const ENV2: Id<Env> = Id::from_bytes([21; 16]);
 const DEVICE: Id<Device> = Id::from_bytes([30; 16]);
 
 fn device_keys() -> PublicKeys {
-    KeyPair::generate(&mut SeqRng(200)).public()
+    KeyPair::generate(&mut SeqRng(200)).unwrap().public()
 }
 
 struct Log {
@@ -392,7 +392,7 @@ fn removed_member_can_be_added_again_with_a_new_key() {
     log.add(&p.a, &p.b, Role::Writer).unwrap();
     let steps = log.removal(&p.b);
     log.commit(&by(&p.a, steps)).unwrap();
-    let new_b = Person { id: p.b.id, keys: KeyPair::generate(&mut SeqRng(250)) };
+    let new_b = Person { id: p.b.id, keys: KeyPair::generate(&mut SeqRng(250)).unwrap() };
     log.dir.push(new_b.keys.public());
     log.add(&p.a, &new_b, Role::Reader).unwrap();
     assert_eq!(log.state.member(&p.b.id).map(|m| m.fpr), Some(new_b.fpr()));
@@ -644,7 +644,7 @@ fn the_project_id_is_bound_to_its_first_owner() {
     assert_eq!(forge(&p.a, p.a.id, p.a.fpr(), [0; 32]), None);
     assert_eq!(forge(&p.b, p.b.id, p.b.fpr(), [0; 32]), Some(LogError::Project.into()), "another owner");
     assert_eq!(forge(&p.a, p.a.id, p.a.fpr(), [1; 32]), Some(LogError::Project.into()), "another nonce");
-    let own_id = Person { id: p.a.id, keys: KeyPair::from_secret_bytes(&p.b.keys.secret_bytes()) };
+    let own_id = Person { id: p.a.id, keys: KeyPair::from_secret_bytes(&p.b.keys.secret_bytes()).unwrap() };
     assert_eq!(forge(&own_id, p.a.id, p.b.fpr(), [0; 32]), Some(LogError::Project.into()), "another key");
 }
 
@@ -660,7 +660,7 @@ fn rotate_to(epoch: u32, reason: RotateReason) -> EntryBody {
 fn an_owner_replaces_their_key_and_rotates_with_the_new_one() {
     let p = people();
     let mut log = Log::new(&p);
-    let new = Person { id: p.a.id, keys: KeyPair::generate(&mut SeqRng(230)) };
+    let new = Person { id: p.a.id, keys: KeyPair::generate(&mut SeqRng(230)).unwrap() };
     log.dir.push(new.keys.public());
     let due = vec![Rotation { env_id: ENV, epoch: 2 }];
     let body = rekey(&p.a, &new, due.clone());
@@ -693,7 +693,7 @@ fn other_members_replace_their_key_and_wait_for_an_owner() {
     let p = people();
     let mut log = Log::new(&p);
     log.add(&p.a, &p.b, Role::Writer).unwrap();
-    let new = Person { id: p.b.id, keys: KeyPair::generate(&mut SeqRng(231)) };
+    let new = Person { id: p.b.id, keys: KeyPair::generate(&mut SeqRng(231)).unwrap() };
     log.dir.push(new.keys.public());
     let due = vec![Rotation { env_id: ENV, epoch: 2 }];
     assert_eq!(log.commit(&[(&p.a, rekey(&p.b, &new, vec![]))]), log_err(LogError::Forbidden), "only for yourself");

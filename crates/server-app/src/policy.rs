@@ -204,7 +204,7 @@ pub fn access_changes(before: Option<&ProjectState>, after: &ProjectState) -> Ve
 
 pub fn split_rewraps(who: &Principal, slots: &[(Id<Env>, u32)], wraps: &[Wrap]) -> Result<Vec<Wrap>, AppError> {
     let is_rewrap = |w: &Wrap| w.recipient == *who && slots.contains(&(w.env, w.epoch));
-    let (mine, new): (Vec<Wrap>, Vec<Wrap>) = wraps.iter().copied().partition(is_rewrap);
+    let (mine, new): (Vec<Wrap>, Vec<Wrap>) = wraps.iter().cloned().partition(is_rewrap);
     let mut given: Vec<(Id<Env>, u32)> = mine.iter().map(|w| (w.env, w.epoch)).collect();
     let mut wanted = slots.to_vec();
     given.sort_unstable();

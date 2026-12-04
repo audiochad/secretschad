@@ -10,7 +10,7 @@ const GROUPS: usize = 8;
 const GROUP_LEN: usize = 4;
 const DISPLAY_LEN: usize = GROUPS * GROUP_LEN + GROUPS - 1;
 
-#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+#[derive(Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Debug)]
 pub struct Fingerprint([u8; LEN]);
 
 impl Fingerprint {

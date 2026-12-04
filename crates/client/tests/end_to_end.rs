@@ -122,7 +122,7 @@ struct User {
 }
 
 fn identity(p: &Person) -> Identity {
-    Identity::User { id: p.id, keys: secrets_core::keys::KeyPair::from_secret_bytes(&p.keys.secret_bytes()) }
+    Identity::User { id: p.id, keys: secrets_core::keys::KeyPair::from_secret_bytes(&p.keys.secret_bytes()).unwrap() }
 }
 
 fn world() -> World {
@@ -157,6 +157,18 @@ impl World {
         let seed = [p.id.as_bytes()[0].wrapping_add(100); 32];
         let value = format!("sat_{}", p.id);
         seed_user(store, p, &p.id.to_string(), false).await;
+        seed_session(store, p, &value, &seed).await;
+        let key = SigningKey::from_seed(&seed);
+        let mut api = Api::new(self.wire.clone(), self.clocked(), self.random.clone(), ISSUER.into(), &key);
+        api.resume(value, UnixTime(u64::MAX));
+        User { api, identity: identity(p), pins: Pins::default() }
+    }
+
+    async fn user_before_xwing(&self, p: &Person) -> User {
+        let store = self.app.store();
+        let seed = [p.id.as_bytes()[0].wrapping_add(100); 32];
+        let value = format!("sat_{}", p.id);
+        secrets_store_tests::fixtures::seed_user_before_xwing(store, p, &p.id.to_string()).await;
         seed_session(store, p, &value, &seed).await;
         let key = SigningKey::from_seed(&seed);
         let mut api = Api::new(self.wire.clone(), self.clocked(), self.random.clone(), ISSUER.into(), &key);
@@ -280,6 +292,160 @@ fn two_users_share_and_remove_with_rotation() {
         let after = a.read(&id, &env).await.unwrap();
         assert!(after.iter().all(|s| s.record.body.epoch == 2));
         assert!(after.iter().all(|s| before.open(&old_keys, &s.record).is_err()));
+    });
+}
+
+#[test]
+fn a_key_from_before_xwing_gets_x25519_and_a_rotation_moves_it_to_xwing() {
+    use secrets_core::wrap::Suite;
+    use secrets_server_app::{Principal, ProjectStore};
+    run(async {
+        let w = world();
+        let (pa, pb) = (Person::new(1), Person::new(2));
+        let (mut a, mut b) = (w.user(&pa).await, w.user(&pb).await);
+        let (id, env) = a.new_project().await;
+        a.set(&id, &env, &[("DB", Some("one"))]).await.unwrap();
+        let (project, env_keys) = a.open(&id).await.unwrap();
+        let opened = Opened { project: &project, env_keys: &env_keys };
+        let old = PublicKeys { xwing: None, ..pb.public() };
+        let owner = Owner::of(&a.identity).unwrap();
+        let req =
+            plan::add_member(&mut a.api.rng(), &a.api.clock(), owner, opened, &pb.id, &old, Role::Reader).unwrap();
+        a.api.append(&project, &req).await.unwrap();
+        let pid: Id<ProjectKind> = id;
+        let suites = |who: Principal| {
+            let store = w.app.store();
+            async move {
+                let wraps = store.wraps(&pid, &who, None).await.unwrap();
+                wraps.iter().map(|w| (w.epoch, w.sealed.suite())).collect::<Vec<_>>()
+            }
+        };
+        assert_eq!(suites(Principal::User(pa.id)).await, vec![(1, Suite::XWing)]);
+        assert_eq!(suites(Principal::User(pb.id)).await, vec![(1, Suite::X25519)]);
+        assert_eq!(b.pairs(&id, &env).await.unwrap(), vec![pair("DB", "one")], "an x25519 wrap opens");
+        a.rotate(&id, Trigger::Manual(&env)).await.unwrap();
+        assert_eq!(suites(Principal::User(pb.id)).await, vec![(1, Suite::X25519), (2, Suite::XWing)]);
+        assert_eq!(b.pairs(&id, &env).await.unwrap(), vec![pair("DB", "one")], "an xwing wrap opens");
+    });
+}
+
+fn strip_xwing(v: &mut Value) {
+    match v {
+        Value::Object(map) => {
+            map.remove("xwing");
+            map.values_mut().for_each(strip_xwing);
+        }
+        Value::Array(items) => items.iter_mut().for_each(strip_xwing),
+        _ => {}
+    }
+}
+
+#[test]
+fn a_server_cannot_leave_out_a_pinned_xwing_key() {
+    run(async {
+        let w = world();
+        let (pa, pb) = (Person::new(1), Person::new(2));
+        let (mut a, _b) = (w.user(&pa).await, w.user(&pb).await);
+        let (id, env) = a.new_project().await;
+        a.share(&id, &pb, Role::Writer).await.unwrap();
+        a.open(&id).await.unwrap();
+        assert!(a.pins.xwing_pinned(&pb.public().fingerprint()));
+        w.tamper(|p, v| {
+            if p.ends_with("/keys") || p.contains("/v1/users/") {
+                strip_xwing(v);
+            }
+        });
+        let refused = |r: Result<(), Error>| matches!(r, Err(Error::Integrity(m)) if m.contains("X-Wing"));
+        assert!(refused(a.open(&id).await.map(|_| ())), "the project's keys");
+        assert!(refused(a.rotate(&id, Trigger::Manual(&env)).await), "no x25519 wrap to a pinned member");
+        let email = secrets_store_tests::fixtures::email_of(&pb.id.to_string());
+        assert!(refused(a.api.user(&email, &mut a.pins).await.map(|_| ())), "a user lookup");
+
+        w.honest();
+        let (_device, pending) = w.device("machine").await;
+        w.tamper(|_, v| {
+            if let Some(data) = v.get("data").and_then(Value::as_str).map(str::to_owned) {
+                let mut inner: Value = serde_json::from_str(&data).unwrap();
+                strip_xwing(&mut inner);
+                v["data"] = Value::String(inner.to_string());
+            }
+        });
+        let request = a.api.device_request(&pending.authorization.user_code).await;
+        assert!(refused(request.map(|_| ())), "a new machine without its X-Wing key");
+
+        let pc = Person::new(3);
+        let mut c = w.user(&pc).await;
+        w.honest();
+        let new = c.api.create_project(&c.identity, "other", "production").await.unwrap();
+        w.tamper(|p, v| {
+            if p.ends_with("/keys") {
+                strip_xwing(v);
+            }
+        });
+        let ws = c.api.open(&new.id, &c.identity, &mut Pins::default()).await.unwrap();
+        let own = ws.project.keys.iter().find(|k| k.fingerprint() == pc.public().fingerprint()).unwrap();
+        assert!(own.xwing.is_some(), "the caller's own key comes from its key pair");
+        c.api.rotate(&ws, &c.identity, Trigger::Manual(&new.env), &mut Pins::default()).await.unwrap();
+        w.honest();
+        let wraps = secrets_server_app::ProjectStore::wraps(
+            w.app.store(),
+            &new.id,
+            &secrets_server_app::Principal::User(pc.id),
+            None,
+        )
+        .await
+        .unwrap();
+        let suites: Vec<_> = wraps.iter().map(|w| w.sealed.suite()).collect();
+        assert_eq!(suites, vec![secrets_core::wrap::Suite::XWing; 2]);
+        a.rotate(&id, Trigger::Manual(&env)).await.unwrap();
+    });
+}
+
+#[test]
+fn a_key_from_before_xwing_publishes_its_xwing_key() {
+    use secrets_core::wrap::Suite;
+    use secrets_server_app::{KeyStore, Principal, ProjectStore};
+    run(async {
+        let w = world();
+        let (pa, pb) = (Person::new(1), Person::new(2));
+        let mut a = w.user(&pa).await;
+        let mut b = w.user_before_xwing(&pb).await;
+        let fpr = pb.public().fingerprint();
+        let old = PublicKeys { xwing: None, ..pb.public() };
+        assert_eq!(w.app.store().keys(&[fpr]).await.unwrap(), vec![old.clone()]);
+        let (id, env) = a.new_project().await;
+        let email = secrets_store_tests::fixtures::email_of(&pb.id.to_string());
+        let (_, found) = a.api.user(&email, &mut a.pins).await.unwrap();
+        assert_eq!(found, old, "the server sends the key set it has");
+        let ws = a.api.open(&id, &a.identity, &mut a.pins).await.unwrap();
+        a.api.share(&ws, &a.identity, &pb.id, &found, Role::Reader).await.unwrap();
+        a.rotate(&id, Trigger::Manual(&env)).await.unwrap();
+        let suites = || async {
+            let wraps = w.app.store().wraps(&id, &Principal::User(pb.id), None).await.unwrap();
+            wraps.iter().map(|w| w.sealed.suite()).collect::<Vec<_>>()
+        };
+        assert_eq!(suites().await, vec![Suite::X25519, Suite::X25519], "the server has no X-Wing key of B");
+
+        let other = Person::new(3);
+        for (keys, status) in [
+            (PublicKeys { xwing: other.public().xwing, ..pb.public() }, 400),
+            (other.public(), 403),
+            (old.clone(), 400),
+        ] {
+            let call = b.api.submit(Call::put("/v1/me/keys"), &secrets_api::PublicKeysDto::from(&keys)).await;
+            assert!(matches!(call, Err(Error::Status { status: s, .. }) if s == status), "{status}");
+        }
+        assert_eq!(w.app.store().keys(&[fpr]).await.unwrap(), vec![old]);
+
+        b.api.open(&id, &b.identity, &mut b.pins).await.unwrap();
+        assert_eq!(w.app.store().keys(&[fpr]).await.unwrap(), vec![pb.public()], "opening a project publishes it");
+        a.rotate(&id, Trigger::Manual(&env)).await.unwrap();
+        assert_eq!(suites().await, vec![Suite::X25519, Suite::X25519, Suite::XWing]);
+
+        let (_, mut m) = machine(&w, &mut a, &id, &env).await;
+        m.api.publish_xwing(&m.identity).await.unwrap();
+        let call = m.api.submit(Call::put("/v1/me/keys"), &secrets_api::PublicKeysDto::from(&pb.public())).await;
+        assert!(matches!(call, Err(Error::Status { status: 403, .. })), "a machine sends another key set");
     });
 }
 
@@ -620,7 +786,7 @@ fn user_input_cannot_change_the_path() {
         let mut a = w.user(&Person::new(1)).await;
         for bad in ["", "../me", "a/b", "a?b", "a%2fb", "a b"] {
             assert!(matches!(a.api.device_request(bad).await, Err(Error::Invalid(_))), "{bad}");
-            let found = a.api.user(bad).await;
+            let found = a.api.user(bad, &mut a.pins).await;
             assert!(matches!(found, Err(Error::Invalid(_) | Error::Status { status: 404, .. })), "{bad}");
         }
     });
@@ -726,12 +892,13 @@ fn a_malicious_server_is_caught() {
         let Identity::User { id: me, .. } = &a.identity else { unreachable!() };
         let mut rng = secrets_core::testing::SeqRng(9);
         let at = EnvKeyRef { project: &id, env: &env, epoch: 2 };
-        let evil = wrap_env_key(&mut rng, &EnvKey::from_bytes([0x66; 32]), at, me, &mine.enc).unwrap();
+        let evil = json!(wrap_env_key(&mut rng, &EnvKey::from_bytes([0x66; 32]), at, me, &mine).unwrap());
         w.tamper(move |p, v| {
             if p.ends_with("/wraps") {
                 for wrap in v["wraps"].as_array_mut().unwrap() {
                     if wrap["epoch"] == 2 {
-                        wrap["sealed"] = json!(evil);
+                        wrap["suite"] = evil["suite"].clone();
+                        wrap["sealed"] = evil["sealed"].clone();
                     }
                 }
             }
@@ -892,9 +1059,10 @@ fn a_new_client_rejects_a_project_the_server_invented() {
                 })
                 .collect();
             let mut rng = secrets_core::testing::SeqRng(3);
-            let sealed = wrap_env_key(&mut rng, &ek, at, &victim.id, &victim.public().enc).unwrap();
+            let sealed = json!(wrap_env_key(&mut rng, &ek, at, &victim.id, &victim.public()).unwrap());
             let keys = [&victim, &fake].map(|p| json!(secrets_api::PublicKeysDto::from(&p.public())));
-            let wrap = json!({ "env_id": env, "epoch": 1, "recipient": { "kind": "user", "id": victim.id }, "sealed": sealed });
+            let wrap = json!({ "env_id": env, "epoch": 1, "recipient": { "kind": "user", "id": victim.id },
+                "suite": sealed["suite"], "sealed": sealed["sealed"] });
             (json!({ "entries": entries }), json!({ "keys": keys }), json!({ "wraps": [wrap] }))
         };
         let serve = |log: Value, keys: Value, wraps: Value| {
@@ -1027,7 +1195,7 @@ impl Account {
 
     fn person(&self) -> Person {
         let Identity::User { id, keys } = &self.user.identity else { unreachable!() };
-        Person { id: *id, keys: secrets_core::keys::KeyPair::from_secret_bytes(&keys.secret_bytes()) }
+        Person { id: *id, keys: secrets_core::keys::KeyPair::from_secret_bytes(&keys.secret_bytes()).unwrap() }
     }
 
     async fn log_in(&self, w: &World, n: u8) -> Result<User, Error> {
@@ -1041,7 +1209,7 @@ impl Account {
         &mut self,
         edit: impl FnOnce(&mut Vec<secrets_api::ProjectRekeyDto>),
     ) -> Result<secrets_client::accounts::NewIdentity, Error> {
-        let new = secrets_client::accounts::NewIdentity::generate(self.user.api.client.draws.clone());
+        let new = secrets_client::accounts::NewIdentity::generate(self.user.api.client.draws.clone())?;
         let u = &mut self.user;
         let mut projects = u.api.rekey_projects(&u.identity, &new, &mut u.pins).await?;
         edit(&mut projects);
@@ -1150,7 +1318,7 @@ fn an_incomplete_identity_replacement_changes_nothing() {
         assert_eq!(no_rewrap, (400, "wraps_mismatch".into()));
         let double = status(
             jane.replace(|l| {
-                let last = *l[0].change.wraps.last().unwrap();
+                let last = l[0].change.wraps.last().unwrap().clone();
                 l[0].change.wraps.push(last);
             })
             .await,
@@ -1191,7 +1359,7 @@ fn an_incomplete_identity_replacement_changes_nothing() {
         }
         *w.wire.outgoing.borrow_mut() = None;
 
-        let new = secrets_client::accounts::NewIdentity::generate(jane.user.api.client.draws.clone());
+        let new = secrets_client::accounts::NewIdentity::generate(jane.user.api.client.draws.clone()).unwrap();
         let u = &mut jane.user;
         let projects = u.api.rekey_projects(&u.identity, &new, &mut u.pins).await.unwrap();
         let (project, _) = u.open(&shop).await.unwrap();
@@ -1547,7 +1715,7 @@ fn only_admins_invite_and_only_the_host_makes_admins() {
         kept_api.signup(&Soft::new(82), kept.link.rsplit('=').next().unwrap(), "Kept").await.unwrap();
         let me = kept_api.me().await.unwrap().user;
         assert_eq!(me.email.as_deref(), Some("Kept.Case@example.com"), "a web invite keeps the local part as written");
-        let (found, _) = api.user("kept.case@example.com").await.unwrap();
+        let (found, _) = api.user("kept.case@example.com", &mut Pins::default()).await.unwrap();
         assert_eq!(found.user.email.as_deref(), Some("Kept.Case@example.com"), "found by the lower-case key");
         let list = api.invites().await.unwrap();
         assert_eq!((list.len(), list[0].identifier.as_deref()), (1, Some("late@example.com")));
@@ -1589,8 +1757,11 @@ fn a_new_address_needs_the_mailed_code() {
         assert_eq!(api.me().await.unwrap().user.email.as_deref(), Some("Jane.Doe@example.com"));
         let bob = Account::new(&w, 80, "bob").await;
         let mut bob_api = bob.user.api;
-        assert!(bob_api.user("jane.doe@example.com").await.is_ok());
-        assert!(matches!(bob_api.user("jane@example.com").await, Err(Error::Status { status: 404, .. })));
+        assert!(bob_api.user("jane.doe@example.com", &mut Pins::default()).await.is_ok());
+        assert!(matches!(
+            bob_api.user("jane@example.com", &mut Pins::default()).await,
+            Err(Error::Status { status: 404, .. })
+        ));
     });
 }
 
@@ -1642,7 +1813,7 @@ fn members_see_the_people_of_a_project() {
         assert!(matches!(bob.user.api.people(&id).await, Err(Error::Status { status: 404, .. })));
         let u = &mut jane.user;
         let ws = u.api.open(&id, &u.identity, &mut u.pins).await.unwrap();
-        let (found, keys) = u.api.user("BOB@example.com").await.unwrap();
+        let (found, keys) = u.api.user("BOB@example.com", &mut u.pins).await.unwrap();
         u.api.share(&ws, &u.identity, &found.user.user_id, &keys, Role::Writer).await.unwrap();
         let handles = |list: Vec<secrets_api::UserDto>| {
             let mut names: Vec<_> = list.into_iter().filter_map(|p| p.email).collect();

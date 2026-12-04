@@ -3,12 +3,12 @@ use std::borrow::Cow;
 use auth_chad_core::{DeviceId, UnixTime};
 use auth_chad_e2ee::Envelope as IdentityEnvelope;
 use auth_chad_passkey::Assertion;
+use secrets_core::envelope::EnvKeyWrap;
 use secrets_core::id::{Device, Env, Id, Project, Secret, User};
-use secrets_core::keys::{EncryptionPublic, PublicKeys, VerifyingKey};
+use secrets_core::keys::{EncryptionPublic, PublicKeys, Signature, VerifyingKey, XWingKey};
 use secrets_core::log::Access;
 use secrets_core::log::SignedEntry;
 use secrets_core::record::{HASH_LEN, Record, Writer};
-use secrets_core::wrap::Sealed;
 use serde::{Deserialize, Serialize};
 
 mod brand;
@@ -17,12 +17,14 @@ pub use brand::{WebBrand, WebBrandConfig};
 
 pub const PROTOCOL_VERSION: &str = "1";
 
-#[derive(Clone, Copy, PartialEq, Eq, Debug, Serialize, Deserialize)]
+/// An environment key sealed to one recipient. The JSON names its `suite` (`x25519` when absent) next to `sealed`.
+#[derive(Clone, PartialEq, Eq, Debug, Serialize, Deserialize)]
 pub struct WrapDto {
     pub env_id: Id<Env>,
     pub epoch: u32,
     pub recipient: Writer,
-    pub sealed: Sealed<32>,
+    #[serde(flatten)]
+    pub sealed: EnvKeyWrap,
 }
 
 #[derive(Clone, PartialEq, Eq, Debug, Serialize, Deserialize)]
@@ -67,17 +69,41 @@ pub struct RecordsResponse<'a> {
     pub records: Cow<'a, [Record]>,
 }
 
-#[derive(Clone, Copy, PartialEq, Eq, Debug, Serialize, Deserialize)]
+/// An X-Wing public key (1,216 bytes) and the signature of the key set's signing key over it.
+#[derive(Clone, PartialEq, Eq, Debug, Serialize, Deserialize)]
+pub struct XWingKeyDto {
+    #[serde(with = "secrets_core::serde_b64")]
+    pub key: Vec<u8>,
+    #[serde(with = "secrets_core::serde_b64::array")]
+    pub binding: [u8; 64],
+}
+
+impl From<&XWingKey> for XWingKeyDto {
+    fn from(k: &XWingKey) -> Self {
+        Self { key: k.key().to_vec(), binding: k.binding().0 }
+    }
+}
+
+impl XWingKeyDto {
+    pub fn verified(&self, sig: &VerifyingKey) -> Result<XWingKey, secrets_core::Error> {
+        XWingKey::verified(sig, &self.key, &Signature(self.binding))
+    }
+}
+
+#[derive(Clone, PartialEq, Eq, Debug, Serialize, Deserialize)]
 pub struct PublicKeysDto {
     #[serde(with = "secrets_core::serde_b64::array")]
     pub sig_pub: [u8; 32],
     #[serde(with = "secrets_core::serde_b64::array")]
     pub enc_pub: [u8; 32],
+    /// Absent for a key set from before X-Wing.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub xwing: Option<XWingKeyDto>,
 }
 
 impl From<&PublicKeys> for PublicKeysDto {
     fn from(k: &PublicKeys) -> Self {
-        Self { sig_pub: k.sig.to_bytes(), enc_pub: k.enc.0 }
+        Self { sig_pub: k.sig.to_bytes(), enc_pub: k.enc.0, xwing: k.xwing.as_ref().map(XWingKeyDto::from) }
     }
 }
 
@@ -85,7 +111,9 @@ impl TryFrom<&PublicKeysDto> for PublicKeys {
     type Error = secrets_core::Error;
 
     fn try_from(k: &PublicKeysDto) -> Result<Self, Self::Error> {
-        Ok(Self { sig: VerifyingKey::from_bytes(&k.sig_pub)?, enc: EncryptionPublic(k.enc_pub) })
+        let sig = VerifyingKey::from_bytes(&k.sig_pub)?;
+        let xwing = k.xwing.as_ref().map(|x| x.verified(&sig)).transpose()?;
+        Ok(Self { sig, enc: EncryptionPublic(k.enc_pub), xwing })
     }
 }
 
@@ -156,6 +184,9 @@ pub struct DeviceData {
     pub enc_key: [u8; 32],
     #[serde(default)]
     pub client_info: String,
+    /// Absent from a device made before X-Wing.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub xwing: Option<XWingKeyDto>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Serialize, Deserialize)]
@@ -201,7 +232,7 @@ pub enum ApproveRequest {
 }
 
 /// The `app` field of a signup: the public part of the new identity key.
-#[derive(Clone, Copy, PartialEq, Eq, Debug, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Eq, Debug, Serialize, Deserialize)]
 pub struct SignupApp {
     pub identity: PublicKeysDto,
 }
@@ -211,6 +242,9 @@ pub struct MeKeysResponse {
     pub device_id: Id<Device>,
     pub device_name: String,
     pub user_id: Option<Id<User>>,
+    /// The server has the X-Wing key of the caller's key set. Absent (false) from older servers.
+    #[serde(default)]
+    pub xwing: bool,
 }
 
 #[derive(Clone, PartialEq, Eq, Debug, Serialize, Deserialize)]
@@ -240,6 +274,9 @@ pub struct MeResponse {
     /// When the account was created, in Unix seconds. 0 from older servers.
     #[serde(default)]
     pub created: u64,
+    /// The server has the X-Wing key of the account's identity key. Absent (false) from older servers.
+    #[serde(default)]
+    pub xwing: bool,
 }
 
 /// `GET /v1/signup`: who may create an account on this server.
@@ -547,26 +584,81 @@ pub mod auth {
 mod tests {
     use super::*;
 
-    #[test]
-    fn wrap_dto_json_shape() {
-        let w = WrapDto {
+    use secrets_core::keys::KeyPair;
+    use secrets_core::testing::SeqRng;
+    use secrets_core::wrap::{Sealed, SealedXWing, Suite};
+
+    fn wrap(sealed: EnvKeyWrap) -> WrapDto {
+        WrapDto {
             env_id: Id::from_bytes([1; 16]),
             epoch: 2,
             recipient: Writer::Device(Id::from_bytes([3; 16])),
-            sealed: Sealed { enc: [4; 32], ciphertext: [5; 32], tag: [6; 16] },
-        };
-        let v = serde_json::to_value(w).unwrap();
+            sealed,
+        }
+    }
+
+    #[test]
+    fn wrap_dto_json_shape() {
+        let w = wrap(EnvKeyWrap::X25519(Sealed { enc: [4; 32], ciphertext: [5; 32], tag: [6; 16] }));
+        let v = serde_json::to_value(&w).unwrap();
         assert_eq!(v["recipient"]["kind"], "device");
         assert_eq!(v["epoch"], 2);
+        assert_eq!(v["suite"], "x25519");
         assert_eq!(v["sealed"].as_str().unwrap().len(), 107);
+        assert_eq!(serde_json::from_value::<WrapDto>(v.clone()).unwrap(), w);
+        let mut old = v;
+        old.as_object_mut().unwrap().remove("suite");
+        assert_eq!(serde_json::from_value::<WrapDto>(old).unwrap(), w, "a wrap from before suites");
+        let sealed = SealedXWing { enc: Box::new([4; 1120]), ciphertext: [5; 32], tag: [6; 16] };
+        let w = wrap(EnvKeyWrap::XWing(sealed));
+        let v = serde_json::to_value(&w).unwrap();
+        assert_eq!(v["suite"], "xwing");
+        assert_eq!(v["sealed"].as_str().unwrap().len(), 1558);
         assert_eq!(serde_json::from_value::<WrapDto>(v).unwrap(), w);
     }
 
     #[test]
     fn sealed_rejects_wrong_length() {
-        let v = serde_json::json!({ "env_id": Id::<Env>::from_bytes([1; 16]), "epoch": 1,
-            "recipient": { "kind": "user", "id": "usr_00000000000000000000000000" }, "sealed": "AAAA" });
-        assert!(serde_json::from_value::<WrapDto>(v).is_err());
+        let user = serde_json::json!({ "kind": "user", "id": "usr_00000000000000000000000000" });
+        let x25519 = secrets_core::encoding::b64_encode(&[0; 80]);
+        for (suite, sealed) in [(None, "AAAA"), (Some("xwing"), x25519.as_str()), (Some("mlkem"), x25519.as_str())] {
+            let mut v = serde_json::json!({ "env_id": Id::<Env>::from_bytes([1; 16]), "epoch": 1,
+                "recipient": user, "sealed": sealed });
+            if let Some(s) = suite {
+                v["suite"] = s.into();
+            }
+            assert!(serde_json::from_value::<WrapDto>(v).is_err());
+        }
+    }
+
+    #[test]
+    fn public_keys_carry_a_checked_xwing_key() {
+        let pair = KeyPair::generate(&mut SeqRng(1)).unwrap();
+        let dto = PublicKeysDto::from(&pair.public());
+        assert_eq!(PublicKeys::try_from(&dto).unwrap(), pair.public());
+        assert_eq!(PublicKeys::try_from(&dto).unwrap().suite(), Suite::XWing);
+        let v = serde_json::to_value(&dto).unwrap();
+        assert_eq!(v["xwing"]["key"].as_str().unwrap().len(), 1622);
+        let old = PublicKeysDto { xwing: None, ..dto };
+        assert!(serde_json::to_value(&old).unwrap().get("xwing").is_none());
+        assert_eq!(PublicKeys::try_from(&old).unwrap().suite(), Suite::X25519);
+        let other = PublicKeysDto::from(&KeyPair::generate(&mut SeqRng(2)).unwrap().public());
+        let swapped = PublicKeysDto { xwing: other.xwing, ..dto };
+        assert!(PublicKeys::try_from(&swapped).is_err());
+    }
+
+    #[test]
+    fn machine_device_data_fits_authchads_limit() {
+        let pair = KeyPair::generate(&mut SeqRng(1)).unwrap();
+        let data = DeviceData {
+            enc_key: pair.public().enc.0,
+            client_info: "x".repeat(128),
+            xwing: pair.public().xwing.as_ref().map(XWingKeyDto::from),
+        };
+        assert!(serde_json::to_string(&data).unwrap().len() <= 2048);
+        let old: DeviceData =
+            serde_json::from_str(r#"{"enc_key":"AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"}"#).unwrap();
+        assert!(old.xwing.is_none());
     }
 
     #[test]

@@ -45,7 +45,8 @@ pub async fn me<P: Ports>(State(s): St<P>, Authed(caller): Authed) -> Result<Jso
     };
     let mail = s.settings().mail.is_some();
     let created = me.created;
-    Ok(Json(MeResponse { user: user(me), admin, mail, limits, created }))
+    let xwing = s.has_xwing_key(&caller).await.map_err(|e| s.fail(e))?;
+    Ok(Json(MeResponse { user: user(me), admin, mail, limits, created, xwing }))
 }
 
 pub async fn delete_plan<P: Ports>(State(s): St<P>, Authed(caller): Authed) -> Result<Json<DeletePlanResponse>> {
@@ -84,6 +85,17 @@ pub async fn replace_identity<P: Ports>(
         projects: &projects,
     };
     s.replace_identity(&caller, &req.ceremony, &req.credential, new).await.map_err(|e| s.fail(e))?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+/// `PUT /v1/me/keys`: the X-Wing key of the caller's own key set.
+pub async fn add_xwing_key<P: Ports>(
+    State(s): St<P>,
+    Authed(caller): Authed,
+    Body(req): Body<PublicKeysDto>,
+) -> Result<StatusCode> {
+    let keys = PublicKeys::try_from(&req).map_err(|e| s.fail(AppError::Invalid(e)))?;
+    s.add_xwing_key(&caller, &keys).await.map_err(|e| s.fail(e))?;
     Ok(StatusCode::NO_CONTENT)
 }
 

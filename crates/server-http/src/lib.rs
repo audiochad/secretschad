@@ -111,7 +111,7 @@ pub fn router_with<P: Ports, W: LogSink>(
         .route("/.well-known/secrets-server", get(routes::discovery::<P>))
         .route("/healthz", get(routes::health::<P>))
         .route("/v1/me", get(accounts::me::<P>))
-        .route("/v1/me/keys", get(devices::me_keys::<P>))
+        .route("/v1/me/keys", get(devices::me_keys::<P>).put(accounts::add_xwing_key::<P>))
         .route("/v1/me/identity/start", post(accounts::replace_identity_start::<P>))
         .route("/v1/me/identity", post(accounts::replace_identity::<P>).layer(DefaultBodyLimit::max(IDENTITY_BODY)))
         .route("/v1/users/{email}", get(accounts::user_by_email::<P>))

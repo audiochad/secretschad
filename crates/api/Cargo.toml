@@ -18,6 +18,7 @@ secrets-core.workspace = true
 serde.workspace = true
 
 [dev-dependencies]
+secrets-core = { workspace = true, features = ["testing"] }
 serde_json = { workspace = true, features = ["std"] }
 
 [lints]

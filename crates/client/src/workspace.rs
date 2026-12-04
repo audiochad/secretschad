@@ -58,9 +58,35 @@ impl<H: Http, C: Clock, D: Draws + Clone> Api<H, C, D> {
         identity: &Identity,
         pins: &mut Pins,
     ) -> Result<Workspace, Error> {
-        let project = self.project(id, pins).await?;
+        let mut project = self.project(id, pins).await?;
+        self.own_keys(&mut project, identity).await?;
         let keys = self.env_keys(&project, identity).await?;
         Ok(Workspace { project, keys })
+    }
+
+    /// Puts the caller's own key set, from its key pair, in place of the one the server sent, so a server cannot leave
+    /// out its X-Wing key. If the server had none, sends it. Every client calls this after it loads a project.
+    pub async fn own_keys(&mut self, project: &mut Project, identity: &Identity) -> Result<(), Error> {
+        let own = identity.keys().public_ref();
+        let mut publish = false;
+        for k in project.keys.iter_mut().filter(|k| k.fingerprint() == own.fingerprint()) {
+            publish |= k.xwing.is_none();
+            k.clone_from(own);
+        }
+        if publish {
+            self.publish_xwing(identity).await?;
+        }
+        Ok(())
+    }
+
+    /// Sends the X-Wing key of the caller's own key set to the server, which stores it once. A server from before
+    /// X-Wing does not know the route; then nothing changes.
+    pub async fn publish_xwing(&mut self, identity: &Identity) -> Result<(), Error> {
+        let body = secrets_api::PublicKeysDto::from(identity.keys().public_ref());
+        match self.submit(Call::put("/v1/me/keys"), &body).await {
+            Err(Error::Status { status: 404 | 405, .. }) => Ok(()),
+            other => other,
+        }
     }
 
     pub async fn log(&mut self, project: &Project) -> Result<Vec<SignedEntry>, Error> {

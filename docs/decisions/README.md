@@ -13,3 +13,4 @@ that changes gets a new page that names the old one.
 | [002](002-deployments.md) | Three deployments; a hardened one by default | 2026-11-23 |
 | [003](003-one-process.md) | One server process per database; no high availability in the server | 2026-11-23 |
 | [004](004-email-identity.md) | An email address identifies an account, never logs in; invites for an address, codes, `[mail]` | 2026-11-27 |
+| [005](005-xwing-wraps.md) | Environment key wraps use the hybrid KEM X-Wing; keys and wraps name their suite | 2026-12-03 |

@@ -6,6 +6,7 @@ use auth_chad_core::{CommitError, Reader, Writes};
 
 use crate::audit::{AuditBuffer, AuditEvent};
 use crate::entitlements::Entitlements;
+use secrets_core::envelope::EnvKeyWrap;
 use secrets_core::fingerprint::Fingerprint;
 use secrets_core::id::{Device, Env, Id, Project, Secret, User};
 use secrets_core::keys::PublicKeys;
@@ -13,7 +14,6 @@ use secrets_core::log::Access;
 use secrets_core::log::SignedEntry;
 use secrets_core::ports::{Clock, UnixTime};
 use secrets_core::record::{HASH_LEN, Record, Writer};
-use secrets_core::wrap::Sealed;
 
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Debug)]
 pub enum Principal {
@@ -31,12 +31,12 @@ impl Principal {
     }
 }
 
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+#[derive(Clone, PartialEq, Eq, Debug)]
 pub struct Wrap {
     pub env: Id<Env>,
     pub epoch: u32,
     pub recipient: Principal,
-    pub sealed: Sealed<32>,
+    pub sealed: EnvKeyWrap,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]

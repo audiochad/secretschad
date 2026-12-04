@@ -18,7 +18,8 @@ pub async fn me_keys<P: Ports>(State(s): St<P>, Authed(caller): Authed) -> Resul
         DeviceOwner::User(u) => Some(u),
         DeviceOwner::Machine(_) => None,
     };
-    Ok(Json(MeKeysResponse { device_id: me.device.id, device_name: me.device.name, user_id }))
+    let xwing = s.has_xwing_key(&caller).await.map_err(|e| s.fail(e))?;
+    Ok(Json(MeKeysResponse { device_id: me.device.id, device_name: me.device.name, user_id, xwing }))
 }
 
 fn device(d: DeviceRecord) -> DeviceDto {

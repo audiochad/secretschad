@@ -1,0 +1,110 @@
+# 005 X-Wing for environment key wraps
+
+> **Summary:** environment keys are sealed with the hybrid KEM X-Wing (ML-KEM-768 and X25519), so that a copy of a
+> wrap taken today stays closed to a future quantum computer. Each key set and each wrap names its suite; readers open
+> both suites, writers make X-Wing wraps.\
+> **Key terms:** wrap, environment key, suite, X-Wing, ML-KEM-768, X25519, harvest now, decrypt later, binding
+> signature, end date.\
+> **Related:** [Spec §5](../spec.md#5-cryptography) · [Concepts](../wiki/concepts.md) · [Data](../wiki/data.md) ·
+> authchad decision 006 (hybrid device envelope)
+
+**Date:** 2026-12-03. **State:** in force for new keys; the end date of `x25519` is not set.
+
+## Decided
+
+- **A second wrap suite, `xwing`.** HPKE (RFC 9180) base mode, KEM X-Wing (`0x647a`), HKDF-SHA256 and
+  ChaCha20-Poly1305. The `info` (`secrets/v1/ek-wrap`, project, environment, epoch, recipient) and the empty AAD do
+  not change. A wrap is `enc (1,120 B) || ciphertext (32 B) || tag (16 B)`, 1,168 bytes.
+- **Non-contributory X25519 results are refused** (`XWingRejectNonContrib` in the `hpke` crate), the behavior that CFRG
+  chose for the X-Wing standard.
+- **The X-Wing key comes from the key pair secret.** `seed = HKDF-SHA256(ikm = sig_seed || x25519_priv, salt = none,
+  info = "secrets/v1/xwing-seed")`, the 32-byte X-Wing seed. The identity secret (64 bytes) and the device key file do
+  not change. Every key pair that exists has an X-Wing key, and its holder can compute it.
+- **A binding signature, not a new fingerprint.** The key set's Ed25519 key signs the X-Wing public key (purpose
+  `enc-key`, body `{"enc_key": <base64url>, "suite": "xwing"}`). A reader accepts the X-Wing key only with a valid
+  binding. The fingerprint stays `SHA-256("secrets/v1/fpr" || ed25519_pub || x25519_pub)`.
+- **A suite tag on keys and wraps.** A public key set carries an optional `xwing` member (`key`, `binding`). A wrap
+  carries `suite`: `x25519` or `xwing`; a wrap without `suite` is `x25519`. The stores keep the suite in a column.
+- **Readers open both suites. Writers seal with `xwing`** whenever the recipient's key set has an X-Wing key, and with
+  `x25519` only for a key set from before X-Wing.
+- **Clients pin the X-Wing key.** A client that sees a key set with a valid X-Wing key keeps the SHA-256 of that key
+  with the fingerprint. From then on it refuses that key set without the same X-Wing key (an integrity error), so it
+  never makes an `x25519` wrap to it. A client takes its own X-Wing key from its key pair, never from the server, and
+  a new machine device must send its X-Wing key in the device request.
+- **Existing keys publish their X-Wing key.** `PUT /v1/me/keys` takes the caller's own key set with its X-Wing key.
+  The server checks the fingerprint (the account's identity key, or the machine's device key) and the binding, and
+  stores the X-Wing key once. `GET /v1/me` and `GET /v1/me/keys` answer `xwing`, whether the server has it. A client
+  calls the route when a session starts (CLI command, sidecar, web sign-in) and when it loads a project, each time
+  only if the server has no X-Wing key for it.
+- **The protocol version stays `1`.** The suite name tells old and new wraps apart. The protocol is alpha.
+- **Our own test vectors, for now.** The X-Wing and HPKE-PQ drafts have no final vectors for this combination. When
+  they are final, check `docs/test-vectors/envelopes.json` against them.
+- **Pin the library.** `hpke = "=0.15.2"` with the feature `mlkem` (it brings `ml-kem` 0.3 and `x-wing` 0.1.1).
+
+## Why
+
+Every secret value is encrypted under an environment key, and the server stores every environment key as wraps. Today
+a wrap is HPKE with DHKEM(X25519). A person who copies the database, a backup or the traffic today can open every wrap,
+and with them every secret value of every epoch, once a quantum computer can solve X25519. The attack needs no quantum
+computer now, so the risk exists now ("harvest now, decrypt later").
+
+X-Wing combines ML-KEM-768 (FIPS 203) and X25519. An attacker must break both: a flaw in ML-KEM leaves X25519, and a
+quantum computer leaves ML-KEM. Its combiner hashes both shared secrets with the X25519 ciphertext and public key, so
+this repository needs no combiner of its own.
+
+The derived seed keeps the change small. The identity secret is 64 random bytes, and HKDF-SHA256 gives an independent
+32-byte seed from it. The identity envelopes (passkey, recovery key, user device) keep their size and their test
+vectors, and no client needs a new secret to get an X-Wing key.
+
+The binding signature keeps every pin and every log entry valid. Log entries name keys by fingerprint, and clients pin
+fingerprints. A new fingerprint that covers the X-Wing key would change the fingerprint of every person and machine and
+need a `member_rekey` for each. The signature gives the same assurance as a fingerprint over the key while Ed25519 is
+secure: a server that offers its own X-Wing key for a pinned fingerprint cannot sign it. To forge a binding, an
+attacker must break Ed25519 with a quantum computer and then actively give the forged key to a writer. That is a
+future, active attack, and it does not help "harvest now, decrypt later": a wrap recorded today is sealed to the real
+X-Wing key. When signatures move to ML-DSA, the binding moves with them. authchad's device envelope covers its X-Wing
+key with its fingerprint instead, because there every device is new.
+
+The pin closes a downgrade. Without it, a server could leave out the X-Wing key of a key set, and a writer would make
+an `x25519` wrap that a quantum computer opens later. With it, a server can do that only to a client that never saw
+the X-Wing key of that key set: the first contact, as for the fingerprint.
+
+## Moving existing data
+
+1. **Existing data keeps working.** Stored `x25519` wraps open as before. A key set without an X-Wing key gets
+   `x25519` wraps. A server from before this change ignores the new members; a client from before this change cannot
+   read an `xwing` wrap and fails closed, so update clients before the server stores X-Wing keys.
+2. **New keys get X-Wing.** A new identity (signup, key replacement) and a new device send their X-Wing key with the
+   binding. Every wrap to them is `xwing`, and a key replacement re-wraps every epoch that the user holds to the new
+   key, so all of that user's wraps move to `xwing`.
+3. **Existing keys publish their X-Wing key.** A client of this version publishes the X-Wing key of its identity or
+   machine key with `PUT /v1/me/keys` at the start of a session, if the server has none. A user in no project and a
+   machine publish this way too. The server adds it to
+   `public_keys` once and never replaces it. The next rotation wraps the new epoch to it with `xwing`.
+4. **Re-wrap on rotation** (not in this change): a rotation wraps the new epoch to every recipient's current suite. A
+   further step lets an owner re-wrap the environment keys of earlier epochs to recipients that have an X-Wing key, and
+   deletes the old `x25519` wraps in the same commit. Until then, an `x25519` wrap of an earlier epoch stays open to the
+   attack.
+5. **An end date** (a later decision): after it, a server refuses new `x25519` wraps to a key set that has an X-Wing
+   key, and later refuses `x25519` wraps and key sets without an X-Wing key.
+
+## What it does not cover
+
+- **Signatures** (log entries, records, the binding itself, DPoP proofs, passkeys). A recorded signature cannot be
+  forged after the fact; signatures move to ML-DSA in later steps, as in authchad decision 006.
+- **The device envelope of authchad**, which brings the identity secret to a user device. It is still DHKEM(X25519).
+  A copy of it gives the identity secret, and with it the X-Wing seed. That move is authchad's work (its decision 006).
+- **TLS.** Hybrid key exchange on the connections is a separate check of the edge, the origin and the clients.
+- **A downgrade at first contact.** A client that never saw the X-Wing key of a key set accepts that key set without
+  one, as it accepts a fingerprint at first use. The end date closes this.
+- **Pins on one client only.** Pins stay on the client (`pins.json`, browser storage). Another client, or a cleared
+  browser, starts again at first contact.
+
+## Refused
+
+| Refused | Reason |
+|---|---|
+| Pure ML-KEM-768 (`0x0041`) | The hybrid keeps the protection of X25519 while ML-KEM is new |
+| A new fingerprint over the X-Wing key | Every pin and log entry would change, and every member would need a `member_rekey` |
+| A new random X-Wing seed in the identity secret | The identity envelopes of authchad and their test vectors would change size, and existing keys would need a new secret |
+| A protocol version 2 | The suite tag lets old and new wraps live in one project; an old client fails closed on a new wrap |

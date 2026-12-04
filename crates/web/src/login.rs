@@ -99,6 +99,9 @@ const NOTHING_CHOSEN: Error = Error::Invalid("Choose a project and at least one 
 impl Login {
     async fn new(mut api: WebApi, mount: String, identity: Identity) -> Result<Self, Error> {
         let me = api.me().await?;
+        if !me.xwing {
+            api.publish_xwing(&identity).await?;
+        }
         let user = me.user.user_id;
         let pins: Pins = browser::read_local(&pins_key(api.issuer(), &user)).unwrap_or_default();
         Ok(Self {
@@ -160,9 +163,10 @@ impl Login {
         let mut api = Api::new(Fetch, WebClock, WebDraws, stored.issuer.clone(), &key).with_mount(&stored.mount);
         api.resume(stored.token.clone(), UnixTime(stored.expires));
         let pins: Pins = browser::read_local(&pins_key(&stored.issuer, &stored.user)).unwrap_or_default();
+        let keys = KeyPair::from_secret_bytes(&stored.identity).ok()?;
         Some(Self {
             api,
-            identity: Identity::User { id: stored.user, keys: KeyPair::from_secret_bytes(&stored.identity) },
+            identity: Identity::User { id: stored.user, keys },
             kept: pins.clone(),
             pins,
             email: stored.email.clone(),

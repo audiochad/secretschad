@@ -13,7 +13,8 @@ CREATE TABLE log_entries (
 CREATE TABLE public_keys (
     fpr BYTEA PRIMARY KEY,
     sig BYTEA NOT NULL,
-    enc BYTEA NOT NULL
+    enc BYTEA NOT NULL,
+    xwing BYTEA
 );
 
 CREATE TABLE wraps (
@@ -23,6 +24,7 @@ CREATE TABLE wraps (
     kind SMALLINT NOT NULL,
     recipient BYTEA NOT NULL,
     sealed BYTEA NOT NULL,
+    suite TEXT NOT NULL DEFAULT 'x25519',
     PRIMARY KEY (project, env, epoch, kind, recipient)
 );
 

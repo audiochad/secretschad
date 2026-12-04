@@ -341,7 +341,10 @@ fn ReplaceKey() -> impl IntoView {
     let replaced = RwSignal::new(false);
     let pending = StoredValue::new_local(None::<NewIdentity>);
     let begin = move || {
-        let new = NewIdentity::generate(WebDraws);
+        let Ok(new) = NewIdentity::generate(WebDraws) else {
+            ctx.notices.update(|n| n.push("A new key could not be made. Nothing changed.".into()));
+            return;
+        };
         recovery.set(Some(new.recovery.display().as_str().to_owned()));
         pending.set_value(Some(new));
         replaced.set(false);

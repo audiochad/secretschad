@@ -8,13 +8,14 @@ use auth_chad_core::sql::Sql;
 use auth_chad_core::store::{Query, RawRow};
 use auth_chad_core::{Prefix, Reader, Value, Writes};
 use rusqlite::{Connection, ErrorCode, OpenFlags, OptionalExtension, Transaction, TransactionBehavior, params};
+use secrets_core::envelope::EnvKeyWrap;
 use secrets_core::fingerprint::Fingerprint;
 use secrets_core::id::{Device, Env, Id, IdKind, Project, Secret, User};
-use secrets_core::keys::{EncryptionPublic, PublicKeys, VerifyingKey};
+use secrets_core::keys::{EncryptionPublic, PublicKeys, VerifyingKey, XWingKey};
 use secrets_core::log::SignedEntry;
 use secrets_core::ports::UnixTime;
 use secrets_core::record::{HASH_LEN, Record};
-use secrets_core::wrap::Sealed;
+use secrets_core::wrap::Suite;
 use secrets_server_app::{
     AuditAction, AuditEvent, AuditStore, Batch, Commit, Conflict, Health, KeyStore, Principal, Profile, ProfileStore,
     ProjectStore, StoreError, Wrap,
@@ -22,11 +23,14 @@ use secrets_server_app::{
 
 const SCHEMA: &str = include_str!("schema.sql");
 /// Versions 1 to 8 were drafts with their own account tables.
-const VERSION: i64 = 102;
+const VERSION: i64 = 103;
 /// From version 100: the address of a profile.
 const TO_101: &str = "ALTER TABLE profiles ADD COLUMN email TEXT;";
 /// From version 101: the envelopes of user devices are authchad's. Those devices are approved again.
 const TO_102: &str = "DROP TABLE device_envelopes;";
+/// From version 102: X-Wing keys (`key || binding`), and the suite of each wrap. Every earlier wrap is `x25519`.
+const TO_103: &str =
+    "ALTER TABLE public_keys ADD COLUMN xwing BLOB; ALTER TABLE wraps ADD COLUMN suite TEXT NOT NULL DEFAULT 'x25519';";
 const KIND_USER: i64 = 0;
 const KIND_DEVICE: i64 = 1;
 
@@ -63,13 +67,11 @@ fn migrate(conn: &mut Connection, sql: &Sql) -> Result<(), StoreError> {
             tx.execute_batch(SCHEMA).map_err(backend)?;
             tx.pragma_update(None, "user_version", VERSION).map_err(backend)?;
         }
-        100 => {
-            tx.execute_batch(TO_101).map_err(backend)?;
-            tx.execute_batch(TO_102).map_err(backend)?;
-            tx.pragma_update(None, "user_version", VERSION).map_err(backend)?;
-        }
-        101 => {
-            tx.execute_batch(TO_102).map_err(backend)?;
+        100..=102 => {
+            let steps = [(100, TO_101), (101, TO_102), (102, TO_103)];
+            for (_, sql) in steps.iter().filter(|(from, _)| *from >= version) {
+                tx.execute_batch(sql).map_err(backend)?;
+            }
             tx.pragma_update(None, "user_version", VERSION).map_err(backend)?;
         }
         VERSION => {}
@@ -186,12 +188,12 @@ fn seq(n: u64) -> Result<i64, StoreError> {
 fn is_constraint(e: &rusqlite::Error) -> bool {
     e.sqlite_error_code() == Some(ErrorCode::ConstraintViolation)
 }
-
-type WrapRow = (Vec<u8>, u32, i64, [u8; 16], Vec<u8>);
+type KeyRow = ([u8; 32], [u8; 32], Option<Vec<u8>>);
+type WrapRow = (Vec<u8>, u32, i64, [u8; 16], Vec<u8>, String);
 type RecordRow = (Id<Env>, Id<Secret>, u64, [u8; HASH_LEN], String);
 
 fn wrap_from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<WrapRow> {
-    Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?, row.get(4)?))
+    Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?, row.get(4)?, row.get(5)?))
 }
 
 fn query_bodies<T: serde::de::DeserializeOwned>(
@@ -236,7 +238,7 @@ fn own(commit: &Commit<'_>) -> Result<OwnedCommit, StoreError> {
         project: blob(commit.project),
         expected_seq: commit.expected_seq,
         entries,
-        wraps: commit.wraps.iter().map(|w| (*w, w.sealed.to_vec())).collect(),
+        wraps: commit.wraps.iter().map(|w| (w.clone(), w.sealed.to_vec())).collect(),
         records,
         access: commit.access.iter().map(|a| (a.principal, a.visible)).collect(),
         rotated: commit.rotated.iter().map(blob).collect(),
@@ -352,12 +354,13 @@ fn apply(tx: &Transaction<'_>, c: &OwnedCommit) -> Result<(), StoreError> {
     }
     let mut insert_wrap = tx
         .prepare_cached(
-            "INSERT INTO wraps (project, env, epoch, kind, recipient, sealed) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+            "INSERT INTO wraps (project, env, epoch, kind, recipient, sealed, suite) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
         )
         .map_err(backend)?;
     for (w, sealed) in &c.wraps {
         let (kind, recipient) = principal_parts(&w.recipient);
-        match insert_wrap.execute(params![&c.project, blob(&w.env), w.epoch, kind, recipient, sealed]) {
+        let suite = w.sealed.suite().as_str();
+        match insert_wrap.execute(params![&c.project, blob(&w.env), w.epoch, kind, recipient, sealed, suite]) {
             Err(e) if is_constraint(&e) => return conflict(Conflict::Duplicate),
             other => other.map_err(backend)?,
         };
@@ -411,16 +414,16 @@ impl KeyStore for SqliteStore {
     async fn keys(&self, fingerprints: &[Fingerprint]) -> Result<Vec<PublicKeys>, StoreError> {
         let fprs: Vec<[u8; 20]> = fingerprints.iter().map(|f| *f.as_bytes()).collect();
         self.read(move |c| {
-            let mut stmt = c.prepare_cached("SELECT sig, enc FROM public_keys WHERE fpr = ?1").map_err(backend)?;
+            let mut stmt =
+                c.prepare_cached("SELECT sig, enc, xwing FROM public_keys WHERE fpr = ?1").map_err(backend)?;
             let mut out = Vec::with_capacity(fprs.len());
             for fpr in &fprs {
-                let row: Option<([u8; 32], [u8; 32])> =
-                    stmt.query_row([fpr], |r| Ok((r.get(0)?, r.get(1)?))).optional().map_err(backend)?;
-                if let Some((sig, enc)) = row {
-                    out.push(PublicKeys {
-                        sig: VerifyingKey::from_bytes(&sig).map_err(backend)?,
-                        enc: EncryptionPublic(enc),
-                    });
+                let row: Option<KeyRow> =
+                    stmt.query_row([fpr], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?))).optional().map_err(backend)?;
+                if let Some((sig, enc, xwing)) = row {
+                    let sig = VerifyingKey::from_bytes(&sig).map_err(backend)?;
+                    let xwing = xwing.map(|x| XWingKey::from_slice(&sig, &x)).transpose().map_err(backend)?;
+                    out.push(PublicKeys { sig, enc: EncryptionPublic(enc), xwing });
                 }
             }
             Ok(out)
@@ -430,10 +433,16 @@ impl KeyStore for SqliteStore {
 
     async fn put_keys(&self, keys: &PublicKeys) -> Result<(), StoreError> {
         let (fpr, sig, enc) = (*keys.fingerprint().as_bytes(), keys.sig.to_bytes(), keys.enc.0);
+        let xwing = keys.xwing.as_ref().map(XWingKey::to_vec);
         self.write(move |tx| {
-            tx.execute("INSERT OR IGNORE INTO public_keys (fpr, sig, enc) VALUES (?1, ?2, ?3)", params![fpr, sig, enc])
-                .map(|_| ())
-                .map_err(backend)
+            tx.execute(
+                "INSERT INTO public_keys (fpr, sig, enc, xwing) VALUES (?1, ?2, ?3, ?4)
+                 ON CONFLICT (fpr) DO UPDATE SET xwing = excluded.xwing
+                 WHERE public_keys.xwing IS NULL AND excluded.xwing IS NOT NULL",
+                params![fpr, sig, enc, xwing],
+            )
+            .map(|_| ())
+            .map_err(backend)
         })
         .await
     }
@@ -458,19 +467,19 @@ impl ProjectStore for SqliteStore {
             let (kind, who) = principal_parts(&recipient);
             let mut stmt = c
                 .prepare_cached(
-                    "SELECT env, epoch, kind, recipient, sealed FROM wraps
+                    "SELECT env, epoch, kind, recipient, sealed, suite FROM wraps
                      WHERE project = ?1 AND kind = ?2 AND recipient = ?3 AND (?4 IS NULL OR env = ?4)
                      ORDER BY env, epoch",
                 )
                 .map_err(backend)?;
             let rows = stmt.query_map(params![project, kind, who, env], wrap_from_row).map_err(backend)?;
             rows.map(|row| {
-                let (env, epoch, kind, who, sealed) = row.map_err(backend)?;
+                let (env, epoch, kind, who, sealed, suite) = row.map_err(backend)?;
                 Ok(Wrap {
                     env: Id::from_bytes(env.as_slice().try_into().map_err(backend)?),
                     epoch,
                     recipient: principal_from(kind, who)?,
-                    sealed: Sealed::from_slice(&sealed).map_err(backend)?,
+                    sealed: EnvKeyWrap::from_parts(Suite::parse(&suite).map_err(backend)?, &sealed).map_err(backend)?,
                 })
             })
             .collect()
@@ -869,26 +878,43 @@ mod tests {
         let conn = rusqlite::Connection::open(&path).unwrap();
         let mode: String = conn.pragma_query_value(None, "journal_mode", |r| r.get(0)).unwrap();
         let version: i64 = conn.pragma_query_value(None, "user_version", |r| r.get(0)).unwrap();
-        assert_eq!((mode.as_str(), version), ("wal", 102));
+        assert_eq!((mode.as_str(), version), ("wal", 103));
         drop((store, conn));
         std::fs::remove_dir_all(&dir).unwrap();
     }
     #[test]
     fn a_version_100_database_gets_addresses_and_keeps_its_profiles() {
-        use secrets_server_app::{Batch, Profile, ProfileStore};
+        use secrets_core::envelope::{EnvKeyRef, wrap_env_key_x25519};
+        use secrets_server_app::{Batch, KeyStore, Profile, ProfileStore};
+        use secrets_store_tests::fixtures::{ENV, PROJECT, SeqRng, env_key};
         let dir = std::env::temp_dir().join(format!("secrets-store-sqlite-v100-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let path = dir.join("test.db");
         let jane = secrets_store_tests::fixtures::Person::new(3);
         let fpr = jane.public().fingerprint();
+        let at = EnvKeyRef { project: &PROJECT, env: &ENV, epoch: 1 };
+        let old_wrap =
+            wrap_env_key_x25519(&mut SeqRng(1), &env_key(&ENV, 1), at, &jane.id, &jane.public().enc).unwrap();
         {
             let conn = rusqlite::Connection::open(&path).unwrap();
             conn.execute_batch(include_str!("schema-100.sql")).unwrap();
             conn.pragma_update(None, "user_version", 100).unwrap();
             let sql = "INSERT INTO profiles (owner, display_name, fpr, admin) VALUES (?1, 'Jane Doe', ?2, 1)";
             conn.execute(sql, rusqlite::params![jane.id.as_bytes(), fpr.as_bytes()]).unwrap();
+            let sql = "INSERT INTO public_keys (fpr, sig, enc) VALUES (?1, ?2, ?3)";
+            let (sig, enc) = (jane.public().sig.to_bytes(), jane.public().enc.0);
+            conn.execute(sql, rusqlite::params![fpr.as_bytes(), sig, enc]).unwrap();
+            conn.execute("INSERT INTO projects (id, head) VALUES (?1, 0)", [PROJECT.as_bytes()]).unwrap();
+            let sql = "INSERT INTO wraps (project, env, epoch, kind, recipient, sealed) VALUES (?1, ?2, 1, 0, ?3, ?4)";
+            let params = rusqlite::params![PROJECT.as_bytes(), ENV.as_bytes(), jane.id.as_bytes(), old_wrap.to_vec()];
+            conn.execute(sql, params).unwrap();
         }
         let store = super::SqliteStore::open(&path, 1).unwrap();
+        let old_keys = secrets_core::keys::PublicKeys { xwing: None, ..jane.public() };
+        assert_eq!(block_on(store.keys(&[fpr])).unwrap(), vec![old_keys], "a key from before X-Wing");
+        let wraps =
+            block_on(secrets_server_app::ProjectStore::wraps(&store, &PROJECT, &jane.principal(), None)).unwrap();
+        assert_eq!(wraps.iter().map(|w| &w.sealed).collect::<Vec<_>>(), vec![&old_wrap], "a wrap from before suites");
         let old = Profile { user: jane.id, display_name: "Jane Doe".into(), fpr, admin: true, email: None };
         assert_eq!(block_on(store.profile(&jane.id)).unwrap(), Some(old.clone()));
         let batch = Batch { new_email: Some((&jane.id, "Jane@example.com")), ..Batch::default() };
@@ -898,7 +924,7 @@ mod tests {
         drop(store);
         let conn = rusqlite::Connection::open(&path).unwrap();
         let version: i64 = conn.pragma_query_value(None, "user_version", |r| r.get(0)).unwrap();
-        assert_eq!(version, 102);
+        assert_eq!(version, 103);
         let old: bool =
             conn.prepare("SELECT 1 FROM sqlite_master WHERE name = 'device_envelopes'").unwrap().exists([]).unwrap();
         assert!(!old, "the envelopes of user devices are authchad's");
@@ -917,6 +943,7 @@ mod tests {
         conn.execute_batch(
             "CREATE TABLE device_envelopes (device BLOB PRIMARY KEY, owner BLOB NOT NULL, sealed BLOB NOT NULL) STRICT, WITHOUT ROWID;
              INSERT INTO device_envelopes VALUES (x'01', x'02', x'03');
+             ALTER TABLE public_keys DROP COLUMN xwing; ALTER TABLE wraps DROP COLUMN suite;
              PRAGMA user_version = 101;",
         )
         .unwrap();
@@ -925,7 +952,7 @@ mod tests {
         let conn = rusqlite::Connection::open(&path).unwrap();
         let version: i64 = conn.pragma_query_value(None, "user_version", |r| r.get(0)).unwrap();
         let old = conn.prepare("SELECT 1 FROM sqlite_master WHERE name = 'device_envelopes'").unwrap().exists([]);
-        assert_eq!((version, old.unwrap()), (102, false), "a user device approved before is approved again");
+        assert_eq!((version, old.unwrap()), (103, false), "a user device approved before is approved again");
         drop(conn);
         std::fs::remove_dir_all(&dir).unwrap();
     }

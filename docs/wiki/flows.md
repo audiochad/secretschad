@@ -332,6 +332,9 @@ None of these lets the server read a secret.
   source, which the spec requires.
 - The invite token is in the query string (`?invite=`), so the web host can see it in a request log.
 - An instance admin cannot yet start a reset; it is in the spec.
+- Wraps of past epochs stay `x25519`, and so do wraps to a key set until its client starts a session with this version
+  and publishes its X-Wing key. A re-wrap of past epochs and an end date for `x25519` are planned. A client accepts a key set without an
+  X-Wing key at first contact ([decision 005](../decisions/005-xwing-wraps.md)).
 
 ## Where the details are
 
