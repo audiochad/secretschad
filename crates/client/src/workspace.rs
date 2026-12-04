@@ -15,6 +15,16 @@ use crate::{EnvKeys, Error, Identity, Pins, Project, Secret};
 /// 1 MiB in one request.
 pub const REWRAP_CHUNK_BYTES: usize = 256 * 1024;
 
+/// How many times `rewrap_retrying` plans again after the server refused a request because the project changed.
+pub const REWRAP_RETRIES: u32 = 2;
+
+/// What a re-wrap did: wraps that the server stored, and wraps that the last plan left `x25519`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Rewrapped {
+    pub sent: usize,
+    pub left: usize,
+}
+
 pub struct Workspace {
     pub project: Project,
     pub keys: EnvKeys,
@@ -173,6 +183,43 @@ impl<H: Http, C: Clock, D: Draws + Clone> Api<H, C, D> {
     /// that are still `x25519`.
     pub async fn rewrap(&mut self, project: &Project, request: &RewrapRequest) -> Result<(), Error> {
         self.rewrap_in_chunks(project, request, REWRAP_CHUNK_BYTES).await
+    }
+
+    /// Sends `plan`, a plan of `plan_rewrap` for `ws`. After a refusal because the project changed (`409`, `412`), it
+    /// opens the project again and plans again, at most `REWRAP_RETRIES` times: the server lists only the slots that
+    /// are still `x25519`. `progress` gets the wraps stored and the wraps planned so far, after each request.
+    pub async fn rewrap_retrying(
+        &mut self,
+        ws: &Workspace,
+        identity: &Identity,
+        pins: &mut Pins,
+        plan: Rewrap,
+        mut progress: impl FnMut(usize, usize),
+    ) -> Result<Rewrapped, Error> {
+        let id = ws.project.state.project();
+        let mut fresh: Option<Workspace> = None;
+        let mut plan = plan;
+        let mut sent = 0;
+        let mut attempt = 0;
+        loop {
+            let at = fresh.as_ref().unwrap_or(ws);
+            let total = sent + plan.request.wraps.len();
+            progress(sent, total);
+            let step = |n: usize| {
+                sent += n;
+                progress(sent, total);
+            };
+            match self.rewrap_reporting(&at.project, &plan.request, REWRAP_CHUNK_BYTES, step).await {
+                Ok(()) => return Ok(Rewrapped { sent, left: plan.left }),
+                Err(Error::Status { status: 409 | 412, .. }) if attempt < REWRAP_RETRIES => {
+                    attempt += 1;
+                    let opened = self.open(id, identity, pins).await?;
+                    plan = self.plan_rewrap(&opened, identity).await?;
+                    fresh = Some(opened);
+                }
+                Err(e) => return Err(e),
+            }
+        }
     }
 
     /// `rewrap` with another bound on the JSON size of the wraps in one request.

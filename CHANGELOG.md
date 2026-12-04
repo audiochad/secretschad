@@ -62,8 +62,10 @@ migration.
 **Re-wrap in the web app.** A project page shows its owners how many key wraps of earlier epochs they can move to
 X-Wing now, with a button that runs the steps of `secrets-chad rewrap`: the same plan and checks, requests in chunks,
 and a new plan after a `409` or `412` (at most two times). The page shows the progress and how many wraps it
-replaced and how many stay `x25519`. Other members see nothing. `secrets-client`: `Api::rewraps` (the listed slots),
-`Api::rewrap_reporting` (`rewrap_in_chunks` with a count after each request) and `plan::rewrap_ready`.
+replaced and how many stay `x25519`. Other members see nothing. `secrets-chad rewrap` also plans again after a `409`
+or `412`. `secrets-client`: `Api::rewraps` (the listed slots), `Api::rewrap_reporting` (`rewrap_in_chunks` with a
+count after each request), `Api::rewrap_retrying` (the send and the new plans, shared by the CLI and the web app,
+`REWRAP_RETRIES`, `Rewrapped`) and `plan::rewrap_ready`.
 
 **Fixed: a `secrets-deploy` test failed in `cargo test --workspace`.** `secrets-chad` turns on the `preserve_order`
 feature of `serde_json`, and Cargo unifies features across one build, so the order of the keys in `config.json` and

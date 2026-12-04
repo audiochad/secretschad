@@ -584,6 +584,44 @@ fn a_rewrap_goes_in_chunks_and_ends_after_a_partial_one() {
 }
 
 #[test]
+fn a_rewrap_plans_again_after_the_log_moved() {
+    use secrets_core::wrap::Suite;
+    use secrets_server_app::{Principal, ProjectStore};
+    run(async {
+        let w = world();
+        let (pa, pb) = (Person::new(1), Person::new(2));
+        let mut a = w.user(&pa).await;
+        let mut b = w.user_before_xwing(&pb).await;
+        let (id, env) = a.new_project().await;
+        let email = secrets_store_tests::fixtures::email_of(&pb.id.to_string());
+        let (_, old) = a.api.user(&email, &mut a.pins).await.unwrap();
+        let ws = a.api.open(&id, &a.identity, &mut a.pins).await.unwrap();
+        a.api.share(&ws, &a.identity, &pb.id, &old, Role::Reader).await.unwrap();
+        a.rotate(&id, Trigger::Manual(&env)).await.unwrap();
+        b.api.open(&id, &b.identity, &mut b.pins).await.unwrap();
+        let stale = a.api.open(&id, &a.identity, &mut a.pins).await.unwrap();
+        let plan = a.api.plan_rewrap(&stale, &a.identity).await.unwrap();
+        assert_eq!(plan.request.wraps.len(), 2);
+        a.rotate(&id, Trigger::Manual(&env)).await.unwrap();
+        let mut reports = Vec::new();
+        let done = a
+            .api
+            .rewrap_retrying(&stale, &a.identity, &mut a.pins, plan, |sent, total| reports.push((sent, total)))
+            .await
+            .unwrap();
+        assert_eq!(done, secrets_client::Rewrapped { sent: 2, left: 0 }, "412: it opens the project and plans again");
+        assert_eq!(reports, vec![(0, 2), (0, 2), (2, 2)]);
+        let ws = a.api.open(&id, &a.identity, &mut a.pins).await.unwrap();
+        let none = a.api.plan_rewrap(&ws, &a.identity).await.unwrap();
+        let again = a.api.rewrap_retrying(&ws, &a.identity, &mut a.pins, none, |_, _| ()).await.unwrap();
+        assert_eq!(again, secrets_client::Rewrapped { sent: 0, left: 0 }, "nothing left sends nothing");
+        let wraps = w.app.store().wraps(&id, &Principal::User(pb.id), None).await.unwrap();
+        assert!(wraps.iter().all(|w| w.sealed.suite() == Suite::XWing));
+        assert_eq!(b.pairs(&id, &env).await.unwrap(), vec![]);
+    });
+}
+
+#[test]
 fn a_removed_member_added_again_gets_no_key_of_its_first_membership() {
     use secrets_api::WrapSlotDto;
     use secrets_core::record::Writer;

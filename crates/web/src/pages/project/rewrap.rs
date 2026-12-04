@@ -1,19 +1,9 @@
 use leptos::prelude::*;
-use secrets_client::{Error, REWRAP_CHUNK_BYTES, Workspace};
+use secrets_client::{Error, Rewrapped};
 
 use super::{Loaded, Page};
 use crate::login::Login;
 use crate::ui::Act;
-
-/// How many times a re-wrap plans again after the server refused a request because the project changed.
-const RETRIES: u32 = 2;
-
-/// Wraps sent, and wraps that the plan left `x25519`.
-#[derive(Clone, Copy, PartialEq, Eq)]
-struct Outcome {
-    sent: usize,
-    left: usize,
-}
 
 fn wraps(n: usize) -> String {
     if n == 1 { "1 key wrap".into() } else { format!("{n} key wraps") }
@@ -27,7 +17,7 @@ fn notice(n: usize) -> String {
     )
 }
 
-fn told(o: Outcome) -> String {
+fn told(o: Rewrapped) -> String {
     let text = match o.sent {
         0 => "No key wrap changed.".to_owned(),
         1 => "1 key wrap now uses X-Wing.".to_owned(),
@@ -43,32 +33,12 @@ fn told(o: Outcome) -> String {
     )
 }
 
-/// The steps of `secrets-chad rewrap`: plan with every check of the client, send in chunks. After a refusal because
-/// the project changed (`409`, `412`), it opens the project again and plans again: the server lists only the wraps
-/// that are still `x25519`.
-async fn run(login: &mut Login, d: &Loaded, progress: RwSignal<Option<(usize, usize)>>) -> Result<Outcome, Error> {
-    let id = d.ws.project.state.project();
-    let mut fresh: Option<Workspace> = None;
-    let mut sent = 0;
-    let mut attempt = 0;
-    loop {
-        let ws = fresh.as_ref().unwrap_or(&d.ws);
-        let plan = login.api.plan_rewrap(ws, &login.identity).await?;
-        let total = sent + plan.request.wraps.len();
-        progress.set(Some((sent, total)));
-        let step = |n: usize| {
-            sent += n;
-            progress.set(Some((sent, total)));
-        };
-        match login.api.rewrap_reporting(&ws.project, &plan.request, REWRAP_CHUNK_BYTES, step).await {
-            Ok(()) => return Ok(Outcome { sent, left: plan.left }),
-            Err(Error::Status { status: 409 | 412, .. }) if attempt < RETRIES => {
-                attempt += 1;
-                fresh = Some(login.open(id).await?);
-            }
-            Err(e) => return Err(e),
-        }
-    }
+/// The steps of `secrets-chad rewrap`: plan with every check of the client, then send, and plan again after the
+/// project changed.
+async fn run(login: &mut Login, d: &Loaded, progress: RwSignal<Option<(usize, usize)>>) -> Result<Rewrapped, Error> {
+    let plan = login.api.plan_rewrap(&d.ws, &login.identity).await?;
+    let report = |sent: usize, total: usize| progress.set(Some((sent, total)));
+    login.api.rewrap_retrying(&d.ws, &login.identity, &mut login.pins, plan, report).await
 }
 
 /// For owners: the `x25519` wraps of the project that the server lists, and the action that seals them again with
@@ -78,7 +48,7 @@ pub fn Rewrap(page: Page) -> impl IntoView {
     let listed = move || page.with(|d| d.rewraps).unwrap_or(0);
     let shown = move || page.owner() && listed() > 0;
     let progress = RwSignal::new(None::<(usize, usize)>);
-    let outcome = RwSignal::new(None::<Outcome>);
+    let outcome = RwSignal::new(None::<Rewrapped>);
     let go = move || {
         outcome.set(None);
         page.change(
@@ -110,9 +80,9 @@ mod tests {
 
     #[test]
     fn the_result_says_what_changed_and_what_stays() {
-        assert_eq!(told(Outcome { sent: 3, left: 0 }), "3 key wraps now use X-Wing.");
-        assert_eq!(told(Outcome { sent: 1, left: 0 }), "1 key wrap now uses X-Wing.");
-        let rest = told(Outcome { sent: 0, left: 1 });
+        assert_eq!(told(Rewrapped { sent: 3, left: 0 }), "3 key wraps now use X-Wing.");
+        assert_eq!(told(Rewrapped { sent: 1, left: 0 }), "1 key wrap now uses X-Wing.");
+        let rest = told(Rewrapped { sent: 0, left: 1 });
         assert!(rest.starts_with("No key wrap changed. 1 key wrap stays X25519"), "{rest}");
         assert!(notice(1).starts_with("1 key wrap of earlier keys of this project needs "));
         assert!(notice(2).starts_with("2 key wraps of earlier keys of this project need "));

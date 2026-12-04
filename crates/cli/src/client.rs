@@ -229,16 +229,20 @@ impl<'a> Client<'a> {
         may_own(open, &self.session.identity)?;
         let plan = self.api.plan_rewrap(open, &self.session.identity).await?;
         let n = plan.request.wraps.len();
+        let mut left = plan.left;
         if n == 0 {
             say("No key wrap to move to X-Wing.");
         } else if self.effects.allow([Change::Rewrap(format!("{} ({n} key wraps)", open.project.state.name()))]) {
-            self.api.rewrap(&open.project, &plan.request).await?;
-            say(&format!("{n} key wraps of earlier epochs now use X-Wing. The server replaced the x25519 wraps."));
-        }
-        if plan.left > 0 {
+            let done = self.api.rewrap_retrying(open, &self.session.identity, &mut self.pins, plan, |_, _| ()).await?;
             say(&format!(
-                "{} key wraps stay x25519: the recipient has no X-Wing key yet (a current client publishes it), or you do not hold the key of that epoch.",
-                plan.left
+                "{} key wraps of earlier epochs now use X-Wing. The server replaced the x25519 wraps.",
+                done.sent
+            ));
+            left = done.left;
+        }
+        if left > 0 {
+            say(&format!(
+                "{left} key wraps stay x25519: the recipient has no X-Wing key yet (a current client publishes it), or you do not hold the key of that epoch."
             ));
         }
         Ok(())

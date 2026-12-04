@@ -19,4 +19,4 @@ pub use plan::Opened;
 pub use ports::{Clock, Draws, Http, Request, Response, Rng, Tick};
 pub use project::{EnvKeys, Identity, Project, Secret};
 pub use session::{DeviceCredential, DeviceParams, DeviceRequest, PendingLogin, Poll, Session, parse_scope};
-pub use workspace::{REWRAP_CHUNK_BYTES, Version, Workspace};
+pub use workspace::{REWRAP_CHUNK_BYTES, REWRAP_RETRIES, Rewrapped, Version, Workspace};
