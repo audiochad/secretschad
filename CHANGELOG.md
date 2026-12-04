@@ -11,7 +11,8 @@ start, in the background after the listener opens, the server deletes such wraps
 it replays each verified log, commits on the log head that it read, and writes one line of counts to standard error.
 **`secrets-server admin forget-past-wraps [--dry-run]`** prints the same counts; run the dry run before the first
 start. It needs no key. SQLite keeps the old bytes in free pages and PostgreSQL in dead row versions until a vacuum.
-New `ProjectStore::projects`. No store migration.
+New `ProjectStore::projects`. No store migration. `plan::rewrap_ready` takes the log entries and counts
+only the slots that the log gives; the web app calls the new `Api::rewrap_ready`.
 
 **End dates, not set by default** (spec §14.1). `[policy]` takes `x25519_requests_until`, `x25519_envelopes_until`
 and `ed25519_verifier_until` (authchad's `Policy` and `Config` end dates) and `x25519_wraps_until`: from then on, the

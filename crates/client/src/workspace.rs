@@ -177,6 +177,17 @@ impl<H: Http, C: Clock, D: Draws + Clone> Api<H, C, D> {
         plan::rewrap(&mut self.rng(), ws.parts(), &entries, &slots)
     }
 
+    /// How many `x25519` wraps the caller can move to `xwing` now ([`plan::rewrap_ready`]): the listed slots, checked
+    /// against the log. No request for the log when the server lists none.
+    pub async fn rewrap_ready(&mut self, ws: &Workspace) -> Result<usize, Error> {
+        let slots = self.rewraps(&ws.project).await?;
+        if slots.is_empty() {
+            return Ok(0);
+        }
+        let entries = self.log(&ws.project).await?;
+        Ok(plan::rewrap_ready(ws.parts(), &entries, &slots))
+    }
+
     /// The slots whose wrap is `x25519`, as the server lists them (owners only). `plan_rewrap` checks them against the
     /// log.
     pub async fn rewraps(&mut self, project: &Project) -> Result<Vec<WrapSlotDto>, Error> {

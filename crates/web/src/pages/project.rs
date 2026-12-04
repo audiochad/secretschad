@@ -2,7 +2,7 @@ use std::collections::BTreeMap;
 use std::rc::Rc;
 
 use leptos::prelude::*;
-use secrets_client::plan::{self, Trigger};
+use secrets_client::plan::Trigger;
 use secrets_client::{Error, Machine, Secret, Workspace, machines};
 use secrets_core::id::{Device, Env, Id, Project as ProjectKind, User};
 use secrets_core::log::{EnvStatus, Environment, Role};
@@ -114,7 +114,7 @@ async fn load(login: &mut Login, ctx: Ctx, id: &Id<ProjectKind>, env: Option<Id<
     let machines = machines(state, &named);
     let rewraps = if owner {
         // Without the list (a server from before re-wraps, or any failure) the page shows no notice and works.
-        login.api.rewraps(&ws.project).await.map_or(0, |slots| plan::rewrap_ready(ws.parts(), &slots))
+        login.api.rewrap_ready(&ws).await.unwrap_or(0)
     } else {
         0
     };

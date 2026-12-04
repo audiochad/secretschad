@@ -394,12 +394,17 @@ pub struct Rewrap {
     pub left: usize,
 }
 
-/// How many listed slots `rewrap` can seal again now: the recipient is current and has an X-Wing key, and the caller
-/// holds the key of that epoch. It does not check the slots against the log; `rewrap` does.
-pub fn rewrap_ready(opened: Opened<'_>, slots: &[WrapSlotDto]) -> usize {
+/// How many listed slots `rewrap` can seal again now: the verified log (`entries`) gives the slot
+/// ([`secrets_core::log::entitled_slots`]), the recipient has an X-Wing key, and the caller holds the key of that epoch.
+pub fn rewrap_ready(opened: Opened<'_>, entries: &[SignedEntry], slots: &[WrapSlotDto]) -> usize {
     let Opened { project, env_keys } = opened;
     let state = &project.state;
+    let entitled = secrets_core::log::entitled_slots(entries);
     let ready = |slot: &&WrapSlotDto| {
+        let wanted = secrets_core::log::Slot { env: slot.env_id, epoch: slot.epoch, recipient: slot.recipient };
+        if entitled.binary_search(&wanted).is_err() {
+            return false;
+        }
         let fpr = match slot.recipient {
             Writer::User(u) => state.member(&u).map(|m| m.fpr),
             Writer::Device(d) => state.grants().iter().find(|g| g.device == d && g.env == slot.env_id).map(|g| g.fpr),

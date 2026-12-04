@@ -555,14 +555,16 @@ fn a_rewrap_goes_in_chunks_and_ends_after_a_partial_one() {
         }
         let ws = a.api.open(&id, &a.identity, &mut a.pins).await.unwrap();
         let listed = a.api.rewraps(&ws.project).await.unwrap();
+        let entries = a.api.log(&ws.project).await.unwrap();
         assert_eq!(
-            (listed.len(), secrets_client::plan::rewrap_ready(ws.parts(), &listed)),
+            (listed.len(), secrets_client::plan::rewrap_ready(ws.parts(), &entries, &listed)),
             (5, 0),
             "no X-Wing key yet"
         );
         b.api.open(&id, &b.identity, &mut b.pins).await.unwrap();
         let ws = a.api.open(&id, &a.identity, &mut a.pins).await.unwrap();
-        assert_eq!(secrets_client::plan::rewrap_ready(ws.parts(), &listed), 5);
+        assert_eq!(secrets_client::plan::rewrap_ready(ws.parts(), &entries, &listed), 5);
+        assert_eq!(a.api.rewrap_ready(&ws).await.unwrap(), 5);
         let plan = a.api.plan_rewrap(&ws, &a.identity).await.unwrap();
         assert_eq!(plan.request.wraps.len(), 5);
         let one = serde_json::to_vec(&plan.request.wraps[0]).unwrap().len() + 1;
