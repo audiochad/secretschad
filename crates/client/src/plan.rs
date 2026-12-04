@@ -380,14 +380,15 @@ pub fn write<R: CryptoRng, C: Clock>(
 }
 
 /// The slots that the log gives a key to: each member gets the current epoch of every environment when added, and
-/// every epoch made while a member; each machine the same for the environments of its grants. History from before a
-/// recipient joined is not in it. The entries must be a verified log.
+/// every epoch made while a member; each machine the same for the environments of its grants. A removal ends this: a
+/// member removed and added again, or a machine whose grant ended and was given again, gets only the epochs of its
+/// new membership or grant. History from before a recipient joined is not in it. The entries must be a verified log.
 pub fn entitled_slots(entries: &[SignedEntry]) -> Vec<WrapSlotDto> {
     let mut members: Vec<Id<User>> = Vec::new();
     let mut grants: Vec<(Id<Device>, Id<Env>)> = Vec::new();
     let mut envs: Vec<(Id<Env>, u32)> = Vec::new();
     let mut out: Vec<WrapSlotDto> = Vec::new();
-    let mut give = |env: Id<Env>, epoch: u32, recipient: Writer| {
+    let give = |out: &mut Vec<WrapSlotDto>, env: Id<Env>, epoch: u32, recipient: Writer| {
         let slot = WrapSlotDto { env_id: env, epoch, recipient };
         if epoch > 0 && !out.contains(&slot) {
             out.push(slot);
@@ -399,12 +400,16 @@ pub fn entitled_slots(entries: &[SignedEntry]) -> Vec<WrapSlotDto> {
             EntryBody::MemberAdd { user_id, .. } => {
                 members.push(*user_id);
                 for (env, epoch) in &envs {
-                    give(*env, *epoch, Writer::User(*user_id));
+                    give(&mut out, *env, *epoch, Writer::User(*user_id));
                 }
             }
             EntryBody::MemberRemove { user_id, devices, .. } => {
                 members.retain(|m| m != user_id);
                 grants.retain(|(d, _)| !devices.contains(d));
+                out.retain(|s| match s.recipient {
+                    Writer::User(u) => u != *user_id,
+                    Writer::Device(d) => !devices.contains(&d),
+                });
             }
             EntryBody::EnvCreate { env_id, .. } => envs.push((*env_id, 0)),
             EntryBody::EnvDelete { env_id } => {
@@ -414,19 +419,22 @@ pub fn entitled_slots(entries: &[SignedEntry]) -> Vec<WrapSlotDto> {
             EntryBody::DeviceGrant { device_id, env_id, .. } => {
                 grants.push((*device_id, *env_id));
                 if let Some((_, epoch)) = envs.iter().find(|(env, _)| env == env_id) {
-                    give(*env_id, *epoch, Writer::Device(*device_id));
+                    give(&mut out, *env_id, *epoch, Writer::Device(*device_id));
                 }
             }
-            EntryBody::DeviceUngrant { device_id, env_id, .. } => grants.retain(|g| *g != (*device_id, *env_id)),
+            EntryBody::DeviceUngrant { device_id, env_id, .. } => {
+                grants.retain(|g| *g != (*device_id, *env_id));
+                out.retain(|s| s.recipient != Writer::Device(*device_id) || s.env_id != *env_id);
+            }
             EntryBody::Rotate { env_id, epoch, .. } => {
                 if let Some((_, current)) = envs.iter_mut().find(|(env, _)| env == env_id) {
                     *current = *epoch;
                 }
                 for m in &members {
-                    give(*env_id, *epoch, Writer::User(*m));
+                    give(&mut out, *env_id, *epoch, Writer::User(*m));
                 }
                 for (d, _) in grants.iter().filter(|(_, env)| env == env_id) {
-                    give(*env_id, *epoch, Writer::Device(*d));
+                    give(&mut out, *env_id, *epoch, Writer::Device(*d));
                 }
             }
             EntryBody::MemberRole { .. }

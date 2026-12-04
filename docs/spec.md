@@ -1243,13 +1243,16 @@ changes no key, no record and no log entry.
    environment) in a live environment.
 2. The client checks each slot against the verified log. The log must give that recipient the key of that epoch: a
    member gets the current epoch of every environment when it is added and every later epoch while it is a member; a
-   machine the same for the environments of its grants. A slot that the log does not give, or of someone who is not a
-   current recipient, is an integrity error. So a server cannot make an owner give a recipient a key from before it
-   joined.
+   machine the same for the environments of its grants. A removal ends this: a member removed and added again, or a
+   machine whose grant ended and was given again, gets only the epochs from its new membership or grant. A slot that
+   the log does not give, or of someone who is not a current recipient, is an integrity error. So a server cannot make
+   an owner give a recipient a key from before it joined, or from an earlier membership.
 3. For each slot whose recipient's pinned key set has an X-Wing key with a valid binding
    ([§5.7](#57-verification-rules-for-clients)), and whose key the owner holds (checked against the commitment of the
    log), the client seals the key with suite `xwing`. It leaves the other slots as they are and says how many.
-4. The client sends the wraps with `POST /v1/projects/{p}/rewraps` and `If-Match: "log:<seq>"`. The server checks that
+4. The client sends the wraps with `POST /v1/projects/{p}/rewraps` and `If-Match: "log:<seq>"`, in requests of at
+   most 256 KiB of wraps (an `xwing` wrap is about 1.7 KB of JSON; the body limit is 1 MiB). Each request commits on
+   its own. After a failure, the client plans again: the server lists only the slots that are still `x25519`. The server checks that
    the caller is an owner and holds a wrap of each epoch, that each wrap is `xwing`, fills a listed slot once, and is
    for a recipient whose key set has an X-Wing key. Otherwise it answers `400 wraps_mismatch` or `403 forbidden`. In
    one transaction it replaces the sealed bytes and the suite of each slot whose wrap is still `x25519`; if one is not,

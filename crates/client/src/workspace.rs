@@ -11,6 +11,10 @@ use crate::plan::{self, Opened, Owner, Rewrap, Trigger};
 use crate::ports::{Clock, Draws, Http};
 use crate::{EnvKeys, Error, Identity, Pins, Project, Secret};
 
+/// The most JSON bytes of wraps in one re-wrap request: an `xwing` wrap is about 1.7 KB, and the server takes at most
+/// 1 MiB in one request.
+pub const REWRAP_CHUNK_BYTES: usize = 256 * 1024;
+
 pub struct Workspace {
     pub project: Project,
     pub keys: EnvKeys,
@@ -157,11 +161,39 @@ impl<H: Http, C: Clock, D: Draws + Clone> Api<H, C, D> {
         plan::rewrap(&mut self.rng(), ws.parts(), &entries, &listed.slots)
     }
 
-    /// Sends the wraps of `plan_rewrap`. The server replaces the `x25519` wrap of each slot.
+    /// Sends the wraps of `plan_rewrap`, in requests of at most `REWRAP_CHUNK_BYTES`. The server replaces the
+    /// `x25519` wrap of each slot, one request at a time. After a failure, plan again: the server lists only the slots
+    /// that are still `x25519`.
     pub async fn rewrap(&mut self, project: &Project, request: &RewrapRequest) -> Result<(), Error> {
+        self.rewrap_in_chunks(project, request, REWRAP_CHUNK_BYTES).await
+    }
+
+    /// `rewrap` with another bound on the JSON size of the wraps in one request.
+    pub async fn rewrap_in_chunks(
+        &mut self,
+        project: &Project,
+        request: &RewrapRequest,
+        max_bytes: usize,
+    ) -> Result<(), Error> {
+        let mut chunks: Vec<RewrapRequest> = Vec::new();
+        let mut size = 0;
+        for w in &request.wraps {
+            let n = serde_json::to_vec(w).map_err(|_| Error::Invalid("a key wrap does not encode"))?.len() + 1;
+            match chunks.last_mut() {
+                Some(chunk) if size + n <= max_bytes => chunk.wraps.push(w.clone()),
+                _ => {
+                    chunks.push(RewrapRequest { wraps: vec![w.clone()] });
+                    size = 0;
+                }
+            }
+            size += n;
+        }
         let path = format!("/v1/projects/{}/rewraps", project.state.project());
-        let call = Call { if_match: Some(project.state.head().seq), ..Call::post(&path) };
-        self.submit(call, request).await
+        for chunk in &chunks {
+            let call = Call { if_match: Some(project.state.head().seq), ..Call::post(&path) };
+            self.submit(call, chunk).await?;
+        }
+        Ok(())
     }
 
     pub async fn rotate(

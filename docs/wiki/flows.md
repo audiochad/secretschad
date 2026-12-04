@@ -295,7 +295,7 @@ flowchart LR
 
 | Check | Where | Result |
 |---|---|---|
-| A slot the log does not give (an epoch before the recipient joined) | Client | Integrity error: the server cannot make A give out history |
+| A slot the log does not give (an epoch before the recipient joined, or of an earlier membership) | Client | Integrity error: the server cannot make A give out history |
 | A recipient without an X-Wing key, or an epoch A does not hold | Client | The slot stays `x25519`; the client counts it |
 | Not an owner, no wrap of that epoch | Server | `403 forbidden` |
 | Not `xwing`, a slot not listed or given twice, no X-Wing key on the server | Server | `400 wraps_mismatch` |

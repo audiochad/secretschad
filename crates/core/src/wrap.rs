@@ -444,4 +444,43 @@ mod official_vectors {
             );
         }
     }
+
+    /// Our own single-shot code (`seal_xwing`, `open_xwing`, the `enc || ciphertext || tag` split) on the vector. Our
+    /// API fixes the AAD to empty, and every encryption of the vector has an AAD (`Count-0`, …), so the vector's
+    /// ciphertexts cannot be opened by it. The test seals the vector's first plaintext with the vector's `ikmE` and
+    /// `info`, and checks: `enc` equals the vector's; the ciphertext equals ChaCha20-Poly1305 with the vector's `key`
+    /// and `base_nonce` and an empty AAD (the first message of the vector's context); `open_xwing` with `skRm` opens
+    /// it, also from the bytes `enc || ciphertext || tag` rebuilt from the vector's `enc`.
+    #[test]
+    fn our_single_shot_layout_on_the_hpke_pq_vector() {
+        use chacha20poly1305::aead::{AeadInOut, KeyInit};
+        let file = file();
+        let v = &file["hpke_pq"]["vector"];
+        let info = hex(&v["info"]);
+        let pt: [u8; 58] = hex(&v["encryptions"][0]["pt"]).try_into().unwrap();
+        let pk: [u8; XWING_PUBLIC_LEN] = hex(&v["pkRm"]).try_into().unwrap();
+        let mut rng = Fixed(hex(&v["ikmE"]));
+        let sealed = seal_xwing(&mut rng, &pk, &info, &pt).unwrap();
+        assert!(rng.0.is_empty(), "the seal uses exactly ikmE");
+        assert_eq!(sealed.enc.to_vec(), hex(&v["enc"]), "enc");
+
+        let key: [u8; 32] = hex(&v["key"]).try_into().unwrap();
+        let nonce: [u8; 12] = hex(&v["base_nonce"]).try_into().unwrap();
+        let mut want = pt;
+        let tag = chacha20poly1305::ChaCha20Poly1305::new(&key.into())
+            .encrypt_inout_detached(&nonce.into(), &[], want.as_mut_slice().into())
+            .unwrap();
+        assert_eq!(sealed.ciphertext, want, "the ciphertext of the vector's key schedule");
+        assert_eq!(sealed.tag.as_slice(), tag.as_slice(), "the tag of the vector's key schedule");
+
+        let secret = seed(&v["skRm"]);
+        assert_eq!(*open_xwing(&secret, &info, &sealed).unwrap(), pt);
+        let mut bytes = hex(&v["enc"]);
+        bytes.extend_from_slice(&want);
+        bytes.extend_from_slice(&tag);
+        let rebuilt = SealedXWing::<58>::from_slice(&bytes).unwrap();
+        assert_eq!(rebuilt, sealed, "enc || ciphertext || tag");
+        assert_eq!(*open_xwing(&secret, &info, &rebuilt).unwrap(), pt);
+        assert_eq!(open_xwing(&secret, b"other info", &rebuilt).map(|_| ()), Err(Error::Decrypt));
+    }
 }
