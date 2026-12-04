@@ -15,7 +15,7 @@ use secrets_server_app::{
 use secrets_store_tests::block_on;
 use secrets_store_tests::fixtures::{
     DEVICE, ENV, ENV2, MemPorts, NOW, PROJECT, Person, SeqRng, chain, commitment, device_keys, env_key, mem_app,
-    new_project, seed_device, seed_user, wrap,
+    new_project, nth_project, seed_device, seed_user, wrap,
 };
 
 struct World {
@@ -204,6 +204,12 @@ fn the_cleanup_forgets_past_recipients_only() {
     assert_eq!(w.slots_of(w.carol.principal()), vec![(ENV, 1), (ENV, 2)]);
     assert_eq!(forget(&w, true), Forgotten::default());
     assert_eq!(w.entries().len(), head, "the cleanup appends nothing to the log");
+
+    let (other, entries, wraps) = nth_project(&Person::new(9), 5);
+    let unknown = Commit { entries: &entries, wraps: &wraps, ..Commit::new(&other, 0) };
+    block_on(w.app.store().commit(Batch { projects: &[unknown], ..Batch::default() })).unwrap();
+    assert_eq!(forget(&w, true), Forgotten { skipped: 1, ..Forgotten::default() }, "a log that does not verify");
+    assert_eq!(block_on(w.app.store().wrap_slots(&other, Suite::XWing)).unwrap().len(), 1, "keeps its wraps");
 }
 
 #[test]

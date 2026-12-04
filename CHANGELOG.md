@@ -7,7 +7,7 @@
 who leaves), ends a machine's grant or deletes an environment deletes, in the same transaction, every wrap whose slot
 `(env, epoch, recipient)` the verified log no longer gives, of any suite, and every wrap of a deleted environment
 (`Commit::dropped`, `policy::unentitled`). A member added again keeps only the wraps of its new membership. At each
-start, before the listener opens, the server deletes such wraps that an older server kept (`App::forget_past_wraps`):
+start, in the background after the listener opens, the server deletes such wraps that an older server kept (`App::forget_past_wraps`):
 it replays each verified log, commits on the log head that it read, and writes one line of counts to standard error.
 **`secrets-server admin forget-past-wraps [--dry-run]`** prints the same counts; run the dry run before the first
 start. It needs no key. SQLite keeps the old bytes in free pages and PostgreSQL in dead row versions until a vacuum.

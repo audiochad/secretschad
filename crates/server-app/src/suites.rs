@@ -10,7 +10,7 @@ use secrets_core::wrap::Suite;
 use crate::app::App;
 use crate::error::AppError;
 use crate::policy;
-use crate::ports::{Batch, Commit, KeyStore as _, Ports, ProjectStore as _, StoreError, WrapSlot};
+use crate::ports::{Batch, Commit, KeyStore as _, Ports, ProjectStore as _, WrapSlot};
 
 /// How far the instance moved to the post-quantum formats: counts only, no name and no ID (`admin suites`).
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
@@ -43,7 +43,7 @@ pub struct Forgotten {
     pub wraps: usize,
     /// Projects that had such wraps.
     pub projects: usize,
-    /// Projects left as they are: the log does not verify, or it changed during the cleanup.
+    /// Projects left as they are: the log does not verify, it changed during the cleanup, or the store failed.
     pub skipped: usize,
 }
 
@@ -79,30 +79,29 @@ impl<P: Ports> App<P> {
     pub async fn forget_past_wraps(&self, apply: bool) -> Result<Forgotten, AppError> {
         let mut done = Forgotten::default();
         for project in self.store.projects().await? {
-            let Some(v) = self.verified(&project).await? else {
-                done.skipped += 1;
-                continue;
-            };
-            let slots: Vec<WrapSlot> = v.slots.iter().map(|(s, _)| *s).collect();
-            let dropped = policy::unentitled(&v.entries, &v.state, &slots);
-            if dropped.is_empty() {
-                continue;
-            }
-            if apply {
-                let commit = Commit { dropped: &dropped, ..Commit::new(&project, v.state.head().seq) };
-                match self.store.commit(Batch { projects: &[commit], ..Batch::default() }).await {
-                    Ok(()) => {}
-                    Err(StoreError::Conflict(_)) => {
-                        done.skipped += 1;
-                        continue;
-                    }
-                    Err(e) => return Err(e.into()),
+            match self.forget_in(&project, apply).await {
+                Ok(0) => {}
+                Ok(wraps) => {
+                    done.wraps += wraps;
+                    done.projects += 1;
                 }
+                Err(_) => done.skipped += 1,
             }
-            done.wraps += dropped.len();
-            done.projects += 1;
         }
         Ok(done)
+    }
+
+    /// The cleanup of one project: how many wraps went, or would go. An error (a log that does not verify, a log that
+    /// changed in between, a failed read or write) leaves the project as it is.
+    async fn forget_in(&self, project: &Id<Project>, apply: bool) -> Result<usize, AppError> {
+        let v = self.verified(project).await?.ok_or(AppError::Invalid(secrets_core::Error::Integrity))?;
+        let slots: Vec<WrapSlot> = v.slots.iter().map(|(s, _)| *s).collect();
+        let dropped = policy::unentitled(&v.entries, &v.state, &slots);
+        if apply && !dropped.is_empty() {
+            let commit = Commit { dropped: &dropped, ..Commit::new(project, v.state.head().seq) };
+            self.store.commit(Batch { projects: &[commit], ..Batch::default() }).await?;
+        }
+        Ok(dropped.len())
     }
 
     /// The counts of `admin suites`.

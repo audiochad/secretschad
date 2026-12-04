@@ -113,6 +113,9 @@ fn a_deletion_leaves_every_project_and_frees_the_address() {
     assert_eq!(actions, ["account_delete"], "the account's own events go, one event without an address or IP stays");
     assert_eq!(events[0].row.ip, None);
     assert_eq!(block_on(w.m.store.projects_for(&w.alice.principal())).unwrap(), Vec::<Id<Project>>::new());
+    let alices = block_on(w.m.store.wraps(&PROJECT, &w.alice.principal(), None)).unwrap();
+    assert_eq!(alices, vec![], "the leave of the deletion drops the wraps in the same transaction");
+    assert_eq!(block_on(w.m.store.wraps(&PROJECT, &w.bob.principal(), None)).unwrap().len(), 1);
 
     let keys = block_on(w.m.store.keys(&[w.alice.public().fingerprint(), w.bob.public().fingerprint()])).unwrap();
     let state = replay(&w.entries(), keys.as_slice()).unwrap();

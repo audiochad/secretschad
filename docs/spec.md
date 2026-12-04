@@ -1210,10 +1210,11 @@ These wraps serve no one, and an `x25519` one stays open to a future quantum com
 ([decision 005](decisions/005-xwing-wraps.md)). A copy made before the removal stays with whoever made it; the rotation
 protects the values written after it.
 
-At each start, before it opens the listener, the server deletes the wraps that serve no one and that a server from
-before this rule kept. It needs no key. For each project it replays the verified log, computes the same set, and
+At each start, the server deletes the wraps that serve no one and that a server from before this rule kept. It runs
+once, in the background, after the listener opens, so requests do not wait. It needs no key. For each project it replays the verified log, computes the same set, and
 deletes it in one transaction that carries the log head it read. A log that changed in between makes the transaction
-fail, and a log that does not verify is not read: such a project is skipped until the next start. The server writes
+fail, a log that does not verify is not read, and a failed read or write of the store ends only that project: such a
+project is skipped until the next start, and the server starts in every case. The server writes
 one line with counts only (wraps deleted, projects, projects skipped) to standard error when it deleted or skipped
 something. `secrets-server admin forget-past-wraps --dry-run` prints the same counts and deletes nothing
 ([§13.1](#131-admin-cli)). As with a re-wrap, the database can keep the old bytes for a time: free pages of SQLite and
@@ -2262,7 +2263,7 @@ A release binary includes both. The server refuses to start if the URL scheme na
 - Account tables are those of authchad, with the prefix `auth_`, in the same database. A change that needs both, such as
   a signup, a device approval or a new identity key, is one transaction. The server runs authchad's background work
   every 5 seconds: it removes expired tokens, challenges, invites, marks and limits.
-- At startup, before the listener opens, the server deletes the wraps that serve no one and that it kept before
+- At startup, in the background after the listener opens, the server deletes the wraps that serve no one and that it kept before
   ([§9.4](#94-removal-and-mandatory-rotation)). The mail worker does not; `admin forget-past-wraps` does it on demand.
 - Migrations are embedded per backend and run at startup in a transaction. The schema version is stored in the
   database (`PRAGMA user_version` for SQLite, a `schema_version` table for PostgreSQL).

@@ -406,11 +406,12 @@ pub fn rewrap<R: CryptoRng>(
 ) -> Result<Rewrap, Error> {
     let Opened { project, env_keys } = opened;
     let state = &project.state;
-    let entitled = entitled_slots(entries);
+    let entitled = secrets_core::log::entitled_slots(entries);
     let mut wraps = Vec::new();
     let mut left = 0;
     for slot in slots {
-        if !entitled.contains(slot) || state.env(&slot.env_id).is_none() {
+        let wanted = secrets_core::log::Slot { env: slot.env_id, epoch: slot.epoch, recipient: slot.recipient };
+        if entitled.binary_search(&wanted).is_err() || state.env(&slot.env_id).is_none() {
             return Err(Error::Integrity("the server listed a key wrap that the log does not give"));
         }
         let fpr = match slot.recipient {

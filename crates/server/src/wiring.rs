@@ -260,6 +260,21 @@ async fn housekeeping<P: Ports>(
     app.flush_audit().await.ok();
 }
 
+/// Deletes the wraps that serve no one, once, while the server already answers: a commit carries the log head that it
+/// read, so it is safe beside requests. Writes counts only, never an ID.
+async fn forget_past_wraps<P: Ports>(app: Arc<App<P>>) {
+    use std::io::Write as _;
+    let line = match app.forget_past_wraps(true).await {
+        Ok(f) if f.wraps == 0 && f.skipped == 0 => return,
+        Ok(f) => admin::forgotten(&f, false),
+        Err(_) => {
+            "the cleanup of wraps that serve no one could not list the projects; it runs again at the next start\n"
+                .into()
+        }
+    };
+    write!(std::io::stderr(), "secrets-server: {line}").ok();
+}
+
 /// Sends the waiting mails every few seconds until `stop`. A send that started ends before it stops.
 async fn mail_worker<P: Ports>(accounts: Arc<Accounts<P>>, stop: impl Future<Output = ()>) {
     let mut tick = tokio::time::interval(ACCOUNT_WORK);
@@ -283,15 +298,11 @@ async fn serve<S: Store + Clone + 'static>(
     let master = master()?;
     let separate = separate_worker(config);
     let app = app(store, config, &master, !separate)?;
-    let forgotten = app.forget_past_wraps(true).await.map_err(|_| StartError::Database)?;
-    if forgotten.wraps > 0 || forgotten.skipped > 0 {
-        use std::io::Write as _;
-        write!(std::io::stderr(), "secrets-server: {}", admin::forgotten(&forgotten, false)).ok();
-    }
     let options = HttpOptions { web_bundle: web_bundle(config)?, ..http_options(config) };
     let accounts = accounts(&app, &master, &options).map_err(|_| StartError::Accounts)?;
     let (stop, stopped) = tokio::sync::oneshot::channel();
     let work = tokio::spawn(housekeeping(Arc::clone(&app), Arc::clone(&accounts), config.audit, !separate, stopped));
+    tokio::spawn(forget_past_wraps(Arc::clone(&app)));
     let routes = router_with(app, &accounts, options, StdoutSink);
     let served = axum::serve(listener, routes.into_make_service_with_connect_info::<std::net::SocketAddr>())
         .with_graceful_shutdown(shutdown)

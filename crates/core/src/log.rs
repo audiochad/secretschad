@@ -1,4 +1,5 @@
 use alloc::borrow::ToOwned;
+use alloc::collections::{BTreeMap, BTreeSet};
 use alloc::string::String;
 use alloc::vec::Vec;
 
@@ -707,69 +708,75 @@ impl ProjectState {
 }
 
 /// Where a wrap is: the key of one epoch of one environment, for one recipient.
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Debug)]
 pub struct Slot {
     pub env: Id<Env>,
     pub epoch: u32,
     pub recipient: Writer,
 }
 
-/// The slots that the log gives a key to: each member gets the current epoch of every environment when added, and
-/// every epoch made while a member; each machine the same for the environments of its grants. A removal ends this: a
-/// member removed and added again, or a machine whose grant ended and was given again, gets only the epochs of its
-/// new membership or grant. History from before a recipient joined is not in it. The entries must be a verified log.
+/// The slots that the log gives a key to, sorted: each member gets the current epoch of every environment when added,
+/// and every epoch made while a member; each machine the same for the environments of its grants. A removal ends
+/// this: a member removed and added again, or a machine whose grant ended and was given again, gets only the epochs
+/// of its new membership or grant. History from before a recipient joined is not in it. The entries must be a
+/// verified log. The slots are held by recipient, so a removal costs one lookup.
 pub fn entitled_slots(entries: &[SignedEntry]) -> Vec<Slot> {
-    let mut members: Vec<Id<User>> = Vec::new();
-    let mut grants: Vec<(Id<Device>, Id<Env>)> = Vec::new();
-    let mut envs: Vec<(Id<Env>, u32)> = Vec::new();
-    let mut out: Vec<Slot> = Vec::new();
-    let give = |out: &mut Vec<Slot>, env: Id<Env>, epoch: u32, recipient: Writer| {
-        let slot = Slot { env, epoch, recipient };
-        if epoch > 0 && !out.contains(&slot) {
-            out.push(slot);
+    let mut members: BTreeSet<Id<User>> = BTreeSet::new();
+    let mut grants: BTreeSet<(Id<Device>, Id<Env>)> = BTreeSet::new();
+    let mut envs: BTreeMap<Id<Env>, u32> = BTreeMap::new();
+    let mut held: BTreeMap<Writer, BTreeSet<(Id<Env>, u32)>> = BTreeMap::new();
+    let give = |held: &mut BTreeMap<Writer, BTreeSet<(Id<Env>, u32)>>, recipient: Writer, env: Id<Env>, epoch: u32| {
+        if epoch > 0 {
+            held.entry(recipient).or_default().insert((env, epoch));
         }
     };
     for e in entries {
         match &e.entry.body {
-            EntryBody::Genesis { user_id, .. } => members.push(*user_id),
+            EntryBody::Genesis { user_id, .. } => {
+                members.insert(*user_id);
+            }
             EntryBody::MemberAdd { user_id, .. } => {
-                members.push(*user_id);
+                members.insert(*user_id);
                 for (env, epoch) in &envs {
-                    give(&mut out, *env, *epoch, Writer::User(*user_id));
+                    give(&mut held, Writer::User(*user_id), *env, *epoch);
                 }
             }
             EntryBody::MemberRemove { user_id, devices, .. } => {
-                members.retain(|m| m != user_id);
+                members.remove(user_id);
                 grants.retain(|(d, _)| !devices.contains(d));
-                out.retain(|s| match s.recipient {
-                    Writer::User(u) => u != *user_id,
-                    Writer::Device(d) => !devices.contains(&d),
-                });
+                held.remove(&Writer::User(*user_id));
+                for d in devices {
+                    held.remove(&Writer::Device(*d));
+                }
             }
-            EntryBody::EnvCreate { env_id, .. } => envs.push((*env_id, 0)),
+            EntryBody::EnvCreate { env_id, .. } => {
+                envs.insert(*env_id, 0);
+            }
             EntryBody::EnvDelete { env_id } => {
-                envs.retain(|(env, _)| env != env_id);
+                envs.remove(env_id);
                 grants.retain(|(_, env)| env != env_id);
             }
             EntryBody::DeviceGrant { device_id, env_id, .. } => {
-                grants.push((*device_id, *env_id));
-                if let Some((_, epoch)) = envs.iter().find(|(env, _)| env == env_id) {
-                    give(&mut out, *env_id, *epoch, Writer::Device(*device_id));
+                grants.insert((*device_id, *env_id));
+                if let Some(epoch) = envs.get(env_id) {
+                    give(&mut held, Writer::Device(*device_id), *env_id, *epoch);
                 }
             }
             EntryBody::DeviceUngrant { device_id, env_id, .. } => {
-                grants.retain(|g| *g != (*device_id, *env_id));
-                out.retain(|s| s.recipient != Writer::Device(*device_id) || s.env != *env_id);
+                grants.remove(&(*device_id, *env_id));
+                if let Some(slots) = held.get_mut(&Writer::Device(*device_id)) {
+                    slots.retain(|(env, _)| env != env_id);
+                }
             }
             EntryBody::Rotate { env_id, epoch, .. } => {
-                if let Some((_, current)) = envs.iter_mut().find(|(env, _)| env == env_id) {
+                if let Some(current) = envs.get_mut(env_id) {
                     *current = *epoch;
                 }
                 for m in &members {
-                    give(&mut out, *env_id, *epoch, Writer::User(*m));
+                    give(&mut held, Writer::User(*m), *env_id, *epoch);
                 }
                 for (d, _) in grants.iter().filter(|(_, env)| env == env_id) {
-                    give(&mut out, *env_id, *epoch, Writer::Device(*d));
+                    give(&mut held, Writer::Device(*d), *env_id, *epoch);
                 }
             }
             EntryBody::MemberRole { .. }
@@ -778,6 +785,11 @@ pub fn entitled_slots(entries: &[SignedEntry]) -> Vec<Slot> {
             | EntryBody::ProjectRename { .. } => {}
         }
     }
+    let mut out: Vec<Slot> = held
+        .into_iter()
+        .flat_map(|(recipient, slots)| slots.into_iter().map(move |(env, epoch)| Slot { env, epoch, recipient }))
+        .collect();
+    out.sort_unstable();
     out
 }
 

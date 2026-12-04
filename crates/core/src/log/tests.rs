@@ -777,3 +777,78 @@ fn the_machines_of_a_removal_are_signed() {
     let forged: Vec<SignedEntry> = serde_json::from_value(json).unwrap();
     assert_eq!(log.state.clone().extend(&forged, log.dir.as_slice()), Err(Error::BadSignature));
 }
+
+fn unchecked(body: EntryBody) -> SignedEntry {
+    let entry = Entry {
+        project_id: Id::from_bytes([1; 16]),
+        seq: 0,
+        prev_hash: None,
+        body,
+        author: Id::from_bytes([1; 16]),
+        created_at: String::new(),
+    };
+    SignedEntry { entry, sig: [0; 64] }
+}
+
+#[test]
+fn entitled_slots_follow_removals() {
+    let (owner, bob) = (Id::from_bytes([1; 16]), Id::from_bytes([2; 16]));
+    let (env, device) = (Id::from_bytes([20; 16]), Id::from_bytes([30; 16]));
+    let p = people();
+    let fpr = p.a.keys.public().fingerprint();
+    let rotate =
+        |epoch| EntryBody::Rotate { env_id: env, epoch, reason: RotateReason::Manual, key_commitment: [0; 32] };
+    let add = EntryBody::MemberAdd { user_id: bob, identity_fpr: fpr, role: Role::Reader };
+    let remove = EntryBody::MemberRemove { user_id: bob, devices: vec![device], rotations: vec![] };
+    let grant = EntryBody::DeviceGrant { device_id: device, device_fpr: fpr, env_id: env, access: Access::Read };
+    let bodies = vec![
+        EntryBody::Genesis { project_name: "p".into(), user_id: owner, identity_fpr: fpr, nonce: [0; 32] },
+        EntryBody::EnvCreate { env_id: env, env_name: "e".into() },
+        rotate(1),
+        add.clone(),
+        grant,
+        rotate(2),
+        remove,
+        rotate(3),
+        add,
+        rotate(4),
+    ];
+    let entries: Vec<SignedEntry> = bodies.into_iter().map(unchecked).collect();
+    let slot = |epoch, recipient| Slot { env, epoch, recipient };
+    let (o, b) = (Writer::User(owner), Writer::User(bob));
+    let mut want = vec![slot(1, o), slot(2, o), slot(3, o), slot(4, o), slot(3, b), slot(4, b)];
+    want.sort_unstable();
+    assert_eq!(entitled_slots(&entries), want, "a removal ends the earlier slots of the member and its machines");
+}
+
+#[test]
+fn entitled_slots_of_a_large_log_are_fast() {
+    let fpr = people().a.keys.public().fingerprint();
+    let user = |n: u8| Id::from_bytes([n; 16]);
+    let env = |n: u8| Id::from_bytes([100 + n; 16]);
+    let mut bodies =
+        vec![EntryBody::Genesis { project_name: "p".into(), user_id: user(0), identity_fpr: fpr, nonce: [0; 32] }];
+    for e in 0..5 {
+        bodies.push(EntryBody::EnvCreate { env_id: env(e), env_name: "e".into() });
+    }
+    for m in 1..50 {
+        bodies.push(EntryBody::MemberAdd { user_id: user(m), identity_fpr: fpr, role: Role::Reader });
+    }
+    for epoch in 1..=300 {
+        if epoch % 6 == 0 {
+            let m = u8::try_from(epoch / 6).unwrap();
+            bodies.push(EntryBody::MemberRemove { user_id: user(m), devices: vec![], rotations: vec![] });
+            bodies.push(EntryBody::MemberAdd { user_id: user(m), identity_fpr: fpr, role: Role::Reader });
+        }
+        for e in 0..5 {
+            let key_commitment = [0; 32];
+            bodies.push(EntryBody::Rotate { env_id: env(e), epoch, reason: RotateReason::Manual, key_commitment });
+        }
+    }
+    let entries: Vec<SignedEntry> = bodies.into_iter().map(unchecked).collect();
+    let started = std::time::Instant::now();
+    let slots = entitled_slots(&entries);
+    let took = started.elapsed();
+    assert!(slots.len() > 30_000, "{}", slots.len());
+    assert!(took < core::time::Duration::from_secs(1), "{took:?} for {} slots", slots.len());
+}

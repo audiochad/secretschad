@@ -247,7 +247,8 @@ can replace now with `secrets-chad rewrap`.
 A removal of a member, the end of a machine's grant, or the deletion of an environment deletes in the same
 transaction every wrap that the verified log no longer gives: of the past recipient, of an earlier membership of a
 member added again, and of the deleted environment. At each start, the server also deletes such wraps that an older
-server kept, and writes one line of counts to standard error. It needs no key and never deletes a wrap that the log
+server kept, in the background after the listener opens, and writes one line of counts to standard error. A
+project that fails is skipped until the next start; the server starts in every case. It needs no key and never deletes a wrap that the log
 gives now. Before the first start of this version, run
 `secrets-server admin forget-past-wraps --dry-run`: it prints the counts and deletes nothing. The database can keep the
 old bytes until a vacuum: free pages of SQLite, dead row versions of PostgreSQL. Run `VACUUM` (SQLite, with the server
