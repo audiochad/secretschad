@@ -1,7 +1,7 @@
 use std::collections::BTreeSet;
 
 use auth_chad_core::encoding::unb64_array;
-use auth_chad_core::rows::{Device as Row, DeviceKind, DeviceRequest};
+use auth_chad_core::rows::{Device as Row, DeviceKind, DeviceRequest, DeviceSuite};
 use auth_chad_core::{Authenticated, Writes};
 use auth_chad_keys::PublicKey;
 use secrets_core::encoding::{b64_decode, b64_decode_array};
@@ -176,6 +176,18 @@ fn chosen(
     }
 }
 
+/// The key that a user device sent to authchad, which the approval sealed to, is one of its data: the X25519 key, or
+/// for `xwing` the X-Wing key that its signing key signed. A move to `xwing` keeps the data of the device's first
+/// approval, which can be from before X-Wing keys: authchad checked the length, and the person compared authchad's
+/// fingerprint over the key.
+fn sealed_to_own_key(request: &DeviceRequest, keys: &PublicKeys, again: bool) -> bool {
+    let Some(sent) = request.enc_key.as_deref() else { return false };
+    match DeviceSuite::or_old(request.enc_suite) {
+        DeviceSuite::X25519 => sent == keys.enc.0,
+        DeviceSuite::XWing => keys.xwing.as_ref().map_or(again, |x| sent == &x.key()[..]),
+    }
+}
+
 impl<P: Ports> App<P> {
     pub(crate) async fn require_owner(&self, caller: &Caller, project: &Id<Project>) -> Result<ProjectState, AppError> {
         let loaded = self.load(project, &caller.principal()).await?;
@@ -223,7 +235,8 @@ impl<P: Ports> App<P> {
         writes.extend(self.notice(&ctx, &mut dice, &user, Notice::Device, mail).await?);
         match approval {
             Approval::User if scope == Scope::User => {
-                if request.enc_key != Some(keys.enc.0) {
+                let again = self.device_row(&device).await?.is_some();
+                if !sealed_to_own_key(request, &keys, again) {
                     return Err(AppError::Invalid(secrets_core::Error::InvalidKey));
                 }
                 self.store.commit(Batch::auth(writes)).await?;

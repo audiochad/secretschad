@@ -58,6 +58,9 @@ impl Place {
 
 /// An account from before the recovery keys of the account API has none.
 const NO_RECOVERY_KEY: &str = "Your account has no recovery key. Make a new one under Account, Recovery key, and keep it safe: it is your way back in.";
+/// A recovery key whose verifier is Ed25519 only: a future quantum computer could forge a recovery with it.
+const OLD_RECOVERY_KEY: &str =
+    "Your recovery key needs post-quantum protection. Under Account, Recovery key, type it once to add it.";
 type Answer = Rc<RefCell<Option<oneshot::Sender<bool>>>>;
 
 #[derive(Clone, Copy)]
@@ -138,6 +141,8 @@ impl Ctx {
         if let Ok(status) = login.api.recovery_status().await {
             if !status.has_key {
                 self.notices.update(|n| n.push(NO_RECOVERY_KEY.into()));
+            } else if !status.key_composite {
+                self.notices.update(|n| n.push(OLD_RECOVERY_KEY.into()));
             }
             if let Some(until) = status.hold_until {
                 let when = browser::local_time(until.0);

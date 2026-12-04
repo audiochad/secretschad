@@ -81,7 +81,10 @@ pub async fn replace_identity<P: Ports>(
         signature: req.signature,
         envelope: req.envelope,
         recovery: req.recovery_envelope,
-        recovery_verifier: req.recovery_verifier,
+        recovery_verifier: auth_chad_recovery::Verifier {
+            ed25519: req.recovery_verifier,
+            mldsa: req.recovery_verifier_mldsa,
+        },
         projects: &projects,
     };
     s.replace_identity(&caller, &req.ceremony, &req.credential, new).await.map_err(|e| s.fail(e))?;

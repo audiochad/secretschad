@@ -171,7 +171,7 @@ impl Entitlements for Freeze {
 | `send` | Sends a queued mail: of this application (`Mail::App`), or a code mail of authchad's email flows (`Mail::Code`, `Mail::Known`, `Mail::Changed`). Renders this application's template and calls the `MailTransport` |
 | `may_request_device`, `device_kind` | Checks the scope grammar and the device keys; the scope decides user or machine |
 | `may_approve` | A machine request for a project is visible only to its owners |
-| `commit_approve` | A user device: the sealed identity key. A machine: the signed `device_grant` entries and wraps. With the "new device" notice. One transaction |
+| `commit_approve` | A user device: the sealed identity key, to the key of its data for the suite (a device approved again may have data from before X-Wing keys). A machine: the signed `device_grant` entries and wraps. With the "new device" notice. One transaction |
 | `commit_revoke`, `commit_undo` | Marks the user's environments `rotation_required`; authchad's writes delete the device envelopes |
 | `notice_address` | The address for authchad's passkey notice: the profile's address, with the `passkey` notice on |
 
@@ -204,7 +204,8 @@ routes.
 | `Clock`, `Draws` | Time and random bytes | The system |
 
 The CLI's `adapters.rs` implements them with `ureq` and the OS. Its TLS provider is rustls with `aws-lc-rs`, which
-offers the hybrid key exchange X25519MLKEM768 first and X25519 as fallback. Tests run the real router in memory through the same
+offers the hybrid key exchange X25519MLKEM768 first and X25519 as fallback. The server's SMTP sender (authchad's
+`auth-chad-mail`) does the same: the server installs no process-wide rustls provider, so `lettre` takes `aws-lc-rs`. Tests run the real router in memory through the same
 traits.
 
 ## CLI adapters

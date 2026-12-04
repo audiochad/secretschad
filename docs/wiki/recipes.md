@@ -42,6 +42,7 @@ Each recipe shows the commands for one task. Find the task in the table, copy th
 | Write a file | `secrets-chad export --format env\|json\|docker --out FILE [--merge]` |
 | Own account activity | `secrets-chad activity` |
 | Own devices | `secrets-chad device ls`, `device revoke ID` |
+| Move this device to a post-quantum (X-Wing) envelope | `secrets-chad device upgrade` ([start](../recipes/start.md#move-a-device-to-x-wing)) |
 | Download the data of your account (no secret values) | `secrets-chad account export --out FILE` |
 | Delete your account (you confirm with your passkey in the browser) | `secrets-chad account delete` |
 | Delete a project you own (you confirm in its settings) | `secrets-chad project delete NAME` |

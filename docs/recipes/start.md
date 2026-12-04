@@ -63,6 +63,20 @@ environment; [fetch at run time](runtime.md) shows how to parse a list or a JSON
 empty line, and `--type json` refuses text that is not JSON or nests deeper than 32 levels. The web app has a type picker in the
 editor.
 
+## Move a device to X-Wing
+
+A device that logged in before the server ran authchad 0.5.0 keeps your identity key in an X25519 envelope. It works,
+but a copy of that envelope, taken today, opens with a future quantum computer. `secrets-chad whoami` says so. Move it
+once:
+
+```sh
+secrets-chad device upgrade                      # approve this device again in the browser
+```
+
+The browser shows the device's name and a fingerprint: compare it with the one in the terminal, then approve with your
+passkey. The device keeps its ID and its credential, and the command checks that it got the same identity key back.
+A new login gets an X-Wing envelope from the start; for a device that has one, the command changes nothing.
+
 ## See changes before you make them
 
 `--dry-run` makes every check of a command, prints one line per change, and changes nothing:

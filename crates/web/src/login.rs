@@ -209,6 +209,17 @@ impl Login {
         }
     }
 
+    /// Adds the ML-DSA-65 part to the recovery key's verifier: the person typed the key once.
+    pub async fn upgrade_recovery(&mut self, ctx: Ctx, typed: &str) -> Result<(), Error> {
+        match self.api.upgrade_recovery_key(typed).await {
+            Err(Error::StepUp) => {
+                self.step_up(ctx, "recovery key").await?;
+                self.api.upgrade_recovery_key(typed).await
+            }
+            other => other,
+        }
+    }
+
     /// The passkey manager shows the account's address, so an account adds an address first.
     pub async fn add_passkey(&mut self, ctx: Ctx) -> Result<(), Error> {
         let me = self.api.me().await?.user;
@@ -305,7 +316,7 @@ impl Login {
         chosen: Option<&Chosen>,
     ) -> Result<(), Error> {
         let (project, envs) = match (&view.scope, chosen) {
-            (ScopeDto::User, _) => return self.api.approve_user_device(code, &self.identity, view, keys).await,
+            (ScopeDto::User, _) => return self.api.approve_user_device(code, &self.identity, view).await,
             (ScopeDto::Machine { project_id, envs }, _) => {
                 (*project_id, envs.iter().map(|e| (e.env_id, e.access)).collect())
             }

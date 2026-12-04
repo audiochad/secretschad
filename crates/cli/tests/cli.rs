@@ -689,6 +689,34 @@ fn github_is_checked_before_anyone_is_asked() {
 
 #[cfg(unix)]
 #[test]
+fn an_old_device_is_told_to_move_and_asks_to_be_approved_again_with_xwing() {
+    use std::io::{BufRead, BufReader};
+    let w = world("xwing-move");
+    let jane = w.device_for(1, "jane");
+    let out = w.run(&jane, &["whoami"], "");
+    assert!(out.status.success());
+    let told = String::from_utf8(out.stderr).unwrap();
+    assert!(told.contains("X25519 envelope") && told.contains("secrets-chad device upgrade"), "{told}");
+    assert_eq!(w.code(&jane, &["device", "upgrade", "--dry-run"], ""), 2);
+    let mut child = w.command(&jane, &["device", "upgrade", "--no-browser"], &[]).stdin(Stdio::null()).spawn().unwrap();
+    let lines = BufReader::new(child.stderr.take().unwrap()).lines().map_while(Result::ok);
+    let text: Vec<String> = lines.take_while(|l| !l.contains("Waiting")).collect();
+    child.kill().unwrap();
+    child.wait().unwrap();
+    let text = text.join("\n");
+    assert!(text.contains("enter the code ") && text.contains("Device fingerprint: "), "{text}");
+    let device = DeviceCredential::decode(&jane).unwrap().device;
+    let asked = secrets_store_tests::block_on(async {
+        use auth_chad_core::{Reader, Value};
+        let found = w.store.find_by::<DeviceRequest>("state", Value::Text("pending".into())).await.unwrap();
+        found.into_iter().map(|r| r.row).find(|r| r.device.0 == *device.as_bytes()).unwrap()
+    });
+    let suite = asked.enc_suite.map(auth_chad_core::rows::DeviceSuite::as_str);
+    assert_eq!((suite, asked.enc_key.map(|k| k.len())), (Some("xwing"), Some(1216)), "the same device, again");
+}
+
+#[cfg(unix)]
+#[test]
 fn a_user_without_a_recovery_key_is_told_to_make_one() {
     let w = world("recovery-hint");
     let jane = w.device_for(1, "jane");

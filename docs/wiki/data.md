@@ -46,6 +46,10 @@ erDiagram
 
 The SQLite schema is in `crates/store-sqlite/src/schema.sql`. PostgreSQL has the same tables in the `secrets` schema.
 A database of schema version 100 gets the `profiles.email` column at the first start of version 101; its rows stay.
+authchad's tables have their own version in `auth_meta`, and authchad's migration runs at each start in the same
+transaction as this application's (`auth_chad_sqlite::migrate`, `auth_chad_postgres::migrate`). Version 9 (authchad
+0.5.0) adds `auth_device_requests.enc_suite`, `auth_envelopes.suite` (existing device rows marked `x25519`), and
+`auth_recovery_keys.mldsa` and `mldsa_added` (null: a verifier of Ed25519 only). Migrations only add.
 
 ## Signed objects
 

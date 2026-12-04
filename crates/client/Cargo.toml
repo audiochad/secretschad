@@ -13,6 +13,7 @@ wasm = true
 [dependencies]
 auth-chad-client.workspace = true
 auth-chad-core.workspace = true
+auth-chad-device.workspace = true
 auth-chad-e2ee.workspace = true
 auth-chad-keys.workspace = true
 auth-chad-passkey.workspace = true

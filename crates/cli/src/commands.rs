@@ -6,7 +6,7 @@ use std::time::Duration;
 use secrets_api::{AuditEventDto, EnvRefDto};
 use secrets_client::plan::Trigger;
 use secrets_client::ports::Rng;
-use secrets_client::{Api, DeviceCredential, DeviceParams, Identity, Machine, Pins, Poll, Secret};
+use secrets_client::{Api, DeviceCredential, DeviceParams, DeviceSuite, Identity, Machine, Pins, Poll, Secret};
 use secrets_core::fingerprint::Fingerprint;
 use secrets_core::generate::{Kind, Options};
 use secrets_core::id::{Device, Env, Id, Project as ProjectKind, User};
@@ -286,7 +286,7 @@ async fn wait(api: &mut CliApi, pending: &secrets_client::PendingLogin) -> Resul
 
 fn announce(started: &Started, screen: Screen) {
     let Started { pending, web, .. } = started;
-    let fingerprint = pending.fingerprint().to_string();
+    let fingerprint = pending.fingerprint();
     let mut out = std::io::stderr();
     show::announce(&mut out, &SystemBrowser, &pending.authorization, &fingerprint, web, screen).ok();
 }
@@ -1366,10 +1366,53 @@ pub async fn recovery_hint(api: &mut CliApi) {
     }
 }
 
+/// What a user device whose identity key is in an `x25519` envelope says: a copy of that envelope opens with a future
+/// quantum computer.
+pub const MOVE_HINT: &str = "This device keeps your identity key in an X25519 envelope, which a future quantum computer can open. Run `secrets-chad device upgrade` to move it to X-Wing.";
+
+/// Moves this user device to an `xwing` envelope: the person approves it again in the browser, and compares authchad's
+/// fingerprint over the device key and its X-Wing key. The device keeps its ID, keys and credential.
+async fn device_upgrade<F: Fn(&str) -> Option<String>>(ctx: &Ctx<'_, F>, no_browser: bool) -> Result<()> {
+    let credential = ctx.credential()?;
+    let net = Net::new();
+    let doc = secrets_client::discover(&net, &credential.issuer).await?;
+    let key = credential.copy_signing_key();
+    let mut api = Api::new(net, SystemClock, OsEntropy, credential.issuer.clone(), &key).with_mount(&doc.auth_path);
+    let session = api.open_session(&credential).await?;
+    if !matches!(session.identity, Identity::User { .. }) {
+        return Err(Failure::new(2, "a machine holds its own key and has no envelope to move"));
+    }
+    if session.envelope == Some(DeviceSuite::XWing) {
+        say("This device keeps your identity key in an X-Wing envelope already.");
+        return Ok(());
+    }
+    let before = session.identity.keys().public().fingerprint();
+    let pending = api.begin_move(&credential, &session.device_name, &client_info()).await?;
+    let mut out = std::io::stderr();
+    let screen = ctx.screen(no_browser);
+    show::announce(&mut out, &SystemBrowser, &pending.authorization, &pending.fingerprint(), &doc.web_app, screen).ok();
+    wait(&mut api, &pending).await?;
+    let session = api.open_session(&credential).await?;
+    if session.identity.keys().public().fingerprint() != before {
+        return Err(Failure::new(
+            6,
+            "the new envelope holds another identity key. Do not use this device until you know why.",
+        ));
+    }
+    if session.envelope != Some(DeviceSuite::XWing) {
+        return Err(Failure::new(6, "the server sent no X-Wing envelope. Run `secrets-chad device upgrade` again."));
+    }
+    say("This device keeps your identity key in an X-Wing envelope now.");
+    Ok(())
+}
+
 async fn whoami<F: Fn(&str) -> Option<String>>(ctx: &Ctx<'_, F>) -> Result<()> {
     let mut c = ctx.connect().await?;
     if matches!(c.session.identity, Identity::User { .. }) {
         c.recovery_hint().await;
+    }
+    if c.session.envelope == Some(DeviceSuite::X25519) {
+        say(MOVE_HINT);
     }
     let user = match &c.session.identity {
         Identity::User { id, .. } => Some(*id),
@@ -1529,6 +1572,7 @@ async fn execute<F: Fn(&str) -> Option<String>>(ctx: &Ctx<'_, F>) -> Result<u8> 
             }
         }
         Command::Device(DeviceCommand::Revoke { device }) => revoke_own(ctx, device).await?,
+        Command::Device(DeviceCommand::Upgrade { no_browser }) => device_upgrade(ctx, *no_browser).await?,
         Command::Machine(MachineCommand::Create { name, access, no_browser, out, github, github_env }) => {
             let keep = keep(ctx, out.as_deref(), github.as_deref(), github_env.as_deref())?;
             create_machine(ctx, name, *access, *no_browser, keep).await?;

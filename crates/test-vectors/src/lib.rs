@@ -1,5 +1,5 @@
 use auth_chad_core::Draws;
-use auth_chad_e2ee::{Context, DeviceContext, Method, RecoveryKey, seal, seal_to_device};
+use auth_chad_e2ee::{Context, DeviceContext, DeviceKey, DeviceSuite, Method, RecoveryKey, seal, seal_to_device};
 use secrets_core::encoding::{aad, b64_encode};
 use secrets_core::envelope::{EnvKey, EnvKeyRef, EnvKeyWrap, wrap_env_key, wrap_env_key_x25519};
 use secrets_core::fingerprint::Fingerprint;
@@ -142,7 +142,6 @@ pub fn envelopes() -> Value {
         user: encoded.as_str(),
         device: auth_chad_core::DeviceId(*dev.as_bytes()),
     };
-    let to_device = seal_to_device(&mut Dice(SeqRng(0x20)), &device.public().enc.0, to, &identity.secret_bytes());
     let ek = EnvKey::from_bytes(seq::<32>(0xc0));
     let at = EnvKeyRef { project: &project, env: &env, epoch: 2 };
     let ek_wrap = wrap_env_key_x25519(&mut SeqRng(0x30), &ek, at, &dev, &device.public().enc);
@@ -162,18 +161,8 @@ pub fn envelopes() -> Value {
     .unwrap_or_default();
     json!({
         "identity_envelopes": envelopes,
-        "identity_to_device": {
-            "format": "authchad's device envelope (spec 12, User devices): HPKE base mode, DHKEM(X25519, HKDF-SHA256), HKDF-SHA256, ChaCha20-Poly1305, info binding namespace, user and device",
-            "namespace": "secrets/v1",
-            "user_id": user.encode().as_str(),
-            "device_id": dev.encode().as_str(),
-            "device_enc_secret_b64": b64_encode(device.enc.as_bytes()),
-            "identity_secret_b64": secret,
-            "info_b64": b64_encode(&to.info()),
-            "enc_b64": to_device.as_ref().map_or_default(|s| b64_encode(&s.enc)),
-            "ciphertext_b64": to_device.as_ref().map_or_default(|s| b64_encode(&s.ciphertext)),
-            "tag_b64": to_device.as_ref().map_or_default(|s| b64_encode(&s.tag)),
-        },
+        "identity_to_device": identity_to_device_x25519(&device, &identity, to),
+        "identity_to_device_xwing": identity_to_device_xwing(&device, &identity, to),
         "env_key_wrap": {
             "project_id": project.encode().as_str(),
             "env_id": env.encode().as_str(),
@@ -206,6 +195,45 @@ pub fn envelopes() -> Value {
             "sealed_b64": xwing_wrap.as_ref().map_or_default(|s| b64_encode(&s.to_vec())),
             "json": xwing_wrap.ok().map(|w: EnvKeyWrap| serde_json::to_value(w).unwrap_or_default()),
         },
+    })
+}
+
+/// authchad's device envelope in suite `x25519`, as devices from before authchad 0.5.0 have it.
+fn identity_to_device_x25519(device: &KeyPair, identity: &KeyPair, to: DeviceContext<'_>) -> Value {
+    let (suite, public) = (DeviceSuite::X25519, device.public().enc.0);
+    let sealed = seal_to_device(&mut Dice(SeqRng(0x20)), suite, &public, to, &identity.secret_bytes());
+    json!({
+        "format": "authchad's device envelope (spec 12, User devices): HPKE base mode, DHKEM(X25519, HKDF-SHA256), HKDF-SHA256, ChaCha20-Poly1305, info binding namespace, user and device",
+        "namespace": to.namespace,
+        "user_id": to.user,
+        "device_id": Id::<Device>::from_bytes(to.device.0).encode().as_str(),
+        "device_enc_secret_b64": b64_encode(device.enc.as_bytes()),
+        "identity_secret_b64": b64_encode(identity.secret_bytes().as_ref()),
+        "info_b64": b64_encode(&to.info()),
+        "enc_b64": sealed.as_ref().map_or_default(|s| b64_encode(&s.enc)),
+        "ciphertext_b64": sealed.as_ref().map_or_default(|s| b64_encode(&s.ciphertext)),
+        "tag_b64": sealed.as_ref().map_or_default(|s| b64_encode(&s.tag)),
+    })
+}
+
+/// authchad's device envelope in suite `xwing`, to the X-Wing key of the device's key pair.
+fn identity_to_device_xwing(device: &KeyPair, identity: &KeyPair, to: DeviceContext<'_>) -> Value {
+    let key = DeviceKey::from_bytes(DeviceSuite::XWing, *device.xwing.as_bytes());
+    let public = key.public().unwrap_or_default();
+    let sealed = seal_to_device(&mut Dice(SeqRng(0x28)), DeviceSuite::XWing, &public, to, &identity.secret_bytes());
+    json!({
+        "format": "authchad's device envelope, suite xwing (spec 12, User devices): HPKE base mode, X-Wing (KEM 0x647a, non-contributory X25519 results refused), HKDF-SHA256, ChaCha20-Poly1305, the same info; the device's X-Wing key is the one of its key pair (xwing_key)",
+        "namespace": to.namespace,
+        "user_id": to.user,
+        "device_id": Id::<Device>::from_bytes(to.device.0).encode().as_str(),
+        "suite": "xwing",
+        "device_seed_b64": b64_encode(device.xwing.as_bytes()),
+        "device_xwing_pub_b64": b64_encode(&public),
+        "identity_secret_b64": b64_encode(identity.secret_bytes().as_ref()),
+        "info_b64": b64_encode(&to.info()),
+        "enc_b64": sealed.as_ref().map_or_default(|s| b64_encode(&s.enc)),
+        "ciphertext_b64": sealed.as_ref().map_or_default(|s| b64_encode(&s.ciphertext)),
+        "tag_b64": sealed.as_ref().map_or_default(|s| b64_encode(&s.tag)),
     })
 }
 

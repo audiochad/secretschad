@@ -19,7 +19,8 @@ use secrets_client::accounts::{RecoveryKey, prf_input};
 use secrets_client::api::Call;
 use secrets_client::plan::{self, Opened, Owner, Trigger};
 use secrets_client::{
-    Api, DeviceCredential, DeviceParams, EnvKeys, Error, Http, Identity, Pins, Poll, Request, Response, Secret,
+    Api, DeviceCredential, DeviceParams, DeviceSuite, EnvKeys, Error, Http, Identity, Pins, Poll, Request, Response,
+    Secret,
 };
 use secrets_core::envelope::{EnvKey, EnvKeyRef, wrap_env_key};
 use secrets_core::id::{Device, Env, Id, Project as ProjectKind};
@@ -531,8 +532,8 @@ fn devices_log_in_work_and_lose_access() {
         assert!(matches!(api.poll_login(&pending).await, Ok(Poll::Wait { slow_down: true })));
         let code = pending.authorization.user_code.clone();
         let (view, keys) = a.api.device_request(&code).await.unwrap();
-        assert_eq!(keys.fingerprint(), pending.fingerprint());
-        a.api.approve_user_device(&code, &a.identity, &view, &keys).await.unwrap();
+        assert_eq!(keys.fingerprint().to_string(), pending.fingerprint());
+        a.api.approve_user_device(&code, &a.identity, &view).await.unwrap();
         let Ok(Poll::Done(device)) = api.poll_login(&pending).await else { unreachable!() };
         let text = api.credential(pending, device).encode().unwrap();
         let credential = DeviceCredential::decode(&text).unwrap();
@@ -542,6 +543,7 @@ fn devices_log_in_work_and_lose_access() {
             Api::new(w.wire.clone(), w.clocked(), w.random.clone(), ISSUER.into(), &credential.copy_signing_key());
         let session = fresh.open_session(&credential).await.unwrap();
         assert_eq!(session.identity.keys().public(), pa.public());
+        assert_eq!(session.envelope, Some(DeviceSuite::XWing), "a new device gets an X-Wing envelope");
         let mut laptop = User { api: fresh, identity: session.identity, pins: Pins::default() };
         laptop.set(&id, &env, &[("B", Some("2"))]).await.unwrap();
 
@@ -1104,8 +1106,8 @@ fn a_revoked_device_loses_access_and_blocks_writes_until_rotation() {
         a.set(&id, &env, &[("A", Some("1"))]).await.unwrap();
         let (mut api, pending) = w.device("user").await;
         let code = pending.authorization.user_code.clone();
-        let (view, keys) = a.api.device_request(&code).await.unwrap();
-        a.api.approve_user_device(&code, &a.identity, &view, &keys).await.unwrap();
+        let (view, _) = a.api.device_request(&code).await.unwrap();
+        a.api.approve_user_device(&code, &a.identity, &view).await.unwrap();
         let Ok(Poll::Done(device)) = api.poll_login(&pending).await else { unreachable!() };
         let credential = api.credential(pending, device);
         let session = api.open_session(&credential).await.unwrap();
@@ -1130,6 +1132,120 @@ fn a_revoked_device_loses_access_and_blocks_writes_until_rotation() {
         assert_eq!(a.api.pending_rotations(&id).await.unwrap(), vec![]);
         a.set(&id, &env, &[("A", Some("2"))]).await.unwrap();
         assert_eq!(a.pairs(&id, &env).await.unwrap(), vec![pair("A", "2")]);
+    });
+}
+
+/// A device of the test server from before authchad 0.5.0: its identity key is in an `x25519` envelope.
+async fn old_device(w: &World, p: &Person) -> (TestApi, DeviceCredential) {
+    let keys = secrets_store_tests::fixtures::device_keys();
+    let device = secrets_store_tests::fixtures::DEVICE;
+    secrets_store_tests::fixtures::seed_device(w.app.store(), p, &device, &keys).await;
+    let credential = DeviceCredential { issuer: ISSUER.into(), device, keys };
+    let api = Api::new(w.wire.clone(), w.clocked(), w.random.clone(), ISSUER.into(), &credential.copy_signing_key());
+    (api, credential)
+}
+
+#[test]
+fn an_old_device_keeps_working_and_moves_to_an_xwing_envelope() {
+    run(async {
+        let w = world();
+        let pa = Person::new(1);
+        let mut a = w.user(&pa).await;
+        let (mut api, credential) = old_device(&w, &pa).await;
+        let session = api.open_session(&credential).await.unwrap();
+        assert_eq!(session.envelope, Some(DeviceSuite::X25519), "it opens its old envelope");
+        assert_eq!(session.identity.keys().public(), pa.public());
+
+        let pending = api.begin_move(&credential, &session.device_name, "test").await.unwrap();
+        assert!(pending.moves());
+        let code = pending.authorization.user_code.clone();
+        let other = auth_chad_core::encoding::b64(&[7; 1216]);
+        w.tamper(move |path, v| {
+            if path.contains("/device/") && v.get("enc_key").is_some() {
+                v["enc_key"] = json!(other);
+            }
+        });
+        let (swapped, _) = a.api.device_request(&code).await.unwrap();
+        assert_ne!(swapped.fingerprint, pending.fingerprint(), "the fingerprint covers the X-Wing key");
+        w.honest();
+        let (view, _) = a.api.device_request(&code).await.unwrap();
+        assert!(view.again);
+        assert_eq!(view.device_id, credential.device);
+        assert_eq!(view.fingerprint, pending.fingerprint());
+        a.api.approve_user_device(&code, &a.identity, &view).await.unwrap();
+        let Ok(Poll::Done(device)) = api.poll_login(&pending).await else { unreachable!() };
+        assert_eq!(device, credential.device, "the device keeps its ID and its credential");
+
+        let mut fresh =
+            Api::new(w.wire.clone(), w.clocked(), w.random.clone(), ISSUER.into(), &credential.copy_signing_key());
+        let session = fresh.open_session(&credential).await.unwrap();
+        assert_eq!(session.envelope, Some(DeviceSuite::XWing));
+        assert_eq!(session.identity.keys().public(), pa.public());
+        let user = auth_chad_core::UserId(*pa.id.as_bytes());
+        let stored = auth_chad_e2ee::device_envelope(w.app.store(), user, auth_chad_core::DeviceId(*device.as_bytes()));
+        assert_eq!(stored.await.unwrap().unwrap().suite, DeviceSuite::XWing, "the X25519 envelope is gone");
+    });
+}
+
+#[test]
+fn a_new_device_request_with_another_xwing_key_is_refused() {
+    run(async {
+        let w = world();
+        let pa = Person::new(1);
+        let mut a = w.user(&pa).await;
+        let (_api, pending) = w.device("user").await;
+        let code = pending.authorization.user_code.clone();
+        let other = auth_chad_core::encoding::b64(&[7; 1216]);
+        w.tamper(move |path, v| {
+            if path.contains("/device/") && v.get("enc_key").is_some() {
+                v["enc_key"] = json!(other);
+            }
+        });
+        let refused = a.api.device_request(&code).await;
+        assert!(matches!(refused, Err(Error::Integrity(_))), "{refused:?}");
+    });
+}
+
+#[test]
+fn recovery_keys_get_the_composite_verifier_and_an_old_one_is_upgraded() {
+    use auth_chad_core::Reader;
+    use auth_chad_core::row::Field;
+    use auth_chad_core::rows::RecoveryKey as Row;
+    use secrets_server_app::{Batch, ProjectStore};
+    run(async {
+        let w = world();
+        let jane = Account::new(&w, 5, "jane").await;
+        let user = auth_chad_core::UserId(*jane.person().id.as_bytes());
+        let store = w.app.store();
+        let row = || async { store.get::<Row>(&[user.store()]).await.unwrap().unwrap() };
+        assert!(row().await.row.mldsa.is_some(), "a signup sends the composite");
+        let mut u = jane.user;
+        assert!(u.api.recovery_status().await.unwrap().key_composite);
+
+        let old = row().await;
+        store.commit(Batch::auth(vec![old.replace(Row { mldsa: None, ..old.row.clone() })])).await.unwrap();
+        assert!(!u.api.recovery_status().await.unwrap().key_composite, "a key from before");
+        let other = RecoveryKey::from_bytes([1; 32]).display().as_str().to_owned();
+        let refused = u.api.upgrade_recovery_key(&other).await;
+        assert!(matches!(refused, Err(Error::Invalid(_))), "another key: {refused:?}");
+        assert!(matches!(u.api.upgrade_recovery_key("nonsense").await, Err(Error::Invalid(_))));
+        u.api.upgrade_recovery_key(&jane.recovery).await.unwrap();
+        assert!(u.api.recovery_status().await.unwrap().key_composite, "the person typed the key once");
+        assert_eq!(row().await.row.verifier, old.row.verifier, "the same key");
+
+        let key = u.api.new_recovery_key();
+        u.api.set_recovery_key(&u.identity, &key).await.unwrap();
+        assert!(row().await.row.mldsa.is_some(), "a new recovery key sends the composite");
+        let old = row().await;
+        store.commit(Batch::auth(vec![old.replace(Row { mldsa: None, ..old.row.clone() })])).await.unwrap();
+        let mut later =
+            Api::new(w.wire.clone(), w.clocked(), w.random.clone(), ISSUER.into(), &SigningKey::from_seed(&[71; 32]));
+        let identity = later.recover(&Soft::new(6), "jane@example.com", "Jane", key.display().as_str()).await.unwrap();
+        assert_eq!(identity.keys().public(), u.identity.keys().public());
+        assert!(
+            row().await.row.mldsa.is_some(),
+            "a recovery sends the ML-DSA part, and the verifier becomes the composite"
+        );
     });
 }
 
@@ -1242,8 +1358,8 @@ fn replacing_the_identity_key_keeps_the_secrets_and_locks_out_the_old_key() {
 
         let (mut api, pending) = w.device("user").await;
         let code = pending.authorization.user_code.clone();
-        let (view, keys) = jane.user.api.device_request(&code).await.unwrap();
-        jane.user.api.approve_user_device(&code, &jane.user.identity, &view, &keys).await.unwrap();
+        let (view, _) = jane.user.api.device_request(&code).await.unwrap();
+        jane.user.api.approve_user_device(&code, &jane.user.identity, &view).await.unwrap();
         let Ok(Poll::Done(device)) = api.poll_login(&pending).await else { unreachable!() };
         let credential = api.credential(pending, device);
         let session = api.open_session(&credential).await.unwrap();
@@ -1392,8 +1508,8 @@ fn an_incomplete_identity_replacement_changes_nothing() {
 
         let (mut device, pending) = w.device("user").await;
         let code = pending.authorization.user_code.clone();
-        let (view, keys) = jane.user.api.device_request(&code).await.unwrap();
-        jane.user.api.approve_user_device(&code, &jane.user.identity, &view, &keys).await.unwrap();
+        let (view, _) = jane.user.api.device_request(&code).await.unwrap();
+        jane.user.api.approve_user_device(&code, &jane.user.identity, &view).await.unwrap();
         assert!(matches!(device.poll_login(&pending).await, Ok(Poll::Done(_))));
         let no_session = device.replace_identity_start().await;
         assert!(matches!(no_session, Err(Error::Status { status: 403, .. })), "a device cannot: {no_session:?}");
@@ -1530,8 +1646,8 @@ fn the_account_log_shows_logins_devices_and_the_key_replacement() {
             w.clock.advance(1);
             let (mut api, pending) = w.device("user").await;
             let code = pending.authorization.user_code.clone();
-            let (view, keys) = jane.user.api.device_request(&code).await.unwrap();
-            jane.user.api.approve_user_device(&code, &jane.user.identity, &view, &keys).await.unwrap();
+            let (view, _) = jane.user.api.device_request(&code).await.unwrap();
+            jane.user.api.approve_user_device(&code, &jane.user.identity, &view).await.unwrap();
             *w.wire.ip.borrow_mut() = Some("192.0.2.1");
             w.clock.advance(1);
             assert!(matches!(api.poll_login(&pending).await, Ok(Poll::Done(_))));

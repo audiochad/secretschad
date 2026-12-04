@@ -353,6 +353,12 @@ pub enum DeviceCommand {
     Ls,
     /// Revoke one of your devices, and rotate
     Revoke { device: String },
+    /// Move this device's identity key to a post-quantum (X-Wing) envelope: you approve it again in the browser
+    Upgrade {
+        /// Do not open a browser
+        #[arg(long)]
+        no_browser: bool,
+    },
 }
 
 #[derive(Args)]

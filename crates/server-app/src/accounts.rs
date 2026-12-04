@@ -3,7 +3,6 @@ use auth_chad_core::row::Field;
 use auth_chad_core::rows::{Device, RecoveryKey, Session, Token, User as Account};
 use auth_chad_core::{Authenticated, Code, Reader, SessionId, Write, Writes};
 use auth_chad_e2ee::{self as e2ee, Envelope};
-use auth_chad_keys::PublicKey;
 use auth_chad_passkey::{self as passkey, Assertion, RequestOptions};
 use auth_chad_signup::Created;
 use secrets_core::fingerprint::Fingerprint;
@@ -51,8 +50,8 @@ pub struct NewIdentity<'a> {
     pub signature: [u8; 64],
     pub envelope: Envelope,
     pub recovery: Envelope,
-    /// The public key of the new recovery key's signer.
-    pub recovery_verifier: [u8; 32],
+    /// The new recovery key's verifier: the composite of ML-DSA-65 and Ed25519, or Ed25519 only from an older client.
+    pub recovery_verifier: auth_chad_recovery::Verifier,
     pub projects: &'a [ProjectRekey],
 }
 
@@ -218,11 +217,22 @@ impl<P: Ports> App<P> {
         Ok(writes)
     }
 
-    /// The write of a new recovery key, in the commit that seals the identity key for it.
-    async fn new_recovery_key(&self, user: auth_chad_core::UserId, verifier: [u8; 32]) -> Result<Write, AppError> {
-        PublicKey::ed25519(&verifier).map_err(|_| AppError::Auth(Code::InvalidRequest))?;
-        let row = RecoveryKey { user, verifier, created: self.ctx(None).now };
+    /// The write of a new recovery key, in the commit that seals the identity key for it. authchad's rules: both keys
+    /// valid, Ed25519 only until the end date of the configuration, and a composite verifier is never replaced by one
+    /// of Ed25519 only.
+    async fn new_recovery_key(
+        &self,
+        user: auth_chad_core::UserId,
+        verifier: &auth_chad_recovery::Verifier,
+    ) -> Result<Write, AppError> {
+        let ctx = self.ctx(None);
+        auth_chad_recovery::first_key(&ctx, user, verifier).map_err(|_| AppError::Auth(Code::InvalidRequest))?;
         let stored = self.store.get::<RecoveryKey>(&[user.store()]).await?;
+        if verifier.mldsa.is_none() && stored.as_ref().is_some_and(|s| s.row.mldsa.is_some()) {
+            return Err(AppError::Auth(Code::InvalidRequest));
+        }
+        let mldsa = verifier.mldsa.clone();
+        let row = RecoveryKey { user, verifier: verifier.ed25519, created: ctx.now, mldsa, mldsa_added: None };
         Ok(stored.map_or_else(|| Write::insert(row.clone()), |s| s.replace(row.clone())))
     }
 
@@ -250,7 +260,7 @@ impl<P: Ports> App<P> {
         }
         check_identity(&new.keys, &challenge, user, new.signature)?;
         let id = user_id(&user);
-        let recovery = self.new_recovery_key(id, new.recovery_verifier).await?;
+        let recovery = self.new_recovery_key(id, &new.recovery_verifier).await?;
         let principal = Principal::User(user);
         let mut expected = self.store.projects_for(&principal).await?;
         let mut given: Vec<Id<Project>> = new.projects.iter().map(|p| p.project).collect();

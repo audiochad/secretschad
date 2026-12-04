@@ -391,7 +391,9 @@ pub async fn seed_device(store: &impl Store, person: &Person, id: &Id<Device>, k
         device: DeviceId(*id.as_bytes()),
     };
     let mut draws = auth_chad_testing::SeqDraws::default();
-    let sealed = auth_chad_e2ee::seal_to_device(&mut draws, &keys.public().enc.0, to, &person.keys.secret_bytes());
+    let suite = auth_chad_e2ee::DeviceSuite::X25519;
+    let sealed =
+        auth_chad_e2ee::seal_to_device(&mut draws, suite, &keys.public().enc.0, to, &person.keys.secret_bytes());
     let world = auth_chad_testing::World::default();
     let user = UserId(*person.id.as_bytes());
     let envelope = auth_chad_e2ee::attach_device(&world.ctx(), user, device.id, &sealed.unwrap());

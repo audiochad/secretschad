@@ -140,7 +140,10 @@ fn same_person(sig_pub: &[u8; 32], enc_pub: &[u8; 32], shown_elsewhere: &str) ->
 | **Project log** | The hash-chained, owner-signed entries that define a project's access | `SignedEntry`, `ProjectState` |
 | **Log head** | The sequence number and hash of the newest verified entry | `Head` |
 | **Identity key** | A user's long-term Ed25519, X25519 and X-Wing keys | `PublicKeys` |
-| **Envelope** | The identity private key, encrypted for one passkey, the recovery key or one user device | authchad's `Envelope` (passkey, recovery key); `Sealed<64>` (user device) |
+| **Envelope** | The identity private key, encrypted for one passkey, the recovery key or one user device | authchad's `Envelope` (passkey, recovery key) and `DeviceEnvelope` (user device) |
+| **Device envelope suite** | The HPKE KEM of a user device's envelope: `xwing` (the X-Wing key of the device key set) for new devices, `x25519` for devices approved before authchad 0.5.0 | authchad's `DeviceSuite`, `Session::envelope` |
+| **Move to X-Wing** | A user device with an `x25519` envelope asks to be approved again with its X-Wing key (`secrets-chad device upgrade`). It keeps its ID, key and credential; the new envelope replaces the old one | `Api::begin_move`, authchad's `request_device_again` |
+| **Composite recovery verifier** | The public keys that check a recovery key: ML-DSA-65 and Ed25519, both signatures needed. An older verifier has Ed25519 only until the person types the key once | authchad's `recovery::Verifier`, `RecoveryStatus::key_composite` |
 | **Device key** | A device's Ed25519, X25519 and X-Wing keys. The Ed25519 key also signs DPoP proofs | `KeyPair` |
 | **Hybrid key exchange** | The TLS key exchange X25519MLKEM768: X25519 and ML-KEM-768 together. A recorded session stays secret while one of the two is unbroken. The CLI offers it first | `tls_provider` in `crates/cli/src/adapters.rs` |
 | **X-Wing key** | A hybrid encryption key (ML-KEM-768 and X25519) that keeps wraps closed to a future quantum computer. Derived from the key pair secret; the Ed25519 key signs it (the binding) | `XWingKey`, `XWingSecret` |

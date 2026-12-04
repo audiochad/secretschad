@@ -2,7 +2,7 @@
 
 use auth_chad_client::Signup;
 pub use auth_chad_client::{Created, Passkeys, Prf, Used};
-use auth_chad_core::encoding::{b64, unb64_array};
+use auth_chad_core::encoding::b64;
 use auth_chad_core::{SessionId, UserId};
 use auth_chad_e2ee::{self as e2ee, Context, Envelope, Method, RECOVERY_KID};
 pub use auth_chad_e2ee::{RecoveryError, RecoveryKey};
@@ -77,11 +77,13 @@ fn seal(
     e2ee::seal(rng, unlock, context, &keys.secret_bytes()).map_err(|_| Error::Core(secrets_core::Error::Crypto))
 }
 
-/// The public key of a recovery key's signer, as the server keeps it.
-fn verifier(key: &RecoveryKey) -> Result<[u8; 32], Error> {
-    let signer = auth_chad_recovery::recovery_signer(NAMESPACE, key.as_bytes()).map_err(|_| Error::Response)?;
-    let x = signer.public().jwk().x.ok_or(Error::Response)?;
-    unb64_array(&x).map_err(|_| Error::Response)
+/// The composite verifier of a recovery key, as the server keeps it: the Ed25519 and the ML-DSA-65 public key.
+fn verifier(key: &RecoveryKey) -> Result<auth_chad_recovery::Verifier, Error> {
+    let verifier = auth_chad_recovery::Verifier::of(NAMESPACE, key.as_bytes()).map_err(|_| Error::Response)?;
+    if verifier.mldsa.is_none() {
+        return Err(Error::Response);
+    }
+    Ok(verifier)
 }
 
 fn identity(user: UserId, secret: &[u8; 64]) -> Result<Identity, Error> {
@@ -245,8 +247,23 @@ impl<H: Http, C: Clock, D: Draws + Clone> Api<H, C, D> {
     pub async fn set_recovery_key(&mut self, identity: &Identity, key: &RecoveryKey) -> Result<(), Error> {
         let owner = Owner::of(identity)?;
         let envelope = seal(&mut self.rng(), key.as_bytes(), owner.id, RECOVERY_KID, Method::Recovery, owner.keys)?;
-        let body = json!({ "verifier": b64(&verifier(key)?), "envelope": envelope });
+        let verifier = verifier(key)?;
+        let mldsa = verifier.mldsa.as_deref().map(b64);
+        let body = json!({ "verifier": b64(&verifier.ed25519), "verifier_mldsa": mldsa, "envelope": envelope });
         self.account_send("PUT", "/recovery/key", Some(&body)).await.map(|_| ())
+    }
+
+    /// Makes the recovery key's verifier the composite of ML-DSA-65 and Ed25519, when [`RecoveryStatus::key_composite`]
+    /// is false. The person types the recovery key once; it stays the same key. Needs a passkey used in the last 15
+    /// minutes ([`Error::StepUp`] otherwise). A key of another account is refused.
+    pub async fn upgrade_recovery_key(&mut self, typed: &str) -> Result<(), Error> {
+        let key = RecoveryKey::parse(typed).map_err(|_| Error::Invalid("that is not a valid recovery key"))?;
+        self.client.upgrade_recovery_key(&key).await.map_err(|e| match Error::from(e) {
+            Error::Status { status: 403, ref code, .. } if code == "forbidden" => {
+                Error::Invalid("this recovery key does not belong to this account")
+            }
+            e => e,
+        })
     }
 
     /// Whether the account has a recovery key, and a recovery that holds it.
@@ -417,8 +434,9 @@ impl<H: Http, C: Clock, D: Draws + Clone> Api<H, C, D> {
         let mut rng = self.rng();
         let kid = e2ee::passkey_kid(&answer.credential.id);
         let envelope = seal(&mut rng, &prf, user, &kid, Method::Prf, &new.keys)?;
-        let recovery = new.recovery.as_bytes();
-        let recovery_envelope = seal(&mut rng, recovery, user, RECOVERY_KID, Method::Recovery, &new.keys)?;
+        let recovery_envelope =
+            seal(&mut rng, new.recovery.as_bytes(), user, RECOVERY_KID, Method::Recovery, &new.keys)?;
+        let recovery = verifier(&new.recovery)?;
         let challenge = b64(&options.challenge);
         let proof = IdentityProof { challenge: &challenge, user_id: *user };
         let body = ReplaceIdentityRequest {
@@ -428,7 +446,8 @@ impl<H: Http, C: Clock, D: Draws + Clone> Api<H, C, D> {
             signature: new.keys.sig.sign(Purpose::IdentityProof, &proof)?.0,
             envelope,
             recovery_envelope,
-            recovery_verifier: verifier(&new.recovery)?,
+            recovery_verifier: recovery.ed25519,
+            recovery_verifier_mldsa: recovery.mldsa,
             projects,
         };
         self.submit(Call::post("/v1/me/identity"), &body).await

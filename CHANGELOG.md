@@ -4,6 +4,34 @@
 
 ### Breaking
 
+**authchad 0.5.0** (was 0.3.0): post-quantum device envelopes and recovery key verifiers (authchad decision 006).
+authchad's tables move from version 7 to 9 at the first start (`device_requests.enc_suite`, `envelopes.suite` with
+existing device envelopes marked `x25519`, `recovery_keys.mldsa` and `mldsa_added`). Nobody logs in again; existing
+devices and recovery keys keep working. **Update the server before the CLI:** an older server refuses the `xwing`
+device request of a new `secrets-chad login`.
+
+- **User device envelopes with X-Wing.** A new user device sends the X-Wing key of its key set to authchad
+  (`enc_suite=xwing`), and the approving browser seals the identity key to it. The approval checks that this key is
+  the X-Wing key of the device's data, which its Ed25519 key signed, so the fingerprint covers it. A device opens an
+  `xwing` or an `x25519` envelope with the key of its suite; `Session::envelope` names it.
+- **`secrets-chad device upgrade`** moves a device with an `x25519` envelope (authchad's `request_device_again`):
+  the person approves it again in the web app, which shows authchad's fingerprint over the device key and the X-Wing
+  key (the stored data of an older device has no X-Wing key). The device keeps its ID and credential, and the command
+  checks that the new envelope holds the same identity key. `secrets-chad whoami` tells an old device to move.
+  `secrets-client`: `Api::begin_move`, `PendingLogin::fingerprint` is a `String`, `DeviceRequest::again`, and
+  `approve_user_device` no longer takes the public keys.
+- **Composite recovery verifier** (ML-DSA-65 and Ed25519). The signup, a new recovery key (`PUT {auth}/recovery/key`
+  with `verifier_mldsa`) and an identity replacement (`recovery_verifier_mldsa`) send it; a recovery sends the ML-DSA
+  part and upgrades an old verifier in the same commit. For an old verifier (`key_composite` false in `GET
+  {auth}/recovery`), the web app says so at login and the account page asks the person to type the key once
+  (`Api::upgrade_recovery_key`, authchad's `recovery/key/upgrade/*`). The identity replacement follows authchad's rule:
+  a composite verifier is never replaced by one of Ed25519 only.
+- **Hybrid post-quantum TLS for mail:** authchad's SMTP sender uses rustls with `aws-lc-rs` and offers X25519MLKEM768
+  first.
+- Test vectors: `identity_to_device_xwing` in `envelopes.json`; the `x25519` vector is unchanged.
+- Also in authchad 0.4.0: the TypeScript client, `seal_data`, the Loco task `after_restore`; nothing that this
+  repository uses changed.
+
 **Environment keys are sealed with X-Wing** ([decision 005](docs/decisions/005-xwing-wraps.md)). Every key pair has an
 X-Wing key (ML-KEM-768 and X25519), derived from its secret and signed by its Ed25519 key. New identities and new
 devices publish it (`xwing` in public keys and device data), and every wrap to such a key uses suite `xwing` (1,168

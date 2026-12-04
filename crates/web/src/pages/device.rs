@@ -194,6 +194,9 @@ pub fn Device(code: String) -> impl IntoView {
                 <p class="eyebrow">"Request"</p>
                 <h2 id="device-name">{move || request.get().map(|r| r.view.device_name)}</h2>
                 <p class="warn">"Approve only if you started this on a device you control, just now."</p>
+                <Show when=move || request.with(|r| r.as_ref().is_some_and(|r| r.view.again))>
+                    <p id="device-again">"This device is yours already. It asks again to keep your identity key in a post-quantum (X-Wing) envelope. Compare the fingerprint that `secrets-chad device upgrade` shows: it covers the new key."</p>
+                </Show>
                 <dl class="facts">
                     <dt>"Device fingerprint"</dt>
                     <dd><code id="device-fingerprint">{move || request.get().map(|r| r.view.fingerprint)}</code></dd>
