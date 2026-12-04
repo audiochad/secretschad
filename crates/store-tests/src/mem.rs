@@ -93,6 +93,9 @@ fn apply(inner: &mut Inner, c: &Commit<'_>) -> Result<(), StoreError> {
     if let Some(who) = c.rewrapped {
         inner.wraps.retain(|(p, w)| p != c.project || w.recipient != who);
     }
+    for (env, who) in c.dropped {
+        inner.wraps.retain(|(p, w)| p != c.project || w.env != *env || w.recipient != *who);
+    }
     for w in c.replaced {
         let slot = w.slot();
         let old = inner.wraps.iter_mut().find(|(p, x)| p == c.project && x.slot() == slot);
@@ -300,6 +303,14 @@ impl ProjectStore for MemStore {
     async fn projects_for(&self, who: &Principal) -> Result<Vec<Id<Project>>, StoreError> {
         self.read(|i| {
             let mut out: Vec<Id<Project>> = i.access.iter().filter(|(_, p)| p == who).map(|(id, _)| *id).collect();
+            out.sort_unstable();
+            out
+        })
+    }
+
+    async fn projects(&self) -> Result<Vec<Id<Project>>, StoreError> {
+        self.read(|i| {
+            let mut out: Vec<Id<Project>> = i.logs.iter().filter(|(_, l)| !l.is_empty()).map(|(p, _)| *p).collect();
             out.sort_unstable();
             out
         })

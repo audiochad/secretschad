@@ -139,6 +139,10 @@ allowed_domains = []
 device_bound_passkeys = false
 recovery_key_required = true
 # max_proof_age_seconds = 2592000
+# x25519_requests_until  = "2027-07-01T00:00:00Z"   # end dates, in UTC: see Policy below
+# x25519_envelopes_until = "2027-07-01T00:00:00Z"
+# ed25519_verifier_until = "2027-07-01T00:00:00Z"
+# x25519_wraps_until     = "2027-07-01T00:00:00Z"
 
 [mail]                                  # optional: see Mail below
 worker        = "in-process"            # or "separate": secrets-server mail-worker sends
@@ -168,6 +172,7 @@ case; an account from before addresses also by its old handle, until it has an a
 | `secrets-server [--config PATH] admin set-email WHO EMAIL` | Gives an account a new address. `WHO` is its address, or its old handle while it has none |
 | `secrets-server [--config PATH] admin mail-test EMAIL` | Sends one test mail now and says whether the SMTP server took it |
 | `secrets-server [--config PATH] admin mail-status [--json]` | Reports the outbox: the mail mode (`off`, `in-process` or `separate`), the count of waiting mails, the age of the oldest in seconds, and the count that failed at least once. No address and no content |
+| `secrets-server [--config PATH] admin suites [--json]` | Counts the old and the post-quantum formats: device envelopes by suite, recovery key verifiers (composite or Ed25519 only), wraps of current recipients by suite, the `x25519` wraps that `rewrap` can replace now, and the key sets of current recipients without an X-Wing key. No name and no ID. See [End dates](#end-dates) |
 
 `--dry-run` prints the plan and changes nothing. Exit codes: `0` success, `1` failure, `2` usage error or an invalid
 address, `5` no account with this address. Without `--revoke-machines`, a machine device stays when its approver is disabled. The output counts
@@ -219,6 +224,30 @@ working. The server refuses to start with `mode = "open"` and no `[mail]`.
   one, so `false` changes nothing for people; it only lets other clients sign up without one.
 - `max_proof_age_seconds` (60 to 7776000, default none) makes a session use the passkey again after that time.
 - An unknown key, a wrong type or a value out of range refuses to start.
+
+### End dates
+
+Four keys of `[policy]` end an old format at a time in UTC, such as `"2027-07-01T00:00:00Z"`. None is set by default.
+Before you set one, run `admin suites` and wait until its count is 0. After the date, the old format stops working
+for the people who still have it.
+
+| Key | From then on | Safe when |
+|---|---|---|
+| `x25519_requests_until` | authchad refuses a device request with an `x25519` key: a client from before authchad 0.5.0 cannot log in | Every client is updated |
+| `x25519_envelopes_until` | authchad leaves out an `x25519` device envelope: the person approves the device again (`secrets-chad device upgrade`) | `device_envelopes_x25519` is 0 |
+| `ed25519_verifier_until` | authchad refuses a recovery key verifier of Ed25519 only, also in a recovery | `recovery_verifiers_ed25519_only` is 0 |
+| `x25519_wraps_until` | The server refuses a new `x25519` wrap to a key set with an X-Wing key (`400 x25519_ended`) | `key_sets_without_xwing` is 0 |
+
+A key set without an X-Wing key still gets `x25519` wraps. `wraps_x25519_rewrappable` counts the old wraps that owners
+can replace now with `secrets-chad rewrap`.
+
+### Wraps of past recipients
+
+A removal of a member, or the end of a machine's grant, deletes that recipient's wraps in the same transaction. At each
+start, the server also deletes the wraps of past recipients that an older server kept. It reads them from the
+verified log of each project, needs no key, and never deletes a wrap of a current recipient. The database can keep the
+old bytes until a vacuum: free pages of SQLite, dead row versions of PostgreSQL. Run `VACUUM` (SQLite, with the server
+stopped, or with your replication tool's procedure) or let autovacuum run (PostgreSQL) to remove them.
 
 ## Mail
 

@@ -119,11 +119,88 @@ pub struct PolicyConfig {
     pub recovery_key_required: bool,
     #[serde(default)]
     pub max_proof_age_seconds: Option<u64>,
+    /// authchad: from then on, a device request with an `x25519` encryption key is refused.
+    #[serde(default)]
+    pub x25519_requests_until: Option<EndDate>,
+    /// authchad: from then on, a token answer leaves out an `x25519` device envelope.
+    #[serde(default)]
+    pub x25519_envelopes_until: Option<EndDate>,
+    /// authchad: from then on, a recovery key verifier of Ed25519 only is refused.
+    #[serde(default)]
+    pub ed25519_verifier_until: Option<EndDate>,
+    /// From then on, a new `x25519` wrap to a key set with an X-Wing key is refused.
+    #[serde(default)]
+    pub x25519_wraps_until: Option<EndDate>,
 }
 
 impl Default for PolicyConfig {
     fn default() -> Self {
-        Self { device_bound_passkeys: false, recovery_key_required: true, max_proof_age_seconds: None }
+        Self {
+            device_bound_passkeys: false,
+            recovery_key_required: true,
+            max_proof_age_seconds: None,
+            x25519_requests_until: None,
+            x25519_envelopes_until: None,
+            ed25519_verifier_until: None,
+            x25519_wraps_until: None,
+        }
+    }
+}
+
+/// An end date of the configuration: a time in UTC, written `2027-07-01T00:00:00Z`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct EndDate(pub u64);
+
+impl EndDate {
+    /// `YYYY-MM-DDTHH:MM:SSZ`, from 1970 to 9999. Any other form, or a date that does not exist, is `None`.
+    pub fn parse(text: &str) -> Option<Self> {
+        let bytes = text.as_bytes();
+        let shape = bytes.len() == 20
+            && bytes.iter().enumerate().all(|(i, c)| match i {
+                4 | 7 => *c == b'-',
+                10 => *c == b'T',
+                13 | 16 => *c == b':',
+                19 => *c == b'Z',
+                _ => c.is_ascii_digit(),
+            });
+        if !shape {
+            return None;
+        }
+        let number = |from: usize, to: usize| text.get(from..to)?.parse::<u64>().ok();
+        let (year, month, day) = (number(0, 4)?, number(5, 7)?, number(8, 10)?);
+        let (hour, min, sec) = (number(11, 13)?, number(14, 16)?, number(17, 19)?);
+        let date_ok = year >= 1970 && (1..=12).contains(&month) && (1..=31).contains(&day);
+        if !date_ok || hour > 23 || min > 59 || sec > 59 {
+            return None;
+        }
+        let secs = days_from_civil(year, month, day) * 86_400 + hour * 3600 + min * 60 + sec;
+        (utc_text(secs) == text).then_some(Self(secs))
+    }
+
+    const fn auth(self) -> auth_chad_core::UnixTime {
+        auth_chad_core::UnixTime(self.0)
+    }
+}
+
+fn utc_text(secs: u64) -> String {
+    secrets_core::time::rfc3339(secrets_core::ports::UnixTime(secs)).as_str().into()
+}
+
+/// Days since 1970-01-01 of a date in the proleptic Gregorian calendar, for a year from 1970.
+const fn days_from_civil(y: u64, m: u64, d: u64) -> u64 {
+    let y = if m <= 2 { y - 1 } else { y };
+    let era = y / 400;
+    let yoe = y - era * 400;
+    let mp = if m > 2 { m - 3 } else { m + 9 };
+    let doy = (153 * mp + 2) / 5 + d - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    era * 146_097 + doe - 719_468
+}
+
+impl<'de> Deserialize<'de> for EndDate {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        let text = String::deserialize(d)?;
+        Self::parse(&text).ok_or_else(|| serde::de::Error::custom("an end date is like \"2027-07-01T00:00:00Z\" (UTC)"))
     }
 }
 
@@ -135,11 +212,15 @@ const fn default_true() -> bool {
 const PROOF_AGE: core::ops::RangeInclusive<u64> = 60..=90 * 24 * 60 * 60;
 
 impl PolicyConfig {
-    pub const fn settings(&self) -> secrets_server_app::PolicySettings {
+    pub fn settings(&self) -> secrets_server_app::PolicySettings {
         secrets_server_app::PolicySettings {
             device_bound_passkeys: self.device_bound_passkeys,
             recovery_key_required: self.recovery_key_required,
             max_proof_age: self.max_proof_age_seconds,
+            x25519_requests_until: self.x25519_requests_until.map(EndDate::auth),
+            x25519_envelopes_until: self.x25519_envelopes_until.map(EndDate::auth),
+            ed25519_verifier_until: self.ed25519_verifier_until.map(EndDate::auth),
+            x25519_wraps_until: self.x25519_wraps_until.map(|e| secrets_core::ports::UnixTime(e.0)),
         }
     }
 
@@ -831,6 +912,58 @@ mod tests {
         assert_eq!(with("max_proof_age_seconds = 7776001").err(), Some(ConfigError::Policy));
         for bad in ["recovery_key = true", "device_bound_passkeys = \"yes\"", "max_proof_age_seconds = -1"] {
             assert!(matches!(with(bad), Err(ConfigError::Parse(_))), "{bad}");
+        }
+    }
+
+    #[test]
+    fn end_dates_are_unset_by_default_and_reach_authchad() {
+        let p = load(MINIMAL, no_env).unwrap().policy.settings();
+        assert_eq!(
+            (p.x25519_requests_until, p.x25519_envelopes_until, p.ed25519_verifier_until, p.x25519_wraps_until),
+            (None, None, None, None)
+        );
+        let text = "x25519_requests_until = \"2027-01-01T00:00:00Z\"\nx25519_envelopes_until = \"2027-07-01T00:00:00Z\"\n\
+                    ed25519_verifier_until = \"2028-02-29T12:30:00Z\"\nx25519_wraps_until = \"2027-03-01T00:00:00Z\"";
+        let p = load(&format!("{MINIMAL}\n[policy]\n{text}"), no_env).unwrap().policy.settings();
+        assert_eq!(p.x25519_requests_until, Some(auth_chad_core::UnixTime(1_798_761_600)));
+        assert_eq!(p.x25519_envelopes_until, Some(auth_chad_core::UnixTime(1_814_400_000)));
+        assert_eq!(p.ed25519_verifier_until, Some(auth_chad_core::UnixTime(1_835_440_200)));
+        assert_eq!(p.x25519_wraps_until, Some(secrets_core::ports::UnixTime(1_803_859_200)));
+        let bare = load(&format!("{MINIMAL}\n[policy]\nx25519_wraps_until = 2027-03-01T00:00:00Z"), no_env).unwrap();
+        assert_eq!(bare.policy.x25519_wraps_until, Some(EndDate(1_803_859_200)), "a TOML date-time in UTC works too");
+        let policy = secrets_server_app::policy(p);
+        assert_eq!(policy.x25519_requests_until, p.x25519_requests_until);
+        assert_eq!(policy.x25519_envelopes_until, p.x25519_envelopes_until);
+        for bad in [
+            "x25519_wraps_until = 1798761600",
+            "x25519_wraps_until = 2027-01-01T00:00:00+01:00",
+            "x25519_wraps_until = \"2027-01-01\"",
+            "x25519_wraps_until = \"2027-01-01T00:00:00+01:00\"",
+            "x25519_wraps_until = \"2027-02-29T00:00:00Z\"",
+            "x25519_wraps_until = \"2027-13-01T00:00:00Z\"",
+            "x25519_wraps_until = \"2027-01-01T24:00:00Z\"",
+            "x25519_wraps_until = \"1969-12-31T23:59:59Z\"",
+            "ed25519_only_until = \"2027-01-01T00:00:00Z\"",
+        ] {
+            assert!(
+                matches!(load(&format!("{MINIMAL}\n[policy]\n{bad}"), no_env), Err(ConfigError::Parse(_))),
+                "{bad}"
+            );
+        }
+    }
+
+    proptest::proptest! {
+        #[test]
+        fn end_dates_round_trip(secs in 0u64..=253_402_300_799) {
+            let text = utc_text(secs);
+            proptest::prop_assert_eq!(EndDate::parse(&text), Some(EndDate(secs)));
+        }
+
+        #[test]
+        fn end_dates_refuse_other_text(text in "\\PC{0,24}") {
+            if let Some(EndDate(secs)) = EndDate::parse(&text) {
+                proptest::prop_assert_eq!(utc_text(secs), text);
+            }
         }
     }
 

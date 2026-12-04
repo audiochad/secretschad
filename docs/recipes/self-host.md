@@ -211,12 +211,15 @@ sudo -u secrets /usr/local/bin/secrets-server --config /etc/secrets/server.toml 
 sudo -u secrets /usr/local/bin/secrets-server --config /etc/secrets/server.toml admin enable alex@example.com
 sudo -u secrets /usr/local/bin/secrets-server --config /etc/secrets/server.toml admin set-email alex@example.com alex@example.org
 sudo -u secrets /usr/local/bin/secrets-server --config /etc/secrets/server.toml admin activity --limit 20
+sudo -u secrets /usr/local/bin/secrets-server --config /etc/secrets/server.toml admin suites   # before an end date in [policy]
 ```
 
 `disable` ends the account's sessions and tokens, revokes its user devices, and marks every environment of its projects
 for rotation. `enable` lets the account log in again; revoked devices stay revoked. `set-email` changes an account's
 address; an account from before addresses (`@handle (no email)` in `users`) is named by its handle until then. An admin
-also creates server invites in the web app, under Account. See [instance admin](../wiki/operation.md#instance-admin).
+also creates server invites in the web app, under Account. `suites` counts the old and the post-quantum formats, with
+no name: run it before you set an end date ([End dates](../wiki/operation.md#end-dates)). See
+[instance admin](../wiki/operation.md#instance-admin).
 
 ## Back up the database
 

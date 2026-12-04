@@ -25,6 +25,7 @@ async fn seeded<S: Store>(store: &S, owner: &Person, project: &Id<Project>) {
         rotated: &[],
         rewrapped: None,
         replaced: &[],
+        dropped: &[],
         audit: &[],
         access: &[],
         project,
@@ -56,6 +57,7 @@ async fn write<S: Store>(store: &S, project: &Id<Project>, seq: u64, records: &[
         rotated: &[],
         rewrapped: None,
         replaced: &[],
+        dropped: &[],
         audit: &[],
         access: &[],
         project,
@@ -178,6 +180,78 @@ pub async fn x25519_wraps_are_replaced_in_place<S: Store>(store: S) {
     assert_eq!(one(&store, again).await, Err(StoreError::Conflict(Conflict::State)), "an xwing wrap stays");
 }
 
+pub async fn past_recipients_lose_their_wraps<S: Store>(store: S) {
+    use secrets_core::envelope::{EnvKeyRef, wrap_env_key_x25519};
+    use secrets_server_app::{Wrap, WrapSlot};
+    let (owner, bob) = (Person::new(1), Person::new(2));
+    seeded(&store, &owner, &PROJECT).await;
+    seeded(&store, &owner, &OTHER).await;
+    let device = Principal::Device(DEVICE);
+    let old = |env| {
+        let at = EnvKeyRef { project: &PROJECT, env, epoch: 1 };
+        let key = crate::fixtures::env_key(env, 1);
+        let sealed =
+            wrap_env_key_x25519(&mut crate::fixtures::SeqRng(9), &key, at, &DEVICE, &device_keys().public().enc);
+        Wrap { env: *env, epoch: 1, recipient: device, sealed: sealed.unwrap() }
+    };
+    let head = store.log_entries(&PROJECT).await.unwrap().last().unwrap().head().unwrap();
+    let entries =
+        chain(&owner, &PROJECT, Some(head), vec![EntryBody::ProjectRename { project_name: "renamed".into() }]);
+    let wraps = [
+        old(&ENV),
+        wrap(&PROJECT, &ENV, 2, device, &device_keys().public()),
+        old(&ENV2),
+        wrap(&PROJECT, &ENV, 1, bob.principal(), &bob.public()),
+        wrap(&PROJECT, &ENV2, 1, bob.principal(), &bob.public()),
+    ];
+    one(&store, Commit { entries: &entries, wraps: &wraps, ..Commit::new(&PROJECT, 3) }).await.unwrap();
+    let elsewhere = [wrap(&OTHER, &ENV, 1, device, &device_keys().public())];
+    one(&store, Commit { wraps: &elsewhere, ..Commit::new(&OTHER, 3) }).await.unwrap();
+    let slots = || {
+        let store = &store;
+        async move {
+            let mut got = store.wrap_slots(&PROJECT, secrets_core::wrap::Suite::X25519).await.unwrap();
+            got.extend(store.wrap_slots(&PROJECT, secrets_core::wrap::Suite::XWing).await.unwrap());
+            got.sort_unstable();
+            got
+        }
+    };
+    let before = slots().await;
+    assert_eq!(before.len(), 6);
+
+    let dropped = [(ENV, device), (ENV, bob.principal()), (ENV2, bob.principal())];
+    let stale = Commit { dropped: &dropped, ..Commit::new(&PROJECT, 3) };
+    assert_eq!(one(&store, stale).await, Err(StoreError::Conflict(Conflict::Head)));
+    assert_eq!(slots().await, before, "a refused commit deletes nothing");
+
+    let again = [wrap(&PROJECT, &ENV, 3, device, &device_keys().public())];
+    let commit = Commit { dropped: &dropped, wraps: &again, ..Commit::new(&PROJECT, 4) };
+    one(&store, commit).await.unwrap();
+    let want = vec![
+        WrapSlot { env: ENV, epoch: 1, recipient: owner.principal() },
+        WrapSlot { env: ENV, epoch: 3, recipient: device },
+        WrapSlot { env: ENV2, epoch: 1, recipient: device },
+    ];
+    let mut want = want;
+    want.sort_unstable();
+    assert_eq!(slots().await, want, "every epoch and suite of a dropped recipient goes, before the new wraps");
+    assert_eq!(store.wraps(&OTHER, &device, None).await.unwrap(), elsewhere.to_vec(), "other projects keep theirs");
+    assert_eq!(store.log_entries(&PROJECT).await.unwrap().len(), 4, "dropping appends nothing to the log");
+}
+
+pub async fn every_project_is_listed<S: Store>(store: S) {
+    assert_eq!(store.projects().await.unwrap(), vec![]);
+    let owner = Person::new(1);
+    seeded(&store, &owner, &OTHER).await;
+    seeded(&store, &owner, &PROJECT).await;
+    let mut want = vec![PROJECT, OTHER];
+    want.sort_unstable();
+    assert_eq!(store.projects().await.unwrap(), want);
+    let batch = Batch { delete_project: Some((&OTHER, 3)), ..Batch::default() };
+    store.commit(batch).await.unwrap();
+    assert_eq!(store.projects().await.unwrap(), vec![PROJECT]);
+}
+
 pub async fn commit_and_read_back<S: Store>(store: S) {
     let owner = Person::new(1);
     seeded(&store, &owner, &PROJECT).await;
@@ -198,6 +272,7 @@ pub async fn stale_head_conflicts<S: Store>(store: S) {
         rotated: &[],
         rewrapped: None,
         replaced: &[],
+        dropped: &[],
         audit: &[],
         access: &[],
         project: &PROJECT,
@@ -235,6 +310,7 @@ pub async fn failed_commit_changes_nothing<S: Store>(store: S) {
         rotated: &[],
         rewrapped: None,
         replaced: &[],
+        dropped: &[],
         audit: &[],
         access: &[],
         project: &PROJECT,
@@ -343,6 +419,7 @@ pub async fn rotation_commit_moves_every_secret<S: Store>(store: S) {
         rotated: &[],
         rewrapped: None,
         replaced: &[],
+        dropped: &[],
         audit: &[],
         access: &[],
         project: &PROJECT,
@@ -373,6 +450,7 @@ pub async fn wraps_filter_by_recipient_and_env<S: Store>(store: S) {
         rotated: &[],
         rewrapped: None,
         replaced: &[],
+        dropped: &[],
         audit: &[],
         access: &[],
         project: &PROJECT,
@@ -414,6 +492,7 @@ pub async fn concurrent_commits_one_wins<S: Store>(store: S) {
         rotated: &[],
         rewrapped: None,
         replaced: &[],
+        dropped: &[],
         audit: &[],
         access: &[],
         project: &PROJECT,
@@ -432,6 +511,7 @@ pub async fn concurrent_commits_one_wins<S: Store>(store: S) {
         rotated: &[],
         rewrapped: None,
         replaced: &[],
+        dropped: &[],
         audit: &[],
         access: &[],
         project: &PROJECT,
@@ -444,6 +524,7 @@ pub async fn concurrent_commits_one_wins<S: Store>(store: S) {
         rotated: &[],
         rewrapped: None,
         replaced: &[],
+        dropped: &[],
         audit: &[],
         access: &[],
         project: &PROJECT,
@@ -786,6 +867,8 @@ macro_rules! conformance {
             keys_gain_an_xwing_key_once,
             wraps_keep_their_suite,
             x25519_wraps_are_replaced_in_place,
+            past_recipients_lose_their_wraps,
+            every_project_is_listed,
             commit_and_read_back,
             stale_head_conflicts,
             failed_commit_changes_nothing,

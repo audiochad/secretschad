@@ -279,6 +279,7 @@ provider). Encryption cannot take back what B already read.
 |---|---|
 | A user revokes a user device | The server ends its tokens, deletes its identity envelope (authchad's), and marks every environment of the user's projects `rotation_required`. Reads continue; writes wait for an owner's rotation |
 | An owner revokes a machine | One request removes the grant and rotates that environment |
+| A member is removed, or a grant ends | The same transaction deletes that recipient's wraps of every epoch and suite in the environments it leaves: a removal ends the entitlement |
 | A laptop is stolen | It held the identity key, so the user also replaces the identity key with a passkey. This re-keys every project log and ends all other passkeys, sessions and user devices |
 
 ## Re-wrap earlier epochs
@@ -390,13 +391,14 @@ None of these lets the server read a secret.
 - The invite token is in the query string (`?invite=`), so the web host can see it in a request log.
 - An instance admin cannot yet start a reset; it is in the spec.
 - A user device approved before authchad 0.5.0 keeps an `x25519` envelope until the person moves it
-  (`secrets-chad device upgrade`). The server sets no end date for `x25519` device requests and envelopes yet
-  (authchad's `Policy::x25519_requests_until`, `x25519_envelopes_until`).
-- A recovery key verifier of Ed25519 only stays until the person types the key once; no end date is set
-  (`Config::ed25519_verifier_until`).
-- Wraps of past epochs stay `x25519`, and so do wraps to a key set until its client starts a session with this version
-  and publishes its X-Wing key. A re-wrap of past epochs and an end date for `x25519` are planned. A client accepts a key set without an
-  X-Wing key at first contact ([decision 005](../decisions/005-xwing-wraps.md)).
+  (`secrets-chad device upgrade`). The end dates of `x25519` device requests and envelopes are settings that are not
+  set by default (`[policy] x25519_requests_until`, `x25519_envelopes_until`; [Operation](operation.md#end-dates)).
+- A recovery key verifier of Ed25519 only stays until the person types the key once, or until
+  `[policy] ed25519_verifier_until`, which is not set by default.
+- Wraps of past epochs stay `x25519` until an owner runs `secrets-chad rewrap`, and so do wraps to a key set until its
+  client starts a session with this version and publishes its X-Wing key. `[policy] x25519_wraps_until` (not set by
+  default) refuses new `x25519` wraps to a key set with an X-Wing key. A client accepts a key set without an X-Wing key
+  at first contact ([decision 005](../decisions/005-xwing-wraps.md)).
 
 ## Where the details are
 

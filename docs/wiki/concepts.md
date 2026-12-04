@@ -150,6 +150,8 @@ fn same_person(sig_pub: &[u8; 32], enc_pub: &[u8; 32], shown_elsewhere: &str) ->
 | **Suite** | The HPKE KEM of a key or a wrap: `xwing` for new keys, `x25519` for keys and wraps from before X-Wing | `Suite` |
 | **Re-wrap** | An owner seals the key of an earlier epoch again with `xwing` for a recipient with an X-Wing key; the server replaces the `x25519` wrap of that slot. No key, record or log entry changes | `plan::rewrap`, `App::rewrap`, `secrets-chad rewrap` |
 | **Wrap slot** | Where a wrap is: an environment, an epoch and a recipient | `WrapSlot`, `WrapSlotDto` |
+| **Past recipient** | A member who was removed or left, or a machine whose grant on an environment ended. The server deletes its wraps with the removal, and at each start those that an older server kept | `Commit::dropped`, `policy::ended_recipients`, `App::forget_past_wraps` |
+| **End date** | A time in `[policy]` from which the server refuses an old format: `x25519` device requests and envelopes, recovery key verifiers of Ed25519 only, new `x25519` wraps to a key set with an X-Wing key. None is set by default | `PolicySettings`, `admin suites` |
 | **Device credential** | A device key, its server and, for a user device, the identity fingerprint checked at login, in one string, `sdc1_…`, for `SECRETS_DEVICE` | `DeviceCredential` |
 | **Environment key** | The 32-byte key of one environment and epoch | `EnvKey` |
 | **Epoch** | The version number of an environment key | `epoch` |

@@ -2,6 +2,21 @@
 
 ## Unreleased
 
+**Wraps of past recipients are deleted** (spec §9.4, decision 005 point 6). A removal of a member (or a member who
+leaves), and the end of a machine's grant, delete that recipient's wraps of every epoch and suite in the same
+transaction (`Commit::dropped`, `policy::ended_recipients`). At each start, before the listener opens, the server
+deletes the wraps of past recipients that an older server kept (`App::forget_past_wraps`): it replays each verified
+log, never lists a current recipient, and commits on the log head that it read. It needs no key. SQLite keeps the old
+bytes in free pages and PostgreSQL in dead row versions until a vacuum. New `ProjectStore::projects`. No store
+migration.
+
+**End dates, not set by default** (spec §14.1). `[policy]` takes `x25519_requests_until`, `x25519_envelopes_until`
+and `ed25519_verifier_until` (authchad's `Policy` and `Config` end dates) and `x25519_wraps_until`: from then on, the
+server refuses a new `x25519` wrap to a key set with an X-Wing key with `400 x25519_ended` (decision 005 point 5). A
+date is `YYYY-MM-DDTHH:MM:SSZ`. **`secrets-server admin suites [--json]`** prints counts only (device envelopes by
+suite, recovery verifiers composite or Ed25519 only, wraps of current recipients by suite, re-wrappable `x25519`
+wraps, key sets without an X-Wing key), so that an operator can see when a date is safe.
+
 ### Breaking
 
 **authchad 0.5.0** (was 0.3.0): post-quantum device envelopes and recovery key verifiers (authchad decision 006).

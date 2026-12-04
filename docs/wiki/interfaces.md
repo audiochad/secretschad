@@ -41,7 +41,7 @@ flowchart LR
 | `Store` | `Health` + `KeyStore` + `ProjectStore` + `ProfileStore` + `AuditStore` + authchad's `Reader` | Blanket: any type with all six |
 | `Health` | `ping` | Both stores, `MemStore` |
 | `KeyStore` | `keys` by fingerprint, `put_keys` (adds an X-Wing key to a stored key set that has none; never replaces one) | Both stores, `MemStore` |
-| `ProjectStore` | Log entries, wraps, `wrap_slots` (by suite), records, `commit(Batch)`, `projects_for`, `rotation_required` | Both stores, `MemStore` |
+| `ProjectStore` | Log entries, wraps, `wrap_slots` (by suite), records, `commit(Batch)`, `projects_for`, `projects` (all), `rotation_required` | Both stores, `MemStore` |
 | `ProfileStore` | `profile`, `prune_expired` | Both stores, `MemStore` |
 | `AuditStore` | `append_audit`, `audit` (one page), `prune_audit` | Both stores, `MemStore` |
 | `Random` | `fill(buf)` | The OS random source; `SeqRandom` in tests |

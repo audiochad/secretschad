@@ -4,6 +4,7 @@ use secrets_core::fingerprint::Fingerprint;
 use secrets_core::id::{Env, Id, Project, User};
 use secrets_core::keys::{PublicKeys, Purpose, Signature};
 use secrets_core::log::{Access, EntryBody, EnvStatus, ProjectState, SignedEntry};
+use secrets_core::ports::UnixTime;
 use secrets_core::record::{MAX_NAME_LEN, MAX_VALUE_LEN, Record, Writer, check_successor};
 use secrets_core::wrap::Suite;
 
@@ -79,6 +80,72 @@ pub fn recipients<'a>(state: &'a ProjectState, env: &'a Id<Env>) -> impl Iterato
     let users = state.members().iter().map(|m| Principal::User(m.user));
     let devices = state.grants().iter().filter(move |g| g.env == *env).map(|g| Principal::Device(g.device));
     users.chain(devices)
+}
+
+/// Whether one of these entries ends `who` as a recipient of `env`: a removal of the member, the end of the machine's
+/// grants in a member removal, or the end of its grant on `env`.
+fn ended_by(entries: &[SignedEntry], env: &Id<Env>, who: &Principal) -> bool {
+    entries.iter().any(|e| match (&e.entry.body, who) {
+        (EntryBody::MemberRemove { user_id, .. }, Principal::User(u)) => user_id == u,
+        (EntryBody::MemberRemove { devices, .. }, Principal::Device(d)) => devices.contains(d),
+        (EntryBody::DeviceUngrant { device_id, env_id, .. }, Principal::Device(d)) => device_id == d && env_id == env,
+        _ => false,
+    })
+}
+
+/// The recipients whose wraps go with a change: each `(environment, recipient)` of `before` that `after` no longer
+/// has, or that an entry of the change ends (a member removed and added again in one change keeps no wrap of its old
+/// membership). A removal ends the entitlement, so these wraps serve no one.
+pub fn ended_recipients(
+    before: &ProjectState,
+    after: &ProjectState,
+    entries: &[SignedEntry],
+) -> Vec<(Id<Env>, Principal)> {
+    let mut out = Vec::new();
+    for env in before.envs() {
+        for who in recipients(before, &env.id) {
+            if !recipients(after, &env.id).any(|r| r == who) || ended_by(entries, &env.id, &who) {
+                out.push((env.id, who));
+            }
+        }
+    }
+    out.sort_unstable();
+    out.dedup();
+    out
+}
+
+/// The `(environment, recipient)` of stored wraps whose recipient is no longer a recipient of that environment in the
+/// verified state. A current recipient is never in it.
+pub fn past_recipients(state: &ProjectState, stored: &[WrapSlot]) -> Vec<(Id<Env>, Principal)> {
+    let mut out: Vec<(Id<Env>, Principal)> = stored
+        .iter()
+        .filter(|s| !recipients(state, &s.env).any(|r| r == s.recipient))
+        .map(|s| (s.env, s.recipient))
+        .collect();
+    out.sort_unstable();
+    out.dedup();
+    out
+}
+
+/// Whether the current key set of `who` in the project has an X-Wing key, among `keys`.
+pub fn has_xwing(state: &ProjectState, keys: &[PublicKeys], who: &Principal) -> bool {
+    current_fingerprint(state, who).is_some_and(|f| keys.iter().any(|k| k.fingerprint() == f && k.xwing.is_some()))
+}
+
+/// From `until` on, a new `x25519` wrap to a recipient whose key set has an X-Wing key is refused (decision 005). A
+/// key set without an X-Wing key still gets `x25519` wraps.
+pub fn check_wrap_suites(
+    state: &ProjectState,
+    keys: &[PublicKeys],
+    wraps: &[Wrap],
+    now: UnixTime,
+    until: Option<UnixTime>,
+) -> Result<(), AppError> {
+    if until.is_none_or(|end| now < end) {
+        return Ok(());
+    }
+    let refused = |w: &Wrap| w.sealed.suite() == Suite::X25519 && has_xwing(state, keys, &w.recipient);
+    if wraps.iter().any(refused) { Err(AppError::X25519Ended) } else { Ok(()) }
 }
 
 #[derive(Clone, Debug)]
