@@ -553,8 +553,16 @@ fn a_rewrap_goes_in_chunks_and_ends_after_a_partial_one() {
         for _ in 0..4 {
             a.rotate(&id, Trigger::Manual(&env)).await.unwrap();
         }
+        let ws = a.api.open(&id, &a.identity, &mut a.pins).await.unwrap();
+        let listed = a.api.rewraps(&ws.project).await.unwrap();
+        assert_eq!(
+            (listed.len(), secrets_client::plan::rewrap_ready(ws.parts(), &listed)),
+            (5, 0),
+            "no X-Wing key yet"
+        );
         b.api.open(&id, &b.identity, &mut b.pins).await.unwrap();
         let ws = a.api.open(&id, &a.identity, &mut a.pins).await.unwrap();
+        assert_eq!(secrets_client::plan::rewrap_ready(ws.parts(), &listed), 5);
         let plan = a.api.plan_rewrap(&ws, &a.identity).await.unwrap();
         assert_eq!(plan.request.wraps.len(), 5);
         let one = serde_json::to_vec(&plan.request.wraps[0]).unwrap().len() + 1;
@@ -562,11 +570,91 @@ fn a_rewrap_goes_in_chunks_and_ends_after_a_partial_one() {
         a.api.rewrap_in_chunks(&ws.project, &partial, one).await.unwrap();
         let rest = a.api.plan_rewrap(&ws, &a.identity).await.unwrap();
         assert_eq!(rest.request.wraps.len(), 3, "a retry plans what is left");
-        a.api.rewrap_in_chunks(&ws.project, &rest.request, 2 * one).await.unwrap();
+        assert_eq!(a.api.rewraps(&ws.project).await.unwrap().len(), 3, "the list has the slots that are left");
+        let mut sent = Vec::new();
+        a.api.rewrap_reporting(&ws.project, &rest.request, 2 * one, |n| sent.push(n)).await.unwrap();
+        assert_eq!(sent, vec![2, 1], "one report for each request that the server stored");
+        assert_eq!(a.api.rewraps(&ws.project).await.unwrap(), vec![]);
         let wraps = w.app.store().wraps(&id, &Principal::User(pb.id), None).await.unwrap();
         assert_eq!(wraps.iter().map(|w| w.sealed.suite()).collect::<Vec<_>>(), vec![Suite::XWing; 5]);
         let audit = a.api.audit(&id, None).await.unwrap();
         assert_eq!(audit.events.iter().filter(|e| e.action == "rewrap").count(), 4, "2 + 2 requests (2 + 1 wraps)");
+        assert_eq!(b.pairs(&id, &env).await.unwrap(), vec![]);
+    });
+}
+
+#[test]
+fn a_rewrap_plans_again_after_another_owner_rewrapped() {
+    use secrets_core::wrap::Suite;
+    use secrets_server_app::{Principal, ProjectStore};
+    run(async {
+        let w = world();
+        let (pa, pb, pc) = (Person::new(1), Person::new(2), Person::new(3));
+        let mut a = w.user(&pa).await;
+        let mut b = w.user_before_xwing(&pb).await;
+        let mut c = w.user(&pc).await;
+        let (id, env) = a.new_project().await;
+        a.share(&id, &pc, Role::Owner).await.unwrap();
+        let email = secrets_store_tests::fixtures::email_of(&pb.id.to_string());
+        let (_, old) = a.api.user(&email, &mut a.pins).await.unwrap();
+        let ws = a.api.open(&id, &a.identity, &mut a.pins).await.unwrap();
+        a.api.share(&ws, &a.identity, &pb.id, &old, Role::Reader).await.unwrap();
+        a.rotate(&id, Trigger::Manual(&env)).await.unwrap();
+        b.api.open(&id, &b.identity, &mut b.pins).await.unwrap();
+        let ws_a = a.api.open(&id, &a.identity, &mut a.pins).await.unwrap();
+        let plan_a = a.api.plan_rewrap(&ws_a, &a.identity).await.unwrap();
+        let ws_c = c.api.open(&id, &c.identity, &mut c.pins).await.unwrap();
+        let plan_c = c.api.plan_rewrap(&ws_c, &c.identity).await.unwrap();
+        assert_eq!((plan_a.request.wraps.len(), plan_c.request.wraps.len()), (2, 2));
+        let first = secrets_api::RewrapRequest { wraps: plan_c.request.wraps[..1].to_vec() };
+        c.api.rewrap(&ws_c.project, &first).await.unwrap();
+        let refused = a.api.rewrap(&ws_a.project, &plan_a.request).await;
+        assert!(
+            matches!(&refused, Err(Error::Status { status: 400, code, .. }) if code == "wraps_mismatch"),
+            "{refused:?}"
+        );
+        let done = a.api.rewrap_retrying(&ws_a, &a.identity, &mut a.pins, plan_a, |_, _| ()).await.unwrap();
+        assert_eq!(done, secrets_client::Rewrapped { sent: 1, left: 0 }, "it plans again and sends what is left");
+        let wraps = w.app.store().wraps(&id, &Principal::User(pb.id), None).await.unwrap();
+        assert_eq!(wraps.iter().map(|w| w.sealed.suite()).collect::<Vec<_>>(), vec![Suite::XWing; 2]);
+        assert_eq!(b.pairs(&id, &env).await.unwrap(), vec![]);
+    });
+}
+
+#[test]
+fn a_rewrap_plans_again_after_the_log_moved() {
+    use secrets_core::wrap::Suite;
+    use secrets_server_app::{Principal, ProjectStore};
+    run(async {
+        let w = world();
+        let (pa, pb) = (Person::new(1), Person::new(2));
+        let mut a = w.user(&pa).await;
+        let mut b = w.user_before_xwing(&pb).await;
+        let (id, env) = a.new_project().await;
+        let email = secrets_store_tests::fixtures::email_of(&pb.id.to_string());
+        let (_, old) = a.api.user(&email, &mut a.pins).await.unwrap();
+        let ws = a.api.open(&id, &a.identity, &mut a.pins).await.unwrap();
+        a.api.share(&ws, &a.identity, &pb.id, &old, Role::Reader).await.unwrap();
+        a.rotate(&id, Trigger::Manual(&env)).await.unwrap();
+        b.api.open(&id, &b.identity, &mut b.pins).await.unwrap();
+        let stale = a.api.open(&id, &a.identity, &mut a.pins).await.unwrap();
+        let plan = a.api.plan_rewrap(&stale, &a.identity).await.unwrap();
+        assert_eq!(plan.request.wraps.len(), 2);
+        a.rotate(&id, Trigger::Manual(&env)).await.unwrap();
+        let mut reports = Vec::new();
+        let done = a
+            .api
+            .rewrap_retrying(&stale, &a.identity, &mut a.pins, plan, |sent, total| reports.push((sent, total)))
+            .await
+            .unwrap();
+        assert_eq!(done, secrets_client::Rewrapped { sent: 2, left: 0 }, "412: it opens the project and plans again");
+        assert_eq!(reports, vec![(0, 2), (0, 2), (2, 2)]);
+        let ws = a.api.open(&id, &a.identity, &mut a.pins).await.unwrap();
+        let none = a.api.plan_rewrap(&ws, &a.identity).await.unwrap();
+        let again = a.api.rewrap_retrying(&ws, &a.identity, &mut a.pins, none, |_, _| ()).await.unwrap();
+        assert_eq!(again, secrets_client::Rewrapped { sent: 0, left: 0 }, "nothing left sends nothing");
+        let wraps = w.app.store().wraps(&id, &Principal::User(pb.id), None).await.unwrap();
+        assert!(wraps.iter().all(|w| w.sealed.suite() == Suite::XWing));
         assert_eq!(b.pairs(&id, &env).await.unwrap(), vec![]);
     });
 }

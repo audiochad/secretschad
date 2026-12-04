@@ -13,6 +13,7 @@ inputs = ["docs/recipes/self-host.md"]
 [dependencies]
 secrets-api.workspace = true
 secrets-core.workspace = true
+serde.workspace = true
 serde_json = { workspace = true, features = ["std"] }
 thiserror = { workspace = true, features = ["std"] }
 

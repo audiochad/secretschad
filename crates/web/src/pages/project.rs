@@ -2,7 +2,7 @@ use std::collections::BTreeMap;
 use std::rc::Rc;
 
 use leptos::prelude::*;
-use secrets_client::plan::Trigger;
+use secrets_client::plan::{self, Trigger};
 use secrets_client::{Error, Machine, Secret, Workspace, machines};
 use secrets_core::id::{Device, Env, Id, Project as ProjectKind, User};
 use secrets_core::log::{EnvStatus, Environment, Role};
@@ -17,6 +17,7 @@ mod audit;
 mod log;
 mod machines;
 mod people;
+mod rewrap;
 mod secrets;
 mod settings;
 
@@ -44,6 +45,8 @@ pub struct Loaded {
     me: Id<User>,
     env: Option<Id<Env>>,
     secrets: Vec<Secret>,
+    /// The `x25519` wraps that the server lists for an owner and that the owner can seal again now; 0 for others.
+    rewraps: usize,
 }
 
 impl Loaded {
@@ -109,6 +112,12 @@ async fn load(login: &mut Login, ctx: Ctx, id: &Id<ProjectKind>, env: Option<Id<
     let owner = state.member(&me).is_some_and(|m| m.role == Role::Owner);
     let named = if owner && !state.grants().is_empty() { login.api.machines(id).await? } else { Vec::new() };
     let machines = machines(state, &named);
+    let rewraps = if owner {
+        // Without the list (a server from before re-wraps, or any failure) the page shows no notice and works.
+        login.api.rewraps(&ws.project).await.map_or(0, |slots| plan::rewrap_ready(ws.parts(), &slots))
+    } else {
+        0
+    };
     for r in ws.project.rekeyed.iter().filter(|r| r.user != me) {
         let who = people.get(&r.user).cloned().unwrap_or_else(|| r.user.to_string());
         ctx.notices.update(|n| {
@@ -125,7 +134,7 @@ async fn load(login: &mut Login, ctx: Ctx, id: &Id<ProjectKind>, env: Option<Id<
         Some(env) => login.api.secrets(&ws.project, env, &ws.keys, &mut login.pins).await?,
         None => Vec::new(),
     };
-    Ok(Loaded { ws, people, pending, machines, me, env, secrets })
+    Ok(Loaded { ws, people, pending, machines, me, env, secrets, rewraps })
 }
 
 #[derive(Clone, Copy)]
@@ -237,6 +246,7 @@ pub fn Project(id: Id<ProjectKind>, tab: Memo<Tab>) -> impl IntoView {
                 <p class="soft">"Loading, checking signatures, decrypting…"</p>
             </Show>
             <Show when=move || page.data.with(Option::is_some)>
+                <rewrap::Rewrap page />
                 {move || match tab.get() {
                     Tab::Secrets => view! { <secrets::Secrets page /> }.into_any(),
                     Tab::People => view! { <people::People page /> }.into_any(),
