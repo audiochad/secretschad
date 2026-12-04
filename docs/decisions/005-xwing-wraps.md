@@ -15,8 +15,9 @@
 - **A second wrap suite, `xwing`.** HPKE (RFC 9180) base mode, KEM X-Wing (`0x647a`), HKDF-SHA256 and
   ChaCha20-Poly1305. The `info` (`secrets/v1/ek-wrap`, project, environment, epoch, recipient) and the empty AAD do
   not change. A wrap is `enc (1,120 B) || ciphertext (32 B) || tag (16 B)`, 1,168 bytes.
-- **Non-contributory X25519 results are refused** (`XWingRejectNonContrib` in the `hpke` crate), the behavior that CFRG
-  chose for the X-Wing standard.
+- **Non-contributory X25519 results are refused** by the recipient at decapsulation (`XWingRejectNonContrib` in the
+  `hpke` crate), the behavior that CFRG chose for the X-Wing standard. The sender does not check the X25519 part of
+  the public key; the binding signature covers that key.
 - **The X-Wing key comes from the key pair secret.** `seed = HKDF-SHA256(ikm = sig_seed || x25519_priv, salt = none,
   info = "secrets/v1/xwing-seed")`, the 32-byte X-Wing seed. The identity secret (64 bytes) and the device key file do
   not change. Every key pair that exists has an X-Wing key, and its holder can compute it.
@@ -102,6 +103,21 @@ the X-Wing key of that key set: the first contact, as for the fingerprint.
   one, as it accepts a fingerprint at first use. The end date closes this.
 - **Pins on one client only.** Pins stay on the client (`pins.json`, browser storage). Another client, or a cleared
   browser, starts again at first contact.
+
+## Draft tracking
+
+X-Wing (draft-connolly-cfrg-xwing-kem-11) and HPKE-PQ (draft-ietf-hpke-pq-05) are drafts. The KEM ID `0x647a`, the
+combiner and the encodings can change before the RFCs are published. The suite `xwing` means the construction of these
+two drafts, as `hpke = "=0.15.2"` implements it, and the tests in
+[spec §5.9](../spec.md#59-hpke-profile) prove it on the drafts' vectors.
+
+When each RFC is published:
+
+1. Get its final test vectors and put them in `docs/test-vectors/official/` with the source URL and a hash.
+2. Run our `seal_with` and `open_with` on them, as for the drafts' vectors.
+3. If the KEM ID, the construction or a vector changes, add a new suite tag (for example `xwing2`) with its own
+   vectors. Do not change `xwing` in place: stored `xwing` wraps must still open.
+4. If nothing changes, update the draft names in the spec and in this decision to the RFC numbers.
 
 ## Refused
 

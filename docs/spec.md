@@ -303,7 +303,7 @@ All cryptography lives in `secrets-core`. No other crate may call a cryptographi
 |---|---|---|
 | Signatures | Ed25519 (RFC 8032), strict verification (reject non-canonical and small-order keys) | `ed25519-dalek` |
 | Recovery verifier (authchad) | The composite of ML-DSA-65 (FIPS 204, pure, empty context) and Ed25519, both over the same message; authchad's code, not `secrets-core` | `ml-dsa` `=0.1.2` (through authchad) |
-| Public-key encryption ("wrapping") | HPKE (RFC 9180), mode `base`, `HKDF-SHA256`, `ChaCha20Poly1305`, with one of two KEMs, named by a **suite**: `xwing` = X-Wing (ML-KEM-768 + X25519, KEM ID `0x647a`, draft-connolly-cfrg-xwing-kem-11 and draft-ietf-hpke-pq-05, checked against their vectors; an all-zero X25519 shared secret is refused), `x25519` = `DHKEM(X25519, HKDF-SHA256)` | `hpke` `=0.15.2`, feature `mlkem` (`XWingRejectNonContrib`) |
+| Public-key encryption ("wrapping") | HPKE (RFC 9180), mode `base`, `HKDF-SHA256`, `ChaCha20Poly1305`, with one of two KEMs, named by a **suite**: `xwing` = X-Wing (ML-KEM-768 + X25519, KEM ID `0x647a`, draft-connolly-cfrg-xwing-kem-11 and draft-ietf-hpke-pq-05, checked against their vectors; the recipient refuses an all-zero X25519 shared secret, [§5.9](#59-hpke-profile)), `x25519` = `DHKEM(X25519, HKDF-SHA256)` | `hpke` `=0.15.2`, feature `mlkem` (`XWingRejectNonContrib`) |
 | Symmetric encryption | XChaCha20-Poly1305, 24-byte random nonce | `chacha20poly1305` |
 | Key derivation | HKDF-SHA256 (RFC 5869) | `hkdf`, `sha2` |
 | Keyed hash (name lookup) | HMAC-SHA256 (RFC 2104) | `hmac`, `sha2` |
@@ -539,6 +539,57 @@ at the start of a session (`xwing: false` in `GET /v1/me` or `GET /v1/me/keys`) 
 - The CLI SHOULD call `mlock` on key buffers where the OS allows it, and disable core dumps for its own process
   (`prctl(PR_SET_DUMPABLE, 0)` on Linux).
 - No client or server writes a secret value, private key or token to a log.
+
+### 5.9 HPKE profile
+
+This section gives each value that an interoperable implementation of an EK wrap ([§5.5](#55-environment-keys))
+needs. The code is `secrets_core::wrap` (`seal_with`, `open_with`) and `secrets_core::envelope` (`env_key_info`).
+
+| Item | Suite `x25519` | Suite `xwing` |
+|---|---|---|
+| Specification | RFC 9180 | RFC 9180 with draft-ietf-hpke-pq-05 and draft-connolly-cfrg-xwing-kem-11 |
+| Mode | `mode_base` (`0x00`) | `mode_base` (`0x00`) |
+| KEM | DHKEM(X25519, HKDF-SHA256), `0x0020` | X-Wing (MLKEM768-X25519), `0x647a` |
+| KDF | HKDF-SHA256, `0x0001` | HKDF-SHA256, `0x0001` |
+| AEAD | ChaCha20Poly1305, `0x0003` | ChaCha20Poly1305, `0x0003` |
+| Recipient public key | X25519 key of the key set, 32 bytes | X-Wing key of the key set, 1,216 bytes ([§5.3](#53-key-types)) |
+| Recipient private key | X25519 private key, 32 bytes | X-Wing seed, 32 bytes ([§5.3](#53-key-types)) |
+| `enc` | 32 bytes | 1,120 bytes |
+
+- **API.** The single-shot API of RFC 9180 §6.1: `SealBase(pkR, info, aad, pt)` and `OpenBase(enc, skR, info, aad,
+  ct)`. Each wrap uses one context for one message, so the sequence number is always 0 and the nonce is
+  `base_nonce`. The secret export interface is not used.
+- **`info`.** `AAD("secrets/v1/ek-wrap", project_id, env_id, u32_be(epoch), recipient_id)`, with the encoding of
+  [§5.2](#52-encodings). `project_id`, `env_id` and `recipient_id` are the text forms of the IDs (`prj_…`, `env_…`,
+  `usr_…` or `dev_…`) as UTF-8 bytes. The code is `env_key_info` in `crates/core/src/envelope.rs`.
+- **`aad`.** Always empty (zero bytes). All context is in `info`.
+- **Non-contributory X25519 (suite `xwing`).** The recipient refuses an `enc` whose X25519 part (its last 32 bytes)
+  gives an all-zero X25519 shared secret, for example a low-order point (`XWingRejectNonContrib`). The open then fails
+  as a wrong key does. The sender does not check the X25519 part of the recipient's public key; the binding signature
+  ([§5.3](#53-key-types)) covers that key.
+- **`pt`.** The 32-byte EK.
+- **Wire bytes.** `enc || ciphertext || tag`, where `ciphertext || tag` is the `ct` of RFC 9180 and `tag` is the last
+  16 bytes. A reader splits the bytes at the `enc` length of the suite. In JSON the bytes are base64url
+  ([§5.5](#55-environment-keys)). A wrap is 80 bytes (`x25519`) or 1,168 bytes (`xwing`).
+- **Conformance tests** (`official_vectors` in `crates/core/src/wrap.rs`). The tests run `seal_with` and `open_with`
+  on encryption 0 of each vector below, with the vector's `ikmE` as randomness and the vector's AAD, and compare `enc`,
+  ciphertext and tag byte for byte. They also run `seal`, `open`, `seal_xwing` and `open_xwing` on the vector's keys
+  and `info`, and compare their ciphertext and tag with ChaCha20Poly1305 under the vector's `key` and `base_nonce` and
+  an empty AAD.
+- **Known answers of the public functions** (`pinned_wraps_of_both_suites` in `crates/core/src/envelope.rs`).
+  `wrap_env_key` and `wrap_env_key_x25519`, with fixed keys and fixed randomness, give the `enc`, ciphertext and tag
+  of `docs/test-vectors/envelopes.json` in both suites, and their `info` equals the bytes of this section, written out
+  by hand.
+- **Refusal of non-contributory X25519** (`open_xwing_refuses_a_non_contributory_x25519_part`). For four low-order
+  X25519 points, a wrap that plain X-Wing opens is refused by `open_xwing`.
+
+| Suite | Source | File |
+|---|---|---|
+| `x25519` | RFC 9180 Appendix A.2.1 (base mode); from the CFRG `test-vectors.json` at commit `b1f7cb0` | `docs/test-vectors/official/rfc9180-x25519.json` |
+| `xwing` | draft-ietf-hpke-pq-05 Appendix A.5 (HPKE); draft-connolly-cfrg-xwing-kem-11 (KEM) | `docs/test-vectors/official/xwing-hpke-pq.json` |
+
+Each file gives its source URL, and the X25519 file gives the SHA-256 of its sources. RFC 9180 prints the X25519
+private keys before the clamping of RFC 7748; the tests compare them after the clamping.
 
 ---
 
@@ -2462,7 +2513,9 @@ test vector check, and an end-to-end test (server + CLI + headless browser for t
   assertions, and `env` format escaping and merge cases. A compatible implementation passes all of them.
   `docs/test-vectors/official/` holds the official vectors that the HPKE and X-Wing use is checked against: the X-Wing
   KEM vectors of draft-connolly-cfrg-xwing-kem-11 and the HPKE vector of MLKEM768-X25519, HKDF-SHA256 and
-  ChaCha20Poly1305 of draft-ietf-hpke-pq-05 (Appendix A.5), each with its source URL.
+  ChaCha20Poly1305 of draft-ietf-hpke-pq-05 (Appendix A.5), and the HPKE vector of DHKEM(X25519, HKDF-SHA256),
+  HKDF-SHA256 and ChaCha20Poly1305 of RFC 9180 (Appendix A.2.1), each with its source URL
+  ([§5.9](#59-hpke-profile)).
 - **Property tests** (`proptest`) for the dotenv parser and writer (round trip) and for log validation.
 - **Adversarial server tests:** a test harness that plays a malicious server (swaps keys, reorders or drops log
   entries, rolls back versions, swaps ciphertexts between names) and checks the CLI stops with exit code `6`.
