@@ -15,6 +15,13 @@ use crate::{EnvKeys, Error, Identity, Pins, Project, Secret};
 /// 1 MiB in one request.
 pub const REWRAP_CHUNK_BYTES: usize = 256 * 1024;
 
+/// A refusal that means the plan is out of date: the log moved (`412`), another owner replaced a wrap at the same
+/// time (`409`), or before the request (`400 wraps_mismatch`: the slot is no longer listed).
+fn stale(e: &Error) -> bool {
+    matches!(e, Error::Status { status: 409 | 412, .. })
+        || matches!(e, Error::Status { status: 400, code, .. } if code == "wraps_mismatch")
+}
+
 /// How many times `rewrap_retrying` plans again after the server refused a request because the project changed.
 pub const REWRAP_RETRIES: u32 = 2;
 
@@ -185,7 +192,8 @@ impl<H: Http, C: Clock, D: Draws + Clone> Api<H, C, D> {
         self.rewrap_in_chunks(project, request, REWRAP_CHUNK_BYTES).await
     }
 
-    /// Sends `plan`, a plan of `plan_rewrap` for `ws`. After a refusal because the project changed (`409`, `412`), it
+    /// Sends `plan`, a plan of `plan_rewrap` for `ws`. After a refusal because the plan is out of date (`409`, `412`,
+    /// `400 wraps_mismatch`), it
     /// opens the project again and plans again, at most `REWRAP_RETRIES` times: the server lists only the slots that
     /// are still `x25519`. `progress` gets the wraps stored and the wraps planned so far, after each request.
     pub async fn rewrap_retrying(
@@ -211,7 +219,7 @@ impl<H: Http, C: Clock, D: Draws + Clone> Api<H, C, D> {
             };
             match self.rewrap_reporting(&at.project, &plan.request, REWRAP_CHUNK_BYTES, step).await {
                 Ok(()) => return Ok(Rewrapped { sent, left: plan.left }),
-                Err(Error::Status { status: 409 | 412, .. }) if attempt < REWRAP_RETRIES => {
+                Err(e) if stale(&e) && attempt < REWRAP_RETRIES => {
                     attempt += 1;
                     let opened = self.open(id, identity, pins).await?;
                     plan = self.plan_rewrap(&opened, identity).await?;

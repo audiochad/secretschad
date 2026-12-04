@@ -1320,8 +1320,8 @@ update: free pages of SQLite and dead row versions of PostgreSQL until a vacuum.
 
 `secrets-chad rewrap` does this for the project of `-p` (owners). It says how many wraps it replaced and how many stay
 `x25519`. The web app does the same steps: a project page shows its owners how many listed wraps they can replace now
-(the recipient has an X-Wing key and the owner holds the key of that epoch), and a button replaces them. After a `409`
-or `412`, both open the project again and plan again, at most two times (`Api::rewrap_retrying`). A recipient without an X-Wing key gets one when it runs a current client, which publishes it; run
+(the recipient has an X-Wing key and the owner holds the key of that epoch), and a button replaces them. After a `409`,
+a `412` or a `400 wraps_mismatch`, both open the project again and plan again, at most two times (`Api::rewrap_retrying`). A recipient without an X-Wing key gets one when it runs a current client, which publishes it; run
 `rewrap` again after that.
 
 ---

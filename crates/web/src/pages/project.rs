@@ -113,12 +113,8 @@ async fn load(login: &mut Login, ctx: Ctx, id: &Id<ProjectKind>, env: Option<Id<
     let named = if owner && !state.grants().is_empty() { login.api.machines(id).await? } else { Vec::new() };
     let machines = machines(state, &named);
     let rewraps = if owner {
-        match login.api.rewraps(&ws.project).await {
-            Ok(slots) => plan::rewrap_ready(ws.parts(), &slots),
-            // A server from before re-wraps does not know the route.
-            Err(Error::Status { status: 404 | 405, .. }) => 0,
-            Err(e) => return Err(e),
-        }
+        // Without the list (a server from before re-wraps, or any failure) the page shows no notice and works.
+        login.api.rewraps(&ws.project).await.map_or(0, |slots| plan::rewrap_ready(ws.parts(), &slots))
     } else {
         0
     };

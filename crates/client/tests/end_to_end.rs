@@ -584,6 +584,44 @@ fn a_rewrap_goes_in_chunks_and_ends_after_a_partial_one() {
 }
 
 #[test]
+fn a_rewrap_plans_again_after_another_owner_rewrapped() {
+    use secrets_core::wrap::Suite;
+    use secrets_server_app::{Principal, ProjectStore};
+    run(async {
+        let w = world();
+        let (pa, pb, pc) = (Person::new(1), Person::new(2), Person::new(3));
+        let mut a = w.user(&pa).await;
+        let mut b = w.user_before_xwing(&pb).await;
+        let mut c = w.user(&pc).await;
+        let (id, env) = a.new_project().await;
+        a.share(&id, &pc, Role::Owner).await.unwrap();
+        let email = secrets_store_tests::fixtures::email_of(&pb.id.to_string());
+        let (_, old) = a.api.user(&email, &mut a.pins).await.unwrap();
+        let ws = a.api.open(&id, &a.identity, &mut a.pins).await.unwrap();
+        a.api.share(&ws, &a.identity, &pb.id, &old, Role::Reader).await.unwrap();
+        a.rotate(&id, Trigger::Manual(&env)).await.unwrap();
+        b.api.open(&id, &b.identity, &mut b.pins).await.unwrap();
+        let ws_a = a.api.open(&id, &a.identity, &mut a.pins).await.unwrap();
+        let plan_a = a.api.plan_rewrap(&ws_a, &a.identity).await.unwrap();
+        let ws_c = c.api.open(&id, &c.identity, &mut c.pins).await.unwrap();
+        let plan_c = c.api.plan_rewrap(&ws_c, &c.identity).await.unwrap();
+        assert_eq!((plan_a.request.wraps.len(), plan_c.request.wraps.len()), (2, 2));
+        let first = secrets_api::RewrapRequest { wraps: plan_c.request.wraps[..1].to_vec() };
+        c.api.rewrap(&ws_c.project, &first).await.unwrap();
+        let refused = a.api.rewrap(&ws_a.project, &plan_a.request).await;
+        assert!(
+            matches!(&refused, Err(Error::Status { status: 400, code, .. }) if code == "wraps_mismatch"),
+            "{refused:?}"
+        );
+        let done = a.api.rewrap_retrying(&ws_a, &a.identity, &mut a.pins, plan_a, |_, _| ()).await.unwrap();
+        assert_eq!(done, secrets_client::Rewrapped { sent: 1, left: 0 }, "it plans again and sends what is left");
+        let wraps = w.app.store().wraps(&id, &Principal::User(pb.id), None).await.unwrap();
+        assert_eq!(wraps.iter().map(|w| w.sealed.suite()).collect::<Vec<_>>(), vec![Suite::XWing; 2]);
+        assert_eq!(b.pairs(&id, &env).await.unwrap(), vec![]);
+    });
+}
+
+#[test]
 fn a_rewrap_plans_again_after_the_log_moved() {
     use secrets_core::wrap::Suite;
     use secrets_server_app::{Principal, ProjectStore};

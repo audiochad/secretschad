@@ -33,6 +33,14 @@ fn told(o: Rewrapped) -> String {
     )
 }
 
+fn stopped(e: &Error) -> String {
+    let why = crate::ctx::explain(e);
+    let end = if why.ends_with('.') { "" } else { "." };
+    format!(
+        "The re-wrap stopped. {why}{end} The wraps that the server stored stay X-Wing. The notice shows how many are left."
+    )
+}
+
 /// The steps of `secrets-chad rewrap`: plan with every check of the client, then send, and plan again after the
 /// project changed.
 async fn run(login: &mut Login, d: &Loaded, progress: RwSignal<Option<(usize, usize)>>) -> Result<Rewrapped, Error> {
@@ -49,13 +57,20 @@ pub fn Rewrap(page: Page) -> impl IntoView {
     let shown = move || page.owner() && listed() > 0;
     let progress = RwSignal::new(None::<(usize, usize)>);
     let outcome = RwSignal::new(None::<Rewrapped>);
+    let failed = RwSignal::new(String::new());
     let go = move || {
         outcome.set(None);
+        failed.set(String::new());
+        // A failure keeps the wraps of the requests that the server stored. The page loads again, so the notice
+        // counts what is left.
         page.change(
             async move |l: &mut Login, d: &Loaded| {
-                let result = run(l, d, progress).await;
+                match run(l, d, progress).await {
+                    Ok(done) => outcome.set(Some(done)),
+                    Err(Error::LoggedOut) => return Err(Error::LoggedOut),
+                    Err(e) => failed.set(stopped(&e)),
+                }
                 progress.set(None);
-                outcome.set(Some(result?));
                 Ok(())
             },
             || (),
@@ -71,6 +86,9 @@ pub fn Rewrap(page: Page) -> impl IntoView {
         </Show>
         <p class="soft" role="status" id="rewrap-progress" hidden=move || progress.with(Option::is_none)>{counted}</p>
         {move || outcome.get().map(|o| view! { <p class="key" role="status" id="rewrapped">{told(o)}</p> })}
+        <Show when=move || !failed.with(String::is_empty)>
+            <p class="warn" role="alert" id="rewrap-failed">{move || failed.get()}</p>
+        </Show>
     }
 }
 
@@ -84,6 +102,10 @@ mod tests {
         assert_eq!(told(Rewrapped { sent: 1, left: 0 }), "1 key wrap now uses X-Wing.");
         let rest = told(Rewrapped { sent: 0, left: 1 });
         assert!(rest.starts_with("No key wrap changed. 1 key wrap stays X25519"), "{rest}");
+        assert_eq!(
+            stopped(&Error::Network),
+            "The re-wrap stopped. Cannot reach the server. The wraps that the server stored stay X-Wing. The notice shows how many are left."
+        );
         assert!(notice(1).starts_with("1 key wrap of earlier keys of this project needs "));
         assert!(notice(2).starts_with("2 key wraps of earlier keys of this project need "));
     }
