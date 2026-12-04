@@ -1140,7 +1140,7 @@ async fn old_device(w: &World, p: &Person) -> (TestApi, DeviceCredential) {
     let keys = secrets_store_tests::fixtures::device_keys();
     let device = secrets_store_tests::fixtures::DEVICE;
     secrets_store_tests::fixtures::seed_device(w.app.store(), p, &device, &keys).await;
-    let credential = DeviceCredential { issuer: ISSUER.into(), device, keys };
+    let credential = DeviceCredential { issuer: ISSUER.into(), device, keys, identity: Some(p.public().fingerprint()) };
     let api = Api::new(w.wire.clone(), w.clocked(), w.random.clone(), ISSUER.into(), &credential.copy_signing_key());
     (api, credential)
 }
@@ -1184,6 +1184,110 @@ fn an_old_device_keeps_working_and_moves_to_an_xwing_envelope() {
         let user = auth_chad_core::UserId(*pa.id.as_bytes());
         let stored = auth_chad_e2ee::device_envelope(w.app.store(), user, auth_chad_core::DeviceId(*device.as_bytes()));
         assert_eq!(stored.await.unwrap().unwrap().suite, DeviceSuite::XWing, "the X25519 envelope is gone");
+    });
+}
+
+/// What a malicious server puts in the token answer of a user device: an envelope that it sealed itself.
+fn forged_envelope(p: &Person, device: Id<Device>, suite: DeviceSuite, key: &[u8], secret: &[u8; 64]) -> Value {
+    let label = p.id.encode();
+    let to = auth_chad_e2ee::DeviceContext {
+        namespace: "secrets/v1",
+        user: label.as_str(),
+        device: auth_chad_core::DeviceId(*device.as_bytes()),
+    };
+    let mut draws = auth_chad_testing::SeqDraws::default();
+    json!(auth_chad_e2ee::seal_to_device(&mut draws, suite, key, to, secret).unwrap())
+}
+
+fn replace_envelope(w: &World, envelope: Value) {
+    w.tamper(move |path, v| {
+        if path.starts_with("/oauth/token") && v.get("envelope").is_some() {
+            v["envelope"] = envelope.clone();
+        }
+    });
+}
+
+#[test]
+fn a_device_refuses_an_identity_key_other_than_the_one_checked_at_login() {
+    run(async {
+        let w = world();
+        let pa = Person::new(1);
+        let _a = w.user(&pa).await;
+        let (mut api, credential) = old_device(&w, &pa).await;
+        let other = Person::new(9);
+        let enc = credential.keys.public().enc.0;
+        replace_envelope(
+            &w,
+            forged_envelope(&pa, credential.device, DeviceSuite::X25519, &enc, &other.keys.secret_bytes()),
+        );
+        let refused = api.open_session(&credential).await;
+        assert!(
+            matches!(refused, Err(Error::Integrity(m)) if m.contains("another identity")),
+            "a server sealed an identity of its own"
+        );
+        w.honest();
+        let mut fresh =
+            Api::new(w.wire.clone(), w.clocked(), w.random.clone(), ISSUER.into(), &credential.copy_signing_key());
+        assert_eq!(fresh.open_session(&credential).await.unwrap().identity.keys().public(), pa.public());
+    });
+}
+
+#[test]
+fn a_new_device_refuses_a_downgrade_to_x25519() {
+    run(async {
+        let w = world();
+        let pa = Person::new(1);
+        let mut a = w.user(&pa).await;
+        let (mut api, pending) = w.device("user").await;
+        let code = pending.authorization.user_code.clone();
+        let (_, keys) = a.api.device_request(&code).await.unwrap();
+        let x25519 = auth_chad_core::encoding::b64(&keys.enc.0);
+        w.tamper(move |path, v| {
+            if path.contains("/device/") && v.get("enc_key").is_some() {
+                v["enc_key"] = json!(x25519);
+                v["enc_suite"] = json!("x25519");
+            }
+        });
+        let refused = a.api.device_request(&code).await;
+        assert!(
+            matches!(refused, Err(Error::Integrity(m)) if m.contains("asks for X25519")),
+            "the approver refuses X25519 for an X-Wing device"
+        );
+        w.honest();
+        let (view, _) = a.api.device_request(&code).await.unwrap();
+        a.api.approve_user_device(&code, &a.identity, &view).await.unwrap();
+        let Ok(Poll::Done(device)) = api.poll_login(&pending).await else { unreachable!() };
+        let credential = api.credential(pending, device);
+        let forged = forged_envelope(&pa, device, DeviceSuite::X25519, &keys.enc.0, &pa.keys.secret_bytes());
+        replace_envelope(&w, forged);
+        let mut fresh =
+            Api::new(w.wire.clone(), w.clocked(), w.random.clone(), ISSUER.into(), &credential.copy_signing_key());
+        let refused = fresh.first_user_session(&credential).await;
+        assert!(
+            matches!(refused, Err(Error::Integrity(m)) if m.contains("X25519 envelope")),
+            "a login refuses an X25519 envelope"
+        );
+        w.honest();
+        let mut fresh =
+            Api::new(w.wire.clone(), w.clocked(), w.random.clone(), ISSUER.into(), &credential.copy_signing_key());
+        let session = fresh.first_user_session(&credential).await.unwrap();
+        assert_eq!(session.envelope, Some(DeviceSuite::XWing));
+
+        let pending = fresh.begin_move(&credential, &session.device_name, "test").await.unwrap();
+        let code = pending.authorization.user_code.clone();
+        let other = auth_chad_core::encoding::b64(&[7; 1216]);
+        w.tamper(move |path, v| {
+            if path.contains("/device/") && v.get("enc_key").is_some() {
+                v["enc_key"] = json!(other);
+            }
+        });
+        let refused = a.api.device_request(&code).await;
+        assert!(
+            matches!(refused, Err(Error::Integrity(m)) if m.contains("two encryption keys")),
+            "a device with an X-Wing key asks again only with that key"
+        );
+        w.honest();
+        assert!(a.api.device_request(&code).await.unwrap().0.again);
     });
 }
 

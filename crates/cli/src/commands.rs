@@ -151,7 +151,19 @@ impl<F: Fn(&str) -> Option<String>> Ctx<'_, F> {
             Api::new(Net::new(), SystemClock, OsEntropy, credential.issuer.clone(), &credential.copy_signing_key());
         let session = api.open_session(&credential).await?;
         let pins = self.store.pins(&credential.issuer)?;
+        self.pin_identity(credential, &session)?;
         Ok(Client::new(api, session, pins, &self.store, self.effects))
+    }
+
+    /// A stored user device credential from before the identity pin gets the identity of this session (trust on first
+    /// use); later sessions refuse another. A credential from `SECRETS_DEVICE` or a file is not written.
+    fn pin_identity(&self, mut credential: DeviceCredential, session: &secrets_client::Session) -> Result<()> {
+        let from_store = self.var("SECRETS_DEVICE").is_none() && self.var("SECRETS_DEVICE_FILE").is_none();
+        if credential.identity.is_some() || !from_store || !matches!(session.identity, Identity::User { .. }) {
+            return Ok(());
+        }
+        credential.pin(session.identity.keys().public().fingerprint());
+        self.store.save_device(&credential.device.to_string(), &credential.encode()?)
     }
 
     /// A coding agent reads what this command prints.
@@ -360,12 +372,11 @@ async fn login<F: Fn(&str) -> Option<String>>(ctx: &Ctx<'_, F>, name: Option<&st
     announce(&started, ctx.screen(no_browser));
     let Started { mut api, pending, .. } = started;
     let device = wait(&mut api, &pending).await?;
-    let credential = api.credential(pending, device);
-    let session = api.open_session(&credential).await?;
-    let Identity::User { .. } = &session.identity else {
-        return Err(Failure::new(6, "the server did not log in a user"));
-    };
-    check_identity(&session.identity.keys().public().fingerprint())?;
+    let mut credential = api.credential(pending, device);
+    let session = api.first_user_session(&credential).await?;
+    let identity = session.identity.keys().public().fingerprint();
+    check_identity(&identity)?;
+    credential.pin(identity);
     ctx.store.save_device(&device.to_string(), &credential.encode()?)?;
     let mut config = ctx.store.config()?;
     config.hosts.insert(host.clone(), HostConfig { issuer: credential.issuer.clone(), device: device.to_string() });
@@ -1382,6 +1393,7 @@ async fn device_upgrade<F: Fn(&str) -> Option<String>>(ctx: &Ctx<'_, F>, no_brow
     if !matches!(session.identity, Identity::User { .. }) {
         return Err(Failure::new(2, "a machine holds its own key and has no envelope to move"));
     }
+    ctx.pin_identity(ctx.credential()?, &session)?;
     if session.envelope == Some(DeviceSuite::XWing) {
         say("This device keeps your identity key in an X-Wing envelope already.");
         return Ok(());

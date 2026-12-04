@@ -14,6 +14,15 @@ device request of a new `secrets-chad login`.
   (`enc_suite=xwing`), and the approving browser seals the identity key to it. The approval checks that this key is
   the X-Wing key of the device's data, which its Ed25519 key signed, so the fingerprint covers it. A device opens an
   `xwing` or an `x25519` envelope with the key of its suite; `Session::envelope` names it.
+- **No downgrade of a new device.** The fingerprint does not cover the suite, so the approver refuses `x25519` for
+  a device whose data has a valid X-Wing binding, and a request again must send the stored X-Wing key when there is
+  one. The server's hook applies the same rules. `secrets-chad login` refuses a first envelope that is not `xwing`
+  (`Api::first_user_session`).
+- **Identity pin on the device.** The device credential keeps the identity fingerprint that the person checked at
+  login (`identity_fpr`, optional in `sdc1_`; `DeviceCredential::identity` and `pin`). Every session refuses an
+  envelope with another identity key, which a server could seal itself. A stored credential from before gets the
+  fingerprint of its next session (trust on first use); one in `SECRETS_DEVICE` without it is not checked until the
+  device logs in again. Machines have no envelope, so the rule does not apply to them.
 - **`secrets-chad device upgrade`** moves a device with an `x25519` envelope (authchad's `request_device_again`):
   the person approves it again in the web app, which shows authchad's fingerprint over the device key and the X-Wing
   key (the stored data of an older device has no X-Wing key). The device keeps its ID and credential, and the command

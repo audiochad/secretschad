@@ -148,7 +148,7 @@ fn same_person(sig_pub: &[u8; 32], enc_pub: &[u8; 32], shown_elsewhere: &str) ->
 | **Hybrid key exchange** | The TLS key exchange X25519MLKEM768: X25519 and ML-KEM-768 together. A recorded session stays secret while one of the two is unbroken. The CLI offers it first | `tls_provider` in `crates/cli/src/adapters.rs` |
 | **X-Wing key** | A hybrid encryption key (ML-KEM-768 and X25519) that keeps wraps closed to a future quantum computer. Derived from the key pair secret; the Ed25519 key signs it (the binding) | `XWingKey`, `XWingSecret` |
 | **Suite** | The HPKE KEM of a key or a wrap: `xwing` for new keys, `x25519` for keys and wraps from before X-Wing | `Suite` |
-| **Device credential** | A device key and its server in one string, `sdc1_…`, for `SECRETS_DEVICE` | `DeviceCredential` |
+| **Device credential** | A device key, its server and, for a user device, the identity fingerprint checked at login, in one string, `sdc1_…`, for `SECRETS_DEVICE` | `DeviceCredential` |
 | **Environment key** | The 32-byte key of one environment and epoch | `EnvKey` |
 | **Epoch** | The version number of an environment key | `epoch` |
 | **Wrap** | An environment key encrypted to one member or machine with HPKE, in the suite of the recipient's key | `Wrap`, `EnvKeyWrap` |

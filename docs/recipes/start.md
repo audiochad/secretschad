@@ -29,6 +29,9 @@ secrets-chad -p shop env create prod             # more environments
 secrets-chad -e shop/dev init                    # writes .secrets.toml with IDs; commit it
 ```
 
+The device keeps the identity fingerprint that you typed. Every later command refuses another identity key from the
+server and exits with an integrity error.
+
 Add the names your program needs to `.secrets.toml`, so `check` can find missing ones:
 
 ```toml

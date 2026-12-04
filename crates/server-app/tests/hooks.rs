@@ -195,7 +195,14 @@ fn an_xwing_device_seals_to_its_signed_xwing_key_and_a_moved_device_keeps_its_ol
     let bare = DeviceRequest { enc_key: Some(x.key().to_vec()), enc_suite: xwing, ..old.clone() };
     let refused = block_on(app.commit_approve(&by, &bare, Approval::User, writes(&bare))).err();
     assert_eq!(refused, invalid, "a new device has its X-Wing key in its data");
+    let x25519 = Some(DeviceSuite::X25519);
+    let downgrade = DeviceRequest { enc_key: Some(keys.public().enc.0.to_vec()), enc_suite: x25519, ..new.clone() };
+    let refused = block_on(app.commit_approve(&by, &downgrade, Approval::User, writes(&downgrade))).err();
+    assert_eq!(refused, invalid, "a device with an X-Wing key gets no X25519 envelope");
     block_on(app.commit_approve(&by, &new, Approval::User, writes(&new))).unwrap();
+    let again = DeviceRequest { enc_key: Some(vec![9; 1216]), ..new };
+    let refused = block_on(app.commit_approve(&by, &again, Approval::User, Vec::new())).err();
+    assert_eq!(refused, invalid, "a device with an X-Wing key asks again only with that key");
     let moved = DeviceRequest { enc_key: Some(vec![9; 1216]), enc_suite: xwing, ..old };
     block_on(app.commit_approve(&by, &moved, Approval::User, Vec::new())).unwrap();
 }

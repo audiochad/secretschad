@@ -7,6 +7,7 @@ use secrets_api::{
     RotationsResponse, ScopeDto, UserDto, UserKeysResponse, WriteRecordsRequest, XWingKeyDto,
 };
 use secrets_core::encoding::{b64_decode, b64_encode};
+use secrets_core::fingerprint::Fingerprint;
 use secrets_core::id::{Device, Env, Id, Project as ProjectKind};
 use secrets_core::keys::{EncryptionPublic, EncryptionSecret, KeyPair, PublicKeys, SigningKey, VerifyingKey};
 use secrets_core::log::Access;
@@ -92,6 +93,10 @@ struct CredentialJson {
     device_id: Id<Device>,
     #[serde(with = "secrets_core::serde_b64::array")]
     enc_priv: [u8; 32],
+    /// The identity fingerprint that the person checked for a user device. Absent from a machine, and from a
+    /// credential written before the pin.
+    #[serde(default, skip_serializing_if = "Option::is_none", with = "secrets_core::serde_b64::option_array")]
+    identity_fpr: Option<[u8; 20]>,
     issuer: String,
     #[serde(with = "secrets_core::serde_b64::array")]
     sig_priv: [u8; 32],
@@ -108,6 +113,10 @@ pub struct DeviceCredential {
     pub issuer: String,
     pub device: Id<Device>,
     pub keys: KeyPair,
+    /// A user device: the identity fingerprint that the person checked at login. Every session refuses an envelope
+    /// with another identity key, because anyone can seal to the device's key. `None`: a machine, or a credential from
+    /// before the pin (pin it at its next session, [`DeviceCredential::pin`]).
+    pub identity: Option<Fingerprint>,
 }
 
 impl DeviceCredential {
@@ -115,6 +124,7 @@ impl DeviceCredential {
         let json = CredentialJson {
             device_id: self.device,
             enc_priv: *self.keys.enc.as_bytes(),
+            identity_fpr: self.identity.map(|f| *f.as_bytes()),
             issuer: self.issuer.clone(),
             sig_priv: *self.keys.sig.seed(),
         };
@@ -128,7 +138,14 @@ impl DeviceCredential {
         let bytes = Zeroizing::new(b64_decode(body).map_err(|_| invalid.clone())?);
         let json: CredentialJson = serde_json::from_slice(&bytes).map_err(|_| invalid)?;
         let keys = KeyPair::new(SigningKey::from_seed(&json.sig_priv), EncryptionSecret::from_bytes(json.enc_priv))?;
-        Ok(Self { issuer: json.issuer.clone(), device: json.device_id, keys })
+        let identity = json.identity_fpr.map(Fingerprint::from_bytes);
+        Ok(Self { issuer: json.issuer.clone(), device: json.device_id, keys, identity })
+    }
+
+    /// Keeps the identity fingerprint of a user device, once the person checked it, or for a credential from before
+    /// the pin, the one of its first session.
+    pub const fn pin(&mut self, identity: Fingerprint) {
+        self.identity = Some(identity);
     }
 
     pub fn copy_signing_key(&self) -> SigningKey {
@@ -269,8 +286,24 @@ impl<H: Http, C: Clock, D: Draws + Clone> Api<H, C, D> {
         }
     }
 
+    /// The first session of a new user device. The device asked for an `xwing` envelope, so another suite is refused:
+    /// the server would have sealed it, not the approving browser. The caller then has the person check the identity
+    /// fingerprint, and pins it ([`DeviceCredential::pin`]).
+    pub async fn first_user_session(&mut self, credential: &DeviceCredential) -> Result<Session, Error> {
+        let session = self.open_session(credential).await?;
+        if !matches!(session.identity, Identity::User { .. }) {
+            return Err(Error::Integrity("the server did not log in a user"));
+        }
+        if session.envelope != Some(DeviceSuite::XWing) {
+            return Err(Error::Integrity(
+                "the identity key came in an X25519 envelope, which this device did not ask for",
+            ));
+        }
+        Ok(session)
+    }
+
     pub fn credential(&self, pending: PendingLogin, device: Id<Device>) -> DeviceCredential {
-        DeviceCredential { issuer: self.issuer().to_owned(), device, keys: pending.keys }
+        DeviceCredential { issuer: self.issuer().to_owned(), device, keys: pending.keys, identity: None }
     }
 
     pub async fn open_session(&mut self, credential: &DeviceCredential) -> Result<Session, Error> {
@@ -281,7 +314,11 @@ impl<H: Http, C: Clock, D: Draws + Clone> Api<H, C, D> {
         }
         let (identity, envelope) = if let Some(user) = me.user_id {
             let (secret, suite) = self.open_envelope(&credential.keys).await?;
-            (Identity::User { id: user, keys: KeyPair::from_secret_bytes(&secret)? }, Some(suite))
+            let keys = KeyPair::from_secret_bytes(&secret)?;
+            if credential.identity.is_some_and(|pinned| pinned != keys.public().fingerprint()) {
+                return Err(Error::Integrity("the server sent another identity key than the one checked at login"));
+            }
+            (Identity::User { id: user, keys }, Some(suite))
         } else {
             let keys = KeyPair::from_secret_bytes(&credential.keys.secret_bytes())?;
             (Identity::Machine { id: credential.device, keys }, None)
@@ -413,11 +450,17 @@ impl<H: Http, C: Clock, D: Draws + Clone> Api<H, C, D> {
                 DeviceSuite::X25519 => Some(&keys.enc.0[..]),
                 DeviceSuite::XWing => keys.xwing.as_ref().map(|x| &x.key()[..]),
             };
+            if suite == DeviceSuite::X25519 && keys.xwing.is_some() {
+                return Err(Error::Integrity("the device has an X-Wing key, but the request asks for X25519"));
+            }
             match (row.again, own) {
                 (false, Some(own)) if own == sent.as_slice() => {}
                 (false, _) => return Err(Error::Integrity("the device sent two encryption keys")),
                 (true, _) if suite != DeviceSuite::XWing || sent.len() != suite.key_len() => {
                     return Err(Error::Integrity("a device asks again only to move to an X-Wing key"));
+                }
+                (true, Some(own)) if own != sent.as_slice() => {
+                    return Err(Error::Integrity("the device sent two encryption keys"));
                 }
                 (true, _) => {
                     let key = auth_chad_keys::from_canonical(&row.public_key).map_err(|_| Error::Response)?;

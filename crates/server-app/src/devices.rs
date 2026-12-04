@@ -176,14 +176,15 @@ fn chosen(
     }
 }
 
-/// The key that a user device sent to authchad, which the approval sealed to, is one of its data: the X25519 key, or
-/// for `xwing` the X-Wing key that its signing key signed. A move to `xwing` keeps the data of the device's first
-/// approval, which can be from before X-Wing keys: authchad checked the length, and the person compared authchad's
-/// fingerprint over the key.
+/// The key that a user device sent to authchad, which the approval sealed to, is one of its data: the X25519 key of a
+/// device without an X-Wing key, or for `xwing` the X-Wing key that its signing key signed. A device with an X-Wing
+/// key never gets an `x25519` envelope: that would be a downgrade. A move to `xwing` keeps the data of the device's
+/// first approval, which can be from before X-Wing keys: authchad checked the length, and the person compared
+/// authchad's fingerprint over the key.
 fn sealed_to_own_key(request: &DeviceRequest, keys: &PublicKeys, again: bool) -> bool {
     let Some(sent) = request.enc_key.as_deref() else { return false };
     match DeviceSuite::or_old(request.enc_suite) {
-        DeviceSuite::X25519 => sent == keys.enc.0,
+        DeviceSuite::X25519 => sent == keys.enc.0 && keys.xwing.is_none(),
         DeviceSuite::XWing => keys.xwing.as_ref().map_or(again, |x| sent == &x.key()[..]),
     }
 }

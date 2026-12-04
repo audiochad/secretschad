@@ -823,7 +823,10 @@ remote (SSH) or there is no desktop. It does both only if that link is `<web_app
 4. The user clicks **Approve** or **Deny**.
    - **User device (`scope=user`):** any logged-in user may approve, for their own account. For a new device the
      client checks that `enc_key` is the key of the data for `enc_suite` (the X-Wing key with a valid binding, or the
-     X25519 key); for a request again it checks that the suite is `xwing` and the key has 1,216 bytes. It seals the
+     X25519 key). It refuses `x25519` when the data has a valid X-Wing binding: the fingerprint does not cover the
+     suite, so a server could otherwise ask for a weaker envelope. A client from before X-Wing keys has no binding and
+     still gets `x25519`. For a request again it checks that the suite is `xwing` and the key has 1,216 bytes, and,
+     when the stored data has an X-Wing key, that `enc_key` is that key. The server's hook applies the same rules. It seals the
      identity secret to `enc_key` in that suite (see [§5.4](#54-identity-key-protection)), and sends the envelope with
      the approval. authchad replaces the envelope of a device approved again in the same commit; the device keeps its
      ID, its key and its credential file.
@@ -863,7 +866,13 @@ A user device opens `envelope` with the private key of its suite: the X-Wing see
 (`secrets-chad whoami`, `secrets-chad device upgrade`). Each later token answer (§7.5) has it again, so a device
 that runs again opens it from its new token. The envelope that holds the identity key is not authenticated: the server
 could seal an identity of its own. A client MUST therefore make the user enter the identity fingerprint that the
-approving browser shows, and compare it, before it stores anything. No flag skips this. The device then fetches
+approving browser shows, and compare it, before it stores anything. No flag skips this. A device that asked for
+`xwing` refuses its first envelope in another suite. The device credential keeps the identity fingerprint that the
+user checked ([§7.6](#76-device-credential-storage)), and every later session refuses an envelope whose identity key
+has another fingerprint (an integrity error). A stored credential from before this rule has no fingerprint: the CLI
+adds the one of its next session (trust on first use) and writes the credential again. A credential from
+`SECRETS_DEVICE` or a file without a fingerprint is checked by no one; log in again to get one. Machine devices have
+no envelope: their key pair is their identity, so the rule does not apply. The device then fetches
 `GET /v1/me/keys`: `device_id`, `device_name`, `user_id` (user devices) and `xwing` (whether the server has the X-Wing
 key of the caller's key set, [§5.7](#57-verification-rules-for-clients)). A user device without an envelope, for
 example one approved before store version 102, is told to log in again.
@@ -916,7 +925,9 @@ assertion=<JWT>
 | CI | A single environment variable `SECRETS_DEVICE` holding an exported device credential (see [§11.7](#117-machine-and-device-commands)). |
 
 A **device credential** export is `sdc1_` followed by base64url of the JCS JSON
-`{issuer, device_id, sig_priv, enc_priv}`. It is a secret; the CLI warns before printing it.
+`{issuer, device_id, sig_priv, enc_priv, identity_fpr?}`. `identity_fpr` (base64url, 20 bytes) is the identity
+fingerprint that the user checked at login, for a user device only; a credential without it is from before the rule
+in [§7.4](#74-cli-and-machines-device-authorization-grant-rfc-8628). It is a secret; the CLI warns before printing it.
 
 ### 7.7 Email addresses
 

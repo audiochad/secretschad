@@ -133,6 +133,11 @@ sequenceDiagram
   envelope stays closed to a future quantum computer. The fingerprint covers the X-Wing key through its binding.
 - The sealed identity key is not authenticated, so the CLI makes the person type the identity fingerprint from the
   browser before it stores anything. No flag skips this.
+- The fingerprint does not cover the suite. So the browser refuses `x25519` for a device whose data has an X-Wing key,
+  and the CLI refuses a first envelope that is not `xwing`.
+- The device credential keeps the identity fingerprint that the person typed (`identity_fpr`). Every later session
+  refuses an envelope with another identity key: the server could seal one of its own. A stored credential from
+  before gets the fingerprint of its next session.
 
 ### Move a device to X-Wing
 
