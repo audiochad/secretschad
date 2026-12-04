@@ -284,7 +284,8 @@ provider). Encryption cannot take back what B already read.
 ## Re-wrap earlier epochs
 
 A rotation seals only the new epoch, so wraps of earlier epochs keep their suite. Owner A replaces the `x25519` wraps
-of earlier epochs with `xwing` wraps for each recipient that has an X-Wing key (`secrets-chad rewrap`, spec §9.8).
+of earlier epochs with `xwing` wraps for each recipient that has an X-Wing key (`secrets-chad rewrap`, or the button on
+the project page of the web app, spec §9.8). Both run `plan_rewrap` and `rewrap` of `secrets-client`.
 
 ```mermaid
 flowchart LR

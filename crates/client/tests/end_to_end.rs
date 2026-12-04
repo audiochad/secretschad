@@ -553,8 +553,16 @@ fn a_rewrap_goes_in_chunks_and_ends_after_a_partial_one() {
         for _ in 0..4 {
             a.rotate(&id, Trigger::Manual(&env)).await.unwrap();
         }
+        let ws = a.api.open(&id, &a.identity, &mut a.pins).await.unwrap();
+        let listed = a.api.rewraps(&ws.project).await.unwrap();
+        assert_eq!(
+            (listed.len(), secrets_client::plan::rewrap_ready(ws.parts(), &listed)),
+            (5, 0),
+            "no X-Wing key yet"
+        );
         b.api.open(&id, &b.identity, &mut b.pins).await.unwrap();
         let ws = a.api.open(&id, &a.identity, &mut a.pins).await.unwrap();
+        assert_eq!(secrets_client::plan::rewrap_ready(ws.parts(), &listed), 5);
         let plan = a.api.plan_rewrap(&ws, &a.identity).await.unwrap();
         assert_eq!(plan.request.wraps.len(), 5);
         let one = serde_json::to_vec(&plan.request.wraps[0]).unwrap().len() + 1;
@@ -562,7 +570,11 @@ fn a_rewrap_goes_in_chunks_and_ends_after_a_partial_one() {
         a.api.rewrap_in_chunks(&ws.project, &partial, one).await.unwrap();
         let rest = a.api.plan_rewrap(&ws, &a.identity).await.unwrap();
         assert_eq!(rest.request.wraps.len(), 3, "a retry plans what is left");
-        a.api.rewrap_in_chunks(&ws.project, &rest.request, 2 * one).await.unwrap();
+        assert_eq!(a.api.rewraps(&ws.project).await.unwrap().len(), 3, "the list has the slots that are left");
+        let mut sent = Vec::new();
+        a.api.rewrap_reporting(&ws.project, &rest.request, 2 * one, |n| sent.push(n)).await.unwrap();
+        assert_eq!(sent, vec![2, 1], "one report for each request that the server stored");
+        assert_eq!(a.api.rewraps(&ws.project).await.unwrap(), vec![]);
         let wraps = w.app.store().wraps(&id, &Principal::User(pb.id), None).await.unwrap();
         assert_eq!(wraps.iter().map(|w| w.sealed.suite()).collect::<Vec<_>>(), vec![Suite::XWing; 5]);
         let audit = a.api.audit(&id, None).await.unwrap();

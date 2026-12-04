@@ -1,4 +1,4 @@
-use secrets_api::{LogResponse, RecordsResponse, RewrapRequest, RewrapsResponse};
+use secrets_api::{LogResponse, RecordsResponse, RewrapRequest, RewrapsResponse, WrapSlotDto};
 use secrets_core::id::{Env, Id, Project as ProjectKind, Secret as SecretKind, User};
 use secrets_core::keys::PublicKeys;
 use secrets_core::log::{EntryBody, Role, SignedEntry};
@@ -152,13 +152,20 @@ impl<H: Http, C: Clock, D: Draws + Clone> Api<H, C, D> {
     /// Plans `xwing` wraps for the `x25519` wraps of earlier epochs that the server lists (owners only).
     pub async fn plan_rewrap(&mut self, ws: &Workspace, identity: &Identity) -> Result<Rewrap, Error> {
         Owner::of(identity)?;
-        let path = format!("/v1/projects/{}/rewraps", ws.project.state.project());
-        let listed: RewrapsResponse<'static> = self.fetch(Call::get(&path)).await?;
-        if listed.slots.is_empty() {
+        let slots = self.rewraps(&ws.project).await?;
+        if slots.is_empty() {
             return Ok(Rewrap { request: RewrapRequest { wraps: Vec::new() }, left: 0 });
         }
         let entries = self.log(&ws.project).await?;
-        plan::rewrap(&mut self.rng(), ws.parts(), &entries, &listed.slots)
+        plan::rewrap(&mut self.rng(), ws.parts(), &entries, &slots)
+    }
+
+    /// The slots whose wrap is `x25519`, as the server lists them (owners only). `plan_rewrap` checks them against the
+    /// log.
+    pub async fn rewraps(&mut self, project: &Project) -> Result<Vec<WrapSlotDto>, Error> {
+        let path = format!("/v1/projects/{}/rewraps", project.state.project());
+        let listed: RewrapsResponse<'static> = self.fetch(Call::get(&path)).await?;
+        Ok(listed.slots.into_owned())
     }
 
     /// Sends the wraps of `plan_rewrap`, in requests of at most `REWRAP_CHUNK_BYTES`. The server replaces the
@@ -174,6 +181,17 @@ impl<H: Http, C: Clock, D: Draws + Clone> Api<H, C, D> {
         project: &Project,
         request: &RewrapRequest,
         max_bytes: usize,
+    ) -> Result<(), Error> {
+        self.rewrap_reporting(project, request, max_bytes, |_| ()).await
+    }
+
+    /// `rewrap_in_chunks` that calls `sent` with the number of wraps of each request after the server stored them.
+    pub async fn rewrap_reporting(
+        &mut self,
+        project: &Project,
+        request: &RewrapRequest,
+        max_bytes: usize,
+        mut sent: impl FnMut(usize),
     ) -> Result<(), Error> {
         let mut chunks: Vec<RewrapRequest> = Vec::new();
         let mut size = 0;
@@ -192,6 +210,7 @@ impl<H: Http, C: Clock, D: Draws + Clone> Api<H, C, D> {
         for chunk in &chunks {
             let call = Call { if_match: Some(project.state.head().seq), ..Call::post(&path) };
             self.submit(call, chunk).await?;
+            sent(chunk.wraps.len());
         }
         Ok(())
     }
