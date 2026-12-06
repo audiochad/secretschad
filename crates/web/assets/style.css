@@ -690,6 +690,11 @@ label.check input {
   }
   .split {
     grid-template-columns: minmax(0, 1fr);
+    margin-top: 1rem;
+  }
+  /* The action comes first on a phone; the poster follows it. */
+  .split .poster {
+    order: 1;
   }
   .poster p:last-child {
     display: none;

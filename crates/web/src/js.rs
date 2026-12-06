@@ -22,9 +22,14 @@ pub fn bytes(value: &JsValue) -> Vec<u8> {
     Uint8Array::new(value).to_vec()
 }
 
-pub async fn call(target: &JsValue, method: &str, arg: &JsValue) -> Result<JsValue, JsValue> {
+/// Calls a method that returns a promise, now. The caller awaits the promise later.
+pub fn start(target: &JsValue, method: &str, arg: &JsValue) -> Result<JsFuture, JsValue> {
     let missing = || JsValue::UNDEFINED;
     let f: Function = get(target, method).and_then(|f| f.dyn_into().ok()).ok_or_else(missing)?;
     let promise: Promise = f.call1(target, arg)?.dyn_into().map_err(|_| missing())?;
-    JsFuture::from(promise).await
+    Ok(JsFuture::from(promise))
+}
+
+pub async fn call(target: &JsValue, method: &str, arg: &JsValue) -> Result<JsValue, JsValue> {
+    start(target, method, arg)?.await
 }

@@ -12,7 +12,7 @@ use secrets_core::value::{SecretType, TypedValue, list_items, list_text, validat
 use super::{Due, Loaded, Page};
 use crate::browser::{self, local_time_of};
 use crate::login::Login;
-use crate::ui::{Act, Confirm, Field};
+use crate::ui::{Act, Confirm, Field, copy_label};
 
 const MASK: &str = "••••••••";
 const HIDE: Duration = Duration::from_secs(30);
@@ -59,20 +59,12 @@ fn value(d: &Loaded, id: &Id<SecretKind>) -> Option<String> {
     d.secret(id)?.value.as_ref().map(|v| v.to_string())
 }
 
-fn copy(text: Option<String>, done: impl FnOnce(bool) + 'static) {
-    let Some(text) = text else { return };
-    leptos::task::spawn_local(async move {
-        let ok = browser::copy(&text).await;
-        done(ok);
+/// Copies a value, and empties the clipboard after `HIDE` where the browser allows that without a click.
+fn copy(text: Option<String>, copied: RwSignal<Option<bool>>) {
+    let Some(text) = text.map(zeroize::Zeroizing::new) else { return };
+    crate::ui::copy(&text, copied, |ok| {
         if ok {
-            set_timeout(
-                || {
-                    leptos::task::spawn_local(async {
-                        browser::copy("").await;
-                    });
-                },
-                HIDE,
-            );
+            set_timeout(|| leptos::task::spawn_local(browser::clear_clipboard()), HIDE);
         }
     });
 }
@@ -511,15 +503,11 @@ fn Generator(panel: Panel) -> impl IntoView {
 #[component]
 fn SecretRow(panel: Panel, row: Row) -> impl IntoView {
     let page = panel.page;
-    let copied = RwSignal::new(false);
+    let copied = RwSignal::new(None);
     let item = StoredValue::new(row);
     let shown = move || item.with_value(|r| panel.shown(r));
     let current = move || page.now().and_then(|d| item.with_value(|r| value(&d, &r.id)));
-    let copy_value = move |_| {
-        copy(current(), move |ok| {
-            copied.try_set(ok);
-        });
-    };
+    let copy_value = move |_| copy(current(), copied);
     view! {
         <li>
             <div class="name">
@@ -538,7 +526,7 @@ fn SecretRow(panel: Panel, row: Row) -> impl IntoView {
                     {move || if shown() { "Hide" } else { "Reveal" }}
                 </button>
                 <button type="button" class="small plain copy" on:click=copy_value>
-                    {move || if copied.get() { "Copied" } else { "Copy" }}
+                    {move || copy_label(copied.get())}
                 </button>
                 <Act class="small plain history" label="History" on=move || panel.open_history(item.with_value(|r| r.id)) />
                 <Show when=move || page.can_write()>
