@@ -21,7 +21,9 @@ fn is_local(rest: &str) -> bool {
 }
 
 fn base_url(host: &str) -> Result<String, Error> {
-    let invalid = Err(Error::Invalid("the host must be a host name, an https:// origin, or http:// on localhost"));
+    let invalid = Err(Error::Invalid(
+        "the host must be a host name, an https:// origin, or http:// on localhost, without a path",
+    ));
     let (scheme, rest) = host.split_once("://").unwrap_or(("https", host));
     let rest = rest.strip_suffix('/').unwrap_or(rest);
     let plain = !rest.is_empty() && !rest.contains(['/', '?', '#', '@', ' ', '\\']);
@@ -29,6 +31,19 @@ fn base_url(host: &str) -> Result<String, Error> {
         "https" if plain => Ok(format!("https://{rest}")),
         "http" if plain && is_local(rest) => Ok(format!("http://{rest}")),
         _ => invalid,
+    }
+}
+
+/// The canonical form of a host, the key of a login on a computer: lower case, without `https://`, without the
+/// default port and without a trailing `/`. `http://` stays in the key: it is allowed on localhost only, and a server
+/// there over http is another server than one over https. A path, query, fragment or user is refused, because a
+/// server answers at the root of its origin and a host with a path is a mistake.
+pub fn host_key(host: &str) -> Result<String, Error> {
+    let url = base_url(&host.trim().to_ascii_lowercase())?;
+    if let Some(rest) = url.strip_prefix("https://") {
+        Ok(rest.strip_suffix(":443").unwrap_or(rest).to_owned())
+    } else {
+        Ok(url.strip_suffix(":80").unwrap_or(&url).to_owned())
     }
 }
 
@@ -239,6 +254,41 @@ mod tests {
             "a b",
         ] {
             assert!(base_url(bad).is_err(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn host_keys() {
+        for (given, key) in [
+            ("secrets.example.com", "secrets.example.com"),
+            ("https://secrets.example.com", "secrets.example.com"),
+            ("https://secrets.example.com/", "secrets.example.com"),
+            ("secrets.example.com/", "secrets.example.com"),
+            ("HTTPS://Secrets.Example.COM/", "secrets.example.com"),
+            (" secrets.example.com\n", "secrets.example.com"),
+            ("secrets.example.com:443", "secrets.example.com"),
+            ("https://secrets.example.com:8443/", "secrets.example.com:8443"),
+            ("http://localhost:8470", "http://localhost:8470"),
+            ("HTTP://LocalHost:8470/", "http://localhost:8470"),
+            ("http://127.0.0.1:1", "http://127.0.0.1:1"),
+            ("http://[::1]:2/", "http://[::1]:2"),
+            ("http://localhost:80", "http://localhost"),
+            ("localhost:8470", "localhost:8470"),
+        ] {
+            assert_eq!(host_key(given).unwrap(), key, "{given}");
+            assert_eq!(host_key(key).unwrap(), key, "{key} is canonical");
+            assert!(base_url(key).is_ok(), "{key}");
+        }
+        for bad in [
+            "",
+            "https://secrets.example.com/v1",
+            "secrets.example.com/path",
+            "secrets.example.com?x=1",
+            "https://secrets.example.com#x",
+            "http://secrets.example.com",
+            "https://u@secrets.example.com",
+        ] {
+            assert!(host_key(bad).is_err(), "{bad}");
         }
     }
 

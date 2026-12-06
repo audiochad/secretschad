@@ -963,11 +963,16 @@ fn a_dry_run_checks_everything_and_changes_nothing() {
 impl World {
     /// A computer that logged in to this server, as `login` leaves it: the config and the device key.
     fn logged_in(&self, device: &str) {
+        self.logged_in_as(device, &self.issuer);
+    }
+
+    /// As `logged_in`, with the host saved under the spelling `host`.
+    fn logged_in_as(&self, device: &str, host: &str) {
         use std::os::unix::fs::PermissionsExt;
         let id = DeviceCredential::decode(device).unwrap().device.to_string();
         let root = self.dir.join("config-none/secrets-chad");
         std::fs::create_dir_all(root.join("devices")).unwrap();
-        let config = format!("[hosts.\"{0}\"]\nissuer = \"{0}\"\ndevice = \"{id}\"\n", self.issuer);
+        let config = format!("[hosts.\"{host}\"]\nissuer = \"{}\"\ndevice = \"{id}\"\n", self.issuer);
         std::fs::write(root.join("config.toml"), config).unwrap();
         let key = root.join("devices").join(format!("{id}.key"));
         std::fs::write(&key, device).unwrap();
@@ -978,6 +983,30 @@ impl World {
     fn local(&self, args: &[&str]) -> Output {
         self.run_with("", args, "", &[("SECRETS_HOST", "")])
     }
+}
+
+#[cfg(unix)]
+#[test]
+fn every_spelling_of_a_host_finds_its_login() {
+    let w = world("host-spelling");
+    let jane = w.device_for(1, "jane");
+    let text = |o: &Output| format!("{}{}", String::from_utf8_lossy(&o.stdout), String::from_utf8_lossy(&o.stderr));
+    let shouted = format!("{}/", w.issuer.to_uppercase());
+    w.logged_in_as(&jane, &shouted);
+    for host in [w.issuer.clone(), format!("{}/", w.issuer), shouted.clone()] {
+        let who = w.local(&["--host", &host, "whoami"]);
+        assert!(who.status.success() && text(&who).contains(&w.issuer), "{host}: {}", text(&who));
+        let who = w.run_with("", &["whoami"], "", &[("SECRETS_HOST", &host)]);
+        assert!(who.status.success(), "SECRETS_HOST={host}: {}", text(&who));
+    }
+    assert!(w.local(&["default-host", &shouted]).status.success());
+    assert_eq!(String::from_utf8_lossy(&w.local(&["default-host"]).stdout), format!("{}\n", w.issuer));
+    let https = w.issuer.replace("http://", "https://");
+    let other = w.local(&["--host", &https, "whoami"]);
+    assert_eq!(other.status.code(), Some(3), "https is another server: {}", text(&other));
+    let path = w.local(&["--host", &format!("{}/v1", w.issuer), "whoami"]);
+    assert_eq!(path.status.code(), Some(2), "{}", text(&path));
+    assert!(text(&path).contains("without a path"), "{}", text(&path));
 }
 
 #[cfg(unix)]
@@ -1000,7 +1029,7 @@ fn the_default_host_is_set_on_purpose() {
     }
     let other = w.local(&["default-host", "https://other.example.com"]);
     assert_eq!(other.status.code(), Some(3));
-    assert!(text(&other).contains("secrets-chad login --host https://other.example.com"), "{}", text(&other));
+    assert!(text(&other).contains("secrets-chad login --host other.example.com"), "{}", text(&other));
     let planned = w.local(&["--dry-run", "default-host", &w.issuer]);
     assert_eq!(String::from_utf8_lossy(&planned.stdout), format!("set default-host {}\n", w.issuer));
     assert_eq!(w.local(&["default-host"]).status.code(), Some(3), "a dry run sets nothing");

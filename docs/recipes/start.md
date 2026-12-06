@@ -19,6 +19,10 @@ The host is the server that keeps your secrets. There are three choices:
 the default host. `secrets-chad default-host` prints it, and `secrets-chad default-host HOST` changes it to another host
 that you are logged in to. `--host`, `SECRETS_HOST` and `host` in `.secrets.toml` come before the default.
 
+A host is a name with an optional port, or an `https://` origin: `secrets.example.com`, `https://secrets.example.com/`
+and `SECRETS.example.com` are one host, and one login. `http://` works on `localhost` only, and is another host than
+`https://`. A host with a path (`https://secrets.example.com/v1`) is refused.
+
 ## Set up a project
 
 ```sh

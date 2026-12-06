@@ -2,6 +2,12 @@
 
 ## Unreleased
 
+**Every spelling of a host finds its login** (spec §11.1). The CLI saved and found a login under the host as written,
+so `--host https://secrets.example.com` did not find a login made with `--host secrets.example.com`. It now uses the
+host key (`secrets_client::api::host_key`): lower case, without `https://`, the default port and a trailing `/`.
+`http://` on localhost stays its own host. A host with a path is refused with exit 2. Logins saved under another
+spelling are found without a migration.
+
 **Wraps that serve no one are deleted** (spec §9.4, decision 005 point 6). A removal ends the entitlement
 (`log::entitled_slots`, moved from `secrets-client` into `secrets-core`). A change that removes a member (or a member
 who leaves), ends a machine's grant or deletes an environment deletes, in the same transaction, every wrap whose slot

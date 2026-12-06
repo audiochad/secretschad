@@ -106,6 +106,17 @@ pub struct Config {
     pub hosts: std::collections::BTreeMap<String, HostConfig>,
 }
 
+impl Config {
+    /// Every host as its canonical key. A login saved under another spelling of a host (`https://`, upper case, a
+    /// trailing `/`) is found under the canonical key; where two spellings name one host, the canonical one wins.
+    fn canonical(self) -> Self {
+        let key = |h: &str| secrets_client::api::host_key(h).unwrap_or_else(|_| h.to_owned());
+        let (exact, other): (Vec<_>, Vec<_>) = self.hosts.into_iter().partition(|(h, _)| key(h) == *h);
+        let hosts = other.into_iter().chain(exact).map(|(h, entry)| (key(&h), entry)).collect();
+        Self { default_host: key(&self.default_host), hosts }
+    }
+}
+
 #[derive(Clone, Serialize, Deserialize)]
 pub struct HostConfig {
     pub issuer: String,
@@ -150,7 +161,7 @@ impl<'a> Store<'a> {
     pub fn config(&self) -> Result<Config> {
         let path = self.root.join("config.toml");
         match read_optional(&path)? {
-            Some(t) => toml::from_str(&t).map_err(|_| io(&path, "parse")),
+            Some(t) => toml::from_str::<Config>(&t).map(Config::canonical).map_err(|_| io(&path, "parse")),
             None => Ok(Config::default()),
         }
     }
@@ -233,6 +244,34 @@ pub fn project_file(start: &Path) -> Result<ProjectFile> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn logins_saved_under_another_spelling_are_found_under_the_canonical_key() {
+        let entry = |device: &str| HostConfig { issuer: "https://a.example.com".into(), device: device.into() };
+        let config = Config {
+            default_host: "HTTPS://A.example.com/".into(),
+            hosts: [
+                ("https://a.example.com/".to_owned(), entry("old")),
+                ("a.example.com".to_owned(), entry("new")),
+                ("https://b.example.com".to_owned(), entry("b")),
+                ("http://localhost:8470/".to_owned(), entry("local")),
+                ("not a host".to_owned(), entry("kept")),
+            ]
+            .into(),
+        }
+        .canonical();
+        assert_eq!(config.default_host, "a.example.com");
+        let keys: Vec<(&str, &str)> = config.hosts.iter().map(|(h, e)| (h.as_str(), e.device.as_str())).collect();
+        assert_eq!(
+            keys,
+            [
+                ("a.example.com", "new"),
+                ("b.example.com", "b"),
+                ("http://localhost:8470", "local"),
+                ("not a host", "kept")
+            ]
+        );
+    }
 
     #[test]
     fn a_device_file_is_private_or_read_by_its_group() {
