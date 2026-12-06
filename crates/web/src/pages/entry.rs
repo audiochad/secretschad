@@ -12,9 +12,7 @@ use crate::ui::{Act, Field};
 pub fn Poster() -> impl IntoView {
     view! {
         <aside class="poster" aria-hidden="true">
-            <p>"Your secrets."</p>
-            <div><img src="/lock.svg" alt="" /></div>
-            <p>"Your keys, and nobody else’s."</p>
+            <img src="/lock.svg" alt="" />
         </aside>
     }
 }

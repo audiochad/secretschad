@@ -345,8 +345,11 @@ try {
   console.log("brand ok");
   await plain.send("Emulation.setDeviceMetricsOverride", { width: 390, height: 844, deviceScaleFactor: 3, mobile: true });
   await plain.go(WEB + "/"); await plain.has("#login");
-  assert.ok(await plain.js(`{const b = document.querySelector("#login").getBoundingClientRect(); b.bottom <= innerHeight / 2 && b.top < document.querySelector(".poster").getBoundingClientRect().top}`), "the login button comes first on a phone, high on the screen");
+  assert.ok(await plain.js(`{const b = document.querySelector("#login").getBoundingClientRect(), s = document.querySelector(".split").getBoundingClientRect(); b.bottom <= innerHeight && s.bottom <= innerHeight}`), "on a phone the whole login card, lock included, fits on the screen");
   if (process.env.E2E_SHOTS) writeFileSync(join(process.env.E2E_SHOTS, "login-390x844.png"), Buffer.from((await plain.send("Page.captureScreenshot")).data, "base64"));
+  await plain.send("Emulation.setDeviceMetricsOverride", { width: 1280, height: 800, deviceScaleFactor: 1, mobile: false });
+  await plain.go(WEB + "/"); await plain.has("#login");
+  if (process.env.E2E_SHOTS) writeFileSync(join(process.env.E2E_SHOTS, "login-1280x800.png"), Buffer.from((await plain.send("Page.captureScreenshot")).data, "base64"));
   await plain.send("Emulation.clearDeviceMetricsOverride");
   await plain.go(WEB + "/signup"); await plain.has("#signup-closed");
   assert.ok((await plain.text("#signup-closed")).includes("invite only"), "an invite-only server says so on the signup page");
