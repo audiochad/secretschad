@@ -36,4 +36,6 @@
     - [Accounts on authchad](docs/decisions/001-accounts-on-auth-chad.md)
     - [Two deployments](docs/decisions/002-deployments.md)
     - [One process per database](docs/decisions/003-one-process.md)
+    - [Email identity](docs/decisions/004-email-identity.md)
+    - [X-Wing key wraps](docs/decisions/005-xwing-wraps.md)
 - [Index for agents](docs/wiki/INDEX.md)
