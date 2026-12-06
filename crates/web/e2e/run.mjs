@@ -116,6 +116,8 @@ async function screens(page, admin) {
   assert.equal(await until("title", async () => (await page.text("#project-title")) || null), "web-made"); await page.has("#add-secret");
   const add = async (name, value) => { await page.click("#add-secret"); await page.type("#secret-name", name); await page.type("#secret-value", value); await page.click("#save-secret"); await page.has("#add-secret"); await page.idle(); };
   await add("WEB_TOKEN", "hidden-from-server"); await add("OTHER", "line one\nline two");
+  await page.click((await page.mark("#secrets", "WEB_TOKEN")) + ".copy");
+  await until("copied", async () => (await page.text("[data-at] .copy")) === "Copied");
   assert.equal(cli(["-p", "web-made", "-e", "dev", "get", "WEB_TOKEN"]).out, "hidden-from-server", "the CLI reads what the browser wrote");
   assert.equal(cli(["-p", "web-made", "-e", "dev", "get", "OTHER"]).out, "line one\nline two");
   assert.equal(cli(["-p", "web-made", "-e", "dev", "set", "WEB_TOKEN"], "from-cli").code, 0);
@@ -233,7 +235,7 @@ async function screens(page, admin) {
     const code = (await until(name + " code", () => run.err.match(/code ([A-Z]{4}-[A-Z]{4})/)))[1];
     await who.go(`${WEB}/device?user_code=${code}`); await who.enter(); await who.click("#show"); await who.has("#choose");
     await who.js(`{const e=document.querySelector("#device-project"); e.value=[...e.options].find((o) => o.textContent === "renamed").value; e.dispatchEvent(new Event("change",{bubbles:true}))}`);
-    await who.click("#device-envs li input"); await who.click("#approve"); await who.has("#approved"); await until(name, () => run.code !== null); assert.equal(run.code, 0, run.err);
+    await who.click("#device-envs li input"); await who.click("#approve"); await who.has("#approved"); assert.ok(!(await who.text("main")).includes("identity fingerprint"), "a machine asks for no identity fingerprint"); await until(name, () => run.code !== null); assert.equal(run.code, 0, run.err);
     return () => spawnSync(bin("secrets-chad"), ["get", "WEB_TOKEN", "-e", "renamed/dev"], { encoding: "utf8", cwd: at, env: { PATH: process.env.PATH, XDG_CONFIG_HOME: join(at, "c"), SECRETS_DEVICE: readFileSync(join(at, "m.key"), "utf8") } });
   };
   const bobs = await enrolled(bob, "bobs-server"), shared = await enrolled(bob, "shared-ci"), janes = await enrolled(page, "janes-server");
@@ -341,6 +343,11 @@ try {
   brand = null;
   assert.deepEqual([...plain.problems, ...own.problems], [], "no missing file, CSP violation or exception");
   console.log("brand ok");
+  await plain.send("Emulation.setDeviceMetricsOverride", { width: 390, height: 844, deviceScaleFactor: 3, mobile: true });
+  await plain.go(WEB + "/"); await plain.has("#login");
+  assert.ok(await plain.js(`{const b = document.querySelector("#login").getBoundingClientRect(); b.bottom <= innerHeight / 2 && b.top < document.querySelector(".poster").getBoundingClientRect().top}`), "the login button comes first on a phone, high on the screen");
+  if (process.env.E2E_SHOTS) writeFileSync(join(process.env.E2E_SHOTS, "login-390x844.png"), Buffer.from((await plain.send("Page.captureScreenshot")).data, "base64"));
+  await plain.send("Emulation.clearDeviceMetricsOverride");
   await plain.go(WEB + "/signup"); await plain.has("#signup-closed");
   assert.ok((await plain.text("#signup-closed")).includes("invite only"), "an invite-only server says so on the signup page");
   const page = (globalThis.page = await newPage()), auth = page.auth;
@@ -386,7 +393,7 @@ try {
   assert.equal(await page.text("#device-fingerprint"), device); assert.equal(await page.text("#device-name"), "laptop");
   assert.equal(await page.text("#device-scope"), "your full account");
   assert.ok(["127.0.0.1", "::1"].includes(await page.text("#device-ip")), "the address of the request");
-  await page.click("#approve"); await page.has("#approved"); assert.ok((await page.text("main")).includes(fingerprint), "the fingerprint to compare");
+  await page.click("#approve"); await page.has("#approved"); assert.ok((await page.text("#identity-fingerprint")).includes(fingerprint), "the account identity fingerprint to type");
   const asked = (n) => until("fingerprint prompt " + n, () => login.err.split("from the browser: ").length > n);
   await asked(1); login.stdin.write("yes\n"); await asked(2); login.stdin.write(fingerprint.toLowerCase() + "\n");
   await until("cli login", () => login.code !== null); assert.equal(login.code, 0, login.err);

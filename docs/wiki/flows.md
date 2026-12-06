@@ -127,8 +127,11 @@ sequenceDiagram
     Note over D,B: person types the identity fingerprint
 ```
 
-- The approval page shows the device name, fingerprint, requested scope, IP address and client. The person compares the
-  fingerprint with the terminal.
+- The approval page shows the device name, device fingerprint, requested scope, IP address and client. The person
+  compares the device fingerprint with the terminal.
+- After the approval, the page shows the account identity fingerprint, under that label, and the terminal asks for it.
+  It differs from the device fingerprint. After the approval of a machine or of a device approved again, the page
+  shows no fingerprint: the terminal finishes on its own.
 - The device sends its X-Wing key to authchad (`enc_suite=xwing`), and the browser seals the identity key to it: the
   envelope stays closed to a future quantum computer. The fingerprint covers the X-Wing key through its binding.
 - The sealed identity key is not authenticated, so the CLI makes the person type the identity fingerprint from the

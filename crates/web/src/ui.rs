@@ -72,28 +72,41 @@ pub fn Field(
     }
 }
 
+/// The label of a copy button: what the last copy did.
+pub fn copy_label(copied: Option<bool>) -> &'static str {
+    match copied {
+        None => "Copy",
+        Some(true) => "Copied",
+        Some(false) => "Copy failed",
+    }
+}
+
+/// Copies `text` and shows the result in `copied` for two seconds. Call it in the click handler: the copy must
+/// start there (see `browser::copy`).
+pub fn copy(text: &str, copied: RwSignal<Option<bool>>, done: impl FnOnce(bool) + 'static) {
+    let copying = crate::browser::copy(text);
+    leptos::task::spawn_local(async move {
+        let ok = copying.await;
+        copied.try_set(Some(ok));
+        set_timeout(
+            move || {
+                copied.try_set(None);
+            },
+            Duration::from_secs(2),
+        );
+        done(ok);
+    });
+}
+
 #[component]
 pub fn Copyable(text: String) -> impl IntoView {
-    let copied = RwSignal::new(false);
+    let copied = RwSignal::new(None);
     let shown = text.clone();
-    let copy = move |_| {
-        let text = text.clone();
-        leptos::task::spawn_local(async move {
-            if crate::browser::copy(&text).await {
-                copied.try_set(true);
-                set_timeout(
-                    move || {
-                        copied.try_set(false);
-                    },
-                    Duration::from_secs(2),
-                );
-            }
-        });
-    };
+    let click = move |_| copy(&text, copied, |_| {});
     view! {
         <span class="copyable">
             <code>{shown}</code>
-            <button type="button" class="small plain" on:click=copy>{move || if copied.get() { "Copied" } else { "Copy" }}</button>
+            <button type="button" class="small plain" on:click=click>{move || copy_label(copied.get())}</button>
         </span>
     }
 }

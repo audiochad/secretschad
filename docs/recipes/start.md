@@ -26,7 +26,7 @@ and `SECRETS.example.com` are one host, and one login. `http://` works on `local
 ## Set up a project
 
 ```sh
-secrets-chad login --host secrets.example.com    # approve this device in the browser, then type the fingerprint
+secrets-chad login --host secrets.example.com    # approve this device in the browser, then type the account identity fingerprint
 secrets-chad whoami
 secrets-chad project create shop/dev             # a project with its first environment
 secrets-chad -p shop env create prod             # more environments

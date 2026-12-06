@@ -74,7 +74,7 @@ pub fn announce(
     if opened {
         writeln!(out, "Your browser should open now.")?;
     }
-    writeln!(out, "Approve only if the browser shows the same code and fingerprint. Waiting...")
+    writeln!(out, "Approve only if the browser shows the same code and device fingerprint. Waiting...")
 }
 
 #[cfg(test)]

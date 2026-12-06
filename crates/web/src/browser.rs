@@ -4,8 +4,10 @@ use js_sys::JsString;
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use wasm_bindgen::{JsCast, JsValue};
+use web_sys::{HtmlDocument, HtmlTextAreaElement};
+use zeroize::Zeroizing;
 
-use crate::js::{buffer, bytes, call, global};
+use crate::js::{buffer, bytes, call, get, global, start};
 
 pub fn location() -> Option<(String, String, String)> {
     let l = web_sys::window()?.location();
@@ -89,10 +91,61 @@ pub async fn clear() {
     vault("clear", &JsValue::UNDEFINED).await;
 }
 
-pub async fn copy(text: &str) -> bool {
-    match global(&["navigator", "clipboard"]) {
-        Some(clipboard) => call(&clipboard, "writeText", &text.into()).await.is_ok(),
-        None => false,
+/// Copies `text` to the clipboard. Call it in the click handler and await the result later: Safari and mobile
+/// browsers allow a clipboard write only while the click runs, so the write starts before this returns.
+pub fn copy(text: &str) -> impl Future<Output = bool> + 'static {
+    let started = global(&["navigator", "clipboard"]).and_then(|c| start(&c, "writeText", &text.into()).ok());
+    let selected = started.is_none().then(|| copy_selected(text));
+    let text = Zeroizing::new(text.to_owned());
+    async move {
+        match (started, selected) {
+            (_, Some(copied)) => copied,
+            (Some(write), None) => write.await.is_ok() || copy_selected(&text),
+            (None, None) => false,
+        }
+    }
+}
+
+/// The older way to copy, for a browser without `navigator.clipboard` or one that refuses it: select the text in a
+/// hidden text area and run the `copy` command.
+fn copy_selected(text: &str) -> bool {
+    let Some(doc) = web_sys::window().and_then(|w| w.document()) else { return false };
+    let Some(body) = doc.body() else { return false };
+    let made = doc.create_element("textarea").ok().and_then(|e| e.dyn_into::<HtmlTextAreaElement>().ok());
+    let Some(area) = made else { return false };
+    area.set_value(text);
+    area.set_read_only(true);
+    // 16px keeps iOS from zooming in on the text area.
+    area.set_attribute("style", "position:fixed;top:0;left:0;width:1px;height:1px;opacity:0;font-size:16px").ok();
+    if body.append_child(&area).is_err() {
+        return false;
+    }
+    area.select();
+    area.set_selection_range(0, u32::try_from(text.encode_utf16().count()).unwrap_or(u32::MAX)).ok();
+    let copied = doc.dyn_ref::<HtmlDocument>().and_then(|d| d.exec_command("copy").ok()).unwrap_or(false);
+    area.set_value("");
+    area.remove();
+    copied
+}
+
+/// Empties the clipboard where that needs no click and asks nothing: the page holds the `clipboard-write`
+/// permission and has the focus (Chromium). Safari and Firefox refuse a write without a click, so it does nothing
+/// there.
+pub async fn clear_clipboard() {
+    let (Some(permissions), Some(clipboard)) =
+        (global(&["navigator", "permissions"]), global(&["navigator", "clipboard"]))
+    else {
+        return;
+    };
+    let query = js_sys::Object::new();
+    if js_sys::Reflect::set(&query, &"name".into(), &"clipboard-write".into()).is_err() {
+        return;
+    }
+    let Ok(status) = call(&permissions, "query", &query).await else { return };
+    let granted = get(&status, "state").and_then(|s| s.as_string()).is_some_and(|s| s == "granted");
+    let focused = web_sys::window().and_then(|w| w.document()).is_some_and(|d| d.has_focus().unwrap_or(false));
+    if granted && focused {
+        call(&clipboard, "writeText", &"".into()).await.ok();
     }
 }
 

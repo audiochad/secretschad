@@ -893,6 +893,10 @@ remote (SSH) or there is no desktop. It does both only if that link is `<web_app
      `device_grant` log entry per environment, and seals the current EK of each environment to the device key
      (suite `xwing` when the data has a valid X-Wing key, [§5.5](#55-environment-keys)).
      The server checks the approver's role and the log entries.
+5. After the approval of a new user device, the page shows the account identity fingerprint under the label
+   *Account identity fingerprint*, and tells the user to type it into the terminal (see the identity check in Step 3).
+   It differs from the device fingerprint of item 2. After any other approval (a machine, or a user device approved again) the page tells the user to go
+   back to the terminal, which finishes without a question.
 
 **Step 3: device access token request** (`POST /oauth/token`, polled every `interval` seconds):
 
@@ -1971,8 +1975,10 @@ rendering, no third-party scripts, fonts or analytics.
   `Cache-Control: public, no-cache, no-transform`, so that a CDN does not change the page. Static hosts set these
   from the `_headers` file shipped in the bundle.
 - Subresource Integrity on every script and stylesheet the HTML references.
-- Revealed values are hidden again after 30 seconds and on tab blur. Copy-to-clipboard clears the clipboard after 30
-  seconds where the browser allows it.
+- Revealed values are hidden again after 30 seconds and on tab blur. Copy-to-clipboard starts the clipboard write in
+  the click handler (Safari and mobile browsers allow it only there), with `document.execCommand("copy")` as the
+  fallback, and the button says whether the copy worked. It clears the clipboard after 30 seconds only where the
+  browser allows that without a click or a prompt (the page holds the `clipboard-write` permission and has the focus).
 - The identity key and EKs exist only in WASM memory (and the encrypted IndexedDB copy of [§7.3](#73-people-passkeys-webauthn)).
 
 ### 12.3 Runtime configuration

@@ -7,7 +7,7 @@ use secrets_core::log::{Access, EnvStatus, Role};
 
 use crate::ctx::{Ctx, Place};
 use crate::login::{Chosen, Login};
-use crate::ui::{Act, Field, Refused};
+use crate::ui::{Act, Copyable, Field, Refused};
 
 #[derive(Clone)]
 struct Request {
@@ -131,7 +131,7 @@ pub fn Device(code: String) -> impl IntoView {
     let ctx = expect_context::<Ctx>();
     let code = RwSignal::new(code);
     let request = RwSignal::new(None::<Request>);
-    let done = RwSignal::new(None::<bool>);
+    let done = RwSignal::new(None::<Done>);
     let project = RwSignal::new(None::<Id<Project>>);
     let envs = RwSignal::new(Vec::<Id<Env>>::new());
     let write = RwSignal::new(false);
@@ -157,6 +157,7 @@ pub fn Device(code: String) -> impl IntoView {
     let accept = move || {
         let code = code.get_untracked().trim().to_uppercase();
         let Some(r) = request.get_untracked() else { return };
+        let next = if r.view.scope == ScopeDto::User && !r.view.again { Done::AsksIdentity } else { Done::Approved };
         let access = if write.get_untracked() { Access::ReadWrite } else { Access::Read };
         let chosen = project
             .get_untracked()
@@ -166,7 +167,7 @@ pub fn Device(code: String) -> impl IntoView {
             async move |login: &mut Login| login.approve(ctx, &code, &r.view, &r.keys, chosen).await,
             move |()| {
                 request.set(None);
-                done.set(Some(true));
+                done.set(Some(next));
             },
         );
     };
@@ -176,7 +177,7 @@ pub fn Device(code: String) -> impl IntoView {
             async move |login: &mut Login| login.api.deny_device(&code).await,
             move |()| {
                 request.set(None);
-                done.set(Some(false));
+                done.set(Some(Done::Denied));
             },
         );
     };
@@ -192,12 +193,14 @@ pub fn Device(code: String) -> impl IntoView {
         <Show when=move || request.get().is_some()>
             <section class="card wide">
                 <p class="eyebrow">"Request"</p>
-                <h2 id="device-name">{move || request.get().map(|r| r.view.device_name)}</h2>
+                <h2>"Approve this device?"</h2>
                 <p class="warn">"Approve only if you started this on a device you control, just now."</p>
                 <Show when=move || request.with(|r| r.as_ref().is_some_and(|r| r.view.again))>
                     <p id="device-again">"This device is yours already. It asks again to keep your identity key in a post-quantum (X-Wing) envelope. Compare the fingerprint that `secrets-chad device upgrade` shows: it covers the new key."</p>
                 </Show>
                 <dl class="facts">
+                    <dt>"Device name"</dt>
+                    <dd id="device-name">{move || request.get().map(|r| r.view.device_name)}</dd>
                     <dt>"Device fingerprint"</dt>
                     <dd><code id="device-fingerprint">{move || request.get().map(|r| r.view.fingerprint)}</code></dd>
                     <dt>"It asks for"</dt>
@@ -223,19 +226,38 @@ pub fn Device(code: String) -> impl IntoView {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Done {
+    /// A new user device: its terminal asks for the account identity fingerprint, to check the identity key that it
+    /// received (spec §7.5).
+    AsksIdentity,
+    /// A machine, or a user device that moved its envelope: the terminal finishes without a question.
+    Approved,
+    Denied,
+}
+
 /// The answer after an approval or a denial.
 #[component]
-fn Outcome(done: RwSignal<Option<bool>>) -> impl IntoView {
+fn Outcome(done: RwSignal<Option<Done>>) -> impl IntoView {
     let ctx = expect_context::<Ctx>();
     view! {
-        <Show when=move || done.get() == Some(true)>
+        <Show when=move || done.get() == Some(Done::AsksIdentity)>
             <section class="card wide">
                 <h2>"Approved."</h2>
-                <p id="approved">"Compare the identity fingerprint below with your terminal."</p>
-                <code class="key">{move || ctx.who.get().map(|w| w.fingerprint)}</code>
+                <p id="approved">"Your terminal now asks for the account identity fingerprint. Type it there. It differs from the device fingerprint that you compared before. It proves that the device received your identity key."</p>
+                <dl class="facts">
+                    <dt>"Account identity fingerprint"</dt>
+                    <dd id="identity-fingerprint">{move || ctx.who.get().map(|w| view! { <Copyable text=w.fingerprint /> })}</dd>
+                </dl>
             </section>
         </Show>
-        <Show when=move || done.get() == Some(false)>
+        <Show when=move || done.get() == Some(Done::Approved)>
+            <section class="card wide">
+                <h2>"Approved."</h2>
+                <p id="approved">"Go back to your terminal. It finishes on its own."</p>
+            </section>
+        </Show>
+        <Show when=move || done.get() == Some(Done::Denied)>
             <section class="card wide">
                 <h2 id="denied">"Denied."</h2>
                 <p>"That device gets nothing."</p>

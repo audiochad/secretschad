@@ -330,10 +330,10 @@ async fn begin(host: &str, scope: &str, name: &str) -> Result<Started> {
 }
 
 fn check_identity(received: &Fingerprint) -> Result<()> {
-    say("This device received an identity key. To be sure that it is yours and not one the server made,");
-    say("copy the identity fingerprint that the browser shows.");
+    say("Approved. This device received an identity key. To be sure that it is yours and not one the server made,");
+    say("type the account identity fingerprint that the browser shows now. It differs from the device fingerprint.");
     for _ in 0..3 {
-        write!(std::io::stderr(), "Identity fingerprint from the browser: ").ok();
+        write!(std::io::stderr(), "Account identity fingerprint from the browser: ").ok();
         let mut line = String::new();
         let read = std::io::stdin().read_line(&mut line).map_err(|_| Failure::new(1, "cannot read the answer"))?;
         if received.matches_text(&line) {
@@ -346,7 +346,7 @@ fn check_identity(received: &Fingerprint) -> Result<()> {
     }
     Err(Failure::new(
         6,
-        "the identity fingerprint does not match. Nothing was stored. Do not use this device until you know why.",
+        "the account identity fingerprint does not match. Nothing was stored. Do not use this device until you know why.",
     ))
 }
 

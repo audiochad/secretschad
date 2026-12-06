@@ -208,22 +208,22 @@ fn key_file(key: &str, email: Option<String>) -> String {
 pub fn SaveKey<F: Fn() + Copy + Send + Sync + 'static>(recovery: RwSignal<Option<String>>, saved: F) -> impl IntoView {
     let ctx = expect_context::<Ctx>();
     let typed = RwSignal::new(String::new());
-    let copied = RwSignal::new(false);
+    let copied = RwSignal::new(None);
     let shown = move || recovery.get().unwrap_or_default();
     let confirm = move || {
         let Ok(key) = RecoveryKey::parse(&recovery.get_untracked().unwrap_or_default()) else { return };
         match confirm_recovery_key(&key, &typed.get_untracked()) {
             Ok(()) => {
                 typed.set(String::new());
-                copied.set(false);
+                copied.set(None);
                 saved();
             }
             Err(why) => ctx.message.set(unconfirmed(why).into()),
         }
     };
     let copy = move |_| {
-        let text = recovery.get_untracked().unwrap_or_default();
-        leptos::task::spawn_local(async move { copied.set(browser::copy(&text).await) });
+        let text = zeroize::Zeroizing::new(recovery.get_untracked().unwrap_or_default());
+        crate::ui::copy(&text, copied, |_| {});
     };
     let print = move |_| {
         if let Some(w) = web_sys::window() {
@@ -240,7 +240,7 @@ pub fn SaveKey<F: Fn() + Copy + Send + Sync + 'static>(recovery: RwSignal<Option
                 </ol>
                 <div class="actions key-actions">
                     <button type="button" id="copy-key" on:click=copy>
-                        {move || if copied.get() { "Copied" } else { "Copy" }}
+                        {move || crate::ui::copy_label(copied.get())}
                     </button>
                     <a class="button" id="download-key" download=KEY_FILE href=file>"Download .txt"</a>
                     <button type="button" id="print-key" on:click=print>"Print"</button>
