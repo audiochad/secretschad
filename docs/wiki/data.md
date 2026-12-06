@@ -112,7 +112,7 @@ transaction across authchad's tables and this application's tables.
 
 | File | Contents |
 |---|---|
-| `$XDG_CONFIG_HOME/secrets-chad/config.toml` | Default host; per host, the issuer and the device ID |
+| `$XDG_CONFIG_HOME/secrets-chad/config.toml` | Default host; per host (canonical form, spec §11.1), the issuer and the device ID |
 | `…/state/<issuer-hash>/pins.json` | Pinned fingerprints, verified log heads, highest seen versions |
 | `…/devices/<device-id>.key` | The device key, mode `0600` in a `0700` folder |
 | `.secrets.toml` in a project | Host, project ID, environment ID, `required` names. No secret; commit it |

@@ -51,6 +51,11 @@ pub fn first_use() -> String {
     )
 }
 
+/// The key of a host on this computer, so that every spelling of one host finds the same login.
+fn canonical(host: &str) -> Result<String> {
+    secrets_client::api::host_key(host).map_err(|e| Failure::new(2, format!("{}: {e}", host.trim())))
+}
+
 /// The answer to the host question: Enter takes the hosted service.
 pub fn answered_host(line: &str) -> &str {
     match line.trim() {
@@ -91,6 +96,7 @@ impl<F: Fn(&str) -> Option<String>> Ctx<'_, F> {
             .or(file)
             .or_else(|| Some(default).filter(|h| !h.is_empty()))
             .ok_or_else(|| Failure::new(3, first_use()))
+            .and_then(|h| canonical(&h))
     }
 
     fn pick(
@@ -362,7 +368,7 @@ fn login_host<F: Fn(&str) -> Option<String>>(ctx: &Ctx<'_, F>) -> Result<String>
     write!(std::io::stderr(), "Host [{HOSTED}]: ").ok();
     let mut line = String::new();
     std::io::stdin().read_line(&mut line).map_err(|_| Failure::new(1, "cannot read the answer"))?;
-    Ok(answered_host(&line).to_owned())
+    canonical(answered_host(&line))
 }
 
 async fn login<F: Fn(&str) -> Option<String>>(ctx: &Ctx<'_, F>, name: Option<&str>, no_browser: bool) -> Result<()> {
@@ -538,7 +544,10 @@ async fn doctor<F: Fn(&str) -> Option<String>>(ctx: &Ctx<'_, F>) -> Result<u8> {
     use doctor::Level::{Bad, Good, Note};
     use doctor::line;
     let mut lines = vec![line(Good, "version", env!("CARGO_PKG_VERSION"))];
-    let host = ctx.host().or_else(|e| ctx.credential().map(|c| c.issuer).map_err(|_| e));
+    let host = match ctx.host() {
+        Err(e) if e.code == 3 => ctx.credential().map(|c| c.issuer).map_err(|_| e),
+        other => other,
+    };
     let found = match &host {
         Ok(host) => secrets_client::discover(&Net::new(), host).await.map_err(Failure::from),
         Err(e) => Err(Failure::new(e.code, e.message.clone())),
@@ -584,8 +593,8 @@ async fn doctor<F: Fn(&str) -> Option<String>>(ctx: &Ctx<'_, F>) -> Result<u8> {
 
 async fn web_app<F: Fn(&str) -> Option<String>>(ctx: &Ctx<'_, F>) -> Result<String> {
     let host = match ctx.host() {
-        Ok(host) => host,
-        Err(e) => ctx.credential().map(|c| c.issuer).map_err(|_| e)?,
+        Err(e) if e.code == 3 => ctx.credential().map(|c| c.issuer).map_err(|_| e)?,
+        other => other?,
     };
     Ok(secrets_client::api::discover(&Net::new(), &host).await?.web_app.into_owned())
 }
@@ -1503,14 +1512,15 @@ fn default_host<F: Fn(&str) -> Option<String>>(ctx: &Ctx<'_, F>, host: Option<&s
         }
         return print(&format!("{}\n", config.default_host));
     };
-    if !config.hosts.contains_key(host) {
+    let host = canonical(host)?;
+    if !config.hosts.contains_key(&host) {
         return Err(Failure::new(
             3,
             format!("this computer is not logged in to {host}: run `secrets-chad login --host {host}` first"),
         ));
     }
-    if ctx.effects.allow([Change::DefaultHost(host.into())]) {
-        config.default_host = host.into();
+    if ctx.effects.allow([Change::DefaultHost(host.clone())]) {
+        config.default_host = host;
         ctx.store.save_config(&config)?;
     }
     Ok(())

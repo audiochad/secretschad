@@ -33,6 +33,9 @@ A computer can be logged in to several hosts. The CLI takes the host from the fi
 4. The default host: `secrets-chad default-host` prints it, `secrets-chad default-host HOST` sets it. The first `login`
    sets it when there is none.
 
+`secrets.example.com`, `https://secrets.example.com/` and `SECRETS.example.com` are one host. A host with a path is
+refused.
+
 ## Set up a project
 
 ```sh

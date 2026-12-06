@@ -1544,6 +1544,14 @@ There is no built-in default host. With no host, every command that needs one ex
 hosted service (`secrets-chad login --host secretschad.com`), a team's server (`secrets-chad login --host <host>`), or
 an own server (`secrets-server setup` and the self-host recipe). The CLI can hold logins to several hosts at once.
 
+A host is a host name with an optional port (`secrets.example.com`, `secrets.example.com:8443`), an `https://` origin,
+or an `http://` origin on `localhost`, `127.0.0.1` or `[::1]`. A path, query, fragment or user is refused with exit
+`2`. The CLI saves and finds a login under the canonical form of the host: lower case, without `https://`, without the
+default port (`443`, or `80` for `http://`) and without a trailing `/`. `https://Secrets.example.com/` and
+`secrets.example.com` therefore name one login. `http://` stays in the canonical form (`http://localhost:8470`), so a
+local server over http is another host than one over https. The default host and the `host` that `init` writes are
+canonical. A login that an earlier version saved under another spelling is found under the canonical form.
+
 ### 11.2 Project file
 
 `secrets-chad init` writes `.secrets.toml` in the current directory. It contains no secret and is safe to commit:

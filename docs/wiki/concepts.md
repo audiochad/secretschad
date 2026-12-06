@@ -168,3 +168,4 @@ fn same_person(sig_pub: &[u8; 32], enc_pub: &[u8; 32], shown_elsewhere: &str) ->
 | **Web bundle** | The static files of the web app. A release has one generic bundle; a deployment adds `config.json`, `_headers` and the discovery document | `secrets_deploy::web_files`, `WebBundle` |
 | **Setup** | `secrets-server setup`: writes the files of one deployment for one domain. With `--dry-run`, it makes the same checks and lists the files without writing them | `secrets_deploy::setup` |
 | **Server agent guide** | The text that `secrets-server agent` prints for a coding agent that sets up or runs a server for a person | `crates/server/agent.md` |
+| **Host key** | The canonical form of a host, under which the CLI saves and finds a login: lower case, without `https://`, the default port and a trailing `/`; `http://` stays (localhost only). A host with a path is refused | `secrets_client::api::host_key` |
