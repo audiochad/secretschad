@@ -106,8 +106,11 @@ the X-Wing key of that key set: the first contact, as for the fingerprint.
 
 - **Signatures** (log entries, records, the binding itself, DPoP proofs, passkeys). A recorded signature cannot be
   forged after the fact; signatures move to ML-DSA in later steps, as in authchad decision 006.
-- **The device envelope of authchad**, which brings the identity secret to a user device. It is still DHKEM(X25519).
-  A copy of it gives the identity secret, and with it the X-Wing seed. That move is authchad's work (its decision 006).
+- **The device envelope of authchad**, which brings the identity secret to a user device. A copy of it gives the
+  identity secret, and with it the X-Wing seed. authchad's decision 006 moves it to X-Wing (authchad 0.5.0). A user
+  device from before moves when the person approves it again (`secrets-chad device upgrade`). This decision covers
+  the other path to a secret: the wraps of environment keys. The stored wraps hold every secret value, so they are the
+  larger exposure of the two.
 - **TLS.** Hybrid key exchange on the connections is a separate check of the edge, the origin and the clients. The
   CLI and the PostgreSQL connection of the server offer X25519MLKEM768 first.
 - **A downgrade at first contact.** A client that never saw the X-Wing key of a key set accepts that key set without
