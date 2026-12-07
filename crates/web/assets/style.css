@@ -82,8 +82,7 @@ header {
 }
 h1,
 h2,
-.brand,
-.poster p {
+.brand {
   margin: 0;
   font-family: "Geist Pixel", "Geist Mono", ui-monospace, monospace;
   font-weight: 400;
@@ -327,12 +326,19 @@ code {
 #message:empty {
   display: none;
 }
+/* Outside the app the page is one framed card: the lock on the left, the form on the right. */
 .split {
   display: grid;
-  grid-template-columns: repeat(2, minmax(0, 1fr));
-  gap: 1.75rem;
-  max-width: 68rem;
+  grid-template-columns: minmax(0, 1fr) minmax(0, 1.1fr);
+  max-width: 56rem;
   margin: clamp(1.5rem, 6vw, 5rem) auto;
+  border: 2px solid var(--edge);
+  box-shadow: 6px 6px 0 var(--edge);
+}
+.split > .card {
+  justify-content: center;
+  border: 0;
+  box-shadow: none;
 }
 .stack {
   display: grid;
@@ -341,24 +347,13 @@ code {
 }
 .poster {
   display: grid;
-  grid-template-rows: auto 1fr auto;
-  border: 2px solid var(--edge);
-  background: var(--lime);
-  color: var(--ink);
-  box-shadow: 6px 6px 0 var(--edge);
-}
-.poster p {
-  padding: 1.5rem 1.75rem;
-  font-size: 1.9rem;
-}
-.poster div {
-  display: grid;
   place-items: center;
   padding: 1.5rem;
+  border-right: 2px solid var(--edge);
   background: radial-gradient(circle, #2f48b0 1px, transparent 1.5px) 0 0 / 8px 8px var(--blue);
 }
 .poster img {
-  width: min(100%, 22rem);
+  width: min(100%, 18rem);
 }
 .facts {
   display: grid;
@@ -692,18 +687,13 @@ label.check input {
     grid-template-columns: minmax(0, 1fr);
     margin-top: 1rem;
   }
-  /* The action comes first on a phone; the poster follows it. */
-  .split .poster {
-    order: 1;
-  }
-  .poster p:last-child {
-    display: none;
-  }
-  .poster div {
-    padding: 1rem;
+  .poster {
+    padding: 0.75rem;
+    border-right: 0;
+    border-bottom: 2px solid var(--edge);
   }
   .poster img {
-    width: min(60%, 14rem);
+    width: 6.5rem;
   }
   .rows li,
   .row,

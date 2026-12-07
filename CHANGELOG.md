@@ -5,7 +5,8 @@
 **Web app on phones** (spec §7.4, §12.2). Copy buttons start the clipboard write in the click handler, so Safari and
 mobile browsers allow it, with `document.execCommand("copy")` as the fallback; the button says "Copied" or "Copy
 failed". The clipboard is emptied after 30 seconds only where the browser allows that without a click or a prompt. The
-login page puts the login card before the poster on a narrow screen. The device approval page lists the device name as
+login, signup and recovery pages are one framed card with the lock picture inside it (beside the form on a wide
+screen, a band above it on a narrow one), without the tagline, so a phone shows the whole card without scrolling. The device approval page lists the device name as
 its first fact. After the approval of a new user device it shows the fingerprint under the label "Account identity
 fingerprint" and says that the terminal asks for it; after other approvals it says that the terminal finishes on its
 own. The CLI asks for the "Account identity fingerprint from the browser".
