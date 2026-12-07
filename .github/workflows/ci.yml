@@ -39,8 +39,8 @@ jobs:
           printf '%s\n' "$GITHUB_HOST_KEY" > "$RUNNER_TEMP/known_hosts"
           echo "SSH_AUTH_SOCK=$SSH_AUTH_SOCK" >> "$GITHUB_ENV"
           git config --global core.sshCommand "ssh -o UserKnownHostsFile=$RUNNER_TEMP/known_hosts"
-          git config --global url."ssh://git@github.com/audiochad/auth-chad".insteadOf \
-            "https://github.com/audiochad/auth-chad"
+          git config --global url."ssh://git@github.com/audiochad/authchad".insteadOf \
+            "https://github.com/audiochad/authchad"
       - uses: dtolnay/rust-toolchain@master
         with:
           toolchain: ${{ env.RUST_TOOLCHAIN }}
@@ -95,8 +95,8 @@ jobs:
           printf '%s\n' "$GITHUB_HOST_KEY" > "$RUNNER_TEMP/known_hosts"
           echo "SSH_AUTH_SOCK=$SSH_AUTH_SOCK" >> "$GITHUB_ENV"
           git config --global core.sshCommand "ssh -o UserKnownHostsFile=$RUNNER_TEMP/known_hosts"
-          git config --global url."ssh://git@github.com/audiochad/auth-chad".insteadOf \
-            "https://github.com/audiochad/auth-chad"
+          git config --global url."ssh://git@github.com/audiochad/authchad".insteadOf \
+            "https://github.com/audiochad/authchad"
       - uses: dtolnay/rust-toolchain@master
         with:
           toolchain: ${{ env.RUST_TOOLCHAIN }}
@@ -130,8 +130,8 @@ jobs:
           printf '%s\n' "$GITHUB_HOST_KEY" > "$RUNNER_TEMP/known_hosts"
           echo "SSH_AUTH_SOCK=$SSH_AUTH_SOCK" >> "$GITHUB_ENV"
           git config --global core.sshCommand "ssh -o UserKnownHostsFile=$RUNNER_TEMP/known_hosts"
-          git config --global url."ssh://git@github.com/audiochad/auth-chad".insteadOf \
-            "https://github.com/audiochad/auth-chad"
+          git config --global url."ssh://git@github.com/audiochad/authchad".insteadOf \
+            "https://github.com/audiochad/authchad"
       - uses: taiki-e/install-action@v2
         with:
           tool: cargo-deny

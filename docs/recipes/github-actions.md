@@ -14,13 +14,13 @@ It checks that `gh` can store secrets there, asks, waits for your approval in th
 
 ```yaml
 steps:
-  - uses: audiochad/secrets@v0.1.0-alpha.9
+  - uses: audiochad/secretschad@v0.1.0-alpha.9
   - run: secrets-chad -e shop/prod run -- ./deploy.sh
     env:
       SECRETS_DEVICE: ${{ secrets.SECRETS_DEVICE }}
 ```
 
-- The Action installs `secrets-chad` from the releases of `audiochad/secrets`. Its `version` input picks another release.
+- The Action installs `secrets-chad` from the releases of `audiochad/secretschad`. Its `version` input picks another release.
 - Set `SECRETS_DEVICE` for the steps that need it only.
 - End access with `secrets-chad -e shop/prod machine revoke deploy`; the next job fails.
 

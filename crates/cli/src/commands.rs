@@ -38,7 +38,7 @@ use crate::unpack::{self, Item, Rules, Unpacked};
 type Result<T> = std::result::Result<T, Failure>;
 
 pub const HOSTED: &str = "secretschad.com";
-const SELF_HOST: &str = "https://github.com/audiochad/secrets/blob/main/docs/recipes/self-host.md";
+const SELF_HOST: &str = "https://github.com/audiochad/secretschad/blob/main/docs/recipes/self-host.md";
 
 /// What a person or an agent does when no host is known.
 pub fn first_use() -> String {

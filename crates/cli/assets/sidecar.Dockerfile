@@ -6,7 +6,7 @@ WORKDIR /fetch
 RUN test -n "$VERSION" \
  && case "$TARGETARCH" in amd64) arch=x86_64 ;; arm64) arch=aarch64 ;; *) exit 1 ;; esac \
  && asset="secrets-chad-$arch-unknown-linux-musl.tar.gz" \
- && base="https://github.com/audiochad/secrets/releases/download/v$VERSION" \
+ && base="https://github.com/audiochad/secretschad/releases/download/v$VERSION" \
  && wget -q "$base/$asset" "$base/SHA256SUMS" \
  && grep " $asset\$" SHA256SUMS | sha256sum -c - \
  && tar -xzf "$asset" secrets-chad \

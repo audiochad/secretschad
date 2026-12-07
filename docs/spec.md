@@ -2,7 +2,7 @@
 
 - **Status:** draft 1, 2026-11-23. The implementation is in progress.
 - **Audience:** implementers of this repo, reviewers, and anyone who wants to write a compatible client or server.
-- **Names:** the product is secretschad (repository `audiochad/secrets`) and the CLI is `secrets-chad`. The protocol uses `secrets` in the server binary
+- **Names:** the product is secretschad (repository `audiochad/secretschad`) and the CLI is `secrets-chad`. The protocol uses `secrets` in the server binary
   (`secrets-server`), environment variables (`SECRETS_*`), the project file (`.secrets.toml`), the well-known path
   (`/.well-known/secrets-server`) and the domain-separation strings (`secrets/v1/...`).
 

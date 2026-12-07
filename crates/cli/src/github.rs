@@ -125,7 +125,7 @@ pub fn store(gh: &impl Gh, place: &Place, credential: &str) -> bool {
 pub fn workflow(place: &Place, target: &str, version: &str) -> String {
     let env = place.env.as_ref().map_or_default(|e| format!("    environment: {e}\n"));
     format!(
-        "{env}    steps:\n      - uses: audiochad/secrets@v{version}\n      - run: secrets-chad -e {target} run -- ./deploy.sh\n        env:\n          {SECRET}: ${{{{ secrets.{SECRET} }}}}\n"
+        "{env}    steps:\n      - uses: audiochad/secretschad@v{version}\n      - run: secrets-chad -e {target} run -- ./deploy.sh\n        env:\n          {SECRET}: ${{{{ secrets.{SECRET} }}}}\n"
     )
 }
 
@@ -230,7 +230,7 @@ mod tests {
     fn workflow_lines() {
         let mut place = Place { repo: "jane/shop".into(), env: Some("prod".into()), taken: false };
         let text = workflow(&place, "shop/prod", "1.2.3");
-        assert!(text.starts_with("    environment: prod\n    steps:\n      - uses: audiochad/secrets@v1.2.3\n"));
+        assert!(text.starts_with("    environment: prod\n    steps:\n      - uses: audiochad/secretschad@v1.2.3\n"));
         assert!(text.contains("secrets-chad -e shop/prod run -- ") && text.contains("${{ secrets.SECRETS_DEVICE }}"));
         place.env = None;
         assert!(workflow(&place, "a/b", "1").starts_with("    steps:"));

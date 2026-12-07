@@ -5,7 +5,7 @@
 > **Related:** [Start](start.md) · [Fetch at run time](runtime.md) · [Machines](machines.md) · [Run the sidecar](sidecar.md)
 
 This recipe sets up the secrets of a [Loco](https://loco.rs) application that uses
-[authchad](https://github.com/audiochad/auth-chad) for passkey accounts. The authchad Loco adapter reads its master key
+[authchad](https://github.com/audiochad/authchad) for passkey accounts. The authchad Loco adapter reads its master key
 from the environment variable `AUTH_CHAD_MASTER`: 32 random bytes, base64url without padding. secretschad generates
 that key without showing it, and `secrets-chad run` gives it to the application with the other secrets. The examples use
 the project `app` with the environments `dev` and `prod`.
