@@ -77,7 +77,7 @@ pub fn copy_label(copied: Option<bool>) -> &'static str {
     match copied {
         None => "Copy",
         Some(true) => "Copied",
-        Some(false) => "Copy failed",
+        Some(false) => "Failed",
     }
 }
 
@@ -106,7 +106,7 @@ pub fn Copyable(text: String) -> impl IntoView {
     view! {
         <span class="copyable">
             <code>{shown}</code>
-            <button type="button" class="small plain" on:click=click>{move || copy_label(copied.get())}</button>
+            <button type="button" class="small plain swap" on:click=click>{move || copy_label(copied.get())}</button>
         </span>
     }
 }
