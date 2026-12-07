@@ -172,6 +172,13 @@ button.small {
   padding: 0.45rem 0.8rem;
   font-size: 0.8rem;
 }
+/* A button whose label changes keeps the width of its longest label (six characters; the font is monospaced), so
+   the buttons beside it do not move. */
+button.swap {
+  box-sizing: content-box;
+  min-width: 6ch;
+  text-align: center;
+}
 #theme,
 #menu {
   padding: 0.6rem;

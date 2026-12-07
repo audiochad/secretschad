@@ -3,8 +3,8 @@
 ## Unreleased
 
 **Web app on phones** (spec §7.4, §12.2). Copy buttons start the clipboard write in the click handler, so Safari and
-mobile browsers allow it, with `document.execCommand("copy")` as the fallback; the button says "Copied" or "Copy
-failed". The clipboard is emptied after 30 seconds only where the browser allows that without a click or a prompt. The
+mobile browsers allow it, with `document.execCommand("copy")` as the fallback; the button says "Copied" or
+"Failed", and buttons whose label changes keep one width, so the row does not move. The clipboard is emptied after 30 seconds only where the browser allows that without a click or a prompt. The
 login, signup and recovery pages are one framed card with the lock picture inside it (beside the form on a wide
 screen, a band above it on a narrow one), without the tagline, so a phone shows the whole card without scrolling. The device approval page lists the device name as
 its first fact. After the approval of a new user device it shows the fingerprint under the label "Account identity

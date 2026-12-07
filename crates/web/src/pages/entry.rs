@@ -237,7 +237,7 @@ pub fn SaveKey<F: Fn() + Copy + Send + Sync + 'static>(recovery: RwSignal<Option
                     {move || shown().split('-').map(|group| view! { <li><code>{group.to_owned()}</code></li> }).collect_view()}
                 </ol>
                 <div class="actions key-actions">
-                    <button type="button" id="copy-key" on:click=copy>
+                    <button type="button" id="copy-key" class="swap" on:click=copy>
                         {move || crate::ui::copy_label(copied.get())}
                     </button>
                     <a class="button" id="download-key" download=KEY_FILE href=file>"Download .txt"</a>

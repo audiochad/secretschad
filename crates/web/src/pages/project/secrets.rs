@@ -522,10 +522,10 @@ fn SecretRow(panel: Panel, row: Row) -> impl IntoView {
                 {move || if shown() { current().unwrap_or_default() } else { MASK.into() }}
             </code>
             <div class="actions">
-                <button type="button" class="small plain reveal" on:click=move |_| item.with_value(|r| panel.reveal(r))>
+                <button type="button" class="small plain swap reveal" on:click=move |_| item.with_value(|r| panel.reveal(r))>
                     {move || if shown() { "Hide" } else { "Reveal" }}
                 </button>
-                <button type="button" class="small plain copy" on:click=copy_value>
+                <button type="button" class="small plain swap copy" on:click=copy_value>
                     {move || copy_label(copied.get())}
                 </button>
                 <Act class="small plain history" label="History" on=move || panel.open_history(item.with_value(|r| r.id)) />
@@ -534,7 +534,7 @@ fn SecretRow(panel: Panel, row: Row) -> impl IntoView {
                     <Confirm
                         class="small coral delete"
                         label="Delete"
-                        sure="Really delete?"
+                        sure="Sure?"
                         on=move || panel.remove(item.with_value(|r| r.name.clone()))
                     />
                 </Show>
@@ -627,7 +627,7 @@ fn Versions<F: Fn() + Copy + Send + Sync + 'static>(page: Page, history: Rc<Hist
                                             view! {
                                                 <button
                                                     type="button"
-                                                    class="small plain"
+                                                    class="small plain swap"
                                                     on:click=move |_| {
                                                         shown.update(|s| *s = if *s == Some(version) { None } else { Some(version) });
                                                         set_timeout(hide, HIDE);
