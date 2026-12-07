@@ -6,7 +6,7 @@ inputs:
     default: ""
   repository:
     description: The repository with the releases
-    default: audiochad/secrets
+    default: audiochad/secretschad
   token:
     description: A token that can read the releases
     default: ${{ github.token }}

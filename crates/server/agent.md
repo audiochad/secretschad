@@ -20,7 +20,7 @@ Ask the person which deployment they want. Explain the three options:
 | Server single origin | `server` | Simplest: one host name and Caddy. Root on the server machine can change the web app |
 
 Recommend a hardened deployment when other people log in to the server. The details are in spec §4.3:
-https://github.com/audiochad/secrets/blob/main/docs/spec.md#43-deployments
+https://github.com/audiochad/secretschad/blob/main/docs/spec.md#43-deployments
 
 ## What you can do alone
 
@@ -29,7 +29,7 @@ Download the release assets and check them. Stop if `sha256sum` reports a mismat
 ```sh
 VERSION=0.1.0
 TARGET=x86_64-unknown-linux-musl            # aarch64-unknown-linux-musl on 64-bit ARM
-base=https://github.com/audiochad/secrets/releases/download/v$VERSION
+base=https://github.com/audiochad/secretschad/releases/download/v$VERSION
 curl -fsSL -O "$base/secrets-server-$TARGET.tar.gz" -O "$base/secrets-web.tar.gz" -O "$base/SHA256SUMS"
 sha256sum --check --ignore-missing SHA256SUMS
 tar -xzf "secrets-server-$TARGET.tar.gz" secrets-server
@@ -199,4 +199,4 @@ Every failure prints one line on stderr that starts with `secrets-server:`.
 ## More
 
 `secrets-chad docs self-host` prints the self-host recipe. Configuration, storage, limits and hardening are in spec §14:
-https://github.com/audiochad/secrets/blob/main/docs/spec.md#14-server-operation
+https://github.com/audiochad/secretschad/blob/main/docs/spec.md#14-server-operation

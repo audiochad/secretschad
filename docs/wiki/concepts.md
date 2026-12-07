@@ -85,7 +85,7 @@ the web app should be served from a host other than the API server; see [Operati
 - The threat model, adversary by adversary: [spec §3](../spec.md#3-threat-model).
 - The formats and the cryptography: [spec §5](../spec.md#5-cryptography) and `docs/test-vectors/`.
 - The log entries and their validation: [spec §6](../spec.md#6-the-project-log), `crates/core/src/log.rs`.
-- Accounts, passkeys and sessions: authchad's [concepts](https://github.com/audiochad/auth-chad/blob/main/docs/wiki/concepts.md).
+- Accounts, passkeys and sessions: authchad's [concepts](https://github.com/audiochad/authchad/blob/main/docs/wiki/concepts.md).
 
 ## Fingerprints in code
 

@@ -91,7 +91,7 @@ cargo xtask check secrets-core   # one crate
 ## Working on authchad at the same time
 
 ```sh
-cargo --config patch.toml test    # patch.toml: [patch."https://github.com/audiochad/auth-chad"] with paths; do not commit it
+cargo --config patch.toml test    # patch.toml: [patch."https://github.com/audiochad/authchad"] with paths; do not commit it
 ```
 
 ## Transactions

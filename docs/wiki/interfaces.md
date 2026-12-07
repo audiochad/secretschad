@@ -176,7 +176,7 @@ impl Entitlements for Freeze {
 | `commit_rename` | A rename on the account API (`PATCH /v1/auth/devices/{id}`): only the caller's own user devices; a machine is refused, because the owners of the project that approved it rename it (`PATCH /v1/projects/{p}/devices/{d}`, `App::rename_machine`, `renamed_here`) |
 | `notice_address` | The address for authchad's passkey notice: the profile's address, with the `passkey` notice on |
 
-The full contract of each hook is on authchad's [interfaces page](https://github.com/audiochad/auth-chad/blob/main/docs/wiki/interfaces.md#hooks).
+The full contract of each hook is on authchad's [interfaces page](https://github.com/audiochad/authchad/blob/main/docs/wiki/interfaces.md#hooks).
 
 ## Other server traits
 
@@ -230,4 +230,4 @@ private, so a command cannot send a change past it. With `--dry-run`, `Effects` 
 
 - The ports and the `Batch` type: `crates/server-app/src/ports.rs`.
 - The hooks: `crates/server-http/src/auth.rs`.
-- The client API: `crates/client/src/lib.rs`, and authchad's [client recipe](https://github.com/audiochad/auth-chad/blob/main/docs/recipes/client.md).
+- The client API: `crates/client/src/lib.rs`, and authchad's [client recipe](https://github.com/audiochad/authchad/blob/main/docs/recipes/client.md).

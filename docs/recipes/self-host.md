@@ -28,7 +28,7 @@ Run this on the server machine. Use `aarch64-unknown-linux-musl` on 64-bit ARM.
 ```sh
 VERSION=0.1.0
 TARGET=x86_64-unknown-linux-musl
-base=https://github.com/audiochad/secrets/releases/download/v$VERSION
+base=https://github.com/audiochad/secretschad/releases/download/v$VERSION
 curl -fsSL -O "$base/secrets-server-$TARGET.tar.gz" -O "$base/secrets-web.tar.gz" -O "$base/SHA256SUMS"
 sha256sum --check --ignore-missing SHA256SUMS
 tar -xzf "secrets-server-$TARGET.tar.gz" secrets-server
@@ -243,7 +243,7 @@ WORKDIR /fetch
 RUN test -n "$VERSION" \
  && case "$TARGETARCH" in amd64) arch=x86_64 ;; arm64) arch=aarch64 ;; *) exit 1 ;; esac \
  && asset="secrets-server-$arch-unknown-linux-musl.tar.gz" \
- && base="https://github.com/audiochad/secrets/releases/download/v$VERSION" \
+ && base="https://github.com/audiochad/secretschad/releases/download/v$VERSION" \
  && wget -q "$base/$asset" "$base/SHA256SUMS" \
  && grep " $asset\$" SHA256SUMS | sha256sum -c - \
  && tar -xzf "$asset" secrets-server \
