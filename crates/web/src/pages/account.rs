@@ -442,6 +442,9 @@ fn Devices() -> impl IntoView {
     };
     run(None);
     let save = move || {
+        if ctx.is_busy() {
+            return;
+        }
         let (Some(d), name) = (editing.get_untracked(), draft.get_untracked()) else { return };
         if device_name_ok(&name) {
             run(Some(DeviceChange::Rename(d, name)));
@@ -470,7 +473,6 @@ fn Devices() -> impl IntoView {
                                 >
                                     <input
                                         class="rename-field"
-                                        maxlength="64"
                                         autocomplete="off"
                                         spellcheck="false"
                                         aria-label=label.clone()

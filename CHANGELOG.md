@@ -8,7 +8,7 @@ with an inline field, Save and Cancel. `secrets-chad machine rename NAME|ID NEW_
 for its owners. A name is not blank, has at most 64 characters and no control characters; the spaces around it go. A
 rename changes nothing else and needs no rotation. The server uses authchad's new `PATCH {auth}/devices/{id}` for user
 devices (the hook `commit_rename` refuses machines) and adds `PATCH /v1/projects/{p}/devices/{d}` for machines
-(owners). The account activity shows "Device renamed". CORS allows `PATCH`. The authchad crates are pinned to the
+(owners of the project that approved the machine). The account activity shows "Device renamed". CORS allows `PATCH`. The authchad crates are pinned to the
 commit of the authchad pull request (`rev`) until its release.
 
 **Web app on phones** (spec §7.4, §12.2). Copy buttons start the clipboard write in the click handler, so Safari and

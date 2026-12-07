@@ -473,7 +473,7 @@ async fn a_machine_approval_gets_the_codes_of_the_project_routes() {
     let rename = format!("/v1/projects/{PROJECT}/devices/{id}");
     let name = |n: &str| Some(json!({ "name": n }));
     let r = w.call(&w.as_outsider, Method::PATCH, &rename, name("deploy"), None).await;
-    assert!(matches!(r.status, StatusCode::NOT_FOUND | StatusCode::FORBIDDEN), "not an owner: {}", r.status);
+    assert_eq!(r.status, StatusCode::NOT_FOUND, "not a member of the project");
     let r = w.call(&w.as_owner, Method::PATCH, &rename, name(""), None).await;
     assert_eq!((r.status, r.body["error"].as_str()), (StatusCode::BAD_REQUEST, Some("invalid_request")));
     let unknown = format!("/v1/projects/{PROJECT}/devices/{DEVICE}");

@@ -968,6 +968,21 @@ fn every_owner_renames_a_machine_of_the_project() {
         assert!(matches!(a.api.rename_machine(&id, &stranger, "x").await, Err(Error::Status { status: 404, .. })));
         let own = b.api.rename_my_device(&ci, "x").await;
         assert!(matches!(own, Err(Error::Status { status: 403, .. })), "not on the account API: {own:?}");
+
+        let (theirs, their_env) = c.new_project().await;
+        let (project, env_keys) = c.open(&theirs).await.unwrap();
+        let opened = Opened { project: &project, env_keys: &env_keys };
+        let (signer, keys) = (Owner::of(&c.identity).unwrap(), runner.identity.keys().public());
+        let envs = [(their_env, Access::Read)];
+        let forged = plan::grant_device(&mut c.api.rng(), &w.clock, signer, opened, &ci, &keys, &envs).unwrap();
+        c.api.append(&project, &forged).await.unwrap();
+        let elsewhere = c.api.rename_machine(&theirs, &ci, "mine").await;
+        assert!(
+            matches!(elsewhere, Err(Error::Status { status: 404, .. })),
+            "a grant of another project: {elsewhere:?}"
+        );
+        let named = a.api.machines(&id).await.unwrap();
+        assert_eq!(named[0].device_name, "deploy", "unchanged");
     });
 }
 

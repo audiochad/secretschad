@@ -1174,6 +1174,17 @@ See [§7.4](#74-cli-and-machines-device-authorization-grant-rfc-8628). An owner 
 machine device (`device_grant` + EK wrap), for another environment or another project they own (**planned** in the web
 app and the CLI). A device can have grants in several projects; an owner of each project approves its own grants.
 
+A machine has one name for every project. Only an owner of the project that approved it renames it, so that an owner of
+another project cannot sign a grant for a machine whose ID and fingerprint they saw and then rename it everywhere:
+
+- A machine that asked for a project (`env:<project>/…` scope) was approved there. That project renames it while it has
+  a grant for the machine's key fingerprint.
+- A machine that asked for none (`machine` scope) was approved in the project where its approver signed its first
+  grant. A project renames it while it has a grant for the machine's key fingerprint that its approver signed.
+
+The rename commits with the project head that the owner check read, so a concurrent change of the log, such as a
+demotion of the owner, makes it fail (`409 log_changed`).
+
 ### 9.4 Removal and mandatory rotation
 
 Removing a member, revoking a grant, revoking a user device, or deleting a machine device removes a reader. Every such
@@ -1444,7 +1455,7 @@ this application adds:
 | `GET {auth}/me/export` | The account's data, with the profile in `app` ([§7.8](#78-account-deletion-and-export)) |
 | `GET {auth}/device/{user_code}`, `POST …/approve`, `POST …/deny` | Device approval ([§7.4](#74-cli-and-machines-device-authorization-grant-rfc-8628)) |
 | `GET {auth}/devices?kind=user`, `DELETE {auth}/devices/{id}` | Own devices; revoking a user device triggers [§9.4](#94-removal-and-mandatory-rotation) |
-| `PATCH {auth}/devices/{id}` | `{name}`: rename one of the caller's user devices; not blank, at most 64 characters, no control characters (`400 invalid_request`). A machine is refused (`403`): an owner of its project renames it. No rotation. `204` |
+| `PATCH {auth}/devices/{id}` | `{name}`: rename one of the caller's user devices; stored without the spaces around it, not blank, at most 64 characters, no control, format or separator characters (`400 invalid_request`). A machine that the caller approved is `403` (an owner of its approving project renames it, [§9.3](#93-approve-a-device)); a device that the caller did not approve is `404`. No rotation. `204` |
 
 This application's account routes:
 
@@ -1474,7 +1485,7 @@ Projects:
 | `GET /v1/projects/{p}/rewraps` | `{slots: [{env_id, epoch, recipient}]}`: the `x25519` wraps of current recipients in live environments (owners, [§9.8](#98-re-wrap-earlier-epochs)) |
 | `POST /v1/projects/{p}/rewraps` | `{wraps}` with `If-Match`: `xwing` wraps, each in place of the `x25519` wrap of its slot. `204`; the log does not change (owners, [§9.8](#98-re-wrap-earlier-epochs)) |
 | `GET /v1/projects/{p}/devices` | Machine devices with grants: ID, name, fingerprint (owners) |
-| `PATCH /v1/projects/{p}/devices/{d}` | `{name}`: rename a machine with a grant in the project (owners); the name rules of `PATCH {auth}/devices/{id}`. The name is on the server only: the log pins the fingerprint. `204` |
+| `PATCH /v1/projects/{p}/devices/{d}` | `{name}`: rename a machine from the project that approved it (owners, [§9.3](#93-approve-a-device)); the name rules of `PATCH {auth}/devices/{id}`. Any other machine, and a caller who is not a member, is `404`; a member who is not an owner is `403`. The name is on the server only: the log pins the fingerprint. `204` |
 | `GET /v1/projects/{p}/audit?cursor=` | Audit log (owners) |
 | `GET /v1/projects/{p}/pending` | Environments that wait for a rotation (members) |
 

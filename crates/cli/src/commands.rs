@@ -1355,10 +1355,11 @@ async fn own_device<F: Fn(&str) -> Option<String>>(ctx: &Ctx<'_, F>, device: &st
     Ok(c.my_devices().await?.iter().any(|d| d.device_id.to_string() == device))
 }
 
-/// The live device with this ID, or the only live device with this name.
+/// The live device with this ID, or the only live device with this name. Names compare without the spaces around them.
 fn find_own<'a>(wanted: &str, devices: &'a [secrets_api::DeviceDto]) -> Option<&'a secrets_api::DeviceDto> {
+    let wanted = wanted.trim();
     let live = || devices.iter().filter(|d| !d.revoked);
-    let mut named = live().filter(|d| d.device_name == wanted);
+    let mut named = live().filter(|d| d.device_name.trim() == wanted);
     match (live().find(|d| d.device_id.to_string() == wanted), named.next(), named.next()) {
         (Some(d), ..) | (None, Some(d), None) => Some(d),
         _ => None,
@@ -1672,6 +1673,24 @@ async fn execute<F: Fn(&str) -> Option<String>>(ctx: &Ctx<'_, F>) -> Result<u8> 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn an_own_device_is_found_by_id_or_by_its_only_name() {
+        let dto = |n: u8, name: &str, revoked| secrets_api::DeviceDto {
+            device_id: Id::from_bytes([n; 16]),
+            device_name: name.into(),
+            fingerprint: String::new(),
+            created: 1,
+            revoked,
+        };
+        let list = [dto(1, "laptop", false), dto(2, " laptop", false), dto(3, "phone ", false), dto(4, "old", true)];
+        let found = |w: &str| find_own(w, &list).map(|d| d.device_id.as_bytes()[0]);
+        assert_eq!(found("phone"), Some(3), "names compare trimmed");
+        assert_eq!(found(" phone"), Some(3));
+        assert_eq!(found("laptop"), None, "two have it");
+        assert_eq!(found(&Id::<Device>::from_bytes([2; 16]).to_string()), Some(2));
+        assert_eq!(found("old"), None, "revoked");
+    }
 
     #[test]
     fn enter_takes_the_hosted_service() {

@@ -8,7 +8,7 @@ use secrets_core::encoding::{b64_decode, b64_decode_array};
 use secrets_core::fingerprint::Fingerprint;
 use secrets_core::id::{Device, Env, Id, Project, User};
 use secrets_core::keys::{EncryptionPublic, PublicKeys, Signature, VerifyingKey, XWingKey};
-use secrets_core::log::{Access, EntryBody, Head, ProjectState, Role, SignedEntry};
+use secrets_core::log::{Access, EntryBody, Grant, Head, ProjectState, Role, SignedEntry};
 use secrets_core::ports::UnixTime;
 use secrets_core::wrap::XWING_PUBLIC_LEN;
 use serde::{Deserialize, Serialize};
@@ -19,7 +19,7 @@ use crate::auth::{Caller, from_device, from_user, user_id};
 use crate::error::AppError;
 use crate::mail::{Mail, Notice};
 use crate::ports::{
-    Batch, DeviceOwner, DeviceRecord, EnvAccess, KeyStore, Ports, Principal, ProjectStore, Scope, Wrap,
+    Batch, Commit, DeviceOwner, DeviceRecord, EnvAccess, KeyStore, Ports, Principal, ProjectStore, Scope, Wrap,
 };
 
 pub const MAX_SCOPE_ENVS: usize = 20;
@@ -176,6 +176,26 @@ fn chosen(
     }
 }
 
+/// May an owner of `project` rename this machine? Only from the project that approved it, so that an owner of another
+/// project cannot sign a grant for a machine they saw and then rename it everywhere. A machine that asked for a project
+/// was approved there, with a grant for its key. A machine that asked for none was approved where its approver signed
+/// a grant for its key: the project still has that grant.
+pub fn renamed_here(
+    scope: &Scope,
+    approver: Id<User>,
+    fpr: &Fingerprint,
+    project: &Id<Project>,
+    device: &Id<Device>,
+    grants: &[Grant],
+) -> bool {
+    let mut own = grants.iter().filter(|g| g.device == *device && g.fpr == *fpr);
+    match scope {
+        Scope::Machine { project: asked, .. } => asked == project && own.next().is_some(),
+        Scope::Unassigned => own.any(|g| g.by == approver),
+        Scope::User => false,
+    }
+}
+
 /// The key that a user device sent to authchad, which the approval sealed to, is one of its data: the X25519 key of a
 /// device without an X-Wing key, or for `xwing` the X-Wing key that its signing key signed. A device with an X-Wing
 /// key never gets an `x25519` envelope: that would be a downgrade. A move to `xwing` keeps the data of the device's
@@ -276,8 +296,9 @@ impl<P: Ports> App<P> {
         Ok(self.store.commit(Batch::auth(writes)).await?)
     }
 
-    /// Renames a machine with access to the project, for an owner of the project. The name is only on the server: the
-    /// signed log has the machine's fingerprint.
+    /// Renames a machine, for an owner of the project that approved it (see [`renamed_here`]). The name is only on the
+    /// server: the signed log has the machine's fingerprint. The commit carries the project head that the owner check
+    /// read, so a concurrent change of the log, such as a demotion, makes it fail.
     pub async fn rename_machine(
         &self,
         caller: &Caller,
@@ -286,17 +307,20 @@ impl<P: Ports> App<P> {
         name: &str,
     ) -> Result<(), AppError> {
         let state = self.require_owner(caller, project).await?;
-        if !state.grants().iter().any(|g| g.device == *device) {
-            return Err(AppError::NotFound);
-        }
         let row = self.device_row(device).await?.filter(|d| d.kind == DeviceKind::Machine && !d.revoked);
         let row = row.ok_or(AppError::NotFound)?;
+        let fpr = device_keys(&row.public_key, &row.data).ok_or(AppError::NotFound)?.fingerprint();
+        let scope = parse_scope(&row.scope).ok_or(AppError::NotFound)?;
+        if !renamed_here(&scope, from_user(row.user), &fpr, project, device, state.grants()) {
+            return Err(AppError::NotFound);
+        }
         let ip = caller.address();
         let ctx = self.ctx_of(caller, ip.as_deref());
         let store = crate::ports::AuthStore(self.store.clone());
         let by = user_id(&caller.user()?);
         let renamed = auth_chad_device::rename(&ctx, &store, &mut self.dice(), by, row.id, name).await?;
-        Ok(self.store.commit(Batch::auth(renamed.writes)).await?)
+        let head = [Commit::new(project, state.head().seq)];
+        Ok(self.store.commit(Batch { projects: &head, ..Batch::auth(renamed.writes) }).await?)
     }
 
     /// The undo of a recovery revoked these devices: every environment that the user sees needs a rotation, in the
@@ -358,6 +382,29 @@ impl<P: Ports> App<P> {
 #[allow(clippy::unwrap_used)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_machine_is_renamed_only_from_the_project_that_approved_it() {
+        let (here, there): (Id<Project>, Id<Project>) = (Id::from_bytes([1; 16]), Id::from_bytes([2; 16]));
+        let (device, other): (Id<Device>, Id<Device>) = (Id::from_bytes([3; 16]), Id::from_bytes([4; 16]));
+        let (approver, forger): (Id<User>, Id<User>) = (Id::from_bytes([5; 16]), Id::from_bytes([6; 16]));
+        let (fpr, wrong) = (Fingerprint::of(&[7; 32], &[8; 32]), Fingerprint::of(&[9; 32], &[8; 32]));
+        let env: Id<Env> = Id::from_bytes([10; 16]);
+        let grant = |device, fpr, by| Grant { device, fpr, env, access: Access::Read, by };
+        let asked = |project| Scope::Machine { project, envs: vec![EnvAccess { env, access: Access::Read }] };
+        let ok =
+            |scope: &Scope, project, grants: &[Grant]| renamed_here(scope, approver, &fpr, project, &device, grants);
+        assert!(ok(&asked(here), &here, &[grant(device, fpr, approver)]));
+        assert!(ok(&asked(here), &here, &[grant(device, fpr, forger)]), "any owner of the approving project");
+        assert!(!ok(&asked(here), &there, &[grant(device, fpr, forger)]), "a grant elsewhere");
+        assert!(!ok(&asked(here), &here, &[grant(device, wrong, approver)]), "a grant for another key");
+        assert!(!ok(&asked(here), &here, &[grant(other, fpr, approver)]), "a grant for another machine");
+        assert!(!ok(&asked(here), &here, &[]), "no grant left");
+        assert!(ok(&Scope::Unassigned, &there, &[grant(device, fpr, approver)]), "where the approver granted it");
+        assert!(!ok(&Scope::Unassigned, &there, &[grant(device, fpr, forger)]), "a grant of someone else");
+        assert!(!ok(&Scope::Unassigned, &there, &[grant(device, wrong, approver)]));
+        assert!(!ok(&Scope::User, &here, &[grant(device, fpr, approver)]));
+    }
 
     #[test]
     fn scopes() {

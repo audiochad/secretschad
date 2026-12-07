@@ -27,7 +27,7 @@ secrets-chad -p shop machine ls
 secrets-chad -e shop/prod machine revoke web1    # removes the grant and rotates shop/prod
 ```
 
-Rename it (owners of the project; the signed log keeps its fingerprint, the name is on the server only):
+Rename it (owners of the project that approved it; the signed log keeps its fingerprint, the name is on the server only):
 
 ```sh
 secrets-chad -p shop machine rename web1 web-eu-1    # by its name or its ID
