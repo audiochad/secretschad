@@ -84,6 +84,22 @@ The browser shows the device's name and a fingerprint: compare it with the one i
 passkey. The device keeps its ID and its credential, and the command checks that it got the same identity key back.
 A new login gets an X-Wing envelope from the start; for a device that has one, the command changes nothing.
 
+## Rename a device
+
+A device gets its name at login (`secrets-chad login --name NAME`). Give it another one later, so that the list tells
+your devices apart:
+
+```sh
+secrets-chad device ls                           # ID, name, fingerprint
+secrets-chad device rename laptop "work laptop"  # by its name, when only one device has it
+secrets-chad device rename <device-id> phone     # or by its ID
+```
+
+The name has at most 64 characters, is not blank and has no control characters. A rename changes nothing else: the
+device keeps its key, its access and its identity key, and no environment waits for a rotation. In the web app:
+**Account**, **Devices**, **Rename**. A machine gets its name from the owners of its project:
+`secrets-chad machine rename` ([machines](machines.md)).
+
 ## See changes before you make them
 
 `--dry-run` makes every check of a command, prints one line per change, and changes nothing:

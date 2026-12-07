@@ -473,7 +473,16 @@ try {
 
   await page.go(WEB + "/#/account"); await page.enter();
   await until("device list", async () => (await page.js("document.querySelectorAll('#devices li').length")) === 2);
-  await page.confirm(await page.mark("#devices", "laptop") + ".revoke"); await page.has(".revoked");
+  await page.click(await page.mark("#devices", "laptop") + ".rename"); await page.type("#devices .rename-field", "kept name"); await page.click("#devices .cancel-name");
+  assert.ok(!(await page.js(`!!document.querySelector("#devices .rename-field")`)), "Cancel closes the field");
+  await page.click(await page.mark("#devices", "laptop") + ".rename"); assert.equal(await page.js(`document.querySelector("#devices .rename-field").value`), "laptop", "the field starts with the name");
+  await page.type("#devices .rename-field", "   "); assert.ok(await page.js(`document.querySelector("#devices .save-name").disabled`), "a blank name cannot be saved");
+  await page.type("#devices .rename-field", "work laptop"); await page.click("#devices .save-name"); await page.idle();
+  await until("renamed", () => page.js(`!document.querySelector("#devices .rename-field") && [...document.querySelectorAll("#devices .device-name")].some((e) => e.textContent === "work laptop")`));
+  assert.ok(!(await page.js(`[...document.querySelectorAll("#devices .device-name")].some((e) => e.textContent === "laptop")`)), "the old name is gone");
+  const mine = cli(["device", "ls"]); assert.equal(mine.code, 0, mine.err); assert.ok(mine.out.includes("\twork laptop\t"), mine.out);
+  console.log("device rename ok");
+  await page.confirm(await page.mark("#devices", "work laptop") + ".revoke"); await page.has(".revoked");
   const theme = () => page.js("document.documentElement.getAttribute('data-theme')");
   await page.click("#theme"); const first = await theme(); await page.click("#theme"); assert.notEqual(await theme(), first); assert.ok(["light", "dark"].includes(await theme()));
   await page.send("Emulation.setDeviceMetricsOverride", { width: 375, height: 800, deviceScaleFactor: 1, mobile: true });
@@ -492,8 +501,8 @@ try {
   const activity = (await page.js("[...document.querySelectorAll('#events .row span:first-child')].map((e) => e.textContent)")).reverse();
   const sameSecond = (list) => { const s = list.findIndex((t) => t.startsWith("Invite ")); let e = s; while (e < list.length && list[e].startsWith("Invite ")) e++; return s < 0 ? list : [...list.slice(0, s), ...list.slice(s, e).sort(), ...list.slice(e)]; };
   const login2 = "Login with a passkey", pair = ["Device approved", "Device logged in"];
-  const lastTwo = (list) => [...list.slice(0, -2), ...list.slice(-2).sort()];
-  const out = "Log out"; assert.deepEqual(lastTwo(sameSecond(activity)), lastTwo(sameSecond(["You created the account", out, login2, out, login2, "Recovery key given post-quantum protection", ...pair, ...pair, ...pair, ...pair, ...pair, "Device denied", "Invite created", "Invite created", "Invite cancelled", ...pair, "New recovery key", "Passkey added", "Passkey removed", "Project deleted", "Device revoked"])), "the last two can share a second");
+  const lastThree = (list) => [...list.slice(0, -3), ...list.slice(-3).sort()];
+  const out = "Log out"; assert.deepEqual(lastThree(sameSecond(activity)), lastThree(sameSecond(["You created the account", out, login2, out, login2, "Recovery key given post-quantum protection", ...pair, ...pair, ...pair, ...pair, ...pair, "Device denied", "Invite created", "Invite created", "Invite cancelled", ...pair, "New recovery key", "Passkey added", "Passkey removed", "Project deleted", "Device renamed", "Device revoked"])), "the last three can share a second");
   console.log("activity ok");
 
   const before = machine(["get", "API_KEY"]).stdout;

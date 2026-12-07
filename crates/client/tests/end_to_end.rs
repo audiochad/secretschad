@@ -946,6 +946,47 @@ async fn machine(w: &World, owner: &mut User, id: &Id<ProjectKind>, env: &Id<Env
 }
 
 #[test]
+fn every_owner_renames_a_machine_of_the_project() {
+    run(async {
+        let w = world();
+        let (pa, pb, pc) = (Person::new(1), Person::new(2), Person::new(3));
+        let (mut a, mut b, mut c) = (w.user(&pa).await, w.user(&pb).await, w.user(&pc).await);
+        let (id, env) = a.new_project().await;
+        a.share(&id, &pb, Role::Owner).await.unwrap();
+        a.share(&id, &pc, Role::Writer).await.unwrap();
+        let (ci, mut runner) = machine(&w, &mut b, &id, &env).await;
+        a.api.rename_machine(&id, &ci, "deploy").await.unwrap();
+        let named = b.api.machines(&id).await.unwrap();
+        assert_eq!(named.iter().map(|d| (d.device_id, d.device_name.as_str())).collect::<Vec<_>>(), [(ci, "deploy")]);
+        let writer = c.api.rename_machine(&id, &ci, "mine").await;
+        assert!(matches!(writer, Err(Error::Status { status: 403, .. })), "owners only: {writer:?}");
+        let itself = runner.api.rename_machine(&id, &ci, "me").await;
+        assert!(matches!(itself, Err(Error::Status { status: 403, .. })), "{itself:?}");
+        let bad = a.api.rename_machine(&id, &ci, "two\nlines").await;
+        assert!(matches!(bad, Err(Error::Status { status: 400, .. })), "{bad:?}");
+        let stranger: Id<Device> = Id::from_bytes([78; 16]);
+        assert!(matches!(a.api.rename_machine(&id, &stranger, "x").await, Err(Error::Status { status: 404, .. })));
+        let own = b.api.rename_my_device(&ci, "x").await;
+        assert!(matches!(own, Err(Error::Status { status: 403, .. })), "not on the account API: {own:?}");
+
+        let (theirs, their_env) = c.new_project().await;
+        let (project, env_keys) = c.open(&theirs).await.unwrap();
+        let opened = Opened { project: &project, env_keys: &env_keys };
+        let (signer, keys) = (Owner::of(&c.identity).unwrap(), runner.identity.keys().public());
+        let envs = [(their_env, Access::Read)];
+        let forged = plan::grant_device(&mut c.api.rng(), &w.clock, signer, opened, &ci, &keys, &envs).unwrap();
+        c.api.append(&project, &forged).await.unwrap();
+        let elsewhere = c.api.rename_machine(&theirs, &ci, "mine").await;
+        assert!(
+            matches!(elsewhere, Err(Error::Status { status: 404, .. })),
+            "a grant of another project: {elsewhere:?}"
+        );
+        let named = a.api.machines(&id).await.unwrap();
+        assert_eq!(named[0].device_name, "deploy", "unchanged");
+    });
+}
+
+#[test]
 fn an_owner_removes_a_member_and_the_machines_they_choose() {
     run(async {
         let w = world();
@@ -1364,6 +1405,14 @@ fn a_revoked_device_loses_access_and_blocks_writes_until_rotation() {
         let mut laptop = User { api, identity: session.identity, pins: Pins::default() };
         assert_eq!(laptop.pairs(&id, &env).await.unwrap().len(), 1);
 
+        assert!(matches!(b.api.rename_my_device(&device, "mine").await, Err(Error::Status { status: 404, .. })));
+        let blank = a.api.rename_my_device(&device, "   ").await;
+        assert!(matches!(blank, Err(Error::Status { status: 400, .. })), "{blank:?}");
+        a.api.rename_my_device(&device, "  work laptop ").await.unwrap();
+        let list = a.api.my_devices().await.unwrap();
+        assert_eq!(list.iter().map(|d| d.device_name.as_str()).collect::<Vec<_>>(), ["work laptop"], "trimmed");
+        assert_eq!(laptop.pairs(&id, &env).await.unwrap().len(), 1, "a rename keeps the device's access");
+        assert!(a.api.pending_rotations(&id).await.unwrap().is_empty(), "and needs no rotation");
         assert!(matches!(b.api.revoke_my_device(&device).await, Err(Error::Status { status: 404, .. })));
         assert!(matches!(b.api.pending_rotations(&id).await, Err(Error::Status { status: 404, .. })));
         let flagged = a.api.revoke_my_device(&device).await.unwrap();

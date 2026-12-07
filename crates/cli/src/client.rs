@@ -10,7 +10,7 @@ use secrets_core::value::{SecretType, TypedValue};
 use crate::adapters::{Net, OsEntropy, SystemClock};
 use crate::commands::say;
 use crate::effects::{Change, Effects};
-use crate::error::{Failure, limited, refused_as};
+use crate::error::{Failure, bad_name, limited, refused_as};
 use crate::files::Store;
 
 type Result<T> = std::result::Result<T, Failure>;
@@ -296,6 +296,28 @@ impl<'a> Client<'a> {
         let call = secrets_client::api::Call::post("/v1/projects");
         self.api.submit(call, &new.request).await.map_err(limited("projects_per_account"))?;
         Ok(Some(new))
+    }
+
+    /// Gives one of this account's user devices a new name. `from` is its name now, for the plan of a dry run.
+    pub async fn rename_device(&mut self, device: &Id<Device>, from: &str, to: &str) -> Result<()> {
+        if self.effects.allow([Change::RenameDevice { from: from.into(), to: to.into() }]) {
+            self.api.rename_my_device(device, to).await.map_err(bad_name)?;
+        }
+        Ok(())
+    }
+
+    /// Gives a machine of the project a new name, for an owner.
+    pub async fn rename_machine(
+        &mut self,
+        project: &Id<ProjectKind>,
+        device: &Id<Device>,
+        from: &str,
+        to: &str,
+    ) -> Result<()> {
+        if self.effects.allow([Change::RenameMachine { from: from.into(), to: to.into() }]) {
+            self.api.rename_machine(project, device, to).await.map_err(bad_name)?;
+        }
+        Ok(())
     }
 
     /// Revokes one of this account's devices. The answer lists the environments that wait for a rotation: in a dry

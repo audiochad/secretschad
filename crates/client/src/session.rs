@@ -4,7 +4,7 @@ use secrets_api::auth::Device as AuthDevice;
 use secrets_api::{
     AppendLogRequest, ApproveRequest, AuditResponse, DeviceAuthorizationResponse, DeviceData, DeviceDto,
     DeviceRequestRow, DevicesResponse, EnvAccessDto, EnvRefDto, MeKeysResponse, PeopleResponse, ProjectsResponse,
-    RotationsResponse, ScopeDto, UserDto, UserKeysResponse, WriteRecordsRequest, XWingKeyDto,
+    RenameDeviceRequest, RotationsResponse, ScopeDto, UserDto, UserKeysResponse, WriteRecordsRequest, XWingKeyDto,
 };
 use secrets_core::encoding::{b64_decode, b64_encode};
 use secrets_core::fingerprint::Fingerprint;
@@ -352,6 +352,26 @@ impl<H: Http, C: Clock, D: Draws + Clone> Api<H, C, D> {
         let mut out: Vec<DeviceDto> = list.into_iter().map(device_dto).collect();
         out.sort_unstable_by_key(|d| (d.created, d.device_id));
         Ok(out)
+    }
+
+    /// Gives one of this account's user devices a new name, without spaces around it. The server refuses a blank name,
+    /// more than 64 characters and control characters (`invalid_request`).
+    pub async fn rename_my_device(&mut self, device: &Id<Device>, name: &str) -> Result<(), Error> {
+        let body = RenameDeviceRequest { name: name.trim().into() };
+        self.account_send("PATCH", &format!("/devices/{}", b64(device.as_bytes())), Some(&body)).await.map(|_| ())
+    }
+
+    /// Gives a machine of the project a new name, for an owner. Only the server has machine names: the signed log has
+    /// the fingerprints.
+    pub async fn rename_machine(
+        &mut self,
+        project: &Id<ProjectKind>,
+        device: &Id<Device>,
+        name: &str,
+    ) -> Result<(), Error> {
+        let body = RenameDeviceRequest { name: name.trim().into() };
+        let path = format!("/v1/projects/{project}/devices/{device}");
+        self.submit(Call { method: "PATCH", ..Call::get(&path) }, &body).await
     }
 
     /// Revokes one of this account's user devices. It held the identity key, so every environment of the account's

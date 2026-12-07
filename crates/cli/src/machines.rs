@@ -22,12 +22,14 @@ pub fn pick(answer: &str, machines: &[Machine], usual: impl Fn(&Machine) -> bool
     }
 }
 
-/// The machines with these IDs or names. The error is the first that is unknown, or a name of two machines.
+/// The machines with these IDs or names. Names compare without the spaces around them. The error is the first that is
+/// unknown, or a name of two machines.
 pub fn find<'a>(wanted: &'a [String], machines: &[Machine]) -> Result<Vec<Id<Device>>, &'a str> {
     let mut out = Vec::new();
     for text in wanted {
-        let by_id = machines.iter().find(|m| m.device.to_string() == *text);
-        let mut named = machines.iter().filter(|m| m.name == *text);
+        let key = text.trim();
+        let by_id = machines.iter().find(|m| m.device.to_string() == key);
+        let mut named = machines.iter().filter(|m| m.name.trim() == key);
         let device = match (by_id, named.next(), named.next()) {
             (Some(m), ..) | (None, Some(m), None) => m.device,
             _ => return Err(text),
@@ -92,6 +94,7 @@ mod tests {
         assert_eq!(find(&ask(&["ci", &third, "ci"]), &all), Ok(vec![id(2), id(3)]));
         assert_eq!(find(&ask(&[&first, "web"]), &all), Err("web"), "two have this name");
         assert_eq!(find(&ask(&["no"]), &all), Err("no"));
+        assert_eq!(find(&ask(&[" ci "]), &all), Ok(vec![id(2)]), "spaces around a name");
         assert_eq!(approved(&all, &BOB), ["ci", "web"]);
     }
 }
