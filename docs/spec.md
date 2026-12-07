@@ -1444,6 +1444,7 @@ this application adds:
 | `GET {auth}/me/export` | The account's data, with the profile in `app` ([§7.8](#78-account-deletion-and-export)) |
 | `GET {auth}/device/{user_code}`, `POST …/approve`, `POST …/deny` | Device approval ([§7.4](#74-cli-and-machines-device-authorization-grant-rfc-8628)) |
 | `GET {auth}/devices?kind=user`, `DELETE {auth}/devices/{id}` | Own devices; revoking a user device triggers [§9.4](#94-removal-and-mandatory-rotation) |
+| `PATCH {auth}/devices/{id}` | `{name}`: rename one of the caller's user devices; not blank, at most 64 characters, no control characters (`400 invalid_request`). A machine is refused (`403`): an owner of its project renames it. No rotation. `204` |
 
 This application's account routes:
 
@@ -1473,6 +1474,7 @@ Projects:
 | `GET /v1/projects/{p}/rewraps` | `{slots: [{env_id, epoch, recipient}]}`: the `x25519` wraps of current recipients in live environments (owners, [§9.8](#98-re-wrap-earlier-epochs)) |
 | `POST /v1/projects/{p}/rewraps` | `{wraps}` with `If-Match`: `xwing` wraps, each in place of the `x25519` wrap of its slot. `204`; the log does not change (owners, [§9.8](#98-re-wrap-earlier-epochs)) |
 | `GET /v1/projects/{p}/devices` | Machine devices with grants: ID, name, fingerprint (owners) |
+| `PATCH /v1/projects/{p}/devices/{d}` | `{name}`: rename a machine with a grant in the project (owners); the name rules of `PATCH {auth}/devices/{id}`. The name is on the server only: the log pins the fingerprint. `204` |
 | `GET /v1/projects/{p}/audit?cursor=` | Audit log (owners) |
 | `GET /v1/projects/{p}/pending` | Environments that wait for a rotation (members) |
 
@@ -1718,8 +1720,10 @@ SECRETS_DEVICE="$DEPLOY_DEVICE" secrets-chad export --host secrets.example.com \
 | `secrets-chad machine create NAME [--env P/E[,E2]] [--access read\|read-write] [--no-browser] [--github[=OWNER/REPO] [--github-env NAME] \| --out FILE]` | Machine device grant. With names, the CLI looks them up, and needs a login. With IDs (also from `.secrets.toml`), it needs none. With neither, the approver chooses. Prints the user code and fingerprint, waits for an owner to approve, then prints what the machine can use. Stores the credential in `--out`, gives it to GitHub, or prints it (in the keyring: **planned**). |
 | `secrets-chad device export` (**planned**) | Print the current machine device credential as `sdc1_…` for a CI secret. Asks for confirmation; refuses when stdout is a TTY unless `--yes`. |
 | `secrets-chad device ls` / `revoke ID` | Own user devices; revoke one, with the rotation it requires. |
+| `secrets-chad device rename ID\|NAME NEW_NAME` | Renames one of the own live user devices, found by its ID or by its name when only one has it. The new name loses the spaces around it. No rotation. |
 | `secrets-chad device upgrade [--no-browser]` | Moves this user device from an `x25519` to an `xwing` envelope: a device grant again (`device_id`, [§7.4](#74-cli-and-machines-device-authorization-grant-rfc-8628)) that a person approves in the browser. It shows authchad's fingerprint over the device key and the X-Wing key, and checks after the approval that the new envelope holds the same identity key. A device with an `xwing` envelope already, or a machine, changes nothing. |
 | `secrets-chad machine ls` / `revoke NAME\|ID` | Owner: machine devices of the project; revoke one in the environment of `--env`, or in the whole project, with rotation. |
+| `secrets-chad machine rename NAME\|ID NEW_NAME` | Owner: renames a machine of the project. No rotation. |
 | `secrets-chad machine grant ID --env E [--access …]` (**planned**) | Owner: add a grant to an existing machine device. |
 
 When `SECRETS_DEVICE` is set, the CLI uses that credential and ignores the device files.

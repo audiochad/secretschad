@@ -274,6 +274,23 @@ fn a_machine_gets_exactly_the_grants_it_asked_for() {
 }
 
 #[test]
+fn a_rename_on_the_account_api_is_for_own_user_devices_and_flags_nothing() {
+    let w = world();
+    let app = &w.m.app;
+    let keys = device_keys();
+    let r = request("user", &keys);
+    let mine = approved(&r, &w.owner, DeviceKind::User);
+    block_on(app.commit_approve(&caller(w.owner.principal()), &r, Approval::User, vec![Write::insert(mine.clone())]))
+        .unwrap();
+    let machine = Device { kind: DeviceKind::Machine, ..mine.clone() };
+    let owner = caller(w.owner.principal());
+    assert_eq!(block_on(app.commit_rename(&owner, &machine, vec![])).err(), Some(AppError::Forbidden));
+    assert_eq!(block_on(app.commit_rename(&caller(w.bob.principal()), &mine, vec![])).err(), Some(AppError::Forbidden));
+    block_on(app.commit_rename(&owner, &mine, vec![])).unwrap();
+    assert_eq!(block_on(app.store().rotation_required(&PROJECT)).unwrap(), vec![], "a name needs no rotation");
+}
+
+#[test]
 fn revoking_a_user_device_waits_for_rotations() {
     let w = world();
     let app = &w.m.app;

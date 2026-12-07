@@ -25,6 +25,8 @@ pub enum Change {
     CreateEnv(String),
     RevokeDevice(String),
     RevokeMachine(String),
+    RenameDevice { from: String, to: String },
+    RenameMachine { from: String, to: String },
     DefaultHost(String),
 }
 
@@ -44,6 +46,8 @@ impl Change {
             Self::CreateEnv(path) => format!("create env {path}"),
             Self::RevokeDevice(id) => format!("revoke device {id}"),
             Self::RevokeMachine(name) => format!("revoke machine {name}"),
+            Self::RenameDevice { from, to } => format!("rename device {from} -> {to}"),
+            Self::RenameMachine { from, to } => format!("rename machine {from} -> {to}"),
             Self::DefaultHost(host) => format!("set default-host {host}"),
         }
     }
@@ -60,6 +64,10 @@ impl Change {
             Self::Create { name, kind: Some(k) } => return json!({ "action": "create", "target": name, "type": k }),
             Self::Create { name, kind: None } => ("create", name),
             Self::Share { email, role } => return json!({ "action": "share", "target": email, "role": role }),
+            Self::RenameDevice { from, to } => return json!({ "action": "rename-device", "target": from, "name": to }),
+            Self::RenameMachine { from, to } => {
+                return json!({ "action": "rename-machine", "target": from, "name": to });
+            }
             Self::Delete(t) => ("delete", t),
             Self::Write(t) => ("write", t),
             Self::Remove(t) => ("remove", t),
@@ -155,8 +163,8 @@ pub fn dry_run(command: &Command) -> DryRun {
         | Command::Unshare { .. }
         | Command::Rotate { .. }
         | Command::Rewrap
-        | Command::Machine(MachineCommand::Revoke { .. })
-        | Command::Device(DeviceCommand::Revoke { .. }) => DryRun::Plans,
+        | Command::Machine(MachineCommand::Revoke { .. } | MachineCommand::Rename { .. })
+        | Command::Device(DeviceCommand::Revoke { .. } | DeviceCommand::Rename { .. }) => DryRun::Plans,
     }
 }
 

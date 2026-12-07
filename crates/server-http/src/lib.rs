@@ -72,7 +72,7 @@ fn cors(origins: &[Box<str>]) -> CorsLayer {
     let allowed: Vec<HeaderValue> = origins.iter().filter_map(|o| HeaderValue::from_str(o).ok()).collect();
     CorsLayer::new()
         .allow_origin(AllowOrigin::list(allowed))
-        .allow_methods([Method::GET, Method::POST, Method::PUT, Method::DELETE])
+        .allow_methods([Method::GET, Method::POST, Method::PUT, Method::PATCH, Method::DELETE])
         .allow_headers([header::AUTHORIZATION, header::CONTENT_TYPE, header::IF_MATCH, HeaderName::from_static("dpop")])
         .expose_headers([
             HeaderName::from_static("dpop-nonce"),
@@ -124,6 +124,7 @@ pub fn router_with<P: Ports, W: LogSink>(
         .route("/v1/projects/{p}/keys", get(routes::project_keys::<P>))
         .route("/v1/projects/{p}/people", get(accounts::project_people::<P>))
         .route("/v1/projects/{p}/devices", get(devices::project_devices::<P>))
+        .route("/v1/projects/{p}/devices/{d}", axum::routing::patch(devices::rename_machine::<P>))
         .route("/v1/projects/{p}/audit", get(routes::audit::<P>))
         .route("/v1/projects/{p}/pending", get(devices::pending::<P>))
         .route("/v1/projects/{p}/wraps", get(routes::wraps::<P>))

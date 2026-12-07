@@ -15,7 +15,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::app::App;
 use crate::audit::Actor;
-use crate::auth::{Caller, from_device, from_user};
+use crate::auth::{Caller, from_device, from_user, user_id};
 use crate::error::AppError;
 use crate::mail::{Mail, Notice};
 use crate::ports::{
@@ -264,6 +264,39 @@ impl<P: Ports> App<P> {
             return Err(AppError::Forbidden);
         }
         self.commit_revoked(user, writes).await
+    }
+
+    /// Commits a new name of one of the person's user devices (authchad's `PATCH /devices/{id}`). A machine gets its
+    /// name from an owner of its project ([`App::rename_machine`]).
+    pub async fn commit_rename(&self, caller: &Caller, device: &Row, writes: Writes) -> Result<(), AppError> {
+        let user: Id<User> = caller.user()?;
+        if device.kind != DeviceKind::User || from_user(device.user) != user {
+            return Err(AppError::Forbidden);
+        }
+        Ok(self.store.commit(Batch::auth(writes)).await?)
+    }
+
+    /// Renames a machine with access to the project, for an owner of the project. The name is only on the server: the
+    /// signed log has the machine's fingerprint.
+    pub async fn rename_machine(
+        &self,
+        caller: &Caller,
+        project: &Id<Project>,
+        device: &Id<Device>,
+        name: &str,
+    ) -> Result<(), AppError> {
+        let state = self.require_owner(caller, project).await?;
+        if !state.grants().iter().any(|g| g.device == *device) {
+            return Err(AppError::NotFound);
+        }
+        let row = self.device_row(device).await?.filter(|d| d.kind == DeviceKind::Machine && !d.revoked);
+        let row = row.ok_or(AppError::NotFound)?;
+        let ip = caller.address();
+        let ctx = self.ctx_of(caller, ip.as_deref());
+        let store = crate::ports::AuthStore(self.store.clone());
+        let by = user_id(&caller.user()?);
+        let renamed = auth_chad_device::rename(&ctx, &store, &mut self.dice(), by, row.id, name).await?;
+        Ok(self.store.commit(Batch::auth(renamed.writes)).await?)
     }
 
     /// The undo of a recovery revoked these devices: every environment that the user sees needs a rotation, in the

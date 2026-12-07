@@ -724,3 +724,17 @@ label.check input {
     transition: none;
   }
 }
+/* The rename of a device: its field takes the name's column, and its buttons stay together at the row's end. */
+.device-actions {
+  gap: 0.5rem;
+  justify-content: flex-end;
+}
+input.rename-field {
+  padding: 0.45rem 0.8rem;
+  font-size: 0.9rem;
+}
+@media (max-width: 48rem) {
+  .device-actions {
+    justify-content: flex-start;
+  }
+}

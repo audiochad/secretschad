@@ -911,6 +911,8 @@ fn a_dry_run_checks_everything_and_changes_nothing() {
         (&["rewrap"], "", "nothing to change\n".into()),
         (&["machine", "revoke", &machine], "", format!("revoke machine {machine} shop/production\n{rotate}")),
         (&["device", "revoke", &phone_id], "", format!("revoke device {phone_id}\n{rotate}")),
+        (&["device", "rename", &phone_id, "phone"], "", "rename device laptop -> phone\n".into()),
+        (&["machine", "rename", &machine, "deploy"], "", format!("rename machine {machine} -> deploy\n")),
         (&["logout"], "", format!("revoke device {jane_id}\n")),
         (&["logout", "--local"], "", "nothing to change\n".into()),
     ] {
@@ -1408,6 +1410,34 @@ impl World {
         ));
         (jane, machine, machine_key(self))
     }
+}
+
+#[cfg(unix)]
+#[test]
+fn renaming_devices_and_machines() {
+    let w = world("rename");
+    let (jane, machine, key) = w.sidecar_world();
+    let phone = w.second_device(1, 60);
+    let phone_id = DeviceCredential::decode(&phone).unwrap().device.to_string();
+    assert_eq!(w.code(&jane, &["device", "rename", "laptop", "phone"], ""), 5, "two devices have this name");
+    assert_eq!(w.code(&jane, &["device", "rename", &phone_id, "  "], ""), 2, "a blank name");
+    assert_eq!(w.code(&jane, &["device", "rename", &phone_id, "a\u{7}b"], ""), 2, "a control character");
+    assert_eq!(w.code(&jane, &["device", "rename", &phone_id, &"x".repeat(65)], ""), 2, "too long");
+    w.ok(&jane, &["device", "rename", &phone_id, "phone"], "");
+    let list = w.ok(&jane, &["device", "ls"], "");
+    assert!(list.lines().any(|l| l.starts_with(&format!("{phone_id}\tphone\t"))), "{list}");
+    w.ok(&phone, &["device", "rename", "laptop", "jane's laptop"], "");
+    assert!(w.ok(&jane, &["device", "ls"], "").contains("jane's laptop\t"), "by its name, from another device");
+    assert_eq!(w.code(&jane, &["device", "rename", "machine", "x"], ""), 5, "a machine is no own device");
+    assert_eq!(w.code(&key, &["device", "rename", &machine, "x"], ""), 4, "a machine has no devices");
+
+    assert!(w.ok(&jane, &["machine", "ls", "-p", "shop"], "").starts_with("machine\t"));
+    assert_eq!(w.code(&jane, &["machine", "rename", "nope", "x", "-p", "shop"], ""), 5);
+    assert_eq!(w.code(&jane, &["machine", "rename", "machine", "", "-p", "shop"], ""), 2);
+    w.ok(&jane, &["machine", "rename", "machine", "deploy", "-p", "shop"], "");
+    assert!(w.ok(&jane, &["machine", "ls", "-p", "shop"], "").starts_with("deploy\t"));
+    w.ok(&jane, &["machine", "rename", &machine, "web1", "-p", "shop"], "");
+    assert!(w.ok(&jane, &["machine", "ls", "-p", "shop"], "").starts_with("web1\t"), "by its ID");
 }
 
 #[cfg(unix)]

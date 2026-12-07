@@ -2,12 +2,13 @@ use std::sync::Arc;
 
 use axum::Json;
 use axum::extract::{Path, State};
-use secrets_api::{DeviceDto, DevicesResponse, EnvRefDto, MeKeysResponse, RotationsResponse};
+use axum::http::StatusCode;
+use secrets_api::{DeviceDto, DevicesResponse, EnvRefDto, MeKeysResponse, RenameDeviceRequest, RotationsResponse};
 use secrets_server_app::{App, DeviceOwner, DeviceRecord, Ports};
 
 use crate::Fail;
 use crate::error::ApiError;
-use crate::extract::Authed;
+use crate::extract::{Authed, Body};
 use crate::routes::id;
 
 type St<P> = State<Arc<App<P>>>;
@@ -40,6 +41,18 @@ pub async fn project_devices<P: Ports>(
     let project = id(&s, &project)?;
     let list = s.project_devices(&caller, &project).await.map_err(|e| s.fail(e))?;
     Ok(Json(DevicesResponse { devices: list.into_iter().map(device).collect() }))
+}
+
+/// Renames a machine of the project, for an owner.
+pub async fn rename_machine<P: Ports>(
+    State(s): St<P>,
+    Authed(caller): Authed,
+    Path((project, device)): Path<(String, String)>,
+    Body(req): Body<RenameDeviceRequest>,
+) -> Result<StatusCode, ApiError> {
+    let (project, device) = (id(&s, &project)?, id(&s, &device)?);
+    s.rename_machine(&caller, &project, &device, &req.name).await.map_err(|e| s.fail(e))?;
+    Ok(StatusCode::NO_CONTENT)
 }
 
 pub async fn pending<P: Ports>(

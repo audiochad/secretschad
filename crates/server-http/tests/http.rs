@@ -403,6 +403,19 @@ async fn device_login_over_http() {
     let r = w.call(&w.as_owner, Method::GET, "/v1/auth/devices?kind=user", None, None).await;
     let id = r.body[0]["id"].as_str().unwrap().to_owned();
     let gone = format!("/v1/auth/devices/{id}");
+    let name = |n: &str| Some(json!({ "name": n }));
+    let r = w.call(&w.as_outsider, Method::PATCH, &gone, name("mine now"), None).await;
+    assert_eq!(r.status, StatusCode::NOT_FOUND, "another account's device");
+    let r = w.call(&w.as_owner, Method::PATCH, &gone, name("bad\nname"), None).await;
+    assert_eq!((r.status, r.body["error"].as_str()), (StatusCode::BAD_REQUEST, Some("invalid_request")));
+    assert_eq!(
+        w.call(&w.as_owner, Method::PATCH, &gone, name("work laptop"), None).await.status,
+        StatusCode::NO_CONTENT
+    );
+    let r = w.call(&w.as_owner, Method::GET, "/v1/auth/devices?kind=user", None, None).await;
+    assert_eq!(r.body[0]["name"], "work laptop");
+    let r = w.call(&as_device, Method::GET, "/v1/me/keys", None, None).await;
+    assert_eq!(r.body["device_name"], "work laptop", "the device sees its new name");
     assert_eq!(w.call(&w.as_outsider, Method::DELETE, &gone, None, None).await.status, StatusCode::NOT_FOUND);
     assert_eq!(w.call(&w.as_owner, Method::DELETE, &gone, None, None).await.status, StatusCode::NO_CONTENT);
     assert_eq!(w.call(&as_device, Method::GET, "/v1/me/keys", None, None).await.status, StatusCode::UNAUTHORIZED);
@@ -456,6 +469,21 @@ async fn a_machine_approval_gets_the_codes_of_the_project_routes() {
     assert_eq!((r.status, r.body["error"].as_str()), (StatusCode::BAD_REQUEST, Some("integrity_error")), "{}", r.body);
     let r = w.call(&w.as_owner, Method::POST, &path, Some(approve(head)), None).await;
     assert_eq!(r.status, StatusCode::NO_CONTENT, "{}", r.body);
+
+    let rename = format!("/v1/projects/{PROJECT}/devices/{id}");
+    let name = |n: &str| Some(json!({ "name": n }));
+    let r = w.call(&w.as_outsider, Method::PATCH, &rename, name("deploy"), None).await;
+    assert!(matches!(r.status, StatusCode::NOT_FOUND | StatusCode::FORBIDDEN), "not an owner: {}", r.status);
+    let r = w.call(&w.as_owner, Method::PATCH, &rename, name(""), None).await;
+    assert_eq!((r.status, r.body["error"].as_str()), (StatusCode::BAD_REQUEST, Some("invalid_request")));
+    let unknown = format!("/v1/projects/{PROJECT}/devices/{DEVICE}");
+    assert_eq!(w.call(&w.as_owner, Method::PATCH, &unknown, name("x"), None).await.status, StatusCode::NOT_FOUND);
+    assert_eq!(w.call(&w.as_owner, Method::PATCH, &rename, name("deploy"), None).await.status, StatusCode::NO_CONTENT);
+    let r = w.call(&w.as_owner, Method::GET, &format!("/v1/projects/{PROJECT}/devices"), None, None).await;
+    assert_eq!(r.body["devices"][0]["device_name"], "deploy");
+    let own = format!("/v1/auth/devices/{}", auth_chad_core::DeviceId(*id.as_bytes()));
+    let r = w.call(&w.as_owner, Method::PATCH, &own, name("other"), None).await;
+    assert_eq!(r.status, StatusCode::FORBIDDEN, "a machine gets its name from its project's owners");
 }
 
 #[tokio::test]

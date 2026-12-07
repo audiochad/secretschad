@@ -484,6 +484,13 @@ pub struct DeviceDto {
     pub revoked: bool,
 }
 
+/// A new name for a device: not blank, at most 64 characters, no control characters. The body of
+/// `PATCH /v1/projects/{p}/devices/{d}` (a machine, for an owner) and of the account API's `PATCH /devices/{id}`.
+#[derive(Clone, PartialEq, Eq, Debug, Serialize, Deserialize)]
+pub struct RenameDeviceRequest {
+    pub name: String,
+}
+
 #[derive(Clone, PartialEq, Eq, Debug, Serialize, Deserialize)]
 pub struct DevicesResponse {
     pub devices: Vec<DeviceDto>,

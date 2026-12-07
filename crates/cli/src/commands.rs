@@ -1246,6 +1246,19 @@ async fn revoke_machine<F: Fn(&str) -> Option<String>>(
     Ok(())
 }
 
+async fn rename_machine(c: &mut Client<'_>, open: &Open, machine: &String, name: &str) -> Result<()> {
+    let id = *open.project.state.project();
+    let all = secrets_client::machines(&open.project.state, &c.machines(&id).await?);
+    let found = machines::find(std::slice::from_ref(machine), &all)
+        .map_err(|m| Failure::new(5, format!("no machine {m}, or several have this name: use the ID")))?;
+    let m = found.first().and_then(|d| all.iter().find(|m| m.device == *d));
+    let m = m.ok_or_else(|| Failure::new(5, "no such machine"))?;
+    let to = name.trim();
+    c.rename_machine(&id, &m.device, &clean(&m.name), to).await?;
+    say(&format!("Machine {} is now {}.", m.device, clean(to)));
+    Ok(())
+}
+
 async fn owner_command<F: Fn(&str) -> Option<String>>(ctx: &Ctx<'_, F>) -> Result<()> {
     let mut c = ctx.connect().await?;
     let open = c.open(&ctx.project_name()?).await?;
@@ -1290,6 +1303,9 @@ async fn owner_command<F: Fn(&str) -> Option<String>>(ctx: &Ctx<'_, F>) -> Resul
         Command::Rewrap => c.rewrap(&open).await,
         Command::Machine(MachineCommand::Ls) => list_machines(&mut c, &open).await,
         Command::Machine(MachineCommand::Revoke { machine }) => revoke_machine(ctx, &mut c, &open, machine).await,
+        Command::Machine(MachineCommand::Rename { machine, name }) => {
+            rename_machine(&mut c, &open, machine, name).await
+        }
         Command::Env(EnvCommand::Create { name }) => match c.create_env(&open, name).await? {
             Some(env) => print(&format!("{env}\n")),
             None => Ok(()),
@@ -1337,6 +1353,34 @@ async fn own_device<F: Fn(&str) -> Option<String>>(ctx: &Ctx<'_, F>, device: &st
         return Ok(false);
     }
     Ok(c.my_devices().await?.iter().any(|d| d.device_id.to_string() == device))
+}
+
+/// The live device with this ID, or the only live device with this name.
+fn find_own<'a>(wanted: &str, devices: &'a [secrets_api::DeviceDto]) -> Option<&'a secrets_api::DeviceDto> {
+    let live = || devices.iter().filter(|d| !d.revoked);
+    let mut named = live().filter(|d| d.device_name == wanted);
+    match (live().find(|d| d.device_id.to_string() == wanted), named.next(), named.next()) {
+        (Some(d), ..) | (None, Some(d), None) => Some(d),
+        _ => None,
+    }
+}
+
+async fn rename_own<F: Fn(&str) -> Option<String>>(ctx: &Ctx<'_, F>, device: &str, name: &str) -> Result<()> {
+    let mut c = ctx.connect().await?;
+    if !matches!(c.session.identity, Identity::User { .. }) {
+        return Err(Failure::new(
+            4,
+            "a machine has no devices of its own. For a machine: `secrets-chad machine rename`",
+        ));
+    }
+    let mine = c.my_devices().await?;
+    let found = find_own(device, &mine).ok_or_else(|| {
+        Failure::new(5, "not one of your devices, or several have this name: use the ID (`secrets-chad device ls`)")
+    })?;
+    let to = name.trim();
+    c.rename_device(&found.device_id, &clean(&found.device_name), to).await?;
+    say(&format!("Device {} is now {}.", found.device_id, clean(to)));
+    Ok(())
 }
 
 async fn revoke_own<F: Fn(&str) -> Option<String>>(ctx: &Ctx<'_, F>, device: &str) -> Result<()> {
@@ -1595,6 +1639,7 @@ async fn execute<F: Fn(&str) -> Option<String>>(ctx: &Ctx<'_, F>) -> Result<u8> 
             }
         }
         Command::Device(DeviceCommand::Revoke { device }) => revoke_own(ctx, device).await?,
+        Command::Device(DeviceCommand::Rename { device, name }) => rename_own(ctx, device, name).await?,
         Command::Device(DeviceCommand::Upgrade { no_browser }) => device_upgrade(ctx, *no_browser).await?,
         Command::Machine(MachineCommand::Create { name, access, no_browser, out, github, github_env }) => {
             let keep = keep(ctx, out.as_deref(), github.as_deref(), github_env.as_deref())?;

@@ -173,6 +173,7 @@ impl Entitlements for Freeze {
 | `may_approve` | A machine request for a project is visible only to its owners |
 | `commit_approve` | A user device: the sealed identity key, to the key of its data for the suite (a device approved again may have data from before X-Wing keys). A machine: the signed `device_grant` entries and wraps. With the "new device" notice, or the "device approved again" notice for a device approved again. One transaction |
 | `commit_revoke`, `commit_undo` | Marks the user's environments `rotation_required`; authchad's writes delete the device envelopes |
+| `commit_rename` | A rename on the account API (`PATCH /v1/auth/devices/{id}`): only the caller's own user devices; a machine is refused, because the owners of its project rename it (`PATCH /v1/projects/{p}/devices/{d}`, `App::rename_machine`) |
 | `notice_address` | The address for authchad's passkey notice: the profile's address, with the `passkey` notice on |
 
 The full contract of each hook is on authchad's [interfaces page](https://github.com/audiochad/auth-chad/blob/main/docs/wiki/interfaces.md#hooks).

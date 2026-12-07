@@ -227,6 +227,16 @@ impl<P: Ports> Hooks<AuthStore<P::Store>> for Rules<P> {
         self.0.commit_revoke(&caller(by), device, writes).await.map_err(refusal)
     }
 
+    async fn commit_rename(
+        &self,
+        _: &AuthStore<P::Store>,
+        by: By<'_>,
+        device: &Device,
+        writes: Writes,
+    ) -> Result<(), Refusal> {
+        self.0.commit_rename(&caller(by), device, writes).await.map_err(refusal)
+    }
+
     async fn commit_undo(
         &self,
         _: &AuthStore<P::Store>,

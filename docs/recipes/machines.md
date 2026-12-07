@@ -27,6 +27,12 @@ secrets-chad -p shop machine ls
 secrets-chad -e shop/prod machine revoke web1    # removes the grant and rotates shop/prod
 ```
 
+Rename it (owners of the project; the signed log keeps its fingerprint, the name is on the server only):
+
+```sh
+secrets-chad -p shop machine rename web1 web-eu-1    # by its name or its ID
+```
+
 - With IDs (from `.secrets.toml`), `machine create` needs no login on the computer that runs it.
 - A machine keeps its grants when the person who approved it leaves; see [members and rotation](sharing.md).
 - How a program on the machine reads secrets, picks up a rotated value, and parses lists and JSON values:

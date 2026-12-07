@@ -347,6 +347,13 @@ pub enum MachineCommand {
         /// A name or an ID
         machine: String,
     },
+    /// Give a machine of the project a new name (owners)
+    Rename {
+        /// A name or an ID
+        machine: String,
+        /// At most 64 characters
+        name: String,
+    },
 }
 
 #[derive(Subcommand)]
@@ -355,6 +362,13 @@ pub enum DeviceCommand {
     Ls,
     /// Revoke one of your devices, and rotate
     Revoke { device: String },
+    /// Give one of your devices a new name
+    Rename {
+        /// An ID or the current name
+        device: String,
+        /// At most 64 characters
+        name: String,
+    },
     /// Move this device's identity key to a post-quantum (X-Wing) envelope: you approve it again in the browser
     Upgrade {
         /// Do not open a browser

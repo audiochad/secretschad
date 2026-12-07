@@ -2,6 +2,15 @@
 
 ## Unreleased
 
+**Rename a device** (spec §10.2, §11.7). `secrets-chad device rename ID|NAME NEW_NAME` renames one of your user devices,
+found by its ID or by its name when only one live device has it; the web app has **Rename** in **Account**, **Devices**,
+with an inline field, Save and Cancel. `secrets-chad machine rename NAME|ID NEW_NAME` renames a machine of the project
+for its owners. A name is not blank, has at most 64 characters and no control characters; the spaces around it go. A
+rename changes nothing else and needs no rotation. The server uses authchad's new `PATCH {auth}/devices/{id}` for user
+devices (the hook `commit_rename` refuses machines) and adds `PATCH /v1/projects/{p}/devices/{d}` for machines
+(owners). The account activity shows "Device renamed". CORS allows `PATCH`. The authchad crates are pinned to the
+commit of the authchad pull request (`rev`) until its release.
+
 **Web app on phones** (spec §7.4, §12.2). Copy buttons start the clipboard write in the click handler, so Safari and
 mobile browsers allow it, with `document.execCommand("copy")` as the fallback; the button says "Copied" or
 "Failed", and buttons whose label changes keep one width, so the row does not move. The clipboard is emptied after 30 seconds only where the browser allows that without a click or a prompt. The

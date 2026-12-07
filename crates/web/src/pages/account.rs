@@ -3,6 +3,7 @@ use leptos::prelude::*;
 use secrets_api::DeviceDto;
 use secrets_api::auth::{Event, Invite, Passkey, RecoveryStatus, Session};
 use secrets_client::accounts::NewIdentity;
+use secrets_core::id::{Device, Id};
 
 use crate::browser::local_time;
 use crate::ctx::Ctx;
@@ -402,49 +403,140 @@ fn ReplaceKey() -> impl IntoView {
     }
 }
 
+/// A change of the device list.
+#[derive(Clone)]
+enum DeviceChange {
+    Revoke(Id<Device>),
+    Rename(Id<Device>, String),
+}
+
+/// A name that the server takes: not blank, at most 64 characters, no control characters.
+fn device_name_ok(name: &str) -> bool {
+    let name = name.trim();
+    !name.is_empty() && name.chars().count() <= 64 && !name.chars().any(char::is_control)
+}
+
 #[component]
 fn Devices() -> impl IntoView {
     let ctx = expect_context::<Ctx>();
     let list = RwSignal::new(Vec::<DeviceDto>::new());
-    let run = move |revoke: Option<DeviceDto>| {
+    let editing = RwSignal::new(None::<Id<Device>>);
+    let draft = RwSignal::new(String::new());
+    let run = move |change: Option<DeviceChange>| {
         ctx.run(
             async move |l: &mut Login| {
-                if let Some(d) = revoke {
-                    l.api.revoke_my_device(&d.device_id).await?;
+                match &change {
+                    Some(DeviceChange::Revoke(d)) => {
+                        l.api.revoke_my_device(d).await?;
+                    }
+                    Some(DeviceChange::Rename(d, name)) => l.api.rename_my_device(d, name).await?,
+                    None => {}
                 }
                 l.api.my_devices().await
             },
             move |found| {
+                editing.try_set(None);
                 list.try_set(found);
             },
         );
     };
     run(None);
+    let save = move || {
+        let (Some(d), name) = (editing.get_untracked(), draft.get_untracked()) else { return };
+        if device_name_ok(&name) {
+            run(Some(DeviceChange::Rename(d, name)));
+        }
+    };
     view! {
         <section class="card wide">
             <p class="eyebrow">"Devices"</p>
             <h2>"Where you are logged in."</h2>
             <p class="soft">"A revoked device keeps a copy of your identity key. If you lost control of it, replace your identity key below. Otherwise rotate your projects. Writes stop until then."</p>
             <ul class="rows" id="devices">
-                <For each=move || list.get() key=|d| (d.device_id, d.revoked) let:d>
-                    <li>
-                        <span>{d.device_name.clone()}</span>
-                        <code>{d.fingerprint.clone()}</code>
-                        {if d.revoked {
-                            view! { <span class="revoked">"revoked"</span> }.into_any()
-                        } else {
-                            let target = d;
-                            view! {
-                                <Confirm
-                                    class="revoke small plain"
-                                    label="Revoke"
-                                    sure="Really revoke?"
-                                    on=move || run(Some(target.clone()))
-                                />
-                            }
-                                .into_any()
-                        }}
-                    </li>
+                <For each=move || list.get() key=|d| (d.device_id, d.revoked, d.device_name.clone()) let:d>
+                    {
+                        let id = d.device_id;
+                        let name = d.device_name.clone();
+                        let label = format!("New name for {name}");
+                        let renaming = move || editing.get() == Some(id);
+                        view! {
+                            <li>
+                                <Show
+                                    when=renaming
+                                    fallback={
+                                        let name = name.clone();
+                                        move || view! { <span class="device-name">{name.clone()}</span> }
+                                    }
+                                >
+                                    <input
+                                        class="rename-field"
+                                        maxlength="64"
+                                        autocomplete="off"
+                                        spellcheck="false"
+                                        aria-label=label.clone()
+                                        prop:value=draft
+                                        on:input=move |e| draft.set(event_target_value(&e))
+                                        on:keydown=move |e| match e.key().as_str() {
+                                            "Enter" => save(),
+                                            "Escape" => editing.set(None),
+                                            _ => {}
+                                        }
+                                    />
+                                </Show>
+                                <code>{d.fingerprint.clone()}</code>
+                                {if d.revoked {
+                                    view! { <span class="revoked">"revoked"</span> }.into_any()
+                                } else {
+                                    view! {
+                                        <div class="actions device-actions">
+                                            <Show
+                                                when=renaming
+                                                fallback=move || {
+                                                    let name = name.clone();
+                                                    view! {
+                                                        <button
+                                                            type="button"
+                                                            class="rename small plain"
+                                                            disabled=move || ctx.is_busy()
+                                                            on:click=move |_| {
+                                                                draft.set(name.clone());
+                                                                editing.set(Some(id));
+                                                            }
+                                                        >
+                                                            "Rename"
+                                                        </button>
+                                                        <Confirm
+                                                            class="revoke small plain"
+                                                            label="Revoke"
+                                                            sure="Really revoke?"
+                                                            on=move || run(Some(DeviceChange::Revoke(id)))
+                                                        />
+                                                    }
+                                                }
+                                            >
+                                                <button
+                                                    type="button"
+                                                    class="save-name small lime"
+                                                    disabled=move || ctx.is_busy() || !device_name_ok(&draft.get())
+                                                    on:click=move |_| save()
+                                                >
+                                                    "Save"
+                                                </button>
+                                                <button
+                                                    type="button"
+                                                    class="cancel-name small plain"
+                                                    on:click=move |_| editing.set(None)
+                                                >
+                                                    "Cancel"
+                                                </button>
+                                            </Show>
+                                        </div>
+                                    }
+                                        .into_any()
+                                }}
+                            </li>
+                        }
+                    }
                 </For>
             </ul>
             <Show when=move || list.get().is_empty()>
@@ -552,6 +644,7 @@ fn describe(e: &Event) -> String {
         "device_deny" => "Device denied",
         "device_login" => "Device logged in",
         "device_revoke" => "Device revoked",
+        "device_rename" => "Device renamed",
         "invite_create" => "Invite created",
         "project_delete" => "Project deleted",
         "invite_cancel" => "Invite cancelled",
@@ -615,5 +708,20 @@ fn Activity() -> impl IntoView {
                 <Act class="plain" label="Show more" on=move || load(next.get_untracked()) />
             </Show>
         </section>
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_device_name_follows_the_rules_of_the_server() {
+        assert!(device_name_ok(" work laptop "));
+        assert!(device_name_ok(&"é".repeat(64)));
+        for bad in ["", "   ", "a\nb", "a\u{7}b"] {
+            assert!(!device_name_ok(bad), "{bad:?}");
+        }
+        assert!(!device_name_ok(&"x".repeat(65)));
     }
 }

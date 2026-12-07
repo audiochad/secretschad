@@ -82,6 +82,16 @@ pub fn refused_as(reached: String) -> impl Fn(secrets_client::Error) -> Failure 
     }
 }
 
+/// The refusal of a device name: the server takes no blank name, no more than 64 characters and no control characters.
+pub fn bad_name(e: secrets_client::Error) -> Failure {
+    match &e {
+        secrets_client::Error::Status { code, .. } if code == "invalid_request" => {
+            Failure::new(2, "the name must not be blank, at most 64 characters, without control characters")
+        }
+        _ => e.into(),
+    }
+}
+
 impl From<secrets_core::Error> for Failure {
     fn from(e: secrets_core::Error) -> Self {
         secrets_client::Error::Core(e).into()
