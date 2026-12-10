@@ -1,0 +1,68 @@
+name: docs
+
+# Publishes the wiki (docs/wiki, built by scripts/wiki.py) of a release to https://docs.secretschad.com with GitHub Pages.
+# release.yml calls it after it creates the release (a release created with GITHUB_TOKEN starts no other workflow).
+# By hand: gh workflow run docs.yml -f ref=vX.Y.Z
+
+on:
+  release:
+    types: [published]
+  workflow_call:
+    inputs:
+      ref:
+        description: The release tag to publish
+        required: true
+        type: string
+  workflow_dispatch:
+    inputs:
+      ref:
+        description: The release tag to publish, for example v0.1.0-alpha.12
+        required: true
+
+permissions:
+  contents: read
+
+concurrency:
+  group: pages
+  cancel-in-progress: false
+
+env:
+  MDBOOK_VERSION: "0.5.4"
+  MDBOOK_SHA256: 3f28de05dafca9d0f2eab99c662116b0e37b89b1d96a08f8f430b9eeae958cd7
+  REF: ${{ github.event.release.tag_name || inputs.ref }}
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ env.REF }}
+          persist-credentials: false
+      - name: Install mdBook
+        run: |
+          file="mdbook-v$MDBOOK_VERSION-x86_64-unknown-linux-gnu.tar.gz"
+          curl -fsSL -o "$RUNNER_TEMP/$file" "https://github.com/rust-lang/mdBook/releases/download/v$MDBOOK_VERSION/$file"
+          echo "$MDBOOK_SHA256  $RUNNER_TEMP/$file" | sha256sum -c -
+          mkdir -p "$RUNNER_TEMP/bin"
+          tar -xzf "$RUNNER_TEMP/$file" -C "$RUNNER_TEMP/bin" mdbook
+          echo "$RUNNER_TEMP/bin" >> "$GITHUB_PATH"
+      - run: CHROMIUM=google-chrome python3 scripts/wiki.py build
+      - uses: actions/upload-pages-artifact@fc324d3547104276b827a68afc52ff2a11cc49c9 # v5.0.0
+        with:
+          path: target/wiki
+
+  deploy:
+    needs: build
+    runs-on: ubuntu-24.04
+    permissions:
+      pages: write
+      id-token: write
+    environment:
+      name: github-pages
+      url: ${{ steps.deploy.outputs.page_url }}
+    steps:
+      - id: deploy
+        uses: actions/deploy-pages@368f82528645a54fb793d4d04e342629a3f51346 # v5.0.1
