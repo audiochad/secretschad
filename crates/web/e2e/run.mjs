@@ -11,6 +11,9 @@ const root = new URL("../../../", import.meta.url).pathname;
 const dist = join(root, process.argv[2] ?? "target/web"), bin = (n) => join(root, "target/debug", n);
 const temp = mkdtempSync(join(tmpdir(), "secrets-e2e-")), dir = mkdtempSync(join(temp, "main-"));
 const children = [];
+// Also after a crash that skips the `finally` below. A process that stays would keep the output open, and
+// `cargo xtask test` would wait for it.
+process.on("exit", () => { for (const c of children) c.kill("SIGKILL"); });
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 async function until(what, f, ms = 15000) {
   for (const end = Date.now() + ms; Date.now() < end; await sleep(10)) {
