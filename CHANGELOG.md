@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+**Security: nothing added at the same moment survives a replacement of the identity key** (spec §9.6). The replacement
+ends the other passkeys, sessions and user devices of the account. A login, a new passkey or a device approval that ran
+at the same time could stay. Now one of the two requests is refused with `409`. New passkeys and devices also need the
+authchad release with the same fix.
+
 **An approval while the device polls** works. The device's poll and the person's approval change the same row of
 authchad, so an approval at that moment could fail with `409 conflict` ("Someone else changed this"), or the login of
 the device could fail. authchad 0.8.1 decides again after such a poll, and this server gives it the code that it needs
