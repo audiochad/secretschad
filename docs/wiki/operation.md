@@ -372,9 +372,12 @@ changes for existing accounts and devices, and nobody logs in again:
   the [self-host recipe](../recipes/self-host.md#run-the-server-in-a-container) has a Dockerfile.
 - `cargo xtask web` writes the generic bundle to `target/web`. With `--issuer URL --web URL [--auth-path PATH]`, it
   also writes the per-domain files, as `setup` does.
-- The release workflow then calls `.github/workflows/docs.yml`, which publishes the wiki of the tag to
-  https://docs.secretschad.com. After each release, check that the run passed and that the site shows the new version.
-  To publish again by hand: `gh workflow run docs.yml -f ref=vX.Y.Z`.
+- The release workflow then calls `.github/workflows/docs.yml`, which publishes the wiki to
+  https://docs.secretschad.com with `scripts/wiki.py site`: the newest release at `/`, the newest release of each
+  minor version at `/vX.Y.Z/`, with the theme of main. A pre-release counts in the minor version of its release, and a
+  release replaces its pre-releases. `/` shows the newest stable release, or the newest pre-release when there is no
+  stable release. After each release, check that the run passed and that the version menu shows the new version. To
+  publish again by hand: `gh workflow run docs.yml`.
 
 ## Where the details are
 
