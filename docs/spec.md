@@ -1284,7 +1284,8 @@ An owner can rotate an environment at any time (`secrets-chad rotate`, or the we
    envelopes, the new recovery verifier, and the changes.
 5. In one transaction the server checks and appends every change, replaces the user's wraps and fingerprint, stores the
    envelopes and the recovery verifier, deletes the user's other passkeys and other sessions, and revokes all user
-   devices. If the changes do not
+   devices. The transaction changes the version of the user, so a login, a new passkey or a device approval at the same
+   moment does not survive: one of the two requests is refused with `409`. If the changes do not
    cover exactly the user's projects, it refuses with `projects_changed`. It accepts `member_rekey` in no other request.
 
 After the `member_rekey`, the old key can sign nothing in that project, and the old key opens no EK of a later epoch.

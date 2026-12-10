@@ -1,7 +1,7 @@
 use auth_chad_core::encoding::b64;
 use auth_chad_core::row::Field;
 use auth_chad_core::rows::{Device, RecoveryKey, Session, Token, User as Account};
-use auth_chad_core::{Authenticated, Code, Reader, SessionId, Write, Writes};
+use auth_chad_core::{Authenticated, Code, Reader, SessionId, Stored, Write, Writes};
 use auth_chad_e2ee::{self as e2ee, Envelope};
 use auth_chad_passkey::{self as passkey, Assertion, RequestOptions};
 use auth_chad_signup::Created;
@@ -171,13 +171,13 @@ impl<P: Ports> App<P> {
 
     /// Refused while the account is on hold after a recovery: a thief would take the recovery key, and the owner could
     /// not undo the recovery.
-    async fn not_on_hold(&self, user: &Id<User>) -> Result<(), AppError> {
-        let owner = self.store.get::<auth_chad_core::rows::User>(&[user_id(user).store()]).await?;
+    async fn not_on_hold(&self, user: &Id<User>) -> Result<Stored<Account>, AppError> {
+        let owner = self.store.get::<Account>(&[user_id(user).store()]).await?.ok_or(AppError::NotFound)?;
         let now = self.ctx(None).now;
-        if owner.ok_or(AppError::NotFound)?.row.hold_until.is_some_and(|until| now < until) {
+        if owner.row.hold_until.is_some_and(|until| now < until) {
             return Err(AppError::Auth(Code::OnHold));
         }
-        Ok(())
+        Ok(owner)
     }
 
     pub async fn replace_identity_start(&self, caller: &Caller) -> Result<RequestOptions, AppError> {
@@ -247,7 +247,7 @@ impl<P: Ports> App<P> {
         let user = caller.user()?;
         let keep = caller.who.session().ok_or(AppError::Forbidden)?;
         let (ctx, who) = (self.ctx_of(caller, ip.as_deref()), &caller.who);
-        self.not_on_hold(&user).await?;
+        let owner = self.not_on_hold(&user).await?;
         let mut dice = self.dice();
         let challenge = passkey::step_up_challenge(&ctx, ceremony)?;
         let store = crate::ports::AuthStore(self.store.clone());
@@ -286,6 +286,9 @@ impl<P: Ports> App<P> {
             prepared.iter().map(|(p, change)| Commit { rewrapped: Some(principal), ..p.commit(*change) }).collect();
         let credential = proved.out.credential();
         let mut auth = proved.writes.clone();
+        // `only_this` reads lists: a login or a new credential at the same moment needs this version of the user. The
+        // step-up requires the same version, so this write comes after it.
+        auth.push(owner.touch());
         auth.push(recovery);
         auth.extend(self.only_this(id, keep, credential).await?);
         auth.extend(e2ee::replace_identity(&ctx, id, credential, &new.envelope, &new.recovery));

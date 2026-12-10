@@ -1813,6 +1813,38 @@ fn replacing_the_identity_key_keeps_the_secrets_and_locks_out_the_old_key() {
     });
 }
 
+/// Each request has the writes of authchad's flows. One commits between the read and the commit of the replacement; the
+/// others read the account before the replacement and commit after it.
+#[test]
+fn a_credential_added_at_the_same_moment_does_not_survive_an_identity_replacement() {
+    use auth_chad_core::rows::{Passkey, Session, User as Owner};
+    use auth_chad_core::{Reader, UserId, Write, row::Field};
+    use secrets_server_app::{Batch, ProjectStore, StoreError};
+    run(async {
+        let w = world();
+        let mut jane = Account::new(&w, 70, "jane").await;
+        let id = UserId(*jane.person().id.as_bytes());
+        let store = w.app.store();
+        let read = async || store.get::<Owner>(&[id.store()]).await.unwrap().unwrap();
+        store.race(read().await.touch());
+        assert!(matches!(jane.replace(|_| ()).await, Err(Error::Status { status: 409, .. })));
+
+        let owner = read().await;
+        let passkey = store.find_by::<Passkey>("user", id.store()).await.unwrap().remove(0).row;
+        let session = store.find_by::<Session>("user", id.store()).await.unwrap().remove(0).row;
+        jane.replace(|_| ()).await.unwrap();
+
+        let added = Write::insert(Passkey { id: vec![9; 32], ..passkey });
+        let login = Write::insert(Session { id: auth_chad_core::SessionId([9; 16]), ..session });
+        for (guard, credential) in [(owner.touch(), added), (owner.require(), login)] {
+            let late = store.commit(Batch::auth(vec![guard, credential])).await;
+            assert!(matches!(late, Err(StoreError::Conflict(_))), "{late:?}");
+        }
+        assert_eq!(store.find_by::<Passkey>("user", id.store()).await.unwrap().len(), 1);
+        assert_eq!(store.find_by::<Session>("user", id.store()).await.unwrap().len(), 1);
+    });
+}
+
 #[test]
 #[allow(clippy::too_many_lines)]
 fn an_incomplete_identity_replacement_changes_nothing() {
