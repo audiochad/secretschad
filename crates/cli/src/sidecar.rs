@@ -32,17 +32,20 @@ pub trait Monotonic: Copy + Send + Sync + 'static {
 }
 
 #[derive(Clone, Copy)]
-pub struct Since(Instant);
+pub struct Since {
+    start: Instant,
+    speed: u32,
+}
 
 impl Since {
     pub fn now() -> Self {
-        Self(Instant::now())
+        Self { start: Instant::now(), speed: crate::adapters::speed() }
     }
 }
 
 impl Monotonic for Since {
     fn millis(&self) -> u64 {
-        u64::try_from(self.0.elapsed().as_millis()).unwrap_or(u64::MAX)
+        u64::try_from(self.start.elapsed().saturating_mul(self.speed).as_millis()).unwrap_or(u64::MAX)
     }
 }
 

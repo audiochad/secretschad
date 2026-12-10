@@ -1,5 +1,3 @@
-#![allow(clippy::unwrap_used, clippy::indexing_slicing)]
-
 use auth_chad_core::row::Field;
 use auth_chad_core::rows::{Device, Invite, Outbox, Session, Token, User as Account};
 use auth_chad_core::{DeviceId, Reader, Tenant, UnixTime, UserId, Write};

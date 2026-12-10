@@ -294,7 +294,7 @@ fn get_json(name: &str, value: TypedValue<'_>) -> Zeroizing<String> {
 async fn wait(api: &mut CliApi, pending: &secrets_client::PendingLogin) -> Result<Id<Device>> {
     let mut interval = pending.authorization.interval.max(1);
     loop {
-        std::thread::sleep(Duration::from_secs(interval));
+        crate::adapters::pause(interval);
         match api.poll_login(pending).await? {
             Poll::Done(device) => return Ok(device),
             Poll::Wait { slow_down } => interval += if slow_down { 5 } else { 0 },
@@ -792,7 +792,7 @@ async fn request<F: Fn(&str) -> Option<String>>(
     say(&format!("Waiting for {}...", missing.join(", ")));
     let start = std::time::Instant::now();
     while start.elapsed() < Duration::from_secs(timeout) {
-        std::thread::sleep(Duration::from_secs(5));
+        crate::adapters::pause(5);
         let list = c.secrets(&open, &env).await?;
         if missing_names(&list, names).is_empty() {
             say("All of them are set.");

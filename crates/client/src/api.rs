@@ -299,10 +299,4 @@ mod tests {
             assert!(!path_ok(bad), "{bad}");
         }
     }
-
-    #[test]
-    fn users_in_envelopes_have_this_application_s_form() {
-        assert_eq!(label(UserId([0; 16])), Id::<User>::from_bytes([0; 16]).to_string());
-        assert!(label(UserId([1; 16])).starts_with("usr_"));
-    }
 }

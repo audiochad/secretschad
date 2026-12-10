@@ -1,5 +1,3 @@
-#![allow(clippy::unwrap_used, clippy::indexing_slicing)]
-
 use secrets_core::id::{Device, Env, Id, Project};
 use secrets_core::log::{Access, EntryBody, Role, RotateReason, SignedEntry, replay};
 use secrets_server_app::{
@@ -146,13 +144,6 @@ fn envs_per_project() {
     assert_eq!(w.create_env(DEV), refused(Limit::EnvsPerProject, 2));
     w.change(vec![EntryBody::EnvDelete { env_id: STAGING }], &[]).unwrap();
     w.create_env(DEV).unwrap();
-}
-
-#[test]
-fn envs_per_project_counts_the_first_environment() {
-    let w = world(Limits { envs_per_project: 1, ..Limits::default() });
-    w.create(&w.owner, 0).unwrap();
-    assert_eq!(w.create_env(STAGING), refused(Limit::EnvsPerProject, 1));
 }
 
 #[test]

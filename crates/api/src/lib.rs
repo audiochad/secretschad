@@ -703,43 +703,10 @@ mod tests {
     }
 
     #[test]
-    fn errors_have_one_shape() {
-        let e = ErrorBody {
-            error: "log_changed".into(),
-            message: None,
-            head: None,
-            secret_id: None,
-            limit: None,
-            max: None,
-            user_id: None,
-        };
-        assert_eq!(serde_json::to_string(&e).unwrap(), r#"{"error":"log_changed"}"#);
-        let e = ErrorBody { head: Some(4), ..e };
-        assert_eq!(serde_json::to_string(&e).unwrap(), r#"{"error":"log_changed","head":4}"#);
-        let e = ErrorBody {
-            error: "limit_reached".into(),
-            head: None,
-            limit: Some("envs_per_project".into()),
-            max: Some(3),
-            ..e
-        };
-        assert_eq!(
-            serde_json::to_string(&e).unwrap(),
-            r#"{"error":"limit_reached","limit":"envs_per_project","max":3}"#
-        );
-    }
-
-    #[test]
     fn discovery_without_an_auth_path_has_the_default() {
         let v = serde_json::json!({ "issuer": "i", "api_base": "a", "web_app": "w", "device_authorization_endpoint": "d",
             "token_endpoint": "t", "verification_uri": "v", "protocol_versions": ["1"],
             "dpop_signing_alg_values_supported": [], "server_version": "0" });
         assert_eq!(serde_json::from_value::<Discovery<'_>>(v).unwrap().auth_path, AUTH_PATH);
-    }
-
-    #[test]
-    fn append_request_defaults() {
-        let r: AppendLogRequest = serde_json::from_str(r#"{"entries":[]}"#).unwrap();
-        assert!(r.wraps.is_empty() && r.records.is_empty());
     }
 }

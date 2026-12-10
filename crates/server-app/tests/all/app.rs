@@ -1,5 +1,3 @@
-#![allow(clippy::unwrap_used, clippy::indexing_slicing)]
-
 use secrets_core::id::{Env, Id};
 use secrets_core::log::{Access, EntryBody, Role, RotateReason, Rotation, SignedEntry};
 use secrets_core::record::{Record, Writer};

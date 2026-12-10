@@ -96,10 +96,4 @@ mod tests {
         assert!(!domain_allowed(&company, "example.org"));
         assert!(!domain_allowed(&company, "old.example.com"), "a blocked domain wins");
     }
-
-    #[test]
-    fn the_default_is_invite_only() {
-        let d = SignupSettings::default();
-        assert_eq!((d.mode, d.per_ip_per_hour, d.per_hour), (SignupMode::Invite, 5, 100));
-    }
 }

@@ -1,4 +1,4 @@
-// Usage: node crates/web/e2e/run.mjs   (after `cargo build` and `cargo xtask web --issuer http://localhost:18470 --web http://localhost:18300`)
+// Usage: node crates/web/e2e/run.mjs [BUNDLE]   (`cargo xtask test` runs it. By hand: after `cargo build` and `cargo xtask web --issuer http://localhost:18470 --web http://localhost:18300`)
 import { spawn, spawnSync } from "node:child_process";
 import { createServer } from "node:http";
 import { mkdtempSync, readFileSync, rmSync, writeFileSync, existsSync, statSync } from "node:fs";
@@ -8,12 +8,12 @@ import assert from "node:assert/strict";
 
 const API = "http://localhost:18470", WEB = "http://localhost:18300";
 const root = new URL("../../../", import.meta.url).pathname;
-const dist = join(root, "target/web"), bin = (n) => join(root, "target/debug", n);
-const dir = mkdtempSync(join(tmpdir(), "secrets-e2e-"));
+const dist = join(root, process.argv[2] ?? "target/web"), bin = (n) => join(root, "target/debug", n);
+const temp = mkdtempSync(join(tmpdir(), "secrets-e2e-")), dir = mkdtempSync(join(temp, "main-"));
 const children = [];
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 async function until(what, f, ms = 15000) {
-  for (const end = Date.now() + ms; Date.now() < end; await sleep(50)) {
+  for (const end = Date.now() + ms; Date.now() < end; await sleep(10)) {
     const v = await Promise.resolve().then(f).catch(() => null);
     if (v) return v;
   }
@@ -66,6 +66,7 @@ class Page {
     return r.result.value;
   }
   has(sel) { return until(sel, () => this.js(`!!document.querySelector(${JSON.stringify(sel)})`)); }
+  async answered(sel) { await this.has(sel); for (const c of still) c.kill("SIGCONT"); still.clear(); }
   async text(sel) { await this.has(sel); return until(sel + " text", () => this.js(`document.querySelector(${JSON.stringify(sel)})?.textContent`)); }
   async click(sel) { await until(sel + " enabled", () => this.js(`!!document.querySelector(${JSON.stringify(sel)}) && !document.querySelector(${JSON.stringify(sel)}).disabled`)); await this.js(`document.querySelector(${JSON.stringify(sel)}).click()`); }
   async confirm(sel) { await this.click(sel); await until(sel + " armed", () => this.js(`document.querySelector(${JSON.stringify(sel)}).textContent.endsWith("?")`)); await this.click(sel); await this.idle(); }
@@ -74,6 +75,7 @@ class Page {
   async enter(tap = false) { await until("ready", () => this.js(`!!document.querySelector("#login, #account")`)); if (await this.js(`!!document.querySelector("#login")`)) { await this.click("#login"); if (tap) await this.click("#tap"); } await this.has("#account"); await this.idle(); }
   async identity() { await this.go(WEB + "/#/account"); await this.enter(); return this.text("#fingerprint"); }
   async type(sel, v) { await this.has(sel); await this.js(`{const e=document.querySelector(${JSON.stringify(sel)}); e.value=${JSON.stringify(v)}; e.dispatchEvent(new Event("input",{bubbles:true}))}`); }
+  async reload() { await this.js("window.__before = true"); await this.send("Page.reload"); await until("reload", () => this.js(`!window.__before && !!document.querySelector("main")`)); }
   async go(url) { await this.send("Page.bringToFront"); await this.send("Page.navigate", { url }); await until("load " + url, () => this.js(`location.href === ${JSON.stringify(url)} && !!document.querySelector("main")`)); }
 }
 
@@ -81,9 +83,12 @@ function cli(args, input = "") {
   const r = spawnSync(bin("secrets-chad"), args, { input, encoding: "utf8", cwd: dir, env: { PATH: process.env.PATH, XDG_CONFIG_HOME: join(dir, "cfg"), SECRETS_HOST: WEB } });
   return { code: r.status, out: r.stdout, err: r.stderr };
 }
+// A poll of the CLI during an approval can give the approval a 409, and here the CLI polls fast. So it stands still from
+// its last line until the page has an answer.
+const still = new Set(), ASKED = "device fingerprint. Waiting...";
 function cliLive(args, cwd = dir, env = {}) {
-  const c = spawn(bin("secrets-chad"), args, { cwd, env: { PATH: process.env.PATH, XDG_CONFIG_HOME: join(dir, "cfg"), SECRETS_HOST: WEB, ...env } });
-  const s = { err: "", out: "", code: null, stdin: c.stdin }; c.stderr.on("data", (d) => (s.err += d)); c.stdout.on("data", (d) => (s.out += d)); c.on("exit", (x) => (s.code = x)); children.push(c); return s;
+  const c = spawn(bin("secrets-chad"), args, { cwd, env: { PATH: process.env.PATH, XDG_CONFIG_HOME: join(dir, "cfg"), SECRETS_HOST: WEB, SECRETS_TEST_CLOCK_SPEED: "20", ...env } });
+  const s = { err: "", out: "", code: null, stdin: c.stdin }; c.stderr.on("data", (d) => { const before = s.err; s.err += d; if (!before.includes(ASKED) && s.err.includes(ASKED)) { c.kill("SIGSTOP"); still.add(c); } }); c.stdout.on("data", (d) => (s.out += d)); c.on("exit", (x) => (s.code = x)); children.push(c); return s;
 }
 
 let recoveryKey = "", newPage;
@@ -121,7 +126,7 @@ async function screens(page, admin) {
   assert.equal(cli(["-p", "web-made", "-e", "dev", "get", "WEB_TOKEN"]).out, "hidden-from-server", "the CLI reads what the browser wrote");
   assert.equal(cli(["-p", "web-made", "-e", "dev", "get", "OTHER"]).out, "line one\nline two");
   assert.equal(cli(["-p", "web-made", "-e", "dev", "set", "WEB_TOKEN"], "from-cli").code, 0);
-  await page.js("location.reload()"); await sleep(300); await page.has("#secrets li");
+  await page.reload(); await page.has("#secrets li");
   assert.ok(!(await page.text("#secrets")).includes("from-cli"), "values stay hidden");
   let row = await page.mark("#secrets", "WEB_TOKEN"); await page.click(row + ".reveal");
   assert.equal(await page.text(row + ".value"), "from-cli"); await page.js("window.dispatchEvent(new Event('blur'))");
@@ -136,7 +141,7 @@ async function screens(page, admin) {
   const asked = cliLive(["-p", "web-made", "-e", "dev", "request", "FIRST_ONE", "SECOND_ONE"]);
   const askLink = (await until("request link", () => asked.out.match(/http\S+/)))[0];
   assert.ok(askLink.startsWith(WEB + "/#/p/") && askLink.endsWith("add=FIRST_ONE,SECOND_ONE"), askLink);
-  await page.go(askLink); await page.js("location.reload()"); await sleep(300);
+  await page.go(askLink); await page.reload();
   for (const [name, value] of [["FIRST_ONE", "1st"], ["SECOND_ONE", "2nd"]]) {
     await until("asks for " + name, () => page.js(`document.querySelector("#secret-name")?.value === "${name}"`));
     await page.type("#secret-value", value); await page.click("#save-secret"); await page.idle();
@@ -147,7 +152,7 @@ async function screens(page, admin) {
   console.log("requested secrets ok");
   const pick = (sel, v) => page.js(`{const s=document.querySelector(${JSON.stringify(sel)}); s.value=${JSON.stringify(v)}; s.dispatchEvent(new Event("change",{bubbles:true}))}`);
   const typed = () => page.js(`document.querySelector("#secret-value").value`);
-  await page.go(askLink.replace(/[?&]add=.*$/, "")); await page.js("location.reload()"); await sleep(300); await page.has("#add-secret"); await page.idle();
+  await page.go(askLink.replace(/[?&]add=.*$/, "")); await page.reload(); await page.has("#add-secret"); await page.idle();
   await page.click("#add-secret"); await page.type("#secret-name", "SIGNER");
   await page.click("#generate"); assert.match(await typed(), /^[A-Za-z0-9]{32}$/, "a password by default");
   await pick("#gen-kind", "url"); await page.has("#gen-url"); await page.click("#generate");
@@ -171,7 +176,7 @@ async function screens(page, admin) {
   assert.deepEqual(read("HOSTS"), { name: "HOSTS", type: "list", value: ["a.example.com", "b \"quoted\""] }, "the CLI reads a list");
   assert.ok((await page.text(await page.mark("#secrets", "HOSTS"))).includes("List"), "the row shows the type");
   assert.equal(cli(["-p", "web-made", "-e", "dev", "set", "HOSTS", "--type", "list"], "x.example.com\ny.example.com\n").code, 0);
-  await page.js("location.reload()"); await sleep(300); await page.has("#secrets li"); await page.idle();
+  await page.reload(); await page.has("#secrets li"); await page.idle();
   row = await page.mark("#secrets", "HOSTS"); await page.click(row + ".edit"); await page.has("#list-items .list-text");
   assert.deepEqual(await items(), ["x.example.com", "y.example.com"]);
   await page.click("#list-items .list-item:last-of-type .up"); assert.deepEqual(await items(), ["y.example.com", "x.example.com"]);
@@ -184,7 +189,7 @@ async function screens(page, admin) {
   await page.type("#secret-value", "{\"region\": \"eu\", \"retries\": [1, 2]}"); await page.click("#save-secret"); await page.has("#add-secret"); await page.idle();
   assert.deepEqual(read("CONF"), { name: "CONF", type: "json", value: { region: "eu", retries: [1, 2] } }, "the CLI reads a JSON value");
   assert.equal(cli(["-p", "web-made", "-e", "dev", "set", "CONF", "--type", "json"], "[true, 3]").code, 0);
-  await page.js("location.reload()"); await sleep(300); await page.has("#secrets li"); await page.idle();
+  await page.reload(); await page.has("#secrets li"); await page.idle();
   row = await page.mark("#secrets", "CONF"); assert.ok((await page.text(row + ".name")).includes("JSON"));
   await page.click(row + ".edit"); assert.equal(await page.js(`document.querySelector("#secret-type").value`), "json");
   assert.equal(await typed(), "[true, 3]"); await pick("#secret-type", "list"); assert.deepEqual(await items(), ["true", "3"]);
@@ -210,7 +215,7 @@ async function screens(page, admin) {
   assert.ok(x25519() > 0, "the share made x25519 wraps"); assert.ok(!(await page.js("!!document.querySelector('#rewrap')")), "nothing to re-wrap while bob has no X-Wing key");
   assert.ok(cli(["-p", "web-made", "-e", "dev", "rotate", "--yes"]).code === 0); const old = x25519();
   sql("UPDATE public_keys SET xwing = (SELECT xwing FROM e2e_xwing) WHERE fpr IN (SELECT fpr FROM e2e_xwing); DROP TABLE e2e_xwing;");
-  await page.js("location.reload()"); await sleep(300); await page.has("#rewrap"); await page.idle();
+  await page.reload(); await page.has("#rewrap"); await page.idle();
   assert.ok((await page.text("#rewrap")).startsWith(`${old} key wraps of earlier keys of this project need post-quantum protection`), await page.text("#rewrap"));
   await page.click("#rewrap-go"); await page.idle();
   assert.equal(await page.text("#rewrapped"), `${old} key wraps now use X-Wing.`); assert.equal(x25519(), 0, "every wrap is xwing after");
@@ -223,7 +228,7 @@ async function screens(page, admin) {
   await tab(bob, "audit"); assert.ok((await bob.text("main")).includes("Only owners"));
   await tab(page, "people"); row = await page.mark("#people", written);
   await page.js(`{const e=document.querySelector("[data-at] select"); e.value="reader"; e.dispatchEvent(new Event("change",{bubbles:true}))}`); await page.idle();
-  await tab(bob, "secrets"); await bob.js("location.reload()"); await sleep(300); await bob.has("#secrets li"); assert.equal(await bob.text("#role"), "reader"); assert.ok(!(await bob.js("!!document.querySelector('#add-secret, .edit')")), "a reader cannot write");
+  await tab(bob, "secrets"); await bob.reload(); await bob.has("#secrets li"); assert.equal(await bob.text("#role"), "reader"); assert.ok(!(await bob.js("!!document.querySelector('#add-secret, .edit')")), "a reader cannot write");
   await tab(page, "settings"); await page.type("#env-name", "staging"); await page.click("#create-env"); await page.mark("#environments", "staging"); await page.idle();
   row = await page.mark("#environments", "staging"); await page.confirm(row + ".delete-env"); await until("env deleted", async () => !(await page.text("#environments")).includes("staging"));
   row = await page.mark("#environments", "dev"); await page.confirm(row + ".rotate"); await until("rotated", async () => (await page.text("#environments")).includes("key 3"));
@@ -231,11 +236,11 @@ async function screens(page, admin) {
   await tab(page, "people"); await page.mark("#people", written);
   await page.js(`{const e=document.querySelector("[data-at] select"); e.value="owner"; e.dispatchEvent(new Event("change",{bubbles:true}))}`); await page.idle();
   const enrolled = async (who, name) => {
-    const at = mkdtempSync(join(tmpdir(), "secrets-e2e-machine-")), run = cliLive(["machine", "create", name, "--out", "m.key"], at);
+    const at = mkdtempSync(join(temp, "machine-")), run = cliLive(["machine", "create", name, "--out", "m.key"], at);
     const code = (await until(name + " code", () => run.err.match(/code ([A-Z]{4}-[A-Z]{4})/)))[1];
     await who.go(`${WEB}/device?user_code=${code}`); await who.enter(); await who.click("#show"); await who.has("#choose");
     await who.js(`{const e=document.querySelector("#device-project"); e.value=[...e.options].find((o) => o.textContent === "renamed").value; e.dispatchEvent(new Event("change",{bubbles:true}))}`);
-    await who.click("#device-envs li input"); await who.click("#approve"); await who.has("#approved"); assert.ok(!(await who.text("main")).includes("identity fingerprint"), "a machine asks for no identity fingerprint"); await until(name, () => run.code !== null); assert.equal(run.code, 0, run.err);
+    await who.click("#device-envs li input"); await who.click("#approve"); await who.answered("#approved"); assert.ok(!(await who.text("main")).includes("identity fingerprint"), "a machine asks for no identity fingerprint"); await until(name, () => run.code !== null); assert.equal(run.code, 0, run.err);
     return () => spawnSync(bin("secrets-chad"), ["get", "WEB_TOKEN", "-e", "renamed/dev"], { encoding: "utf8", cwd: at, env: { PATH: process.env.PATH, XDG_CONFIG_HOME: join(at, "c"), SECRETS_DEVICE: readFileSync(join(at, "m.key"), "utf8") } });
   };
   const bobs = await enrolled(bob, "bobs-server"), shared = await enrolled(bob, "shared-ci"), janes = await enrolled(page, "janes-server");
@@ -249,7 +254,7 @@ async function screens(page, admin) {
   await page.click((await page.mark("#people", written)) + ".remove-member"); await page.click((await page.mark("#removal-machines", "shared-ci")) + "input"); assert.deepEqual(await checked(), ["bobs-server"]);
   await page.confirm("#removal .coral"); await until("removed", async () => !(await page.text("#people")).includes(written)); await until("panel closed", () => page.js("!document.querySelector('#removal')"));
   assert.notEqual(bobs().status, 0); for (const m of [shared, janes]) assert.equal(m().stdout, "bob wrote", m().stderr);
-  await bob.go(WEB + "/#/"); await bob.js("location.reload()"); await sleep(300); await until("no project", async () => (await bob.text("main")).includes("You have no projects yet"));
+  await bob.go(WEB + "/#/"); await bob.reload(); await until("no project", async () => (await bob.text("main")).includes("You have no projects yet"));
   assert.ok(!(await bob.js("!!document.querySelector('#new-project')")) && (await bob.text("main")).includes("Ask an owner"), "only admins create projects");
   await tab(page, "audit"); await page.has("#audit .row"); const rows = (await texts("#audit .row")).join("\n");
   for (const t of ["Removed a member", `Bob (${written})`, "Wrote WEB_TOKEN in dev", "Read"]) assert.ok(rows.includes(t), t);
@@ -339,7 +344,7 @@ try {
   const own = await newPage(); await own.go(WEB + "/"); await until("brand", async () => (await look(own)).lime === "#ffcc00");
   assert.deepEqual(await look(own), { title: "Example Vault", mark: "Example Vault", logo: "/brand/logo.svg", lime: "#ffcc00", sheets: ["/style.css", "/brand.css"] });
   await until("logo loaded", () => own.js(`document.querySelector(".brand img").naturalWidth > 0`));
-  brand = { name: "<b>bad</b>" }; await own.js("location.reload()"); await sleep(300); await until("fallback", async () => (await look(own)).mark === "secretschad.");
+  brand = { name: "<b>bad</b>" }; await own.reload(); await until("fallback", async () => (await look(own)).mark === "secretschad.");
   brand = null;
   assert.deepEqual([...plain.problems, ...own.problems], [], "no missing file, CSP violation or exception");
   console.log("brand ok");
@@ -381,7 +386,7 @@ try {
   assert.equal(await page.js(`!!document.querySelector("#recovery-upgrade")`), false, "a signup sends the composite verifier");
   const old = spawnSync("sqlite3", [join(dir, "s.db"), "UPDATE auth_recovery_keys SET mldsa = NULL, mldsa_added = NULL;"], { encoding: "utf8" });
   assert.equal(old.status, 0, old.stderr);
-  await page.go(WEB + "/#/account"); await page.js("location.reload()"); await sleep(300); await page.enter(); await page.has("#recovery-upgrade");
+  await page.go(WEB + "/#/account"); await page.reload(); await page.enter(); await page.has("#recovery-upgrade");
   await page.type("#recovery-upgrade-key", key.replaceAll("-", " ").toLowerCase()); await page.click("#recovery-upgrade-go");
   await page.has("#recovery-upgraded"); await until("composite", () => page.js(`!document.querySelector("#recovery-upgrade")`));
   console.log("recovery key upgrade ok");
@@ -396,14 +401,14 @@ try {
   assert.equal(await page.text("#device-fingerprint"), device); assert.equal(await page.text("#device-name"), "laptop");
   assert.equal(await page.text("#device-scope"), "your full account");
   assert.ok(["127.0.0.1", "::1"].includes(await page.text("#device-ip")), "the address of the request");
-  await page.click("#approve"); await page.has("#approved"); assert.ok((await page.text("#identity-fingerprint")).includes(fingerprint), "the account identity fingerprint to type");
+  await page.click("#approve"); await page.answered("#approved"); assert.ok((await page.text("#identity-fingerprint")).includes(fingerprint), "the account identity fingerprint to type");
   const asked = (n) => until("fingerprint prompt " + n, () => login.err.split("from the browser: ").length > n);
   await asked(1); login.stdin.write("yes\n"); await asked(2); login.stdin.write(fingerprint.toLowerCase() + "\n");
   await until("cli login", () => login.code !== null); assert.equal(login.code, 0, login.err);
 
   const wrong = cliLive(["--yes", "login", "--name", "other"]);
   const code0 = (await until("user code", () => wrong.err.match(/code ([A-Z]{4}-[A-Z]{4})/)))[1];
-  await page.go(`${WEB}/device?user_code=${code0}`); await page.enter(); await page.click("#show"); await page.click("#approve"); await page.has("#approved");
+  await page.go(`${WEB}/device?user_code=${code0}`); await page.enter(); await page.click("#show"); await page.click("#approve"); await page.answered("#approved");
   await until("prompt", () => wrong.err.includes("from the browser: ")); wrong.stdin.end();
   await until("refused", () => wrong.code !== null); assert.equal(wrong.code, 6, "--yes does not skip the identity check");
   const who = cli(["whoami"]); assert.equal(who.code, 0, who.err);
@@ -420,7 +425,7 @@ try {
   const code2 = (await until("enroll code", () => enroll.err.match(/code ([A-Z]{4}-[A-Z]{4})/)))[1];
   await page.go(`${WEB}/device?user_code=${code2}`); await page.enter(); await page.click("#show");
   assert.equal(await page.text("#device-scope"), "project shop: production (read)");
-  await page.click("#approve"); await page.has("#approved");
+  await page.click("#approve"); await page.answered("#approved");
   await until("enrolled", () => enroll.code !== null); assert.equal(enroll.code, 0, enroll.err);
   assert.equal(statSync(join(dir, "machine.key")).mode & 0o777, 0o600);
   const machine = (args, input) => spawnSync(bin("secrets-chad"), args, { input: input ?? "", encoding: "utf8", cwd: dir, env: { PATH: process.env.PATH, XDG_CONFIG_HOME: join(dir, "m"), SECRETS_DEVICE: readFileSync(join(dir, "machine.key"), "utf8") } });
@@ -428,12 +433,12 @@ try {
   assert.ok(enroll.err.includes("It can use: shop/production (read)"), enroll.err);
   console.log("machine device ok");
 
-  const bare = mkdtempSync(join(tmpdir(), "secrets-e2e-bare-"));
-  const ghDir = mkdtempSync(join(tmpdir(), "secrets-e2e-gh-")), ghEnv = { PATH: `${ghDir}:${process.env.PATH}` };
+  const bare = mkdtempSync(join(temp, "bare-"));
+  const ghDir = mkdtempSync(join(temp, "gh-")), ghEnv = { PATH: `${ghDir}:${process.env.PATH}` };
   writeFileSync(join(ghDir, "gh"), `#!/bin/sh\necho "$*" >> ${ghDir}/log\n[ "$1" = repo ] && echo jane/shop\n[ "$1 $2" = "secret set" ] && cat > ${ghDir}/key\nexit 0\n`, { mode: 0o755 });
   const ci = cliLive(["--yes", "machine", "create", "github-deploy", "-e", "shop/production", "--github", "--github-env", "prod"], dir, ghEnv);
   const code6 = (await until("ci code", () => ci.err.match(/code ([A-Z]{4}-[A-Z]{4})/)))[1];
-  await page.go(`${WEB}/device?user_code=${code6}`); await page.enter(); await page.click("#show"); await page.click("#approve"); await page.has("#approved");
+  await page.go(`${WEB}/device?user_code=${code6}`); await page.enter(); await page.click("#show"); await page.click("#approve"); await page.answered("#approved");
   await until("stored", () => ci.code !== null); assert.equal(ci.code, 0, ci.err);
   const ghKey = readFileSync(join(ghDir, "key"), "utf8"), ghLog = readFileSync(join(ghDir, "log"), "utf8");
   assert.ok(ghKey.startsWith("sdc1_") && !(ci.out + ci.err + ghLog).includes(ghKey.slice(5, 40)), "the key goes to gh only");
@@ -454,7 +459,7 @@ try {
   assert.equal(open.code, null, "nothing was approved");
   await page.js(`{const e=document.querySelector("#device-project"); e.value=[...e.options].find((o) => o.textContent === "shop").value; e.dispatchEvent(new Event("change",{bubbles:true}))}`);
   await page.click("#device-envs li input"); await page.js(`{const e=document.querySelector("#device-access"); e.value="read-write"; e.dispatchEvent(new Event("change",{bubbles:true}))}`);
-  await page.click("#approve"); await page.has("#approved");
+  await page.click("#approve"); await page.answered("#approved");
   await until("enrolled", () => open.code !== null); assert.equal(open.code, 0, open.err);
   assert.ok(open.err.includes("It can use: shop/production (read and write)"), open.err);
   const anywhere = (args, input) => spawnSync(bin("secrets-chad"), args, { input: input ?? "", encoding: "utf8", cwd: bare, env: { PATH: process.env.PATH, XDG_CONFIG_HOME: join(dir, "n"), SECRETS_DEVICE: readFileSync(join(bare, "open.key"), "utf8") } });
@@ -466,7 +471,7 @@ try {
 
   const denied = cliLive(["login", "--name", "thief"]);
   const code9 = (await until("user code", () => denied.err.match(/code ([A-Z]{4}-[A-Z]{4})/)))[1];
-  await page.go(`${WEB}/device?user_code=${code9}`); await page.enter(); await page.click("#show"); await page.click("#deny"); await page.has("#denied");
+  await page.go(`${WEB}/device?user_code=${code9}`); await page.enter(); await page.click("#show"); await page.click("#deny"); await page.answered("#denied");
   await until("denied", () => denied.code !== null); assert.notEqual(denied.code, 0);
 
   await screens(page, admin);
@@ -498,11 +503,11 @@ try {
   console.log("revocation ok");
 
   await page.click("#activity"); await page.has("#events .row");
-  const activity = (await page.js("[...document.querySelectorAll('#events .row span:first-child')].map((e) => e.textContent)")).reverse();
-  const sameSecond = (list) => { const s = list.findIndex((t) => t.startsWith("Invite ")); let e = s; while (e < list.length && list[e].startsWith("Invite ")) e++; return s < 0 ? list : [...list.slice(0, s), ...list.slice(s, e).sort(), ...list.slice(e)]; };
-  const login2 = "Login with a passkey", pair = ["Device approved", "Device logged in"];
-  const lastThree = (list) => [...list.slice(0, -3), ...list.slice(-3).sort()];
-  const out = "Log out"; assert.deepEqual(lastThree(sameSecond(activity)), lastThree(sameSecond(["You created the account", out, login2, out, login2, "Recovery key given post-quantum protection", ...pair, ...pair, ...pair, ...pair, ...pair, "Device denied", "Invite created", "Invite created", "Invite cancelled", ...pair, "New recovery key", "Passkey added", "Passkey removed", "Project deleted", "Device renamed", "Device revoked"])), "the last three can share a second");
+  const activity = (await page.js("[...document.querySelectorAll('#events .row')].map((e) => [e.querySelector('span').textContent, e.querySelector('.soft').textContent.replace(/^\\S* /, '')])")).reverse();
+  const out = "Log out", login2 = "Login with a passkey", pair = ["Device approved", "Device logged in"];
+  const happened = ["You created the account", out, login2, out, login2, "Recovery key given post-quantum protection", ...pair, ...pair, ...pair, ...pair, ...pair, "Device denied", "Invite created", "Invite created", "Invite cancelled", ...pair, "New recovery key", "Passkey added", "Passkey removed", "Project deleted", "Device renamed", "Device revoked"];
+  const bySecond = (events) => activity.map(([, at], i) => [at, events[i]]).sort((a, b) => activity.findIndex(([, t]) => t === a[0]) - activity.findIndex(([, t]) => t === b[0]) || (a[1] < b[1] ? -1 : 1));
+  assert.equal(activity.length, happened.length); assert.deepEqual(bySecond(activity.map(([text]) => text)), bySecond(happened), "the order is free only in one second");
   console.log("activity ok");
 
   const before = machine(["get", "API_KEY"]).stdout;
@@ -517,7 +522,7 @@ try {
   await page.click("#logout"); await page.has("#login"); await page.enter(); assert.equal(await page.identity(), fingerprint2, "the passkey opens the new key");
   const third = cliLive(["login", "--name", "laptop3"]);
   const code4 = (await until("user code", () => third.err.match(/code ([A-Z]{4}-[A-Z]{4})/)))[1];
-  await page.go(`${WEB}/device?user_code=${code4}`); await page.enter(); await page.click("#show"); await page.click("#approve"); await page.has("#approved");
+  await page.go(`${WEB}/device?user_code=${code4}`); await page.enter(); await page.click("#show"); await page.click("#approve"); await page.answered("#approved");
   await until("prompt", () => third.err.includes("from the browser: ")); third.stdin.write(fingerprint2 + "\n"); await until("login", () => third.code !== null);
   assert.equal(third.code, 0, third.err);
   assert.equal(cli(["get", "API_KEY"]).out, before, "the secrets stay"); assert.equal(cli(["set", "API_KEY"], "newer").code, 0);
@@ -537,7 +542,7 @@ try {
 
   const again = cliLive(["login", "--name", "laptop2"]);
   const code3 = (await until("user code", () => again.err.match(/code ([A-Z]{4}-[A-Z]{4})/)))[1];
-  await page.go(`${WEB}/device?user_code=${code3}`); await page.enter(); await page.click("#show"); await page.click("#approve"); await page.has("#approved");
+  await page.go(`${WEB}/device?user_code=${code3}`); await page.enter(); await page.click("#show"); await page.click("#approve"); await page.answered("#approved");
   await until("prompt", () => again.err.includes("from the browser: ")); again.stdin.write(fingerprint + "\n"); await until("login", () => again.code !== null);
   assert.equal(again.code, 0, again.err);
   assert.equal(cli(["set", "API_KEY"], "new").code, 0); assert.equal(machine(["get", "API_KEY"]).stdout, "new");
@@ -560,6 +565,6 @@ try {
   if (globalThis.page) console.error("page:", await page.js("document.querySelector('main')?.innerText").catch(() => ""), page.problems, await page.js("window.__last").catch(() => ""));
   throw e;
 } finally {
-  for (const c of children) c.kill();
-  web.close(); await sleep(300); rmSync(dir, { recursive: true, force: true, maxRetries: 5 });
+  for (const c of children) { c.kill(); if (still.has(c)) c.kill("SIGCONT"); }
+  web.close(); await sleep(300); rmSync(temp, { recursive: true, force: true, maxRetries: 5 });
 }

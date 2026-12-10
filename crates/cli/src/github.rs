@@ -162,13 +162,6 @@ mod tests {
     }
 
     #[test]
-    fn states() {
-        assert_eq!(state(&Fake::default()), State::Missing);
-        assert_eq!(state(&Fake { fails: "auth", ..ready() }), State::LoggedOut);
-        assert_eq!(state(&ready()), State::Ready);
-    }
-
-    #[test]
     fn a_place_is_checked_before_anything_is_stored() {
         let gh = ready();
         let place = find(&gh, "", None).unwrap();

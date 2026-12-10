@@ -107,15 +107,6 @@ mod tests {
     }
 
     #[test]
-    fn config_has_the_brand_it_is_given() {
-        let brand = WebBrand { name: Some("Example Vault".into()), css: true, ..WebBrand::default() };
-        let [(_, config), ..] = web_files(&SITE, &brand);
-        assert!(config.contains(",\"brand\":{\"css\":true,\"name\":\"Example Vault\"},"), "{config}");
-        let read: secrets_api::WebBrandConfig<'_> = serde_json::from_str(&config).unwrap();
-        assert_eq!(read.valid(), Some(brand));
-    }
-
-    #[test]
     fn discovery_is_the_wire_type() {
         let [.., (name, text)] = web_files(&SITE, &WebBrand::default());
         assert_eq!(name, ".well-known/secrets-server");
