@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+**An approval while the device polls** works. The device's poll and the person's approval change the same row of
+authchad, so an approval at that moment could fail with `409 conflict` ("Someone else changed this"), or the login of
+the device could fail. authchad 0.8.1 decides again after such a poll, and this server gives it the code that it needs
+for that.
+
 **Rename a device** (spec §10.2, §11.7). `secrets-chad device rename ID|NAME NEW_NAME` renames one of your user devices,
 found by its ID or by its name when only one live device has it; the web app has **Rename** in **Account**, **Devices**,
 with an inline field, Save and Cancel. `secrets-chad machine rename NAME|ID NEW_NAME` renames a machine of the project

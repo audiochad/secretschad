@@ -53,6 +53,11 @@ pub struct MemStore {
 }
 
 impl MemStore {
+    /// Another request makes this write just before the next commit that changes the same table of authchad.
+    pub fn race(&self, write: auth_chad_core::Write) {
+        self.auth.race(write);
+    }
+
     fn read<T>(&self, f: impl FnOnce(&Inner) -> T) -> Result<T, StoreError> {
         self.inner.lock().map(|g| f(&g)).map_err(|_| StoreError::Backend)
     }
