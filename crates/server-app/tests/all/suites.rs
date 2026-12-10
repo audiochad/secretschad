@@ -1,5 +1,3 @@
-#![allow(clippy::unwrap_used, clippy::indexing_slicing)]
-
 use auth_chad_core::rows::RecoveryKey;
 use auth_chad_core::{UserId, Write};
 use secrets_core::envelope::{EnvKeyRef, wrap_env_key_x25519};

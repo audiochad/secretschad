@@ -127,8 +127,12 @@ inherits = "release"
 opt-level = "z"
 strip = "none"
 
+[profile.dev]
+debug = "line-tables-only"
+
 [profile.test]
 opt-level = 1
 
 [profile.dev.package."*"]
 opt-level = 2
+debug = false

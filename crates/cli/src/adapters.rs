@@ -26,6 +26,22 @@ impl secrets_core::ports::Clock for SystemClock {
     }
 }
 
+/// How many times faster than real time the pauses and the TTL of the sidecar pass. The tests set it, and only a debug
+/// build reads it.
+#[cfg(debug_assertions)]
+pub fn speed() -> u32 {
+    std::env::var("SECRETS_TEST_CLOCK_SPEED").ok().and_then(|v| v.parse().ok()).filter(|v| *v > 0).unwrap_or(1)
+}
+
+#[cfg(not(debug_assertions))]
+pub const fn speed() -> u32 {
+    1
+}
+
+pub fn pause(seconds: u64) {
+    std::thread::sleep(Duration::from_secs(seconds) / speed());
+}
+
 #[derive(Clone, Copy)]
 pub struct OsEntropy;
 

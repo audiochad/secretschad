@@ -37,7 +37,7 @@ Product names: authchad and secretschad (no dash); the CLI binaries are `auth-ch
   shared test fixtures.
 - `crates/store-sqlite`: `Store` adapter for SQLite (`rusqlite`, bundled).
 - `crates/store-postgres`: `Store` adapter for PostgreSQL (`tokio-postgres`). Its tests run when `SECRETS_TEST_PG`
-  holds a connection URL to a disposable database (CI starts one), and skip otherwise.
+  holds a connection URL to a disposable database (`cargo xtask test` and CI start one), and skip otherwise.
 - `crates/server-http`: the HTTP adapter (axum): this application's routes, and authchad's account API (`auth-chad-axum`)
   mounted at `/v1/auth`, with this application's rules in its hooks (`Rules`). Errors are `{"error": code}`. Generic over a `Ports`
   bundle; tests drive the router in memory with real DPoP proofs.
@@ -71,8 +71,8 @@ transport and database details; keep adapters free of rules.
 ## Web bundle
 
 `cargo xtask web [--issuer URL --web URL [--auth-path PATH]]` writes `target/web` (without the options: the generic bundle of a release) (needs `wasm-bindgen-cli` with the version in `Cargo.lock`).
-`node crates/web/e2e/run.mjs` tests it in headless Chromium with a virtual passkey, the real server and the real CLI. It is
-not in CI yet.
+`node crates/web/e2e/run.mjs` tests it in headless Chromium with a virtual passkey, the real server and the real CLI.
+`cargo xtask test` runs it with a fast debug bundle in `target/web-test`. It is not in CI yet.
 
 ## Tests
 
@@ -83,6 +83,7 @@ not in CI yet.
 ## Checks
 
 ```sh
+cargo xtask test        # every test: Rust, PostgreSQL store, doctests, browser (needs docker or podman, node, chromium)
 cargo xtask ci          # fmt, then clippy (native + wasm), tests and doctests for changed crates and their dependents
 cargo xtask ci --all    # every crate, plus cargo-deny
 cargo xtask check secrets-core   # one crate

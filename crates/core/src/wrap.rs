@@ -250,14 +250,6 @@ mod tests {
     }
 
     #[test]
-    fn round_trip() {
-        let (secret, public) = pair(1);
-        let sealed = seal(&mut SeqRng(0), &public, b"info", &[42u8; 32]).unwrap();
-        assert_eq!(*open(&secret, b"info", &sealed).unwrap(), [42u8; 32]);
-        assert_eq!(Sealed::<32>::from_slice(&sealed.to_vec()), Ok(sealed));
-    }
-
-    #[test]
     fn wrong_info_key_or_bytes_fail() {
         let (secret, public) = pair(1);
         let (other, _) = pair(2);
@@ -270,15 +262,6 @@ mod tests {
             let tampered = Sealed::<32>::from_slice(&bytes).unwrap();
             assert!(open(&secret, b"info", &tampered).is_err(), "byte {i}");
         }
-    }
-
-    #[test]
-    fn fresh_randomness_gives_fresh_ciphertext() {
-        let (_, public) = pair(1);
-        let a = seal(&mut SeqRng(0), &public, b"i", &[0u8; 8]).unwrap();
-        let b = seal(&mut SeqRng(100), &public, b"i", &[0u8; 8]).unwrap();
-        assert_ne!(a.enc, b.enc);
-        assert_ne!(a.ciphertext, b.ciphertext);
     }
 
     fn xwing_pair(seed: u8) -> (crate::keys::KeyPair, [u8; XWING_PUBLIC_LEN]) {

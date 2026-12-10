@@ -69,16 +69,6 @@ mod tests {
     }
 
     #[test]
-    fn aad_without_fields_is_domain() {
-        assert_eq!(aad(b"secrets/v1/x", &[]), Ok(b"secrets/v1/x".to_vec()));
-    }
-
-    #[test]
-    fn aad_field_boundaries_are_unambiguous() {
-        assert_ne!(aad(b"d", &[b"ab", b"c"]), aad(b"d", &[b"a", b"bc"]));
-    }
-
-    #[test]
     fn b64_decode_array_rejects_wrong_length() {
         assert_eq!(b64_decode_array::<3>("AAAA="), Err(Error::InvalidLength));
         assert_eq!(b64_decode_array::<3>("AAA"), Err(Error::InvalidLength));

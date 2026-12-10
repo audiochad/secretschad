@@ -1,6 +1,6 @@
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
-use std::process::{Command, ExitCode};
+use std::process::{Command, ExitCode, Stdio};
 
 use serde_json::Value;
 
@@ -15,6 +15,31 @@ const GLOBAL_PATHS: &[&str] = &[
     ".cargo/",
     ".config/",
     ".github/",
+];
+const E2E_WEB: &str = "target/web-test";
+const E2E_ISSUER: &str = "http://localhost:18470";
+const E2E_ORIGIN: &str = "http://localhost:18300";
+const TEST_PG: &str = "SECRETS_TEST_PG";
+/// `timeout` ends the container also when this process is killed.
+const PG_CONTAINER: [&str; 18] = [
+    "--tmpfs",
+    "/var/lib/postgresql/data",
+    "--env",
+    "POSTGRES_PASSWORD=test",
+    "--env",
+    "POSTGRES_DB=secrets_test",
+    "--entrypoint",
+    "timeout",
+    "postgres:17-alpine",
+    "3600",
+    "docker-entrypoint.sh",
+    "postgres",
+    "-c",
+    "fsync=off",
+    "-c",
+    "synchronous_commit=off",
+    "-c",
+    "full_page_writes=off",
 ];
 const DENY_PATHS: &[&str] = &["Cargo.lock", "deny.toml", "Cargo.toml"];
 
@@ -40,6 +65,7 @@ fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let (cmd, rest) = args.split_first().map_or(("", &[][..]), |(c, r)| (c.as_str(), r));
     let result = match cmd {
+        "test" => test(),
         "ci" => ci(rest),
         "affected" => affected(rest),
         "check" => check_named(rest),
@@ -47,7 +73,7 @@ fn main() -> ExitCode {
         "deny" => cargo(&["deny", "check"]),
         "web" => web(rest),
         _ => Err(String::from(
-            "usage: cargo xtask <ci [--all] [--base REF] | affected [--linux-only] [--base REF] | check [--native-only] PKG... | fmt | deny | web [--issuer URL --web URL [--auth-path PATH]]>",
+            "usage: cargo xtask <test | ci [--all] [--base REF] | affected [--linux-only] [--base REF] | check [--native-only] PKG... | fmt | deny | web [--issuer URL --web URL [--auth-path PATH]]>",
         )),
     };
     match result {
@@ -75,13 +101,17 @@ fn web(args: &[String]) -> Result<(), String> {
         };
         Some((option(args, "--issuer")?, option(args, "--web")?, auth_path))
     };
-    cargo(&["build", "-p", "secrets-web", "--profile", "release-wasm", "--target", WASM_TARGET])?;
-    let dist = Path::new("target/web");
+    bundle("release-wasm", "release-wasm", "target/web", site)
+}
+
+fn bundle(profile: &str, built: &str, out: &str, site: Option<(&str, &str, &str)>) -> Result<(), String> {
+    cargo(&["build", "-p", "secrets-web", "--profile", profile, "--target", WASM_TARGET])?;
+    let dist = Path::new(out);
     std::fs::remove_dir_all(dist).ok();
-    let wasm = format!("target/{WASM_TARGET}/release-wasm/secrets-web.wasm");
+    let wasm = format!("target/{WASM_TARGET}/{built}/secrets-web.wasm");
     let ok = Command::new("wasm-bindgen")
         .args(["--target", "web", "--no-typescript", "--remove-name-section", "--remove-producers-section"])
-        .args(["--out-dir", "target/web", &wasm])
+        .args(["--out-dir", out, &wasm])
         .status()
         .is_ok_and(|s| s.success());
     if !ok {
@@ -123,6 +153,95 @@ fn write_all(dist: &Path, files: &[(String, String)]) -> Result<(), String> {
 
 fn read(path: &str) -> Result<String, String> {
     std::fs::read_to_string(path).map_err(|e| format!("{path}: {e}"))
+}
+
+/// Every test of the repository: Rust, PostgreSQL store, doctests and browser.
+fn test() -> Result<(), String> {
+    let given = std::env::var(TEST_PG).is_ok_and(|url| !url.is_empty());
+    let postgres = if given { None } else { Some(Postgres::start()?) };
+    bundle("dev", "debug", E2E_WEB, Some((E2E_ISSUER, E2E_ORIGIN, secrets_deploy::AUTH_PATH)))?;
+    cargo(&["nextest", "run", "--workspace", "--no-run"])?;
+    let browser = Command::new("node")
+        .args(["crates/web/e2e/run.mjs", E2E_WEB])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .map_err(|e| format!("node: {e}"))?;
+    let rust = rust_tests(postgres.as_ref());
+    let browser = browser.wait_with_output().map_err(|e| e.to_string())?;
+    if !browser.status.success() {
+        eprintln!("{}{}", String::from_utf8_lossy(&browser.stdout), String::from_utf8_lossy(&browser.stderr));
+        return Err(rust
+            .err()
+            .map_or_else(|| String::from("browser tests failed"), |e| format!("browser tests failed, {e}")));
+    }
+    eprintln!("browser tests passed");
+    rust
+}
+
+fn rust_tests(postgres: Option<&Postgres>) -> Result<(), String> {
+    let mut tests = Command::new(env!("CARGO"));
+    tests.args(["nextest", "run", "--workspace"]);
+    if let Some(postgres) = postgres {
+        tests.env(TEST_PG, postgres.url()?);
+    }
+    if !tests.status().is_ok_and(|s| s.success()) {
+        return Err(String::from("cargo nextest failed"));
+    }
+    cargo(&["test", "--quiet", "--workspace", "--doc"])
+}
+
+/// A disposable database in memory. Dropping it starts the removal of the container, which takes seconds, and does not wait.
+struct Postgres {
+    engine: &'static str,
+    name: String,
+}
+
+impl Postgres {
+    fn start() -> Result<Self, String> {
+        let works = |e: &&str| Command::new(e).arg("info").output().is_ok_and(|o| o.status.success());
+        let engine = ["docker", "podman"]
+            .into_iter()
+            .find(works)
+            .ok_or_else(|| format!("the PostgreSQL tests need docker, podman or {TEST_PG}"))?;
+        let postgres = Self { engine, name: format!("secretschad-test-{}", std::process::id()) };
+        postgres.run(
+            &["run", "--detach", "--rm", "--name", &postgres.name, "--publish", "127.0.0.1::5432"],
+            &PG_CONTAINER,
+        )?;
+        Ok(postgres)
+    }
+
+    fn url(&self) -> Result<String, String> {
+        let ready = ["exec", &self.name, "pg_isready", "--quiet", "--host", "127.0.0.1"];
+        for _ in 0..300 {
+            if self.run(&ready, &[]).is_ok() {
+                let address = self.run(&["port", &self.name, "5432/tcp"], &[])?;
+                return Ok(format!("postgres://postgres:test@{}/secrets_test", address.trim()));
+            }
+            std::thread::sleep(std::time::Duration::from_millis(100));
+        }
+        Err(String::from("PostgreSQL did not start"))
+    }
+
+    fn run(&self, args: &[&str], more: &[&str]) -> Result<String, String> {
+        let out = Command::new(self.engine).args(args).args(more).output().map_err(|e| e.to_string())?;
+        if !out.status.success() {
+            return Err(format!("{}: {}", self.engine, String::from_utf8_lossy(&out.stderr).trim()));
+        }
+        String::from_utf8(out.stdout).map_err(|e| e.to_string())
+    }
+}
+
+impl Drop for Postgres {
+    fn drop(&mut self) {
+        Command::new(self.engine)
+            .args(["rm", "--force", "--volumes", &self.name])
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .ok();
+    }
 }
 
 fn ci(args: &[String]) -> Result<(), String> {

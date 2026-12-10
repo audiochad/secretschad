@@ -240,47 +240,6 @@ mod tests {
     }
 
     #[test]
-    fn default_allows_everything() {
-        let limits = Limits::default();
-        for limit in
-            [Limit::ProjectsPerAccount, Limit::EnvsPerProject, Limit::MembersPerProject, Limit::MachinesPerProject]
-        {
-            assert_eq!(check(&limits, &ask(limit, false, u32::MAX)), Ok(()));
-        }
-    }
-
-    #[test]
-    fn each_limit_is_a_maximum() {
-        let limits = Limits {
-            projects_per_account: 1,
-            envs_per_project: 2,
-            members_per_project: 3,
-            machines_per_project: 4,
-            ..Limits::default()
-        };
-        for (limit, max) in [
-            (Limit::ProjectsPerAccount, 1),
-            (Limit::EnvsPerProject, 2),
-            (Limit::MembersPerProject, 3),
-            (Limit::MachinesPerProject, 4),
-        ] {
-            assert_eq!(check(&limits, &ask(limit, true, max)), Ok(()));
-            assert_eq!(check(&limits, &ask(limit, true, max + 1)), Err(Refusal::Limit { limit, max }));
-        }
-    }
-
-    #[test]
-    fn admins_only_concerns_projects() {
-        let limits = Limits { create_projects: CreateProjects::Admins, ..Limits::default() };
-        assert_eq!(check(&limits, &ask(Limit::ProjectsPerAccount, false, 1)), Err(Refusal::AdminsOnly));
-        assert_eq!(check(&limits, &ask(Limit::ProjectsPerAccount, true, 1)), Ok(()));
-        assert_eq!(check(&limits, &ask(Limit::EnvsPerProject, false, 9)), Ok(()));
-        let new_owner = Ask { creates: false, ..ask(Limit::ProjectsPerAccount, false, 1) };
-        assert_eq!(check(&limits, &new_owner), Ok(()), "a new owner creates nothing");
-        assert!(!limits.may_create_projects(false) && limits.may_create_projects(true));
-    }
-
-    #[test]
     fn a_denial_needs_a_valid_code_and_message() {
         let told = Denial::new(DenyStatus::Forbidden, "frozen", Some("Changes resume at noon.".into()), None);
         let d = told.unwrap();

@@ -1,5 +1,3 @@
-#![allow(clippy::unwrap_used, clippy::indexing_slicing)]
-
 use auth_chad_core::rows::{Device, DeviceKind, DeviceRequest, DeviceSuite, RequestState};
 use auth_chad_core::{Authenticated, DeviceId, Tenant, UnixTime, UserId, Write};
 use auth_chad_keys::SigningKey;

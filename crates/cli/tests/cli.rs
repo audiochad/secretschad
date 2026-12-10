@@ -1384,8 +1384,11 @@ fn signal(child: &std::process::Child, name: &str) {
     assert!(Command::new("kill").args([name, &child.id().to_string()]).status().unwrap().success());
 }
 
+/// The clock of the sidecar runs this many times faster than real time.
+const FAST: (&str, &str) = ("SECRETS_TEST_CLOCK_SPEED", "20");
+
 fn wait_until(since: std::time::Instant, seconds: u64) {
-    let left = std::time::Duration::from_millis(seconds * 1000 + 200).saturating_sub(since.elapsed());
+    let left = std::time::Duration::from_millis(seconds * 1000 / 20 + 50).saturating_sub(since.elapsed());
     std::thread::sleep(left);
 }
 
@@ -1449,8 +1452,8 @@ fn the_sidecar_serves_one_environment() {
     let socket = w.dir.join("s.sock");
     std::fs::write(w.dir.join("machine.key"), &key).unwrap();
     std::fs::set_permissions(w.dir.join("machine.key"), std::fs::Permissions::from_mode(0o600)).unwrap();
-    let file = [("SECRETS_DEVICE_FILE", "machine.key")];
-    let mut child = w.command("", &["serve", "--socket", "s.sock", "--ttl", "5"], &file).spawn().unwrap();
+    let vars = [("SECRETS_DEVICE_FILE", "machine.key"), FAST];
+    let mut child = w.command("", &["serve", "--socket", "s.sock", "--ttl", "5"], &vars).spawn().unwrap();
     let started = ready(&socket, &mut child);
     assert_eq!(mode(&socket), 0o600);
 
@@ -1552,7 +1555,7 @@ fn the_sidecar_refuses_what_it_must_not_do() {
 /// Starts `serve` with `device`, ends access with `end`, and returns the reply after the TTL and the exit code.
 fn ended(w: &World, device: &str, end: impl FnOnce()) -> (Reply, Option<i32>) {
     let socket = w.dir.join("s.sock");
-    let mut child = w.command(device, &["serve", "--socket", "s.sock", "--ttl", "5"], &[]).spawn().unwrap();
+    let mut child = w.command(device, &["serve", "--socket", "s.sock", "--ttl", "5"], &[FAST]).spawn().unwrap();
     let started = ready(&socket, &mut child);
     assert_eq!(get(&socket, "/v1/secrets/API_KEY", "*/*").status, 200);
     end();

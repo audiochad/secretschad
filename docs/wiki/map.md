@@ -51,7 +51,7 @@ flowchart TB
 | `skills/secrets-chad/` | The guide for coding agents that use the CLI |
 | `crates/` | The Rust crates |
 | `action/`, `action.yml` | The GitHub Action that installs `secrets-chad` |
-| `xtask/` | `cargo xtask ci`, the web bundle build, release helpers |
+| `xtask/` | `cargo xtask test`, `cargo xtask ci`, the web bundle build, release helpers |
 | `scripts/wiki.py` | Builds and checks this wiki |
 
 ## The crates
@@ -124,4 +124,6 @@ flowchart TB
 | Browser tests (`node crates/web/e2e/run.mjs`) | The web app with a virtual passkey; not in CI yet |
 | Compiled wiki snippets | Doctests of `secrets-server-app` |
 
+`cargo xtask test` runs every test on this computer: Rust, the PostgreSQL store with a disposable container, doctests and
+the browser.
 `cargo xtask ci` runs formatting, clippy, tests and doctests for changed crates and their dependents, as CI does.

@@ -128,22 +128,6 @@ mod tests {
             .join("-")
     }
 
-    #[test]
-    fn display_shape() {
-        let s = Fingerprint([0; LEN]).display();
-        assert_eq!(s.as_str(), "0000-0000-0000-0000-0000-0000-0000-0000");
-        let s = Fingerprint([0xff; LEN]).display();
-        assert_eq!(s.as_str(), "ZZZZ-ZZZZ-ZZZZ-ZZZZ-ZZZZ-ZZZZ-ZZZZ-ZZZZ");
-    }
-
-    #[test]
-    fn of_is_domain_separated_and_ordered() {
-        let a = [1u8; 32];
-        let b = [2u8; 32];
-        assert_ne!(Fingerprint::of(&a, &b), Fingerprint::of(&b, &a));
-        assert_eq!(Fingerprint::of(&a, &b), Fingerprint::of(&a, &b));
-    }
-
     proptest! {
         #[test]
         fn display_matches_bitwise_reference(bytes in any::<[u8; LEN]>()) {

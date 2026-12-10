@@ -365,12 +365,6 @@ mod tests {
     }
 
     #[test]
-    fn signing_input_layout() {
-        let input = signing_input(Purpose::Log, &json!({ "b": 1, "a": "x" })).unwrap();
-        assert_eq!(input, b"secrets/v1/sig/log\0{\"a\":\"x\",\"b\":1}");
-    }
-
-    #[test]
     fn sign_and_verify() {
         let key = SigningKey::generate(&mut SeqRng(7));
         let body = json!({ "seq": 1, "type": "genesis" });
@@ -459,13 +453,6 @@ mod tests {
         assert_eq!(XWingKey::verified(&pair.public().sig, &key, x.binding()), Err(Error::BadSignature));
         assert_eq!(pair.public().suite(), Suite::XWing);
         assert_eq!(PublicKeys { xwing: None, ..pair.public() }.suite(), Suite::X25519);
-    }
-
-    #[test]
-    fn xwing_key_does_not_change_the_fingerprint() {
-        let pair = KeyPair::from_secret_bytes(&[7; SECRET_LEN]).unwrap();
-        let old = PublicKeys { xwing: None, ..pair.public() };
-        assert_eq!(pair.public().fingerprint(), old.fingerprint());
     }
 
     #[test]

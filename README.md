@@ -37,6 +37,7 @@ mounted at `/v1/auth`.
 Requires Rust (the version in `rust-toolchain.toml`), `cargo-nextest` and `cargo-deny`.
 
 ```sh
+cargo xtask test         # every test (needs docker or podman, node, Chromium and wasm-bindgen-cli)
 cargo xtask ci           # the checks of CI, for changed crates
 scripts/wiki.py build    # the wiki in target/wiki (needs mdbook 0.5.4, npx and Chromium)
 ```
