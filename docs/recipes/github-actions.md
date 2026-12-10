@@ -14,7 +14,7 @@ It checks that `gh` can store secrets there, asks, waits for your approval in th
 
 ```yaml
 steps:
-  - uses: audiochad/secretschad@v0.1.0-alpha.10
+  - uses: audiochad/secretschad@v0.1.0-alpha.11
   - run: secrets-chad -e shop/prod run -- ./deploy.sh
     env:
       SECRETS_DEVICE: ${{ secrets.SECRETS_DEVICE }}
