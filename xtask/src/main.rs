@@ -160,6 +160,8 @@ fn test() -> Result<(), String> {
     let given = std::env::var(TEST_PG).is_ok_and(|url| !url.is_empty());
     let postgres = if given { None } else { Some(Postgres::start()?) };
     bundle("dev", "debug", E2E_WEB, Some((E2E_ISSUER, E2E_ORIGIN, secrets_deploy::AUTH_PATH)))?;
+    // The browser tests start the server and the CLI; nextest builds only the programs that a Rust test needs.
+    cargo(&["build", "--workspace", "--bins"])?;
     cargo(&["nextest", "run", "--workspace", "--no-run"])?;
     let browser = Command::new("node")
         .args(["crates/web/e2e/run.mjs", E2E_WEB])
