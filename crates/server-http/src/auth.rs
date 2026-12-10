@@ -88,6 +88,8 @@ fn refusal(e: AppError) -> Refusal {
         AppError::NotFound => Code::NotFound.into(),
         AppError::Forbidden => Code::Forbidden.into(),
         AppError::Conflict(Conflict::Duplicate) => Code::Taken.into(),
+        // authchad approves again after this code, for a device that polled at the same moment.
+        AppError::Conflict(Conflict::State) => Code::Conflict.into(),
         AppError::Auth(code) => code.into(),
         AppError::Backend => Code::Backend.into(),
         other => {

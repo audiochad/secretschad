@@ -305,6 +305,15 @@ async fn form(w: &World, path: &str, key: &SigningKey, body: &str, nonce: Option
     w.send(req).await
 }
 
+/// The device polls just before the next approval commits.
+async fn poll_first(w: &World, device_code: &str) {
+    use auth_chad_core::{Reader as _, row::Field as _, rows::DeviceRequest};
+    let key = auth_chad_core::token_hash(device_code).store();
+    let found = w.app.store().get::<DeviceRequest>(&[key]).await.unwrap().unwrap();
+    let polled = DeviceRequest { last_poll: Some(auth_chad_core::UnixTime(NOW + 1)), ..found.row.clone() };
+    w.app.store().race(found.replace(polled));
+}
+
 fn device_data(keys: &KeyPair) -> String {
     let enc = secrets_core::encoding::b64_encode(&keys.public().enc.0);
     format!(r#"{{"enc_key":"{enc}","client_info":"test"}}"#)
@@ -375,6 +384,7 @@ async fn device_login_over_http() {
     let bare = w.call(&w.as_owner, Method::POST, &path, Some(json!({ "app": { "kind": "user" } })), None).await;
     assert_eq!(bare.body["error"], "invalid_request", "a user device gets its envelope");
     let approve = json!({ "app": { "kind": "user" }, "envelope": envelope });
+    poll_first(&w, &device_code).await;
     assert_eq!(
         w.call(&w.as_owner, Method::POST, &path, Some(approve.clone()), None).await.status,
         StatusCode::NO_CONTENT
@@ -450,6 +460,7 @@ async fn a_machine_approval_gets_the_codes_of_the_project_routes() {
     let body = form_body(&[("scope", &scope), ("device_name", "ci"), ("data", &device_data(&device))]);
     let r = form(&w, "/oauth/device_authorization", &device.sig, &body, Some(&w.app.nonce())).await;
     let code = r.body["user_code"].as_str().unwrap().to_owned();
+    let device_code = r.body["device_code"].as_str().unwrap().to_owned();
     let page = w.call(&w.as_owner, Method::GET, &format!("/v1/auth/device/{code}"), None, None).await;
     let id = auth_chad_core::DeviceId::parse(page.body["device"].as_str().unwrap()).unwrap();
     let id = secrets_core::id::Id::from_bytes(id.0);
@@ -467,6 +478,7 @@ async fn a_machine_approval_gets_the_codes_of_the_project_routes() {
     let approve = |at| json!({ "app": { "kind": "machine", "entries": chain(&w.owner, &PROJECT, Some(at), vec![grant.clone()]), "wraps": wraps } });
     let r = w.call(&w.as_owner, Method::POST, &path, Some(approve(stale)), None).await;
     assert_eq!((r.status, r.body["error"].as_str()), (StatusCode::BAD_REQUEST, Some("integrity_error")), "{}", r.body);
+    poll_first(&w, &device_code).await;
     let r = w.call(&w.as_owner, Method::POST, &path, Some(approve(head)), None).await;
     assert_eq!(r.status, StatusCode::NO_CONTENT, "{}", r.body);
 
