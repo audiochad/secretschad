@@ -1,0 +1,6 @@
+[extend]
+useDefault = true
+
+[[allowlists]]
+description = "Published test vectors, and the header text of a generated key"
+paths = ['docs/test-vectors/', 'crates/core/src/generate\.rs$', 'crates/web/e2e/run\.mjs$']

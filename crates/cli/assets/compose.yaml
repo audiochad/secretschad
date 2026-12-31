@@ -1,0 +1,35 @@
+services:
+  secrets:
+    build:
+      context: .
+      dockerfile: sidecar.Dockerfile
+      args:
+        VERSION: 0.1.0
+    environment:
+      SECRETS_ENV: shop/prod
+    secrets:
+      - machine_key
+    volumes:
+      - secrets-socket:/run/secrets-sidecar
+      - secrets-state:/var/lib/secrets-sidecar
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    restart: on-failure
+
+  app:
+    image: shop:latest
+    user: "10002:10001"
+    depends_on: [secrets]
+    environment:
+      SECRETS_SOCKET: /run/secrets-sidecar/secrets.sock
+    volumes:
+      - secrets-socket:/run/secrets-sidecar:ro
+
+secrets:
+  machine_key:
+    file: ./machine.key
+
+volumes:
+  secrets-socket:
+  secrets-state:

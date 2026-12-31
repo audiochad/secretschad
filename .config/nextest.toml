@@ -1,0 +1,8 @@
+[profile.default]
+test-threads = "num-cpus"
+slow-timeout = { period = "5s", terminate-after = 3 }
+fail-fast = false
+
+[profile.ci]
+retries = 0
+failure-output = "immediate-final"

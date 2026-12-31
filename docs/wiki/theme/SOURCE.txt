@@ -1,0 +1,2 @@
+Copies of the design files of audiochad (tokens.css, assets/geist-*.woff2, assets/font-license.txt).
+Do not edit these copies. `DESIGN_SOURCE=<folder> python3 scripts/wiki.py check` compares them with the design files.

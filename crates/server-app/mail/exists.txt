@@ -1,0 +1,10 @@
+You already have an account on {{host}}
+---
+You already have an account
+---
+Someone asked to create an account with {{address}} on the {{product}} server at {{host}}. This address already has an account, so this mail has no code.
+
+To log in, open {{origin}} and use your passkey. If you lost every passkey, use your recovery key on the recovery page.
+---
+---
+If you did not ask for this, ignore this mail. Nothing changed on your account.

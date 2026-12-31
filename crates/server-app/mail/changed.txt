@@ -1,0 +1,10 @@
+The address of your account on {{host}} changed
+---
+Your account has another address now
+---
+The {{product}} account of this address on {{host}} now uses another address, {{new}}. Someone used the account's passkey and a code mailed to the new address to change it.
+
+If you did this, you need to do nothing. This address gets no more mail from {{host}}.
+---
+---
+Use your recovery key on the recovery page of {{host}} to get the account back, and tell the admin of {{host}}.

@@ -1,0 +1,8 @@
+New {{device}} approved on {{host}}
+---
+A new {{device}} can use your account
+---
+The {{device}} "{{name}}" was approved for your {{product}} account.
+---
+---
+Revoke it on your account page at {{origin}} at once. If you did not approve it, someone has one of your passkeys or sessions: replace your identity key there too.

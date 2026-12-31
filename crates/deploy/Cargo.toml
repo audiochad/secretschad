@@ -1,0 +1,21 @@
+[package]
+name = "secrets-deploy"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[package.metadata.xtask]
+inputs = ["docs/recipes/self-host.md"]
+
+[dependencies]
+secrets-api.workspace = true
+secrets-core.workspace = true
+serde.workspace = true
+serde_json = { workspace = true, features = ["std"] }
+thiserror = { workspace = true, features = ["std"] }
+
+[lints]
+workspace = true

@@ -1,0 +1,8 @@
+You were added to {{project}} on {{host}}
+---
+You were added to a project
+---
+{{by}} added you to the project "{{project}}" as {{role}}. Open the web app to see it.
+---
+---
+If you do not know this person, tell the admin of {{host}}.

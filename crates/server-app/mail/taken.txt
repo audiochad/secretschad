@@ -1,0 +1,8 @@
+Someone tried to use your address on {{host}}
+---
+Someone tried to use this address
+---
+Another account on the {{product}} server at {{host}} asked to use {{address}}. This address already belongs to your account, so this mail has no code, and nothing changed.
+---
+---
+If you know nothing about it, you need to do nothing. Tell the admin of {{host}} if it happens often.

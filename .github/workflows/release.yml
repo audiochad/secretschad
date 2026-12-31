@@ -1,0 +1,132 @@
+name: release
+
+on:
+  push:
+    tags: ["v*"]
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: 0
+  RUST_TOOLCHAIN: "1.100.0"
+
+jobs:
+  build:
+    strategy:
+      matrix:
+        include:
+          - os: ubuntu-24.04
+            targets: x86_64-unknown-linux-musl aarch64-unknown-linux-musl
+          - os: macos-15
+            targets: aarch64-apple-darwin x86_64-apple-darwin
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        with:
+          persist-credentials: false
+      - name: The tag is the version
+        env:
+          TAG: ${{ github.ref_name }}
+        run: test "$TAG" = "v$(sed -n 's/^version = "\(.*\)"$/\1/p' Cargo.toml | head -1)"
+      - name: Tools
+        env:
+          TARGETS: ${{ matrix.targets }}
+        run: |
+          rustup toolchain install "$RUST_TOOLCHAIN" --profile minimal --no-self-update
+          for t in $TARGETS; do rustup target add --toolchain "$RUST_TOOLCHAIN" "$t"; done
+          if [ "$RUNNER_OS" = Linux ]; then
+            python3 -m venv "$RUNNER_TEMP/zig"
+            "$RUNNER_TEMP/zig/bin/pip" install --quiet cargo-zigbuild==0.24.1 ziglang==0.17.1
+            echo "$RUNNER_TEMP/zig/bin" >> "$GITHUB_PATH"
+          fi
+      - name: Build
+        env:
+          TARGETS: ${{ matrix.targets }}
+        run: |
+          export RUSTFLAGS="--remap-path-prefix=$HOME/.cargo=/cargo --remap-path-prefix=$PWD=/src"
+          mkdir dist
+          for t in $TARGETS; do
+            if [ "$RUNNER_OS" = Linux ]; then build=zigbuild; else build=build; fi
+            cargo $build --locked --release -p secrets-cli --target "$t"
+            cp LICENSE "target/$t/release/"
+            tar -czf "dist/secrets-chad-$t.tar.gz" -C "target/$t/release" secrets-chad LICENSE
+            if [ "$RUNNER_OS" = Linux ]; then
+              cargo $build --locked --release -p secrets-server --target "$t"
+              tar -czf "dist/secrets-server-$t.tar.gz" -C "target/$t/release" secrets-server LICENSE
+            fi
+          done
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: ${{ matrix.os }}
+          path: dist/
+          if-no-files-found: error
+
+  web:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        with:
+          persist-credentials: false
+      - name: Tools
+        run: |
+          rustup toolchain install "$RUST_TOOLCHAIN" --profile minimal --no-self-update
+          rustup target add --toolchain "$RUST_TOOLCHAIN" wasm32-unknown-unknown
+          version=$(sed -n '/^name = "wasm-bindgen"$/{n;s/^version = "\(.*\)"$/\1/p}' Cargo.lock)
+          cargo install --locked wasm-bindgen-cli --version "$version"
+      # One generic bundle: the page reads /config.json at run time, and `secrets-server setup` writes it.
+      - name: Build
+        run: |
+          export RUSTFLAGS="--remap-path-prefix=$HOME/.cargo=/cargo --remap-path-prefix=$PWD=/src"
+          cargo xtask web
+          test ! -e target/web/config.json
+          mkdir dist
+          tar -czf dist/secrets-web.tar.gz -C target/web .
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: web
+          path: dist/
+          if-no-files-found: error
+
+  publish:
+    needs: [build, web]
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@634f93cb2916e3fdff6788551b99b062d0335ce0 # v5
+        with:
+          path: dist
+          merge-multiple: true
+      - env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          cd dist
+          test "$(ls | wc -l)" = 7
+          sha256sum ./*.tar.gz | sed 's# \./# #' > SHA256SUMS
+          pre=
+          case "$TAG" in *-*) pre=--prerelease ;; esac
+          gh release create "$TAG" --repo "$GITHUB_REPOSITORY" --verify-tag --title "secretschad $TAG" --generate-notes $pre ./*
+
+  docs:
+    needs: publish
+    permissions:
+      contents: read
+      pages: write
+      id-token: write
+    uses: ./.github/workflows/docs.yml
+
+  try:
+    needs: publish
+    strategy:
+      matrix:
+        os: [ubuntu-24.04, macos-15]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+      - uses: ./
+      - env:
+          TAG: ${{ github.ref_name }}
+        run: test "$(secrets-chad --version)" = "secrets-chad ${TAG#v}"

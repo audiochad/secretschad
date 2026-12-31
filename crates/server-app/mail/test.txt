@@ -1,0 +1,8 @@
+Test mail from {{host}}
+---
+Mail works
+---
+This test shows that the {{product}} server at {{host}} can send mail to this address.
+---
+---
+Ignore this mail. An admin of {{host}} sent it.

@@ -1,0 +1,22 @@
+pub mod accounts;
+pub mod api;
+mod error;
+mod machines;
+mod pins;
+pub mod plan;
+pub mod ports;
+mod project;
+mod session;
+pub mod signup;
+mod workspace;
+
+pub use api::{Api, discover};
+pub use auth_chad_client::DeviceSuite;
+pub use error::Error;
+pub use machines::{Machine, machines};
+pub use pins::{Pins, SecretPin};
+pub use plan::Opened;
+pub use ports::{Clock, Draws, Http, Request, Response, Rng, Tick};
+pub use project::{EnvKeys, Identity, Project, Secret};
+pub use session::{DeviceCredential, DeviceParams, DeviceRequest, PendingLogin, Poll, Session, parse_scope};
+pub use workspace::{REWRAP_CHUNK_BYTES, REWRAP_RETRIES, Rewrapped, Version, Workspace};

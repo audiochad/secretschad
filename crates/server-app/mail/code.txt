@@ -1,0 +1,10 @@
+Your code for {{host}}: {{code}}
+---
+Confirm this address
+---
+Enter this code on your account page to use {{address}} for your {{product}} account. The code works once, for {{minutes}} minutes.
+
+The code only proves that you get mail at this address. It does not log anyone in.
+---
+---
+Someone asked to use this address for an account on {{host}}. Ignore this mail: without the code, nothing changes.

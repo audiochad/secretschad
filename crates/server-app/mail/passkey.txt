@@ -1,0 +1,8 @@
+Passkey {{change}} on {{host}}
+---
+A passkey was {{change}}
+---
+A passkey was {{way}} your {{product}} account.
+---
+---
+If you did not do this, log in at {{origin}} and check your passkeys at once, or use your recovery key.

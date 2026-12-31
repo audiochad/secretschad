@@ -1,0 +1,8 @@
+Device approved again on {{host}}
+---
+A device got a new encryption key
+---
+The device "{{name}}" was approved again for your {{product}} account. It holds your identity key under a new encryption key now.
+---
+---
+Revoke it on your account page at {{origin}} at once. If you did not approve it, someone has one of your passkeys or sessions: replace your identity key there too.
